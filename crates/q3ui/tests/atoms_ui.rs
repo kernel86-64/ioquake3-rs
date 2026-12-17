@@ -1,0 +1,637 @@
+use ioq3_q3ui::atoms::{
+    CHAN_LOCAL_SOUND, COLOR_BLACK, COLOR_WHITE, EXEC_APPEND, KEYCATCH_UI, MenuStack, UiSys,
+    ui_adjust_from640, ui_clamp_cvar, ui_cursor_in_rect, ui_draw_handle_pic, ui_draw_named_pic,
+    ui_draw_rect, ui_draw_text_box, ui_fill_rect, ui_force_menu_off, ui_is_fullscreen, ui_pop_menu,
+    ui_push_menu, ui_set_color, ui_start_demo_loop, ui_update_screen,
+};
+use ioq3_q3ui::qmenu::{
+    MAX_MENUDEPTH, MENU_OUT_SOUND, MenuCommon, MenuFramework, MenuItem, MenuKind, QMF_GRAYED,
+};
+use ioq3_q3ui::types::{BIGCHAR_HEIGHT, BIGCHAR_WIDTH, UiRender, UiState, Vec4};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PicCall {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s0: f32,
+    t0: f32,
+    s1: f32,
+    t1: f32,
+    shader: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    SetColor(Option<Vec4>),
+    Draw(PicCall),
+    RegisterShader(String),
+    UpdateScreen,
+    StartLocalSound { sound: i32, channel: i32 },
+    CmdExecuteText { exec: i32, text: String },
+    KeySetCatcher(i32),
+    KeyClearStates,
+    CvarSet(String, String),
+    Error(String),
+}
+
+struct MockSys {
+    catcher: i32,
+    events: Vec<Event>,
+}
+
+impl MockSys {
+    fn new() -> Self {
+        Self {
+            catcher: 0,
+            events: Vec::new(),
+        }
+    }
+
+    fn pics(&self) -> Vec<PicCall> {
+        self.events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::Draw(pic) => Some(pic),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn set_colors(&self) -> Vec<Option<Vec4>> {
+        self.events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::SetColor(color) => Some(color),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl UiRender for MockSys {
+    fn r_set_color(&mut self, color: Option<Vec4>) {
+        self.events.push(Event::SetColor(color));
+    }
+
+    fn r_draw_stretch_pic(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        s0: f32,
+        t0: f32,
+        s1: f32,
+        t1: f32,
+        shader: i32,
+    ) {
+        self.events.push(Event::Draw(PicCall {
+            x,
+            y,
+            w,
+            h,
+            s0,
+            t0,
+            s1,
+            t1,
+            shader,
+        }));
+    }
+}
+
+impl UiSys for MockSys {
+    fn r_register_shader_no_mip(&mut self, name: &str) -> i32 {
+        self.events.push(Event::RegisterShader(name.to_string()));
+        77
+    }
+
+    fn update_screen(&mut self) {
+        self.events.push(Event::UpdateScreen);
+    }
+
+    fn key_get_catcher(&mut self) -> i32 {
+        self.catcher
+    }
+
+    fn key_set_catcher(&mut self, catcher: i32) {
+        self.events.push(Event::KeySetCatcher(catcher));
+        self.catcher = catcher;
+    }
+
+    fn key_clear_states(&mut self) {
+        self.events.push(Event::KeyClearStates);
+    }
+
+    fn cvar_set(&mut self, name: &str, value: &str) {
+        self.events
+            .push(Event::CvarSet(name.to_string(), value.to_string()));
+    }
+
+    fn error(&mut self, message: &str) {
+        self.events.push(Event::Error(message.to_string()));
+    }
+
+    fn s_start_local_sound(&mut self, sound: i32, channel: i32) {
+        self.events.push(Event::StartLocalSound { sound, channel });
+    }
+
+    fn cmd_execute_text(&mut self, exec: i32, text: &str) {
+        self.events.push(Event::CmdExecuteText {
+            exec,
+            text: text.to_string(),
+        });
+    }
+}
+
+fn assert_close(actual: f32, expected: f32, message: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-5,
+        "{message}: expected {expected}, got {actual}"
+    );
+}
+
+fn assert_pic_close(actual: &PicCall, expected: &PicCall, message: &str) {
+    assert_close(actual.x, expected.x, &format!("{message} x"));
+    assert_close(actual.y, expected.y, &format!("{message} y"));
+    assert_close(actual.w, expected.w, &format!("{message} w"));
+    assert_close(actual.h, expected.h, &format!("{message} h"));
+    assert_close(actual.s0, expected.s0, &format!("{message} s0"));
+    assert_close(actual.t0, expected.t0, &format!("{message} t0"));
+    assert_close(actual.s1, expected.s1, &format!("{message} s1"));
+    assert_close(actual.t1, expected.t1, &format!("{message} t1"));
+    assert_eq!(
+        actual.shader, expected.shader,
+        "{message}: shader handle mismatch"
+    );
+}
+
+fn action(flags: u32) -> MenuItem {
+    MenuItem {
+        common: MenuCommon {
+            flags,
+            ..MenuCommon::default()
+        },
+        kind: MenuKind::Action,
+        ..MenuItem::default()
+    }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "test helper mirrors C MenuFramework fullscreen flag"
+)]
+fn menu_with(fullscreen: bool, items: Vec<MenuItem>) -> MenuFramework {
+    let mut menu = MenuFramework::new(fullscreen, false, false);
+    for item in items {
+        assert!(
+            menu.add_item(item).is_ok(),
+            "test menu item should be within capacity"
+        );
+    }
+    menu
+}
+
+fn info() -> UiState {
+    let mut uis = UiState::new();
+    uis.white_shader = 9;
+    uis.charset = 13;
+    uis.charset_prop = 14;
+    uis.charset_prop_glow = 15;
+    uis.charset_prop_b = 16;
+    uis
+}
+
+fn to_f32(value: i32) -> f32 {
+    f32::from(i16::try_from(value).unwrap_or(i16::MAX))
+}
+
+#[test]
+fn clamp_cvar_bounds() {
+    assert_close(ui_clamp_cvar(0.0, 1.0, -0.5), 0.0, "below min");
+    assert_close(ui_clamp_cvar(0.0, 1.0, 0.25), 0.25, "inside range");
+    assert_close(ui_clamp_cvar(0.0, 1.0, 2.0), 1.0, "above max");
+}
+
+#[test]
+fn start_demo_loop_executes_append_command() {
+    let mut sys = MockSys::new();
+    ui_start_demo_loop(&mut sys);
+    assert_eq!(
+        sys.events,
+        vec![Event::CmdExecuteText {
+            exec: EXEC_APPEND,
+            text: "d1\n".to_string(),
+        }],
+        "demo loop appends d1"
+    );
+}
+
+#[test]
+fn menu_stack_push_pop_force_off_and_fullscreen() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    assert_eq!(stack.depth(), 0, "new stack is empty");
+    assert!(
+        !ui_is_fullscreen(&stack, &mut sys),
+        "no menu is not fullscreen"
+    );
+
+    let first = menu_with(true, vec![action(QMF_GRAYED), action(0)]);
+    ui_push_menu(&mut stack, &mut sys, first);
+    assert_eq!(stack.depth(), 1, "first menu pushed");
+    assert_eq!(stack.uis.menusp, 1, "menusp tracks stack depth");
+    assert!(stack.entersound, "push schedules enter sound");
+    assert!(stack.uis.firstdraw, "push requests first draw");
+    assert_eq!(sys.catcher, KEYCATCH_UI, "UI key catcher set");
+    let Some(active) = stack.active_menu() else {
+        panic!("expected active menu after push");
+    };
+    assert_eq!(active.cursor, 1, "cursor focuses first usable item");
+    assert!(
+        ui_is_fullscreen(&stack, &mut sys),
+        "fullscreen menu is fullscreen"
+    );
+
+    let second = menu_with(false, Vec::new());
+    stack.push_menu(&mut sys, second);
+    assert_eq!(stack.depth(), 2, "second menu pushed");
+    assert_eq!(stack.uis.menusp, 2, "menusp updated to 2");
+    assert!(
+        !ui_is_fullscreen(&stack, &mut sys),
+        "non-fullscreen top menu wins"
+    );
+
+    sys.events.clear();
+    ui_pop_menu(&mut stack, &mut sys);
+    assert_eq!(
+        sys.events,
+        vec![Event::StartLocalSound {
+            sound: MENU_OUT_SOUND,
+            channel: CHAN_LOCAL_SOUND,
+        }],
+        "pop plays out sound"
+    );
+    assert_eq!(stack.depth(), 1, "pop removes top menu");
+    assert_eq!(stack.uis.menusp, 1, "menusp decremented on pop");
+    assert!(stack.uis.firstdraw, "returning to menu requests first draw");
+    assert!(
+        ui_is_fullscreen(&stack, &mut sys),
+        "previous fullscreen active again"
+    );
+
+    sys.catcher = KEYCATCH_UI | 0x1;
+    sys.events.clear();
+    ui_pop_menu(&mut stack, &mut sys);
+    assert_eq!(stack.depth(), 0, "last pop empties stack");
+    assert_eq!(stack.uis.menusp, 0, "menusp zero after force off");
+    assert!(
+        stack.active_menu().is_none(),
+        "no active menu after force off"
+    );
+    assert_eq!(
+        sys.events,
+        vec![
+            Event::StartLocalSound {
+                sound: MENU_OUT_SOUND,
+                channel: CHAN_LOCAL_SOUND,
+            },
+            Event::KeySetCatcher(0x1),
+            Event::KeyClearStates,
+            Event::CvarSet("cl_paused".to_string(), "0".to_string()),
+        ],
+        "last pop releases UI catcher bits and unpauses"
+    );
+    assert!(
+        !ui_is_fullscreen(&stack, &mut sys),
+        "menu off is not fullscreen"
+    );
+
+    // Non-UI catcher bits survive force off.
+    let menu = menu_with(true, Vec::new());
+    ui_push_menu(&mut stack, &mut sys, menu);
+    sys.catcher = KEYCATCH_UI | 0x4;
+    sys.events.clear();
+    ui_force_menu_off(&mut stack, &mut sys);
+    assert_eq!(
+        sys.events,
+        vec![
+            Event::KeySetCatcher(0x4),
+            Event::KeyClearStates,
+            Event::CvarSet("cl_paused".to_string(), "0".to_string()),
+        ],
+        "force off preserves non-UI catchers"
+    );
+}
+
+#[test]
+fn menu_stack_underflow_and_overflow_errors() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+
+    stack.pop_menu(&mut sys);
+    assert_eq!(
+        stack.uis.menusp, -1,
+        "underflow mirrors C decrement before error"
+    );
+    assert_eq!(stack.depth(), 0, "underflow leaves stack empty");
+    assert_eq!(
+        sys.events,
+        vec![
+            Event::StartLocalSound {
+                sound: MENU_OUT_SOUND,
+                channel: CHAN_LOCAL_SOUND,
+            },
+            Event::Error("UI_PopMenu: menu stack underflow".to_string()),
+        ],
+        "underflow plays sound then reports trap error"
+    );
+    stack.force_menu_off(&mut sys);
+    assert_eq!(stack.uis.menusp, 0, "force off repairs menusp");
+
+    sys.events.clear();
+    for index in 0..MAX_MENUDEPTH {
+        let menu = menu_with(index % 2 == 0, Vec::new());
+        stack.push_menu(&mut sys, menu);
+    }
+    assert_eq!(stack.depth(), MAX_MENUDEPTH, "stack holds maximum depth");
+    assert_eq!(
+        stack.uis.menusp,
+        i32::try_from(MAX_MENUDEPTH).unwrap_or(i32::MAX),
+        "menusp matches max depth"
+    );
+    sys.events.clear();
+    let overflow = menu_with(true, Vec::new());
+    stack.push_menu(&mut sys, overflow);
+    assert_eq!(
+        sys.events,
+        vec![Event::Error("UI_PushMenu: menu stack overflow".to_string())],
+        "overflow reports trap error without other traps"
+    );
+    assert_eq!(stack.depth(), MAX_MENUDEPTH, "overflow leaves stack full");
+    let Some(active) = stack.active_menu() else {
+        panic!("expected active menu at max depth");
+    };
+    assert!(
+        !active.fullscreen,
+        "failed push does not replace active menu"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single test covers adjust, color, fill, rect outline and update traps"
+)]
+fn primitives_adjust_and_draw_calls() {
+    let mut sys = MockSys::new();
+    let mut uis = info();
+    uis.xscale = 2.0;
+    uis.yscale = 3.0;
+    uis.bias = 10.0;
+
+    let (x, y, w, h) = ui_adjust_from640(&uis, 5.0, 4.0, 7.0, 6.0);
+    assert_close(x, 20.0, "adjusted x includes bias");
+    assert_close(y, 12.0, "adjusted y");
+    assert_close(w, 14.0, "adjusted width");
+    assert_close(h, 18.0, "adjusted height");
+
+    ui_set_color(&mut sys, Some([0.25, 0.5, 0.75, 1.0]));
+    ui_set_color(&mut sys, None);
+    assert_eq!(
+        sys.set_colors(),
+        vec![Some([0.25, 0.5, 0.75, 1.0]), None],
+        "set color forwards color and reset"
+    );
+
+    sys.events.clear();
+    ui_fill_rect(&mut sys, &uis, 5.0, 4.0, 7.0, 6.0, [1.0, 0.0, 0.0, 1.0]);
+    let fill = sys.pics();
+    assert_eq!(fill.len(), 1, "fill rect draws once");
+    assert_pic_close(
+        &fill[0],
+        &PicCall {
+            x: 20.0,
+            y: 12.0,
+            w: 14.0,
+            h: 18.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+        "fill rect",
+    );
+    assert_eq!(
+        sys.set_colors(),
+        vec![Some([1.0, 0.0, 0.0, 1.0]), None],
+        "fill rect sets and resets color"
+    );
+
+    sys.events.clear();
+    ui_draw_rect(&mut sys, &uis, 5.0, 4.0, 10.0, 20.0, [0.0, 1.0, 0.0, 1.0]);
+    let rect = sys.pics();
+    assert_eq!(rect.len(), 4, "draw rect draws four edges");
+    let expected = [
+        PicCall {
+            x: 20.0,
+            y: 12.0,
+            w: 20.0,
+            h: 1.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+        PicCall {
+            x: 20.0,
+            y: 12.0,
+            w: 1.0,
+            h: 60.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+        PicCall {
+            x: 20.0,
+            y: 71.0,
+            w: 20.0,
+            h: 1.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+        PicCall {
+            x: 39.0,
+            y: 12.0,
+            w: 1.0,
+            h: 60.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+    ];
+    for (index, (actual, expected)) in rect.iter().zip(expected.iter()).enumerate() {
+        assert_pic_close(actual, expected, &format!("rect edge {index}"));
+    }
+    assert_eq!(
+        sys.set_colors(),
+        vec![Some([0.0, 1.0, 0.0, 1.0]), None],
+        "draw rect sets and resets color"
+    );
+
+    sys.events.clear();
+    ui_update_screen(&mut sys);
+    assert_eq!(sys.events, vec![Event::UpdateScreen], "update screen trap");
+}
+
+#[test]
+fn draw_handle_pic_flips_and_scales() {
+    let mut sys = MockSys::new();
+    let mut uis = info();
+    uis.xscale = 1.5;
+    uis.yscale = 0.5;
+    uis.bias = 4.0;
+
+    ui_draw_handle_pic(&mut sys, &uis, 10.0, 20.0, 30.0, 40.0, 55);
+    ui_draw_handle_pic(&mut sys, &uis, 10.0, 20.0, -30.0, -40.0, 56);
+    let pics = sys.pics();
+    assert_eq!(pics.len(), 2, "two handle draws recorded");
+    assert_pic_close(
+        &pics[0],
+        &PicCall {
+            x: 19.0,
+            y: 10.0,
+            w: 45.0,
+            h: 20.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 1.0,
+            t1: 1.0,
+            shader: 55,
+        },
+        "normal handle pic",
+    );
+    assert_pic_close(
+        &pics[1],
+        &PicCall {
+            x: 19.0,
+            y: 10.0,
+            w: 45.0,
+            h: 20.0,
+            s0: 1.0,
+            t0: 1.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 56,
+        },
+        "flipped handle pic",
+    );
+}
+
+#[test]
+fn draw_named_pic_registers_and_draws_shader() {
+    let mut sys = MockSys::new();
+    let uis = info();
+    sys.events.clear();
+    ui_draw_named_pic(&mut sys, &uis, 10.0, 20.0, 64.0, 32.0, "menu/art/test");
+    assert_eq!(
+        sys.events.first(),
+        Some(&Event::RegisterShader("menu/art/test".to_string())),
+        "named pic registers shader first"
+    );
+    let pics = sys.pics();
+    assert_eq!(pics.len(), 1, "named pic draws once");
+    assert_pic_close(
+        &pics[0],
+        &PicCall {
+            x: 10.0,
+            y: 20.0,
+            w: 64.0,
+            h: 32.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 1.0,
+            t1: 1.0,
+            shader: 77,
+        },
+        "named pic draw",
+    );
+}
+
+#[test]
+fn draw_text_box_fills_black_and_outlines_white() {
+    let mut sys = MockSys::new();
+    let uis = info();
+    ui_draw_text_box(&mut sys, &uis, 0, 0, 10, 2);
+    let bx = to_f32(BIGCHAR_WIDTH / 2);
+    let by = to_f32(BIGCHAR_HEIGHT / 2);
+    let bw = to_f32(11 * BIGCHAR_WIDTH);
+    let bh = to_f32(3 * BIGCHAR_HEIGHT);
+
+    let pics = sys.pics();
+    assert_eq!(pics.len(), 5, "text box has one fill plus four edges");
+    assert_eq!(
+        sys.set_colors(),
+        vec![Some(COLOR_BLACK), None, Some(COLOR_WHITE), None],
+        "text box uses black fill and white outline"
+    );
+    let fill = pics[0];
+    assert_pic_close(
+        &fill,
+        &PicCall {
+            x: bx,
+            y: by,
+            w: bw,
+            h: bh,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+        "text box fill geometry",
+    );
+    let edge = pics[1];
+    assert_pic_close(
+        &edge,
+        &PicCall {
+            x: bx,
+            y: by,
+            w: bw,
+            h: 1.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 0.0,
+            t1: 0.0,
+            shader: 9,
+        },
+        "text box top edge",
+    );
+}
+
+#[test]
+fn cursor_in_rect_is_inclusive() {
+    let mut uis = info();
+    uis.cursorx = 10;
+    uis.cursory = 20;
+    assert!(ui_cursor_in_rect(&uis, 10, 20, 30, 40), "top-left included");
+    assert!(ui_cursor_in_rect(&uis, 0, 0, 40, 60), "interior included");
+    assert!(
+        ui_cursor_in_rect(&uis, -20, 0, 30, 20),
+        "right/bottom boundary included"
+    );
+    assert!(!ui_cursor_in_rect(&uis, 11, 20, 30, 40), "left outside");
+    assert!(!ui_cursor_in_rect(&uis, 10, 21, 30, 40), "top outside");
+    assert!(!ui_cursor_in_rect(&uis, 0, 20, 9, 40), "right outside");
+    assert!(!ui_cursor_in_rect(&uis, 10, 0, 30, 19), "bottom outside");
+}
