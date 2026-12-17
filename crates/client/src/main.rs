@@ -136,10 +136,11 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = paks.load_bsp(&options.map)?;
     let map = bsp::parse(&bytes)?;
     eprintln!(
-        "ioquake3: loaded {} ({} vertices, {} renderable surfaces, radius {:.0})",
+        "ioquake3: loaded {} ({} vertices, {} renderable surfaces, {} entities, radius {:.0})",
         options.map,
         map.vertex_count,
         map.surfaces.len(),
+        map.entities.len(),
         map.radius
     );
     platform::run_window(
