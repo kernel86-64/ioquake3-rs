@@ -1,0 +1,25 @@
+#include "q_shared.h"
+#include "qcommon.h"
+#include <string.h>
+int FS_PathCmp(const char *s1, const char *s2);
+qboolean FS_IsExt(const char *filename, const char *ext, int namelen);
+void FS_ConvertPath(char *s);
+
+int ref_files_filename_compare(const char *s1, const char *s2) {
+    return FS_FilenameCompare(s1, s2) ? 1 : 0;
+}
+int ref_files_path_cmp(const char *s1, const char *s2) {
+    return FS_PathCmp(s1, s2);
+}
+int ref_files_is_ext(const char *filename, const char *ext, int namelen) {
+    return FS_IsExt(filename, ext, namelen) ? 1 : 0;
+}
+void ref_files_convert_path(char *s) {
+    FS_ConvertPath(s);
+}
+int ref_files_check_dir_traversal(const char *s) {
+    return FS_CheckDirTraversal(s) ? 1 : 0;
+}
+int ref_files_invalid_game_dir(const char *s) {
+    return FS_InvalidGameDir(s) ? 1 : 0;
+}
