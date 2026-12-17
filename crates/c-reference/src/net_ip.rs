@@ -1,4 +1,8 @@
 //! Safe wrappers around C `net_ip.c` address comparison functions.
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "mirrors the C with_port selector in the test wrapper"
+)]
 use std::ffi::{c_char, c_int};
 
 unsafe extern "C" {
