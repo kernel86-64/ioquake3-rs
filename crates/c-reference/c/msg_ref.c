@@ -199,3 +199,18 @@ void ref_msg_read_delta_entity(ref_msg_t *r, const int *from_words, int *to_word
     MSG_ReadDeltaEntity(&r->m, &from, &to, number);
     memcpy(to_words, &to, sizeof(to));
 }
+
+void ref_msg_write_delta_playerstate(ref_msg_t *r, const int *from_words, const int *to_words, int has_from) {
+    playerState_t from, to;
+    if (has_from && from_words != NULL) memcpy(&from, from_words, sizeof(from));
+    memcpy(&to, to_words, sizeof(to));
+    MSG_WriteDeltaPlayerstate(&r->m, (has_from && from_words != NULL) ? &from : NULL, &to);
+}
+
+void ref_msg_read_delta_playerstate(ref_msg_t *r, const int *from_words, int *to_words, int has_from) {
+    playerState_t from, to;
+    if (has_from && from_words != NULL) memcpy(&from, from_words, sizeof(from));
+    memset(&to, 0, sizeof(to));
+    MSG_ReadDeltaPlayerstate(&r->m, (has_from && from_words != NULL) ? &from : NULL, &to);
+    memcpy(to_words, &to, sizeof(to));
+}

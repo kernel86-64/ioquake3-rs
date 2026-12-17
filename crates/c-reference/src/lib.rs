@@ -105,6 +105,18 @@ unsafe extern "C" {
         to_words: *mut c_int,
         number: c_int,
     );
+    fn ref_msg_write_delta_playerstate(
+        r: *mut RawRefMsg,
+        from_words: *const c_int,
+        to_words: *const c_int,
+        has_from: c_int,
+    );
+    fn ref_msg_read_delta_playerstate(
+        r: *mut RawRefMsg,
+        from_words: *const c_int,
+        to_words: *mut c_int,
+        has_from: c_int,
+    );
     fn ref_msg_write_delta_usercmd_key(
         r: *mut RawRefMsg,
         key: c_int,
@@ -509,6 +521,27 @@ impl RefMsg {
                 out.as_mut_ptr().cast::<c_int>(),
                 number,
             );
+        }
+        out
+    }
+
+    /// Write a `playerState_t` delta from raw 117-word C-layout images.
+    pub fn write_delta_playerstate(&mut self, from: Option<&[i32; 117]>, to: &[i32; 117]) {
+        let (ptr, has) = from.map_or((std::ptr::null(), 0), |f| (f.as_ptr().cast::<c_int>(), 1));
+        // SAFETY: self.ptr is live; to is 117 ints; ptr is null or valid 117 ints.
+        unsafe {
+            ref_msg_write_delta_playerstate(self.ptr, ptr, to.as_ptr().cast::<c_int>(), has);
+        }
+    }
+
+    /// Read a `playerState_t` delta into a raw 117-word C-layout image.
+    #[must_use]
+    pub fn read_delta_playerstate(&mut self, from: Option<&[i32; 117]>) -> [i32; 117] {
+        let (ptr, has) = from.map_or((std::ptr::null(), 0), |f| (f.as_ptr().cast::<c_int>(), 1));
+        let mut out = [0_i32; 117];
+        // SAFETY: self.ptr is live; ptr is null or valid; out is writable.
+        unsafe {
+            ref_msg_read_delta_playerstate(self.ptr, ptr, out.as_mut_ptr().cast::<c_int>(), has);
         }
         out
     }

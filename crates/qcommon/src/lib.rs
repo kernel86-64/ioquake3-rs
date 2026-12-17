@@ -12,6 +12,7 @@ pub mod msg;
 mod msg_hdata;
 pub mod net;
 pub mod pak;
+pub mod player_state;
 pub mod q_math;
 mod q_math_tables;
 pub mod q_shared;
