@@ -94,7 +94,7 @@ after the window is proven on real assets.
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
 | `code/qcommon/vm_interpreted.c` (`VM_PrepareInterpreter`, `VM_CallInterpreted`, 60 opcodes) | `crates/qcommon/src/vm.rs` (`Vm`, `prepare_interpreter`, `call_interpreted`) | ported portable QVM interpreter (bytecode expansion/jump translation, integer/float ops, branches, calls, syscalls, stack frames, block copy); native JIT path in `vm.c` remains deferred |
-| `code/q3_ui/ui_atoms.c` text rendering + lifecycle/primitives + init/event/refresh + argv/cvar/console dispatch, `ui_qmenu.c` menu framework + widget/menu drawing, `ui_mfield.c` field editing/drawing/init/key | `crates/q3ui` (`types.rs`, `text.rs`, `qmenu.rs`, `atoms.rs`, `field_menu.rs`) | ported foundation: text drawing/style/color codes, menu init/bounds/cursor/navigation/widget keys, full widget draw + `Menu_Draw`, mfield editing/draw/init/key routing, `UiSys` trait (incl. argv/cvar/console helpers), menu stack/lifecycle, init scaling, key/mouse events, refresh background/cursor/entersound, 2D primitives; 49 unit tests (C-reference differential wiring for UI next) |
+| `code/q3_ui/ui_atoms.c` text rendering + lifecycle/primitives + init/event/refresh + argv/cvar/console dispatch, `ui_qmenu.c` menu framework + widget/menu drawing, `ui_mfield.c` field editing/drawing/init/key, `ui_gameinfo.c` memory pool + `UI_ParseInfos`, `ui_credits.c` credit draw layouts | `crates/q3ui` (`types.rs`, `text.rs`, `qmenu.rs`, `atoms.rs`, `field_menu.rs`, `gameinfo.rs`, `credits_draw.rs`) | ported foundation: text/style/color rendering, menu init/bounds/cursor/navigation/widget keys/draw, mfield init/key/edit/draw, `UiSys` trap boundary incl. argv/cvar/console dispatch, menu stack/lifecycle, init scaling, key/mouse/refresh, 2D primitives, 128K info pool + `{key value}` infos parser, credit-screen text draw functions; 65 unit tests (C-reference differential wiring for UI next) |
 | `code/qcommon/vm.c` symbols/helpers (`ParseHex`, `VM_SymbolToValue`, `VM_ValueToSymbol`, `VM_ValueToFunctionSymbol`, `VM_BlockCopy`, `VM_Call` arg packing) | `crates/qcommon/src/vm.rs` (`parse_hex`, `VmSymbol`, `Vm::{load_symbols_text, symbol_to_value, value_to_symbol, value_to_function_symbol, block_copy, call}`) | ported; `.map` parser uses `COM_Parse` and instruction-index translation |
 | `code/qcommon/vm.c` `VM_LoadQVM` | `crates/qcommon/src/vm.rs` `Vm::parse_qvm`, `Vm::from_qvm` | ported header validation, data/literal/bss power-of-two allocation and byte swap, VER2 jump-table targets, setup of programStack/stackBottom |
 | `code/qcommon/msg.c` `MSG_Copy` | `crates/qcommon/src/msg.rs` `Msg::copy_from` | ported (state/used-bytes copy; too-small target returns `MsgError::CopyTooSmall`) |
@@ -122,7 +122,7 @@ after the window is proven on real assets.
   | `vm interpreter`: bytecode prepare/run, arithmetic/bit/float/branch/call/syscall/load/store/block-copy opcode matrix | 534 comparisons | 0 |
   | `vm qvm loader`: VER2/1.32b header, data/literal/bss layout, jump targets, end-to-end run, bad magic/truncated rejection | 7 comparisons | 0 |
   | `vm symbols/helpers`: `.map` token parsing, hex/symbol lookup, block copy bounds, `VM_Call` arg packing | 1 comparison + unit checks | 0 |
-  | `q3_ui` foundation: text rendering, menu framework/navigation/widget keys+draw, mfield init/key/edit/draw, menu stack/lifecycle, init scaling, argv/cvar/console dispatch, key/mouse/refresh & 2D primitives | 49 Rust unit tests (not differential yet) | 0 |
+  | `q3_ui` foundation: text rendering, menu framework/navigation/widget keys+draw, mfield init/key/edit/draw, menu stack/lifecycle, init scaling, argv/cvar/console dispatch, key/mouse/refresh, 2D primitives, gameinfo pool/info parser, credits draw | 65 Rust unit tests (not differential yet) | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -208,12 +208,12 @@ after the window is proven on real assets.
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features -- --nocapture` — 80
+- `cargo test --offline --all-targets --all-features -- --nocapture` — 96
   tests passed; counts above (78,573 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 80 passed.
+- `cargo test --offline --release --all-targets --all-features` — 96 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
