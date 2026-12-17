@@ -48,6 +48,74 @@ pub trait UiSys: UiRender {
     fn s_start_local_sound(&mut self, sound: i32, channel: i32);
     /// `trap_Cmd_ExecuteText`.
     fn cmd_execute_text(&mut self, exec: i32, text: &str);
+    /// `trap_Argv`: return command argument `arg` as bytes (NUL-terminated in C).
+    fn argv(&mut self, _arg: i32) -> Vec<u8> {
+        Vec::new()
+    }
+    /// `trap_Cvar_VariableStringBuffer`: return cvar `var_name` as bytes.
+    fn cvar_variable_string(&mut self, _var_name: &str) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// `UI_Argv`: fetch command argument `arg` through the engine trap.
+pub fn ui_argv(sys: &mut impl UiSys, arg: i32) -> Vec<u8> {
+    sys.argv(arg)
+}
+
+/// `UI_Cvar_VariableString`: fetch the value of cvar `var_name` through the trap.
+pub fn ui_cvar_variable_string(sys: &mut impl UiSys, var_name: &str) -> Vec<u8> {
+    sys.cvar_variable_string(var_name)
+}
+
+/// Canonical console command names dispatched by [`ui_console_command`].
+const CONSOLE_COMMANDS: [&str; 8] = [
+    "levelselect",
+    "postgame",
+    "ui_cache",
+    "ui_cinematics",
+    "ui_teamOrders",
+    "iamacheater",
+    "iamamonkey",
+    "ui_cdkey",
+];
+
+/// `UI_ConsoleCommand`: update UI timing and dispatch known console commands.
+///
+/// The command is trimmed at the first NUL byte (matching the C string
+/// boundary) and compared ASCII case-insensitively against the known command
+/// names. On a match the canonical name is passed to `handler` and `true` is
+/// returned; otherwise `handler` is not called and `false` is returned.
+///
+/// The C implementation calls `Menu_Cache()` before dispatch; that screen cache
+/// is not yet ported, so callers remain responsible for any caching, and the
+/// per-command screen callbacks are injected via `handler`. Engine traps are
+/// not invoked here, hence the currently unused `_sys`.
+pub fn ui_console_command(
+    stack: &mut MenuStack,
+    _sys: &mut impl UiSys,
+    realtime: i32,
+    command: &[u8],
+    mut handler: impl FnMut(&str),
+) -> bool {
+    stack.uis.frametime = realtime - stack.uis.realtime;
+    stack.uis.realtime = realtime;
+
+    let cmd = match command.iter().position(|&byte| byte == 0) {
+        Some(nul) => &command[..nul],
+        None => command,
+    };
+
+    // TODO(port): call Menu_Cache() here once the menu caches are available.
+    if let Some(canonical) = CONSOLE_COMMANDS
+        .iter()
+        .find(|name| cmd.eq_ignore_ascii_case(name.as_bytes()))
+    {
+        handler(canonical);
+        return true;
+    }
+
+    false
 }
 
 /// `UI_ClampCvar`: clamp `value` to `[min, max]`.

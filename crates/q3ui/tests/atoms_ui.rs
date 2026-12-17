@@ -2,10 +2,11 @@ use std::cell::Cell;
 
 use ioq3_q3ui::atoms::{
     CHAN_LOCAL_SOUND, COLOR_BLACK, COLOR_WHITE, EXEC_APPEND, KEYCATCH_UI, MenuStack, SCREEN_HEIGHT,
-    SCREEN_WIDTH, UiSys, ui_adjust_from640, ui_clamp_cvar, ui_cursor_in_rect, ui_draw_handle_pic,
-    ui_draw_named_pic, ui_draw_rect, ui_draw_text_box, ui_fill_rect, ui_force_menu_off,
-    ui_init_scaling, ui_is_fullscreen, ui_key_event, ui_mouse_event, ui_pop_menu, ui_push_menu,
-    ui_refresh, ui_set_color, ui_shutdown, ui_start_demo_loop, ui_update_screen,
+    SCREEN_WIDTH, UiSys, ui_adjust_from640, ui_argv, ui_clamp_cvar, ui_console_command,
+    ui_cursor_in_rect, ui_cvar_variable_string, ui_draw_handle_pic, ui_draw_named_pic,
+    ui_draw_rect, ui_draw_text_box, ui_fill_rect, ui_force_menu_off, ui_init_scaling,
+    ui_is_fullscreen, ui_key_event, ui_mouse_event, ui_pop_menu, ui_push_menu, ui_refresh,
+    ui_set_color, ui_shutdown, ui_start_demo_loop, ui_update_screen,
 };
 use ioq3_q3ui::qmenu::{
     K_DOWNARROW, K_MWHEELUP, MAX_MENUDEPTH, MENU_IN_SOUND, MENU_MOVE_SOUND, MENU_NULL_SOUND,
@@ -44,6 +45,8 @@ enum Event {
 struct MockSys {
     catcher: i32,
     events: Vec<Event>,
+    args: Vec<Vec<u8>>,
+    cvars: Vec<(String, Vec<u8>)>,
 }
 
 impl MockSys {
@@ -51,6 +54,8 @@ impl MockSys {
         Self {
             catcher: 0,
             events: Vec::new(),
+            args: Vec::new(),
+            cvars: Vec::new(),
         }
     }
 
@@ -157,6 +162,21 @@ impl UiSys for MockSys {
             exec,
             text: text.to_string(),
         });
+    }
+
+    fn argv(&mut self, arg: i32) -> Vec<u8> {
+        usize::try_from(arg)
+            .ok()
+            .and_then(|index| self.args.get(index))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn cvar_variable_string(&mut self, var_name: &str) -> Vec<u8> {
+        self.cvars
+            .iter()
+            .find(|(name, _)| name == var_name)
+            .map_or_else(Vec::new, |(_, value)| value.clone())
     }
 }
 
@@ -1021,4 +1041,140 @@ fn ui_refresh_firstdraw_runs_mouse_event_once() {
         0,
         "firstdraw mouse event runs only once"
     );
+}
+
+#[test]
+fn argv_and_cvar_variable_string_return_mock_data() {
+    let mut sys = MockSys::new();
+    sys.args = vec![b"levelselect".to_vec(), b"arg one\0ignored".to_vec()];
+    sys.cvars = vec![
+        ("ui_teamOrders".to_string(), b"1".to_vec()),
+        ("cl_paused".to_string(), b"0".to_vec()),
+    ];
+
+    assert_eq!(ui_argv(&mut sys, 0), b"levelselect");
+    assert_eq!(ui_argv(&mut sys, 1), b"arg one\0ignored");
+    assert!(ui_argv(&mut sys, 2).is_empty(), "missing argument is empty");
+    assert!(
+        ui_argv(&mut sys, -1).is_empty(),
+        "negative argument is empty"
+    );
+
+    assert_eq!(ui_cvar_variable_string(&mut sys, "cl_paused"), b"0");
+    assert_eq!(ui_cvar_variable_string(&mut sys, "ui_teamOrders"), b"1");
+    assert!(
+        ui_cvar_variable_string(&mut sys, "missing").is_empty(),
+        "missing cvar is empty"
+    );
+}
+
+#[test]
+fn console_command_updates_timing_and_dispatches_known_names() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    stack.uis.realtime = 100;
+    stack.uis.frametime = 0;
+
+    let commands = [
+        ("levelselect", "levelselect"),
+        ("postgame", "postgame"),
+        ("ui_cache", "ui_cache"),
+        ("ui_cinematics", "ui_cinematics"),
+        ("ui_teamOrders", "ui_teamOrders"),
+        ("iamacheater", "iamacheater"),
+        ("iamamonkey", "iamamonkey"),
+        ("ui_cdkey", "ui_cdkey"),
+    ];
+
+    for (index, (input, canonical)) in commands.iter().enumerate() {
+        let mut seen = Vec::new();
+        let handled = ui_console_command(
+            &mut stack,
+            &mut sys,
+            200 + i32::try_from(index).expect("command index fits"),
+            input.as_bytes(),
+            |name| seen.push(name.to_string()),
+        );
+        assert!(handled, "known command {input} should be handled");
+        assert_eq!(
+            seen,
+            vec![canonical.to_string()],
+            "handler receives canonical name for {input}"
+        );
+    }
+    assert_eq!(stack.uis.realtime, 207, "realtime tracks last command time");
+    assert_eq!(
+        stack.uis.frametime, 1,
+        "frametime is delta from previous call"
+    );
+
+    // Case-insensitive matching still passes the canonical spelling.
+    for (input, canonical) in commands {
+        let mut seen = Vec::new();
+        let upper = input.to_ascii_uppercase();
+        let handled = ui_console_command(&mut stack, &mut sys, 300, upper.as_bytes(), |name| {
+            seen.push(name.to_string());
+        });
+        assert!(handled, "uppercase {upper} should match");
+        assert_eq!(seen, vec![canonical.to_string()]);
+    }
+
+    // Mixed case and NUL-terminated payloads use the prefix before NUL.
+    let mut seen = Vec::new();
+    let handled = ui_console_command(
+        &mut stack,
+        &mut sys,
+        350,
+        b"UI_TEAMORDERS\0trailing",
+        |name| seen.push(name.to_string()),
+    );
+    assert!(handled, "NUL-trimmed mixed-case command matches");
+    assert_eq!(seen, vec!["ui_teamOrders".to_string()]);
+    assert_eq!(stack.uis.frametime, 50);
+    assert_eq!(stack.uis.realtime, 350);
+
+    let mut seen = Vec::new();
+    let handled = ui_console_command(&mut stack, &mut sys, 400, b"ui_cache\0junk", |name| {
+        seen.push(name.to_string());
+    });
+    assert!(handled, "NUL-terminated command matches");
+    assert_eq!(seen, vec!["ui_cache".to_string()]);
+    assert_eq!(stack.uis.frametime, 50);
+    assert_eq!(stack.uis.realtime, 400);
+}
+
+#[test]
+fn console_command_rejects_unknown_and_empty_commands() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    stack.uis.realtime = 10;
+
+    for (index, input) in [
+        b"".as_slice(),
+        b"notacommand".as_slice(),
+        b"levelselect2".as_slice(),
+        b" levelselect".as_slice(),
+        b"\0levelselect".as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut called = false;
+        let handled = ui_console_command(&mut stack, &mut sys, 60, input, |_| called = true);
+        assert!(!handled, "unknown command should not be handled");
+        assert!(!called, "handler must not run for unknown commands");
+        assert_eq!(stack.uis.realtime, 60);
+        let expected_frametime = if index == 0 { 50 } else { 0 };
+        assert_eq!(
+            stack.uis.frametime, expected_frametime,
+            "frametime still updates for unknown commands"
+        );
+    }
+
+    // Timing advances even when the command is unknown.
+    stack.uis.realtime = 10;
+    let handled = ui_console_command(&mut stack, &mut sys, 25, b"unknown", |_| {});
+    assert!(!handled);
+    assert_eq!(stack.uis.frametime, 15);
+    assert_eq!(stack.uis.realtime, 25);
 }
