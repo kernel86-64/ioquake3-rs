@@ -209,3 +209,9 @@ pub fn is_id_pak(pak: &[u8], base: &[u8], num_paks: i32) -> bool {
     // C loop leaves i == NUM_ID_PAKS when nothing matched and still compares it.
     NUM_ID_PAKS < num_paks
 }
+
+/// `FS_FileInPathExists`: whether `testpath` can be opened for reading.
+#[must_use]
+pub fn file_in_path_exists(testpath: &std::path::Path) -> bool {
+    std::fs::File::open(testpath).is_ok()
+}

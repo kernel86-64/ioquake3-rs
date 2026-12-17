@@ -197,6 +197,22 @@ fn files_pure_helpers_match_c() {
             eprintln!("DIFF sort list {list:?}: rust={r:?} c={cv:?}");
         }
     }
+    let tmp = std::env::temp_dir().join(format!("ioq3_files_exists_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let existing = tmp.join("exists.txt");
+    std::fs::write(&existing, b"x").expect("write temp file");
+    let missing = tmp.join("missing.txt");
+    let subdir = tmp.join("subdir");
+    let _ = std::fs::create_dir_all(&subdir);
+    for path in [&existing, &missing, &subdir, &tmp] {
+        let bytes = path.to_string_lossy().into_owned().into_bytes();
+        cases += 1;
+        if file_in_path_exists(path) != c::file_in_path_exists(&bytes) {
+            diffs += 1;
+            eprintln!("DIFF file_in_path_exists {path:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
     println!("files helpers: {cases} comparisons, {diffs} differences");
     assert_eq!(diffs, 0);
 }

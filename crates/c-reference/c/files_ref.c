@@ -1,12 +1,14 @@
 #include "q_shared.h"
 #include "qcommon.h"
 #include <string.h>
+#include <stdio.h>
 int FS_PathCmp(const char *s1, const char *s2);
 qboolean FS_IsExt(const char *filename, const char *ext, int namelen);
 qboolean FS_IsDemoExt(const char *filename, int namelen);
 void FS_ConvertPath(char *s);
 void FS_SortFileList(char **filelist, int numfiles);
 qboolean FS_idPak(char *pak, char *base, int numPaks);
+qboolean FS_FileInPathExists(const char *testpath);
 
 int ref_files_filename_compare(const char *s1, const char *s2) {
     return FS_FilenameCompare(s1, s2) ? 1 : 0;
@@ -63,4 +65,8 @@ int ref_files_is_demo_ext(const char *filename, int namelen) {
 
 int ref_files_id_pak(const char *pak, const char *base, int num_paks) {
     return FS_idPak((char *)pak, (char *)base, num_paks) ? 1 : 0;
+}
+FILE *Sys_FOpen(const char *ospath, const char *mode) { return fopen(ospath, mode); }
+int ref_files_file_in_path_exists(const char *testpath) {
+    return FS_FileInPathExists(testpath) ? 1 : 0;
 }
