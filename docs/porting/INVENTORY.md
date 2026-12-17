@@ -1,0 +1,111 @@
+# Phase 1 — inventory and seam
+
+Source snapshot: ioq3 `2d3151f6` (`chore: upgrade Emscripten (#893)`), C99 +
+CMake, 885 `.c`/`.h` files under `code/`, 568,923 lines including vendored
+`code/thirdparty`.
+
+## Modules and sizes
+
+| Directory | C/H files | Lines | Role | Depends on |
+|---|---:|---:|---|---|
+| `code/qcommon` | 39 | 40,230 | shared engine core: math, strings, msg, cmd/cvar, files/pk3, net, collision, VM | `q_shared.h` platform layer |
+| `code/server` | 11 | 10,969 | dedicated server: client lifecycle, snapshots, game interface, netchan | qcommon, game module ABI |
+| `code/client` | 36 | 25,543 | client engine: input, console, parse, sound mixing/codecs, audio backends | qcommon, cgame/ui ABI, SDL/OpenAL |
+| `code/game` | 51 | 46,207 | server game logic + shared BG physics/items | q_shared, syscall table |
+| `code/cgame` | 23 | 25,862 | client game HUD/prediction/effects | q_shared, syscall table |
+| `code/q3_ui` | 46 | 25,300 | Q3 menu UI | q_shared, syscall table |
+| `code/ui` | 9 | 16,614 | Team Arena UI | q_shared, syscall table |
+| `code/renderercommon` | 16 | 6,632 | image loaders, font, noise, common renderer code | qcommon, image codecs |
+| `code/renderergl1` | 24 | 24,555 | OpenGL 1 renderer | renderercommon, qcommon, GL |
+| `code/renderergl2` | 36 | 38,405 | OpenGL 2 renderer | renderercommon, qcommon, GL |
+| `code/botlib` | 62 | 35,880 | AAS/chat/AI bot library | qcommon/q_shared |
+| `code/sys` | 11 | 4,752 | OS layer, console, autoupdater | qcommon, platform APIs |
+| `code/sdl` | 5 | 3,235 | SDL input/sound/GL window glue | client, SDL2 |
+| `code/null` | 3 | 220 | null client/input/sound for dedicated/headless | client interfaces |
+| `code/asm` | 3 | 217 | x86 VM/assem helpers | qcommon VM |
+| `code/tools` | 53 | 21,059 | QVM tools: q3asm, q3lcc, q3rcc, q3cpp, lburg | QVM format |
+| `code/thirdparty` | 457 | 243,243 | vendored zlib, jpeg, ogg/vorbis/opus, SDL2, OpenAL, curl | not ported by hand — Rust crates/system FFI |
+
+Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
+`cmake/*.cmake`):
+
+- Binaries: `ioq3ded` (dedicated server), `ioquake3` (client), `q3asm`,
+  `q3lcc`, `q3rcc`, `q3cpp`, `lburg`.
+- Shared libraries: `renderer_opengl1`, `renderer_opengl2`, and game modules
+  `cgame`/`qagame`/`ui` for `baseq3` and `missionpack` (QVM builds also
+  generated from the same game sources via `qvm_tools.cmake`).
+- Source-list references: shared 68, server 3, client 29, renderer common 14,
+  renderer GL1 23, renderer GL2 31, basegame 100, missionpack 9 (many shared
+  files repeated across targets).
+
+## Dependency direction (leaf-first order)
+
+1. **Leaf:** `q_shared.h` constants/types, `q_math.c`, `q_shared.c` string/info
+   helpers, `md4.c`, `md5.c`, `huffman.c`, `msg.c` primitives, `botlib` leaf
+   utilities (`l_crc`, `l_libvar`, `l_memory`, `l_precomp`, `l_script`,
+   `l_struct`, `l_utils`).
+2. **Engine utilities:** `cmd.c`, `cvar.c`, `common.c`, `files.c`, `cm_*`
+   collision, `net_*`, `vm*`, `qcommon` codecs (`unzip`/`ioapi` via crates).
+3. **Game modules:** shared `bg_*` + `game`/`cgame`/`q3_ui`/`ui` behind the
+   syscall table.
+4. **Server and client cores:** `server/*`, `client/*` plus audio/sound.
+5. **Renderers and platform:** `renderercommon`, `renderergl1`,
+   `renderergl2`, `sdl/*`, `sys/*`, `tools/*`.
+
+## Seam and call sites
+
+- **Product seam (eventual cut-over):** process/CLI for `ioq3ded`,
+  `ioquake3` and tools; network packets/demo/QVM bytecode and on-disk formats
+  at the boundaries; the game module QVM/syscall ABI remains a product
+  compatibility contract. The C tree is deleted at phase 5.
+- **Incremental port seam (first slice):** a Rust test/reference seam: the
+  untouched C modules are compiled into `ioq3-c-reference` (test-support
+  crate) and exposed through safe wrappers; `ioq3-qcommon` exports the ported
+  Rust equivalent, and the differential tests feed both the same corpus and
+  compare bytes/values/flags. No production C/Rust FFI layer is added.
+- **Cross-module call sites for the first slice** (occurrences in non-
+  thirdparty `code/`, source + declarations):
+  `Com_BlockChecksum` 7, `Com_MD5File` 3, `Huff_Compress` 3, `Huff_Decompress`
+  3, `Huff_Init` 4, `MSG_Init` 16, `MSG_InitOOB` 4, `MSG_WriteBits` 63,
+  `MSG_ReadBits` 41, `MSG_WriteString` 7, `MSG_ReadString` 14,
+  `MSG_WriteDeltaUsercmdKey` 4, `MSG_ReadDeltaUsercmdKey` 4,
+  `MSG_WriteDeltaEntity` 9, `MSG_ReadDeltaEntity` 5,
+  `MSG_WriteDeltaPlayerstate` 5, `MSG_ReadDeltaPlayerstate` 5, `MSG_HashKey`
+  4.
+
+## Vertical slices
+
+Ported so far (phase 2/3 start):
+
+1. `md4` (`Com_BlockChecksum`), `md5` streaming digest, adaptive Huffman
+   (`Huff_Compress`/`Huff_Decompress` and tree primitives), and `msg`
+   non-delta bit/number/string IO, `MSG_HashKey`, usercmd key deltas.
+2. `q_math.c` in full: RNG, scalar clamps, vertex-normal direction table,
+   colors, plane/geometry, rotations, `vectoangles`, `AngleVectors`,
+   matrices, bounds, projection, `Q_rsqrt`/`Q_fabs`/`Q_isnan`/`Q_acos`, and
+   all vector macro/function forms.
+
+Deferred to the next slice with the same seam: delta entity/playerstate
+field tables, `MSG_Copy` semantics if needed by callers, `q_shared.c`
+(strings, info strings, parser, byte order), `files`/`FS_*`, and the rest of
+`qcommon`. Local Q3 assets path is in `docs/porting/ASSETS.md`.
+
+## Known source quirks and contract notes
+
+- `mdfour_update` calls `mdfour_tail` twice for `n == 0`; confirmed by the
+  differential empty-input case (C output, not standard MD4). Kept for
+  parity and listed as a follow-up.
+- `Huff_Compress` passes `maxoffset = size << 3` to `Huff_transmit`; kept
+  verbatim. C also reads an uninitialized `seq` byte when the encoded stream
+  hits a byte boundary (`bloc += 8`) or the unaligned truncation jump
+  (`bloc = maxoffset + 1`); this source UB is skipped in comparisons (210
+  cases) and Rust zero-initializes its scratch buffer instead.
+- `MSG_ReadBits` sign-extension uses the mutated `bits` local after partial
+  byte handling; kept verbatim until a dated contract change (covered by the
+  differential bit-width matrix).
+- Global `bloc` in `huffman.c` and global `msgHuff` in `msg.c` become local
+  state / a thread-safe `OnceLock` in Rust; this is an intended internal
+  divergence with no observable byte/state difference.
+- C `Com_Error` aborts on invalid `MSG_*` bit widths / bad buffer copies;
+  Rust returns a typed error or preserves the `overflowed` flag (recorded in
+  the contract as an intended divergence for invalid programmer input).

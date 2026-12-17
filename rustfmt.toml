@@ -1,0 +1,12 @@
+# Stable — honored by `cargo fmt` on a stable toolchain.
+edition = "2024"  # matches [workspace.package].edition
+max_width = 100   # readable side-by-side without aggressive wrapping
+
+# Nightly-only — commented out by default. Each key ships only with a
+# nightly-pinned rust-toolchain.toml and is removed when the pin is dropped.
+# group_imports = "StdExternalCrate"
+# imports_granularity = "Module"
+# hex_literal_case = "Lower"
+# format_macro_matchers = true
+# format_code_in_doc_comments = true
+# wrap_comments = true

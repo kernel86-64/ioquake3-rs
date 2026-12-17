@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+# Flat layout: put crates under crates/<name>/ and list them here, or switch
+# to members = ["crates/*"] once the first member exists.
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"          # implicit unsafe inside unsafe fn hides the invariant
+missing_debug_implementations = "warn"   # public types must be printable in bug reports
+unreachable_pub = "warn"                 # pub not reachable from the crate root is a mistake
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+# Unsafe code — allowed with review
+undocumented_unsafe_blocks = "deny"      # every unsafe block needs a // SAFETY: invariant
+multiple_unsafe_ops_per_block = "deny"   # one unsafe operation per block per SAFETY comment
+missing_safety_doc = "deny"              # every pub unsafe fn needs a # Safety section
+
+# Panics
+unwrap_used = "deny"                     # a panic in production code is a design decision
+expect_used = "deny"                     # same rule, for the variant with a message
+panic_in_result_fn = "warn"              # Result-returning functions should return failures
+missing_assert_message = "warn"          # assert! should explain what failed
+
+# Suppression attributes
+allow_attributes_without_reason = "deny" # an allow without a reason is invisible debt
+allow_attributes = "warn"                # prefer #[expect(lint, reason = "...")]
+map_err_ignore = "deny"                  # do not discard the source error
+
+# Ownership and smart pointers
+clone_on_ref_ptr = "warn"                # Rc::clone(&x) makes a cheap clone visibly cheap
+redundant_clone = "warn"                 # do not clone values that are never touched again
+rc_buffer = "warn"                       # prefer Rc<str> and Rc<[T]> over Rc<String>/Rc<Vec<T>>
+
+# Type and public-surface design
+fn_params_excessive_bools = "warn"       # bool arguments say nothing at the call site
+struct_excessive_bools = "warn"          # same, for struct fields
+
+# Numeric conversions
+as_conversions = "warn"                  # bare `as` hides intent; prefer From/TryFrom
+cast_possible_truncation = "warn"        # casts that can drop high bits
+cast_sign_loss = "warn"                  # casts that can discard a sign
+
+# Strings and imports
+string_add = "warn"                      # `+` on String hides an allocation
+wildcard_imports = "warn"                # glob imports hide where names came from
+
+# Debug output and unfinished work
+dbg_macro = "warn"                       # leftovers that should not reach a commit
+todo = "warn"                            # leftovers that should not reach a commit
+
+# Pedantic members re-allowed because they mostly produce noise
+module_name_repetitions = "allow"        # the module path is visible at the call site
+must_use_candidate = "allow"             # suggests #[must_use] more often than a reviewer would
+module_inception = "allow"               # lets src/parser/parser.rs hold the main Parser
+enum_glob_use = "allow"                  # a local glob import inside one match reads fine
+
+# Library-only lints (add to each library member's own [lints] table, since
+# Cargo cannot merge them with lints.workspace = true):
+#   missing_docs = "warn"
+#   exhaustive_enums = "warn"
+#   missing_panics_doc = "warn"
+#   missing_errors_doc = "warn"
+#   print_stdout = "warn"
+#   print_stderr = "warn"

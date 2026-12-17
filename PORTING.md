@@ -1,0 +1,238 @@
+# Porting notes — ioquake3 → Rust
+
+The parity agreement is in [`PARITY-CONTRACT.md`](PARITY-CONTRACT.md); this
+file records what the reviewer needs: correspondence, divergences, quirks,
+follow-ups and verification.
+
+## Thin-client track — HW0 window milestone
+
+Prioritized to reach a visible window earlier: `crates/client` (`ioquake3`
+binary) now opens an SDL2 window with an OpenGL context via system FFI
+(`libSDL2`, `libGL`) and runs an animated clear/swap loop. This is milestone
+HW0 (window spike), not game rendering yet.
+
+```bash
+cargo run -p ioquake3                  # opens the 1280x720 window, Esc/close to quit
+cargo run -p ioquake3 -- --frames 120  # bounded smoke run
+```
+
+Smoke verification: `cargo run --offline -q -p ioquake3 -- --frames 5` exited 0
+on the local display.
+
+### HW1 — assets + real BSP map in the window
+
+`crates/client` now reads `baseq3/pak*.pk3` with a minimal PK3/ZIP reader
+(`assets.rs`, `flate2` for deflate), parses IBSP v46 geometry
+(`bsp.rs`: draw vertices, indices, planar/triangle-soup surfaces, bounds),
+and draws the map with legacy OpenGL vertex arrays in the SDL2 window
+(`--map q3dm1` default, rotating overhead camera). Default `--basedir` is
+`/mnt/TOSHIBA2TB/Games/q3a/baseq3/`; override with `--basedir DIR`.
+### HW2 — textured BSP surfaces
+
+`bsp.rs` now also parses the shader-name lump and draw-vertex `st` texture
+coordinates; `assets.rs` resolves texture images (`.tga/.jpg/.png`) from the
+PK3s and `platform.rs` uploads RGBA GL textures with a checker fallback,
+draws with `GL_TEXTURE_2D` + texture coordinate arrays, and uses a Z-up
+look-at orbit camera. q3dm1 loads 13,978 vertices / 1,984 renderable
+surfaces with all direct texture images decoding; smoke run
+`cargo run --offline -q -p ioquake3 -- --frames 10 --map q3dm1` exited 0.
+### HW3 — spawn camera, fly controls, lightmaps
+
+`bsp.rs` parses the entity lump for `info_player_*` spawn origin/yaw and the
+lightmap lump + per-vertex lightmap UVs. The client starts at a map spawn,
+supports WASD movement (Shift boost), mouse look, Space/Ctrl vertical
+movement, Esc quit, and renders base textures multiplied by 128x128 BSP
+lightmaps through GL multitexture (unit 1 combine: `PREVIOUS * TEXTURE`).
+### HW4 — shader script resolution
+
+`assets.rs` parses `scripts/*.shader` blocks for `qer_editorimage` fallback and
+`surfaceparm nodraw`; `platform.rs` skips nodraw shaders (caulk/clip/hint/
+weaponclip/donotenter) and resolves missing direct textures through the
+editor-image fallback (transparent skin/liquid/sky/flame shaders). Smoke run
+`--frames 10 --map q3dm1` exit 0; clippy clean; 10 differential tests green.
+### HW5 — quadratic Bezier patches
+
+`bsp.rs` tessellates surface type 2 (MST_PATCH): parses `patchWidth`/
+`patchHeight`, evaluates each 3x3 quadratic Bezier control block at 4x4
+subdivisions, appends tessellated positions / `st` / lightmap UVs and triangle
+indices to the map mesh, and renders them with the same texture + lightmap
+path. q3dm1 now reports 2,097 renderable surfaces (including patches); smoke
+run `--frames 10 --map q3dm1` exit 0. ### HW6 — walking collision + texture mipmaps
+
+Added a thin-client triangle mesh collider (`collision.rs`) built from the BSP
+index buffer (17,383 triangles for q3dm1) with Moller-Trumbore ray tests:
+WASD now walks with gravity/jump (Space), floor snapping / step-up (18u),
+axis-separated wall sliding with 15u player radius, eye height 50u, and
+respawn if falling out of the map. Base RGBA textures now generate GL mipmaps
+(`GL_LINEAR_MIPMAP_LINEAR`); lightmaps stay GL_LINEAR. Smoke run
+`--frames 20 --map q3dm1` exit 0. This triangle collider is a temporary
+thin-client stand-in; the real `qcommon/cm_*` brush/BSP collision port is
+still on the regular track. The remaining missing sky editor image
+(`stars_red.tga`) uses the checker fallback. This thin track is a
+temporary shortcut; qcommon `cmd`/`cvar`/`files` and normal waves resume
+after the window is proven on real assets.
+
+## Item correspondence (first vertical slice)
+
+| C source | Rust item | Status |
+|---|---|---|
+| `code/qcommon/md4.c` `struct mdfour`, `mdfour*`, `Com_BlockChecksum` | `crates/qcommon/src/md4.rs` `Md4State`, `md4_digest`, `block_checksum` (crate re-export `block_checksum`) | ported |
+| `code/qcommon/md5.c` `MD5Init`/`MD5Update`/`MD5Final` | `crates/qcommon/src/md5.rs` `Md5` streaming context, `md5` | ported |
+| `code/qcommon/md5.c` `Com_MD5File` | deferred with `FS_*` in the `files` slice | not in this slice |
+| `code/qcommon/huffman.c` `Huff_*`, `huff_t`, `get_ppnode`/`free_ppnode`, `increment`, `Huff_addRef`, `Huff_Compress`, `Huff_Decompress` | `crates/qcommon/src/huffman.rs` `Huffman`, `MessageHuffman`, `huff_compress`, `huff_decompress` | ported (index-based tree/slot pool, no raw pointers) |
+| `code/qcommon/msg.c` non-delta `MSG_*`, `MSG_HashKey`, `MSG_WriteDeltaUsercmdKey`, `MSG_ReadDeltaUsercmdKey`, usercmd key/float helpers | `crates/qcommon/src/msg.rs` `Msg`, `UserCmd`, `MsgError`, `hash_key` | ported |
+| `code/qcommon/msg.c` delta entity/playerstate tables, `MSG_ReportChangeVectors_f`, `MSG_Copy` | deferred to the entity/playerstate / callers slice | not in this slice |
+| `code/qcommon/q_math.c` (all scalar, angle, vector, matrix, bounds, plane and color helpers + `bytedirs` table) | `crates/qcommon/src/q_math.rs`, `q_math_tables.rs`: `Vec3`/`Vec4`/`Mat3`, `CPlane`, `q_rand`/`q_random`/`q_crandom`, `dir_to_byte`, `vectoangles`, `angle_vectors`, `vector_normalize`, `box_on_plane_side`, `q_rsqrt`, `q_isnan`, `q_acos`, etc. | ported |
+| `code/qcommon/md5.c` `Com_MD5File` | `crates/qcommon/src/md5.rs` `md5_file` | ported (Rust returns `io::Error` for missing file vs C empty string) |
+| `code/qcommon/cm_polylib.c` (`BaseWindingForPlane`, `ClipWindingEpsilon`, `ChopWindingInPlace`, `ChopWinding`, `WindingPlane/Area/Bounds/Center`, `ReverseWinding`, `WindingOnPlaneSide`, `AddWindingToConvexHull`, `RemoveColinearPoints`) | `crates/qcommon/src/cm_polylib.rs` (`Winding`, `base_winding_for_plane`, `clip_winding_epsilon`, `chop_*`, `winding_*`, `reverse_winding`, `add_winding_to_convex_hull`, `remove_colinear_points`) | ported; arena-count `AllocWinding`/`FreeWinding` bookkeeping not needed |
+| `code/qcommon/q_shared.c` `Com_SkipCharset`/`Com_SkipTokens` | `crates/qcommon/src/q_shared.rs` `com_skip_charset`, `com_skip_tokens` | ported (offsets; C string terminates at NUL) |
+| `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory.c`/`l_precomp`/`l_script`/`l_struct` next |
+| `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
+| `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
+| `code/qcommon/cmd.c` core (Cbuf, tokenizer, args, command registry, wait, execute dispatch) | `crates/qcommon/src/cmd.rs` `CmdSystem` | core ported; builtins `exec`/`vstr`/`echo`/`cmdlist`/completion deferred with files/cvar/console |
+| `code/qcommon/q_shared.c` (path helpers, byte-order swaps, char classes, string/info helpers, compress + parser/matrices/hex) | `crates/qcommon/src/q_shared.rs`: byte-oriented `q_str*`/`q_is*`/`com_*`/`info_*`, `QInt64`, `Parser` with `parse_ext`/`match_token`/`skip_*`/matrix parsers | ported (variadic `Com_sprintf`/`va`/`COM_ParseError` printing omitted: Rust formatting/errors replace them) |
+
+## Test correspondence
+
+- `crates/c-reference` compiles the untouched C sources (`md4.c`, `md5.c`,
+  `huffman.c`, `msg.c`) with minimal stubs and exposes safe wrappers; tests in
+  `crates/qcommon/tests/differential.rs` feed the same inputs to both sides
+  and compare bytes/values/state flags.
+- Corpus results (full `cargo test -- --nocapture` output):
+
+  | Area | Input cases / comparisons | Differences |
+  |---|---|---:|
+  | MD4 digest + `Com_BlockChecksum` | 156 inputs → 312 comparisons (fixed vectors, lengths 0..140, boundary lengths up to 8192) | 0 |
+  | MD5 whole + streamed chunks | 156 inputs → 312 comparisons | 0 |
+  | Adaptive Huffman compress/decompress | 530 input cases → 320 compared (210 skipped: C UB truncation/uninitialized byte), 1912 field comparisons over offsets 0/4/12 and 22 length classes | 0 on compared cases |
+  | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
+  | `q_math`: RNG/scalars, all angle helpers, vector/matrix/geometry/plane/bounds, `AngleVectors`, collision plane, `Q_rsqrt`/`Q_fabs`/`Q_isnan`/`Q_acos`, `ColorBytes` | 29,563 bit-exact comparisons | 0 |
+  | `q_shared`: paths/extensions, byte-order swaps, char/string funcs, info strings, `COM_Compress`, parser tokens/lines/comments, skip braced/rest line, 1D/2D/3D matrices, hex | 413 comparisons | 0 |
+  | `cmd` core: tokenizer quotes/comments/high bytes, args/argsFrom/sanitize, cbuf add/insert/execute/wait, command registry + execute dispatch | 551 comparisons | 0 |
+  | `cvar` core: init/cheats, Get/Set/Set2/SetValue, ROM/INIT/LATCH/CHEAT, range validation, user/VM/server flags, unset/restart, info strings, descriptions | 409 comparisons | 0 |
+  | `netchan`: tx/fragments client/server compat both, rx fragment assembly, out-of-order/duplicate/bad-checksum, msg state & stats | 2,914 comparisons | 0 |
+  | `md5_file`: files 0..5000 bytes, length limits, prefixes (incl NUL) | 140 comparisons | 0 |
+  | `botlib` leaf: CRC init/byte/string/continue, libvar string parser, create/get/set/change/clear | 41 comparisons | 0 |
+  | `q_shared` skip charset/tokens (inputs/seps incl NUL, token counts -1..4; 47 C-UB past-NUL cases skipped) | 443 comparisons | 0 |
+  | `cm_polylib`: base windings, clip/chop across planes/eps, plane/area/bounds/center/reverse/side/hull/colinear | 2,863 comparisons | 0 |
+
+- The C reference is a test-support crate only; no production C/Rust FFI
+  boundary was added.
+
+## Intended divergences
+
+- Global mutable state in C (`huffman.c` `bloc`, `msg.c` `msgHuff`) becomes
+  local state and a `OnceLock` table in Rust; observable output is
+  byte-identical on the covered corpus.
+- **Source UB not reproduced:** `Huff_Compress` in C can write/read an
+  uninitialized byte of its stack `seq[65536]` when the encoded stream lands
+  on a byte boundary (`bloc += 8` copies an extra byte) or after the
+  `maxoffset` truncation jump (`bloc = maxoffset + 1` is unaligned). The
+  Rust port zero-initializes the scratch buffer and stays deterministic;
+  tests compare only defined bytes and report the 210 skipped UB cases.
+  Fixing the C bug is a follow-up, not part of this port.
+- `ColorBytes3` in C leaves the high byte of its packed `unsigned` return
+  uninitialized (`unsigned i;` then fills three bytes). Rust returns a
+  zero high byte; the differential test compares the defined low 24 bits.
+- On Linux/glibc, `q_shared.h`'s `#ifndef M_PI` is skipped because
+  `<math.h>` already defines `M_PI` as a **double** macro. C therefore
+  evaluates `DEG2RAD`, `AngleVectors`, `vectoangles` and `Q_acos` angle
+  scaling in double precision before storing to `float`. The Rust port matches
+  that actual C build behavior bit-for-bit (29,563 comparisons, 0 diffs);
+  this is recorded so a future cleanup does not accidentally switch to f32
+  `PI` and drift.
+- `Com_Error` aborts on invalid programmer inputs (bad bit width, bad OOB
+  width); `Msg::write_bits`/`Msg::read_bits` return `MsgError` instead, and
+  `overflowed` is preserved on capacity overflow as the contract records.
+- `Msg` owns its byte buffer (`Vec<u8>`) instead of borrowing a raw C buffer;
+  the same `maxsize`/`cursize`/`readcount`/`bit` semantics are preserved.
+
+## Quirks kept intact
+
+- `q_math.c` uses `M_PI` promoted to double from glibc `math.h`; Rust helpers
+  `deg_to_rad_c`/`angle_scale_c`/`atan2_deg`/`acos_c`/`sin_c`/`cos_c`/
+  `sqrt_c` reproduce the double-precision libm call and final float rounding.
+- `q_math.c` `AngleMod`/`AngleNormalize360` truncate a double-scaled angle to
+  a signed int and mask with `& 65535`, including negative inputs.
+- `Q_rsqrt` keeps the exact `0x5f3759df - (i >> 1)` bit hack and one Newton
+  iteration; `Q_isnan` keeps the bit-trick implementation.
+- `Q_acos` returns `+M_PI` for both `> M_PI` and `< -M_PI` conditions as in
+  the source.
+- `mdfour_update` zero-length double-tail path (`if n == 0` tail plus final
+  tail); confirmed by the empty-input differential case matching the C
+  output bit-for-bit.
+- `Huff_Compress` header (`size` big-endian), `maxoffset = size << 3`,
+  `bloc += 8` final padding byte, and NYT 8-bit MSB-first symbol emission.
+- `MSG_ReadBits` sign-extension using the `bits` local mutated after partial
+  byte handling.
+- `MSG_WriteDeltaUsercmdKey` byte truncation and the `MSG_ReadDeltaUsercmdKey`
+  `-128 -> -127` movement clamp for forward/right/up.
+- `MSG_WriteString`/big-string sanitizing `%` and bytes >127 to `.` and
+  writing an empty string on length overflow; `MSG_HashKey` uses the same
+  sanitization weights.
+
+## Follow-ups (not fixed during the port)
+
+- Decide whether to fix the `mdfour` zero-length quirk after parity proof.
+- Fix C `Huff_Compress` uninitialized-byte/maxoffset UB and then remove the
+  skipped cases from the harness (or document the intended truncation rule).
+- Port delta entity/playerstate tables and `MSG_Copy` in the next qcommon
+  slice.
+- Continue leaf-first with `q_shared`, `cmd`/`cvar`, `files`, `vm`, then
+  server/game/botlib/client/renderer waves. Local Q3 assets are recorded in
+  `docs/porting/ASSETS.md`.
+
+## Verification
+
+- `cargo build --offline --all-targets --all-features` — OK.
+- `cargo test --offline --all-targets --all-features -- --nocapture` — 17
+  tests passed; counts above (44,434 field comparisons, 0 differences on
+  compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
+  past-NUL cases skipped as C UB).
+- `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
+### HW7 — item entity markers
+
+`bsp.rs` now collects all BSP entities (classname + origin) during its
+entity-lump parse (spawn selection unchanged). `platform.rs` draws colored
+cube markers at weapon/ammo/armor/health/holdable/item origins using a
+temporary white texturing path, then restores map vertex/texture arrays.
+Smoke run `--frames 10 --map q3dm1` exit 0 (entity markers rendered in the
+window). This is still a thin-client visual placeholder; game-module entity
+logic comes with the `game`/`cgame` port.
+
+- C `AngleVectors` uses function-static `sr/sp/sy/cr/cp/cy` temporaries (not
+  re-entrant); the C reference wrapper serializes `AngleVectors`/`AnglesToAxis`
+  calls with a mutex so parallel differential tests stay deterministic.
+- `Com_SkipTokens` in `q_shared.c` post-increments `p` before the NUL check,
+  reading one byte past the terminator when the loop starts at NUL or after a
+  trailing separator run (UB); Rust treats NUL as terminator and the 47
+  affected differential cases are skipped.
+
+### HW8 — HUD crosshair + item pickup counter
+
+Added a 2D crosshair overlay (GL_LINES after temporarily disabling depth/
+texture/vertex arrays and restoring them), live window title with player
+position / smoothed FPS / picked-up item count, and proximity item pickup:
+walking near a weapon/ammo/armor/health/holdable/item marker removes it and
+increments the counter. Smoke `--frames 20 --map q3dm1` exit 0.
+
+- Shader `surfaceparm fog` is skipped like `nodraw` (no checker fog volumes
+  in q3dm7/q3ctf1 until volumetric fog exists). Multi-map smoke q3dm1/6/7/11/17,
+  q3tourney2/4, q3ctf1 all exit 0; release build succeeds.
+- Added `F` / left-mouse aim-pickup (ray/dot against nearest uncollected item marker within 4000u) and `--pos X Y Z` / `--yaw DEG` CLI options to start from an arbitrary pose.
+- HUD title now breaks pickups down by item category (weapons, ammo,
+  armor, health, misc).
+- Pak reader moved from client into `qcommon::pak` (`PakSet`, `ShaderInfo`,
+  `AssetError`, `DEFAULT_BASEDIR`) so the regular files/pk3 port can reuse it.
+- Shader parser now also reads stage `map <path>` lines; missing editor images
+  (`sky`, animated flame) resolve to their first non-`$lightmap` stage image.
+
+- `cargo fmt --all -- --check` — OK (only port-created Rust files).
+- `cargo run --offline -q -p ioquake3 -- --frames 5 --map q3dm1` — window/GL
+  real-asset smoke test exited 0 on local display (q3dm1 from pak0.pk3).
+  `cargo clippy --all-targets --all-features` — 0 warnings/errors including
+  the `ioquake3` client crate.
+- Source-side sanitizer run (ASan/UBSan) on the full C build was not run in
+  this session; the uninitialized `seq` byte is an MSan-class finding and is
+  recorded above. The C reference library was compiled and exercised through
+  the differential tests.
