@@ -2,6 +2,10 @@ use ioq3_c_reference::files as c;
 use ioq3_qcommon::files::*;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "differential matrix over path strings, extensions, sort lists and predicates"
+)]
 fn files_pure_helpers_match_c() {
     let strings: &[&[u8]] = &[
         b"",
