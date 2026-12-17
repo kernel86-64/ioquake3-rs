@@ -124,6 +124,15 @@ pub struct CShader {
     pub content_flags: i32,
 }
 
+/// Per-area flood state (`cArea_t`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CArea {
+    /// Connected-component flood number, zero before flooding.
+    pub floodnum: i32,
+    /// Generation counter this flood number is valid for.
+    pub floodvalid: i32,
+}
+
 /// Collision model (world model or inline submodel).
 ///
 /// `dmodel_t` in `qfiles.h` has no `origin`/`headNode` fields (those belong
@@ -148,6 +157,19 @@ pub struct CModel {
     pub num_surfaces: i32,
     /// Leaf holding submodel brushes/surfaces.
     pub leaf: CLeaf,
+}
+
+/// Collision patch (`cPatch_t`), stored per raw BSP surface index.
+#[derive(Clone, Debug)]
+pub struct CPatch {
+    /// Shader index from the source surface.
+    pub shader_num: i32,
+    /// Contents flags from the surface shader.
+    pub contents: i32,
+    /// Surface flags from the surface shader.
+    pub surface_flags: i32,
+    /// Generated facet collision, or `None` if generation failed.
+    pub collision: Option<crate::cm_patch::PatchCollision>,
 }
 
 /// Loaded collision map (`clipMap_t`).
@@ -185,6 +207,13 @@ pub struct ClipMap {
     pub num_areas: i32,
     /// Area connectivity counts (`num_areas * num_areas`), zero until flooded.
     pub area_portals: Vec<i32>,
+    /// Per-area flood state (`cArea_t`), indexed by area number.
+    pub areas: Vec<CArea>,
+    /// Current flood generation (`cm.floodvalid`).
+    pub floodvalid: i32,
+    /// Patch collision entries indexed by raw BSP surface index (`None` for
+    /// planar/triangle-soup surfaces and non-colliding patches).
+    pub patches: Vec<Option<CPatch>>,
 }
 
 const BSP_IDENT: u32 = 0x5053_4249; // little-endian "IBSP"
@@ -622,6 +651,87 @@ fn parse_brushes(
     Ok(brushes)
 }
 
+const MST_PATCH: i32 = 2;
+const MAX_PATCH_VERTS: usize = 1024;
+
+fn parse_patches(
+    surface_lump: &[u8],
+    drawvert_lump: &[u8],
+    shaders: &[CShader],
+) -> Result<Vec<Option<CPatch>>, CmError> {
+    let count = surface_lump.len() / SURFACE_SIZE;
+    let vert_count = drawvert_lump.len() / DRAWVERT_SIZE;
+    let mut patches: Vec<Option<CPatch>> = vec![None; count];
+    for (index, slot) in patches.iter_mut().enumerate() {
+        let base = index * SURFACE_SIZE;
+        // shaderNum, fogNum, surfaceType, firstVert
+        let shader_num = read_i32(surface_lump, base)
+            .ok_or_else(|| CmError(format!("surface {index} missing shader")))?;
+        let surface_type = read_i32(surface_lump, base + 8)
+            .ok_or_else(|| CmError(format!("surface {index} missing type")))?;
+        if surface_type != MST_PATCH {
+            continue;
+        }
+        let first_vert = read_i32(surface_lump, base + 12)
+            .ok_or_else(|| CmError(format!("surface {index} missing firstVert")))?;
+        let width = read_i32(surface_lump, base + 96)
+            .ok_or_else(|| CmError(format!("surface {index} missing patchWidth")))?;
+        let height = read_i32(surface_lump, base + 100)
+            .ok_or_else(|| CmError(format!("surface {index} missing patchHeight")))?;
+        let (Ok(width_usize), Ok(height_usize), Ok(first_usize)) = (
+            usize::try_from(width),
+            usize::try_from(height),
+            usize::try_from(first_vert),
+        ) else {
+            return Err(CmError(format!(
+                "patch surface {index} has negative dimensions"
+            )));
+        };
+        let Some(vertex_total) = width_usize.checked_mul(height_usize) else {
+            return Err(CmError(format!(
+                "patch surface {index} vertex count overflows"
+            )));
+        };
+        if vertex_total > MAX_PATCH_VERTS {
+            return Err(CmError("ParseMesh: MAX_PATCH_VERTS".to_owned()));
+        }
+        let Some(vertex_end) = first_usize.checked_add(vertex_total) else {
+            return Err(CmError(format!(
+                "patch surface {index} vertex range overflows"
+            )));
+        };
+        if vertex_end > vert_count {
+            return Err(CmError(format!(
+                "patch surface {index} vertices {first_usize}..{vertex_end} exceed {vert_count}"
+            )));
+        }
+        let mut points = Vec::with_capacity(vertex_total);
+        for vert in first_usize..vertex_end {
+            let vbase = vert * DRAWVERT_SIZE;
+            let x = read_f32(drawvert_lump, vbase)
+                .ok_or_else(|| CmError(format!("drawvert {vert} missing x")))?;
+            let y = read_f32(drawvert_lump, vbase + 4)
+                .ok_or_else(|| CmError(format!("drawvert {vert} missing y")))?;
+            let z = read_f32(drawvert_lump, vbase + 8)
+                .ok_or_else(|| CmError(format!("drawvert {vert} missing z")))?;
+            points.push([x, y, z]);
+        }
+        let shader = usize::try_from(shader_num)
+            .ok()
+            .and_then(|index| shaders.get(index));
+        let (contents, surface_flags) =
+            shader.map_or((0, 0), |entry| (entry.content_flags, entry.surface_flags));
+        let collision = crate::cm_patch::generate_patch_collide(width_usize, height_usize, &points);
+        *slot = Some(CPatch {
+            shader_num,
+            contents,
+            surface_flags,
+            collision,
+        });
+    }
+    Ok(patches)
+}
+
 fn parse_models(
     raw: &[u8],
     num_brushes: usize,
@@ -856,19 +966,22 @@ impl ClipMap {
             &shaders,
         )?;
 
-        let surfaces_len = lump_bytes(bytes, &lumps, LUMP_SURFACES)?.len();
-        if !surfaces_len.is_multiple_of(SURFACE_SIZE) {
+        let surface_lump = lump_bytes(bytes, &lumps, LUMP_SURFACES)?;
+        if !surface_lump.len().is_multiple_of(SURFACE_SIZE) {
             return Err(CmError(format!(
-                "CMod_LoadPatches: funny surface lump size {surfaces_len}"
+                "CMod_LoadPatches: funny surface lump size {}",
+                surface_lump.len()
             )));
         }
-        let drawverts_len = lump_bytes(bytes, &lumps, LUMP_DRAWVERTS)?.len();
-        if !drawverts_len.is_multiple_of(DRAWVERT_SIZE) {
+        let drawvert_lump = lump_bytes(bytes, &lumps, LUMP_DRAWVERTS)?;
+        if !drawvert_lump.len().is_multiple_of(DRAWVERT_SIZE) {
             return Err(CmError(format!(
-                "CMod_LoadPatches: funny drawvert lump size {drawverts_len}"
+                "CMod_LoadPatches: funny drawvert lump size {}",
+                drawvert_lump.len()
             )));
         }
-        let num_surfaces = surfaces_len / SURFACE_SIZE;
+        let num_surfaces = surface_lump.len() / SURFACE_SIZE;
+        let patches = parse_patches(surface_lump, drawvert_lump, &shaders)?;
 
         let models = parse_models(
             lump_bytes(bytes, &lumps, LUMP_MODELS)?,
@@ -891,7 +1004,7 @@ impl ClipMap {
             .checked_mul(areas)
             .ok_or_else(|| CmError("area portal table size overflows".to_owned()))?;
 
-        Ok(Self {
+        let mut map = Self {
             name: String::new(),
             shaders,
             planes,
@@ -908,7 +1021,12 @@ impl ClipMap {
             vised,
             num_areas,
             area_portals: vec![0; portal_count],
-        })
+            areas: vec![CArea::default(); areas],
+            floodvalid: 0,
+            patches,
+        };
+        crate::cm_test::flood_area_connections(&mut map);
+        Ok(map)
     }
 
     /// Cluster of a leaf, or `None` if the leaf index is out of range.
@@ -1390,6 +1508,11 @@ mod tests {
         assert_eq!(cm.cluster_bytes, 120, "q3dm1 cluster bytes");
         assert_eq!(cm.num_areas, 2, "q3dm1 area count");
         assert_eq!(cm.area_portals.len(), 4, "q3dm1 area portal count");
+        let patch_count = cm.patches.iter().flatten().count();
+        assert!(
+            patch_count > 0,
+            "q3dm1 should load collision patches, got {patch_count}"
+        );
 
         let spawn = [936.0, 824.0, -16.0];
         let leaf = cm.point_leaf(spawn, 0).expect("spawn leaf");

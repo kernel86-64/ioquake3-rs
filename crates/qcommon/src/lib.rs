@@ -2,7 +2,10 @@
 
 pub mod cm_bounds;
 pub mod cm_load;
+pub mod cm_patch;
 pub mod cm_polylib;
+pub mod cm_test;
+pub mod cm_trace;
 pub mod cmd;
 pub mod cvar;
 pub mod entity_state;
@@ -14,6 +17,7 @@ pub mod md5;
 pub mod msg;
 mod msg_hdata;
 pub mod net;
+pub mod net_ip;
 pub mod pak;
 pub mod player_state;
 pub mod q_math;
