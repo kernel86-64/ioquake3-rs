@@ -717,6 +717,7 @@ pub(crate) fn run_window(
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
     fov: f32,
+    sensitivity: f32,
     screenshot: Option<&std::path::Path>,
 ) -> Result<(), PlatformError> {
     let width_i32 = c_int::try_from(width).unwrap_or(1280);
@@ -1016,8 +1017,9 @@ pub(crate) fn run_window(
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
             let _ = unsafe { SDL_GetRelativeMouseState(&raw mut dx, &raw mut dy) };
-            yaw -= int_to_f32(dx) * 0.12_f32;
-            pitch = (pitch + int_to_f32(dy) * 0.12_f32).clamp(-89.0_f32, 89.0_f32);
+            let look = 0.12_f32 * sensitivity;
+            yaw -= int_to_f32(dx) * look;
+            pitch = (pitch + int_to_f32(dy) * look).clamp(-89.0_f32, 89.0_f32);
         }
         let (forward_h, right_h, _) = angle_vectors(&[0.0_f32, yaw, 0.0_f32]);
         let mut wish = [0.0_f32; 3];

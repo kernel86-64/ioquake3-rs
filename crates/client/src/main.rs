@@ -17,6 +17,7 @@ struct Options {
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
     fov: f32,
+    sensitivity: f32,
     screenshot: Option<PathBuf>,
 }
 
@@ -30,6 +31,7 @@ fn parse_args() -> Result<Options, String> {
         pos: None,
         yaw: None,
         fov: 60.0,
+        sensitivity: 1.0,
         screenshot: None,
     };
     let mut args = std::env::args().skip(1);
@@ -70,6 +72,12 @@ fn parse_args() -> Result<Options, String> {
                     .parse::<f32>()
                     .map_err(|e| format!("invalid --fov {v:?}: {e}"))?;
             }
+            "--sens" => {
+                let v = value("--sens")?;
+                options.sensitivity = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --sens {v:?}: {e}"))?;
+            }
             "--screenshot" => {
                 options.screenshot = Some(PathBuf::from(value("--screenshot")?));
             }
@@ -92,7 +100,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -104,6 +112,12 @@ fn parse_args() -> Result<Options, String> {
     }
     if !(1.0..179.0).contains(&options.fov) {
         return Err(format!("fov {} out of range 1..179", options.fov));
+    }
+    if !(0.05..=20.0).contains(&options.sensitivity) {
+        return Err(format!(
+            "sensitivity {} out of range 0.05..20",
+            options.sensitivity
+        ));
     }
     Ok(options)
 }
@@ -128,6 +142,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.pos,
         options.yaw,
         options.fov,
+        options.sensitivity,
         options.screenshot.as_deref(),
     )?;
     Ok(())

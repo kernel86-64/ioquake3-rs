@@ -239,7 +239,7 @@ increments the counter. Smoke `--frames 20 --map q3dm1` exit 0.
 - Shader `surfaceparm fog` is skipped like `nodraw` (no checker fog volumes
   in q3dm7/q3ctf1 until volumetric fog exists). Multi-map smoke q3dm1/6/7/11/17,
   q3tourney2/4, q3ctf1 all exit 0; release build succeeds.
-- Added `--fov DEG` vertical field-of-view option (default 60).
+- Added `--fov DEG` vertical field-of-view option (default 60) and `--sens FACTOR` mouse sensitivity (default 1.0).
 - Hold `Ctrl`/`C` to crouch (eye height eases 50→26u, movement speed 170).
 - Added `--screenshot PATH` client option (glReadPixels + PNG via `image`).
 - Added bottom-left 2D pickup category bars (weapon/ammo/armor/health/misc)
