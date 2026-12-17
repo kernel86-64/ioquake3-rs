@@ -406,3 +406,137 @@ fn vm_interpreter_opcodes_match_c() {
     println!("vm opcodes: {cases} comparisons, {diffs} differences");
     assert_eq!(diffs, 0);
 }
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_i32_le(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn build_qvm(
+    magic: u32,
+    code: &[u8],
+    data: &[i32],
+    lit: &[i32],
+    bss: i32,
+    jtrg: &[i32],
+) -> Vec<u8> {
+    let header_len = if magic == VM_MAGIC_VER2 { 36 } else { 32 };
+    let data_len = i32::try_from(data.len() * 4).unwrap_or(0);
+    let lit_len = i32::try_from(lit.len() * 4).unwrap_or(0);
+    let jtrg_len = if magic == VM_MAGIC_VER2 {
+        i32::try_from(jtrg.len() * 4).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    push_u32_le(&mut out, magic);
+    push_i32_le(&mut out, 0); // patched instruction count later
+    push_i32_le(&mut out, i32::try_from(header_len).unwrap_or(0));
+    push_i32_le(&mut out, i32::try_from(code.len()).unwrap_or(0));
+    push_i32_le(
+        &mut out,
+        i32::try_from(header_len + code.len()).unwrap_or(0),
+    );
+    push_i32_le(&mut out, data_len);
+    push_i32_le(&mut out, lit_len);
+    push_i32_le(&mut out, bss);
+    if magic == VM_MAGIC_VER2 {
+        push_i32_le(&mut out, jtrg_len);
+    }
+    out.extend_from_slice(code);
+    for &v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in lit {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in jtrg {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn vm_qvm_loader_matches_loaded_interpreter() {
+    // Program: CONST 0; LOAD4; CONST 5; ADD; LEAVE 0 -> data[0] + 5.
+    let mut code = emit4(OP_CONST, 0);
+    code.extend(emit0(OP_LOAD4));
+    code.extend(emit4(OP_CONST, 5));
+    code.extend(emit0(OP_ADD));
+    code.extend(emit4(OP_LEAVE, 0));
+    let instructions = 5_usize;
+    let data = [100_i32];
+    let lit = [0xCAFE_BABE_u32];
+    let lit_i = [i32::from_ne_bytes(lit[0].to_ne_bytes())];
+    let bss = 0x20000 - 8;
+    let jtrg = [0x1122_3344_i32, -5_i32];
+    let mut qvm = build_qvm(VM_MAGIC_VER2, &code, &data, &lit_i, bss, &jtrg);
+    // Patch instructionCount at offset 4.
+    let count = i32::try_from(instructions).unwrap_or(0);
+    qvm[4..8].copy_from_slice(&count.to_le_bytes());
+
+    let mut vm = Vm::from_qvm(&qvm).expect("parse QVM");
+    let mut diffs = 0_usize;
+    let mut cases = 0_usize;
+    cases += 1;
+    if vm.data_mask != 0x1_ffff || vm.data_alloc != 0x2_0004 {
+        diffs += 1;
+        eprintln!("DIFF qvm mask/alloc {} {}", vm.data_mask, vm.data_alloc);
+    }
+    cases += 1;
+    if vm.jump_table_targets != jtrg {
+        diffs += 1;
+        eprintln!("DIFF qvm jtrg {:?}", vm.jump_table_targets);
+    }
+    let mut data_prefix = vm.data_base[..0x2_0000].to_vec();
+    data_prefix[4..8].copy_from_slice(&lit_i[0].to_le_bytes());
+    // Verify data init/literal bytes survived load.
+    cases += 1;
+    if vm.data_base[0..8] != data_prefix[0..8] {
+        diffs += 1;
+        eprintln!("DIFF qvm init data");
+    }
+    let rr = vm.call_interpreted(&[0; 13], |_| 0).expect("rust call");
+    let (cr, cdata, _) = c::run(
+        &code,
+        instructions,
+        &vm.data_base[..0x2_0000],
+        0x2_0000,
+        0x1_0000,
+        &[0; 13],
+        0,
+    );
+    cases += 1;
+    if rr != cr || vm.data_base[..0x2_0000] != cdata {
+        diffs += 1;
+        eprintln!("DIFF qvm run response rust={rr} c={cr}");
+    }
+    // Unknown magic and truncated image rejected.
+    cases += 1;
+    let mut bad = qvm.clone();
+    bad[0..4].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
+    if Vm::parse_qvm(&bad) != Err(VmError::BadHeader) {
+        diffs += 1;
+        eprintln!("DIFF qvm bad magic accepted");
+    }
+    cases += 1;
+    if Vm::parse_qvm(&qvm[..20]).is_ok() {
+        diffs += 1;
+        eprintln!("DIFF qvm truncated accepted");
+    }
+    // 1.32b header without jtrgLength.
+    let qvm1 = build_qvm(VM_MAGIC, &code, &data, &[], bss + 4, &[]);
+    let mut qvm1 = qvm1;
+    qvm1[4..8].copy_from_slice(&count.to_le_bytes());
+    let mut vm1 = Vm::from_qvm(&qvm1).expect("parse QVM1");
+    let r1 = vm1.call_interpreted(&[0; 13], |_| 0).expect("run 1");
+    cases += 1;
+    if r1 != 105 || !vm1.jump_table_targets.is_empty() {
+        diffs += 1;
+        eprintln!("DIFF qvm1 result {r1} jt {:?}", vm1.jump_table_targets);
+    }
+    println!("vm qvm loader: {cases} comparisons, {diffs} differences");
+    assert_eq!(diffs, 0);
+}

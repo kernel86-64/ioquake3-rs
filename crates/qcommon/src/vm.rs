@@ -86,6 +86,8 @@ pub enum VmError {
     BadInstruction(i32),
     /// Arithmetic error (division/modulo by zero).
     DivideByZero,
+    /// Malformed QVM header or truncated image.
+    BadHeader,
 }
 
 impl fmt::Display for VmError {
@@ -96,6 +98,7 @@ impl fmt::Display for VmError {
             Self::DataOutOfRange => write!(f, "VM data address out of range"),
             Self::BadInstruction(op) => write!(f, "Bad VM instruction {op}"),
             Self::DivideByZero => write!(f, "VM division by zero"),
+            Self::BadHeader => write!(f, "bad QVM header"),
         }
     }
 }
@@ -122,6 +125,31 @@ pub struct Vm {
     pub stack_bottom: i32,
     /// Break counter used by `OP_BREAK`.
     pub break_count: u32,
+    /// Allocated data size (`dataAlloc`), including the 4-byte guard tail.
+    pub data_alloc: usize,
+    /// VER2 jump table targets (native ints).
+    pub jump_table_targets: Vec<i32>,
+}
+
+/// Parsed QVM image (header + initialized data + code + jump table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QvmImage {
+    /// Magic value (`VM_MAGIC` or `VM_MAGIC_VER2`).
+    pub magic: u32,
+    /// Header instruction count.
+    pub instruction_count: usize,
+    /// Header code length in bytes.
+    pub code_length: usize,
+    /// Raw bytecode bytes (`codeOffset..codeOffset+codeLength`).
+    pub code: Vec<u8>,
+    /// Data buffer including initialized/literal data, zeroed bss, and guard tail.
+    pub data_base: Vec<u8>,
+    /// Data mask (`dataLength` rounded to power of two, minus 1).
+    pub data_mask: u32,
+    /// Allocated data buffer length (`dataLengthPow2 + 4`).
+    pub data_alloc: usize,
+    /// VER2 jump table targets as native ints.
+    pub jump_table_targets: Vec<i32>,
 }
 
 fn read_i32(image: &[u8], addr: usize) -> Result<i32, VmError> {
@@ -684,5 +712,162 @@ impl Vm {
         self.program_stack = stack_on_entry;
         let _ = call_level;
         Ok(result)
+    }
+}
+
+/// QVM magic for 1.32b images.
+pub const VM_MAGIC: u32 = 0x1272_1444;
+/// QVM magic for VER2 images.
+pub const VM_MAGIC_VER2: u32 = 0x1272_1445;
+/// `PROGRAM_STACK_SIZE` from `vm_local.h`.
+pub const PROGRAM_STACK_SIZE: i32 = 0x10000;
+
+fn read_header_i32(image: &[u8], off: usize) -> Result<i32, VmError> {
+    let end = off.checked_add(4).ok_or(VmError::BadHeader)?;
+    let bytes = image.get(off..end).ok_or(VmError::BadHeader)?;
+    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn checked_len(value: i32) -> Result<usize, VmError> {
+    if value < 0 {
+        return Err(VmError::BadHeader);
+    }
+    match usize::try_from(value) {
+        Ok(len) => Ok(len),
+        Err(_) => Err(VmError::BadHeader),
+    }
+}
+
+impl Vm {
+    /// Parse a QVM image (`VM_LoadQVM`): validate/swap the 9-int header, copy
+    /// and byte-swap initialized data, zero bss to the next power of two, and
+    /// load VER2 jump-table targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::BadHeader`] for unknown magic, invalid lengths, or
+    /// truncated code/data/jump-table blocks.
+    pub fn parse_qvm(image: &[u8]) -> Result<QvmImage, VmError> {
+        let magic = read_header_i32(image, 0)?;
+        let magic = u32::try_from(magic).unwrap_or(u32::MAX);
+        if magic != VM_MAGIC && magic != VM_MAGIC_VER2 {
+            return Err(VmError::BadHeader);
+        }
+        let instruction_count = read_header_i32(image, 4)?;
+        let code_offset_i = read_header_i32(image, 8)?;
+        let code_length_i = read_header_i32(image, 12)?;
+        let data_offset_i = read_header_i32(image, 16)?;
+        let data_length_i = read_header_i32(image, 20)?;
+        let lit_length_i = read_header_i32(image, 24)?;
+        let bss_length_i = read_header_i32(image, 28)?;
+        let jtrg_length_i = if magic == VM_MAGIC_VER2 {
+            read_header_i32(image, 32)?
+        } else {
+            0
+        };
+        if instruction_count < 0 || code_length_i <= 0 {
+            return Err(VmError::BadHeader);
+        }
+        if data_length_i < 0 || lit_length_i < 0 || bss_length_i < 0 || jtrg_length_i < 0 {
+            return Err(VmError::BadHeader);
+        }
+        let code_offset = checked_len(code_offset_i)?;
+        let code_length = checked_len(code_length_i)?;
+        let data_offset = checked_len(data_offset_i)?;
+        let data_length = checked_len(data_length_i)?;
+        let lit_length = checked_len(lit_length_i)?;
+        let bss_length = checked_len(bss_length_i)?;
+        let mut jtrg_length = checked_len(jtrg_length_i)?;
+        let code_end = code_offset
+            .checked_add(code_length)
+            .ok_or(VmError::BadHeader)?;
+        let code = image
+            .get(code_offset..code_end)
+            .ok_or(VmError::BadHeader)?
+            .to_vec();
+        let init_len = data_length
+            .checked_add(lit_length)
+            .ok_or(VmError::BadHeader)?;
+        let init_end = data_offset
+            .checked_add(init_len)
+            .ok_or(VmError::BadHeader)?;
+        let init_data = image.get(data_offset..init_end).ok_or(VmError::BadHeader)?;
+        let raw_data_len = init_len.checked_add(bss_length).ok_or(VmError::BadHeader)?;
+        let mut data_length_pow2 = 1_usize;
+        while data_length_pow2 < raw_data_len {
+            data_length_pow2 = data_length_pow2.checked_shl(1).ok_or(VmError::BadHeader)?;
+        }
+        let data_alloc = data_length_pow2.checked_add(4).ok_or(VmError::BadHeader)?;
+        let mut data_base = vec![0_u8; data_alloc];
+        data_base
+            .get_mut(..init_len)
+            .ok_or(VmError::BadHeader)?
+            .copy_from_slice(init_data);
+        // Byte-swap initialized longs (little-endian file to host layout).
+        for i in (0..data_length).step_by(4) {
+            let end = i.checked_add(4).ok_or(VmError::BadHeader)?;
+            let bytes = data_base.get(i..end).ok_or(VmError::BadHeader)?;
+            let value = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            data_base
+                .get_mut(i..end)
+                .ok_or(VmError::BadHeader)?
+                .copy_from_slice(&value.to_ne_bytes());
+        }
+        let mut jump_table_targets = Vec::new();
+        if magic == VM_MAGIC_VER2 {
+            jtrg_length &= !3;
+            let jtrg_start = init_end;
+            let jtrg_end = jtrg_start
+                .checked_add(jtrg_length)
+                .ok_or(VmError::BadHeader)?;
+            let raw_targets = image.get(jtrg_start..jtrg_end).ok_or(VmError::BadHeader)?;
+            jump_table_targets.reserve(jtrg_length / 4);
+            let (chunks, _) = raw_targets.as_chunks::<4>();
+            for chunk in chunks {
+                let value = i32::from_le_bytes(*chunk);
+                jump_table_targets.push(i32::from_ne_bytes(value.to_ne_bytes()));
+            }
+        }
+        let info = QvmImage {
+            magic,
+            instruction_count: match usize::try_from(instruction_count) {
+                Ok(v) => v,
+                Err(_) => return Err(VmError::BadHeader),
+            },
+            code_length,
+            code,
+            data_base,
+            data_mask: match u32::try_from(data_length_pow2 - 1) {
+                Ok(mask) => mask,
+                Err(_) => return Err(VmError::BadHeader),
+            },
+            data_alloc,
+            jump_table_targets,
+        };
+        Ok(info)
+    }
+
+    /// Create and prepare a VM from a QVM file image (`VM_LoadQVM` plus
+    /// `VM_PrepareInterpreter`); `programStack`/`stackBottom` follow `VM_Create`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::BadHeader`] for malformed images or errors from
+    /// [`Vm::prepare_interpreter`].
+    pub fn from_qvm(image: &[u8]) -> Result<Self, VmError> {
+        let parsed = Self::parse_qvm(image)?;
+        let program_stack = i32::try_from(parsed.data_mask + 1).unwrap_or(i32::MAX);
+        let mut vm = Self {
+            data_base: parsed.data_base,
+            data_mask: parsed.data_mask,
+            data_alloc: parsed.data_alloc,
+            program_stack,
+            stack_bottom: program_stack.saturating_sub(PROGRAM_STACK_SIZE),
+            jump_table_targets: parsed.jump_table_targets,
+            ..Self::default()
+        };
+        vm.prepare_interpreter(&parsed.code, parsed.instruction_count)?;
+        vm.code_length = parsed.code_length;
+        Ok(vm)
     }
 }
