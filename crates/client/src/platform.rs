@@ -7,11 +7,14 @@ use std::io::Cursor;
 
 use crate::bsp::BspMap;
 use crate::collision::Collider;
-use ioq3_qcommon::pak::PakSet;
+use crate::ui_present::{quad_vertices, texture_candidates};
+use ioq3_q3ui::ui_vm::UiVmRuntime;
+use ioq3_qcommon::pak::{PakSet, ShaderInfo};
 use ioq3_qcommon::q_math::{
     angle_vectors, cross_product, dot_product, vector_add, vector_length, vector_normalize,
     vector_scale, vector_subtract,
 };
+use std::collections::HashMap;
 
 const SDL_INIT_VIDEO: u32 = 0x20;
 const SDL_INIT_EVENTS: u32 = 0x4000;
@@ -19,6 +22,11 @@ const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_QUIT: u32 = 0x100;
+const SDL_KEYDOWN: u32 = 0x300;
+const SDL_KEYUP: u32 = 0x301;
+const SDL_MOUSEMOTION: u32 = 0x400;
+const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
+const SDL_MOUSEBUTTONUP: u32 = 0x402;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
 const GL_DEPTH_TEST: u32 = 0x0b71;
@@ -26,6 +34,9 @@ const GL_VERTEX_ARRAY: u32 = 0x8074;
 const GL_PROJECTION: u32 = 0x1701;
 const GL_MODELVIEW: u32 = 0x1700;
 const GL_TRIANGLES: u32 = 0x0004;
+const GL_BLEND: u32 = 0x0be2;
+const GL_SRC_ALPHA: u32 = 0x0302;
+const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_LINES: u32 = 0x0001;
 const GL_UNSIGNED_INT: u32 = 0x1405;
 const GL_FLOAT: u32 = 0x1406;
@@ -64,7 +75,6 @@ const SDL_SCANCODE_D: usize = 7;
 const SDL_SCANCODE_F: usize = 9;
 const SDL_SCANCODE_S: usize = 22;
 const SDL_SCANCODE_W: usize = 26;
-const SDL_SCANCODE_ESCAPE: usize = 41;
 const SDL_SCANCODE_SPACE: usize = 44;
 const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
@@ -103,6 +113,23 @@ impl Default for SdlEvent {
             kind: 0,
             data: [0; 60],
         }
+    }
+}
+
+impl SdlEvent {
+    fn data_bytes<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
+        let start = offset.checked_sub(4)?;
+        let end = start.checked_add(N)?;
+        let slice = self.data.get(start..end)?;
+        slice.try_into().ok()
+    }
+
+    fn data_i32(&self, offset: usize) -> i32 {
+        self.data_bytes::<4>(offset).map_or(0, i32::from_ne_bytes)
+    }
+
+    fn data_u8(&self, offset: usize) -> u8 {
+        self.data_bytes::<1>(offset).map_or(0, |byte| byte[0])
     }
 }
 
@@ -154,6 +181,10 @@ unsafe extern "C" {
     fn glDrawElements(mode: u32, count: c_int, type_: u32, indices: *const c_void);
     fn glDrawArrays(mode: u32, first: c_int, count: c_int);
     fn glColor3f(red: f32, green: f32, blue: f32);
+    fn glColor4f(red: f32, green: f32, blue: f32, alpha: f32);
+    fn glBlendFunc(source: u32, destination: u32);
+    fn glTexCoord2f(s: f32, t: f32);
+    fn glVertex2f(x: f32, y: f32);
     fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64);
     fn glPixelStorei(pname: u32, param: c_int);
     fn glReadPixels(
@@ -697,6 +728,273 @@ fn build_marker_mesh(map: &BspMap) -> MarkerMesh {
     (positions, texcoords, draws, origins)
 }
 
+const KEYCATCH_UI: i32 = 0x02;
+const Q3_KEY_ESCAPE: i32 = 27;
+const Q3_MOUSE1: i32 = 178;
+
+fn q3_key_from_sym(sym: i32) -> Option<i32> {
+    match sym {
+        9 | 13 | 27 | 127 => Some(sym),
+        0x4000_0039 => Some(129),
+        0x4000_003A..=0x4000_0045 => Some(145 + (sym - 0x4000_003A)),
+        0x4000_0049 => Some(139),
+        0x4000_004A => Some(143),
+        0x4000_004B => Some(142),
+        0x4000_004C => Some(140),
+        0x4000_004D => Some(144),
+        0x4000_004E => Some(141),
+        0x4000_004F => Some(135),
+        0x4000_0050 => Some(134),
+        0x4000_0051 => Some(133),
+        0x4000_0052 => Some(132),
+        0x4000_0058 => Some(169),
+        0x4000_00E0 | 0x4000_00E4 => Some(137),
+        0x4000_00E1 | 0x4000_00E5 => Some(138),
+        0x4000_00E2 | 0x4000_00E6 => Some(136),
+        32..=126 => u8::try_from(sym)
+            .ok()
+            .map(|byte| i32::from(byte.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+fn q3_mouse_key(button: u8) -> Option<i32> {
+    match button {
+        1 => Some(Q3_MOUSE1),
+        2 => Some(180),
+        3 => Some(179),
+        4 => Some(181),
+        5 => Some(182),
+        _ => None,
+    }
+}
+
+fn scale_mouse_delta(delta: i32, target: i32, actual: i32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let actual = actual.max(1);
+    let numerator = delta.saturating_mul(target);
+    let half = actual / 2;
+    let rounded = if numerator >= 0 {
+        numerator.saturating_add(half) / actual
+    } else {
+        numerator.saturating_sub(half) / actual
+    };
+    if rounded == 0 {
+        delta.signum()
+    } else {
+        rounded
+    }
+}
+
+fn open_ui_runtime(paks: &PakSet, width: i32, height: i32) -> Option<UiVmRuntime<'_>> {
+    let qvm = match paks.read_file("vm/ui.qvm") {
+        Ok(Some(qvm)) => qvm,
+        Ok(None) => {
+            eprintln!("ioquake3: vm/ui.qvm not found; UI disabled");
+            return None;
+        }
+        Err(error) => {
+            eprintln!("ioquake3: vm/ui.qvm: {error}");
+            return None;
+        }
+    };
+    let mut runtime = match UiVmRuntime::new(&qvm, paks) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("ioquake3: load vm/ui.qvm: {error}");
+            return None;
+        }
+    };
+    runtime.set_vid_size(width, height);
+    runtime.set_time_ms(1000);
+    match runtime.api_version() {
+        Ok(version) => eprintln!("ioquake3: ui.qvm API version {version}"),
+        Err(error) => {
+            eprintln!("ioquake3: ui.qvm version: {error}");
+            return None;
+        }
+    }
+    if let Err(error) = runtime.init(0) {
+        eprintln!("ioquake3: ui.qvm init: {error}");
+        return None;
+    }
+    if let Err(error) = runtime.set_active_menu(1) {
+        eprintln!("ioquake3: ui.qvm main menu: {error}");
+        return None;
+    }
+    if let Err(error) = runtime.mouse_event(320, 240) {
+        eprintln!("ioquake3: ui.qvm cursor center: {error}");
+    }
+    Some(runtime)
+}
+
+fn load_ui_shader_texture(
+    name: &str,
+    paks: &PakSet,
+    shader_info: &HashMap<String, ShaderInfo>,
+    white_texture: u32,
+    fallback_id: u32,
+) -> u32 {
+    if name == "white" {
+        return white_texture;
+    }
+    for candidate in texture_candidates(name, shader_info.get(name)) {
+        match paks.load_texture(&candidate) {
+            Ok(Some(bytes)) => {
+                if let Some((w, h, rgba)) = decode_texture(&bytes) {
+                    return upload_texture(w, h, GL_RGBA, &rgba);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("ioquake3: ui texture {candidate}: {error}"),
+        }
+    }
+    eprintln!("ioquake3: no UI texture found for shader {name:?}");
+    fallback_id
+}
+
+fn ensure_ui_textures(
+    runtime: &UiVmRuntime<'_>,
+    paks: &PakSet,
+    shader_info: &HashMap<String, ShaderInfo>,
+    white_texture: u32,
+    fallback_id: u32,
+    cache: &mut Vec<Option<u32>>,
+) {
+    let handles = runtime.host.shaders.len();
+    if cache.len() < handles {
+        cache.resize(handles, None);
+    }
+    for (index, name) in runtime.host.shaders.iter().enumerate() {
+        if cache.get(index).is_some_and(Option::is_none) {
+            let texture =
+                load_ui_shader_texture(name, paks, shader_info, white_texture, fallback_id);
+            if let Some(slot) = cache.get_mut(index) {
+                *slot = Some(texture);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "fixed-function UI overlay pass: state save, draw loop and restore kept together"
+)]
+fn draw_ui_layer(
+    runtime: &UiVmRuntime<'_>,
+    textures: &[Option<u32>],
+    fallback_id: u32,
+    map: &BspMap,
+    width: i32,
+    height: i32,
+) {
+    if runtime.host.draws.is_empty() {
+        return;
+    }
+    // SAFETY: context is current; fixed-function state for a 2D top-left UI overlay.
+    unsafe { glDisable(GL_DEPTH_TEST) };
+    // SAFETY: context is current; bind texture unit 1 and disable it for UI.
+    unsafe { glActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glDisable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; bind base texture unit.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; enable alpha blending for UI art/text.
+    unsafe { glEnable(GL_BLEND) };
+    // SAFETY: context is current; standard alpha blend.
+    unsafe { glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) };
+    // SAFETY: context is current; modulate texture by per-draw color.
+    unsafe {
+        glTexEnvi(
+            GL_TEXTURE_ENV,
+            GL_TEXTURE_ENV_MODE,
+            c_int::try_from(GL_MODULATE).unwrap_or(0),
+        );
+    };
+    // SAFETY: context is current; immediate mode requires client arrays disabled.
+    unsafe { glClientActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glDisableClientState(GL_VERTEX_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glDisableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glClientActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glDisableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: context is current; projection reset on current context.
+    unsafe { glMatrixMode(GL_PROJECTION) };
+    // SAFETY: context is current.
+    unsafe { glLoadIdentity() };
+    // SAFETY: top-left origin pixel ortho volume for UI coordinates.
+    unsafe { glOrtho(0.0, f64::from(width), f64::from(height), 0.0, -1.0, 1.0) };
+    // SAFETY: context is current; modelview reset.
+    unsafe { glMatrixMode(GL_MODELVIEW) };
+    // SAFETY: context is current.
+    unsafe { glLoadIdentity() };
+    for draw in &runtime.host.draws {
+        let texture = usize::try_from(draw.shader.checked_sub(1).unwrap_or(-1))
+            .ok()
+            .and_then(|index| textures.get(index).copied().flatten())
+            .unwrap_or(fallback_id);
+        // SAFETY: context is current and texture id was uploaded on this context.
+        unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+        // SAFETY: plain color call with UI draw color.
+        unsafe {
+            glColor4f(draw.color[0], draw.color[1], draw.color[2], draw.color[3]);
+        };
+        let vertices = quad_vertices(draw);
+        // SAFETY: immediate-mode textured triangles; vertices are local data.
+        unsafe {
+            glBegin(GL_TRIANGLES);
+            for vertex in &vertices {
+                glTexCoord2f(vertex.u, vertex.v);
+                glVertex2f(vertex.x, vertex.y);
+            }
+            glEnd();
+        }
+    }
+    // SAFETY: context is current; disable blending after UI pass.
+    unsafe { glDisable(GL_BLEND) };
+    // SAFETY: context is current; restore opaque white for map rendering.
+    unsafe { glColor4f(1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32) };
+    // SAFETY: context is current; restore depth testing.
+    unsafe { glEnable(GL_DEPTH_TEST) };
+    // SAFETY: context is current; re-enable lightmap unit 1.
+    unsafe { glActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; restore lightmap texcoord array.
+    unsafe { glClientActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: lightcoords slice is a valid packed f32 uv array for the next frame.
+    unsafe {
+        glTexCoordPointer(2, GL_FLOAT, 0, map.lightcoords.as_ptr().cast::<c_void>());
+    }
+    // SAFETY: context is current; restore base texture unit.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; restore map client arrays for the next frame.
+    unsafe { glClientActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_VERTEX_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: positions slice is a valid packed f32 xyz array for the next frame.
+    unsafe {
+        glVertexPointer(3, GL_FLOAT, 0, map.positions.as_ptr().cast::<c_void>());
+    }
+    // SAFETY: texcoords slice is a valid packed f32 st array for the next frame.
+    unsafe {
+        glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>());
+    }
+}
+
 /// Open a window with an OpenGL context and render the parsed BSP map.
 ///
 /// # Errors
@@ -819,6 +1117,8 @@ pub(crate) fn run_window(
     }
     let white_pixel = [255_u8, 255, 255, 255];
     let white_texture = upload_texture(1, 1, GL_RGBA, &white_pixel);
+    let mut ui_runtime = open_ui_runtime(paks, width_i32, height_i32);
+    let mut ui_textures: Vec<Option<u32>> = Vec::new();
     let (marker_positions, marker_texcoords, marker_draws, marker_origins) = build_marker_mesh(map);
     let mut collected = vec![false; marker_origins.len()];
     let mut fire_flash = 0_u32;
@@ -955,11 +1255,51 @@ pub(crate) fn run_window(
     let mut event = SdlEvent::default();
     let mut frame = 0_u32;
     let mut fps = 60.0_f32;
+    let mut ui_fullscreen = false;
     loop {
         // SAFETY: event is a valid writable SDL_Event-sized buffer.
         while unsafe { SDL_PollEvent(&raw mut event) } != 0 {
             if event.kind == SDL_QUIT {
                 return Ok(());
+            }
+            let Some(runtime) = ui_runtime.as_mut() else {
+                continue;
+            };
+            let ui_catcher = runtime.host.catcher & KEYCATCH_UI != 0;
+            match event.kind {
+                SDL_KEYDOWN | SDL_KEYUP => {
+                    let down = event.kind == SDL_KEYDOWN;
+                    if let Some(key) = q3_key_from_sym(event.data_i32(20)) {
+                        if ui_catcher {
+                            if let Err(error) = runtime.key_event(key, i32::from(down)) {
+                                eprintln!("ioquake3: UI key event: {error}");
+                            }
+                        } else if down
+                            && key == Q3_KEY_ESCAPE
+                            && let Err(error) = runtime.set_active_menu(2)
+                        {
+                            eprintln!("ioquake3: UI in-game menu: {error}");
+                        }
+                    }
+                }
+                SDL_MOUSEMOTION if ui_catcher => {
+                    let dx = scale_mouse_delta(event.data_i32(28), 640, width_i32);
+                    let dy = scale_mouse_delta(event.data_i32(32), 480, height_i32);
+                    if (dx != 0 || dy != 0)
+                        && let Err(error) = runtime.mouse_event(dx, dy)
+                    {
+                        eprintln!("ioquake3: UI mouse event: {error}");
+                    }
+                }
+                SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP if ui_catcher => {
+                    let down = event.kind == SDL_MOUSEBUTTONDOWN;
+                    if let Some(key) = q3_mouse_key(event.data_u8(16))
+                        && let Err(error) = runtime.key_event(key, i32::from(down))
+                    {
+                        eprintln!("ioquake3: UI mouse key: {error}");
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -971,6 +1311,20 @@ pub(crate) fn run_window(
             ticks_to_seconds(now.wrapping_sub(prev_ticks)).min(0.1_f32)
         };
         prev_ticks = now;
+        if let Some(runtime) = ui_runtime.as_mut() {
+            let now_i32 = i32::try_from(now & 0x7fff_ffff).unwrap_or(0);
+            runtime.set_time_ms(now_i32);
+            match runtime.refresh(now_i32) {
+                Ok(_) => {
+                    ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
+                }
+                Err(error) => {
+                    eprintln!("ioquake3: UI refresh: {error}");
+                    ui_runtime = None;
+                    ui_fullscreen = false;
+                }
+            }
+        }
         if dt > 0.0_f32 {
             fps = fps * 0.9_f32 + (1.0_f32 / dt) * 0.1_f32;
         }
@@ -1011,9 +1365,6 @@ pub(crate) fn run_window(
             // SAFETY: pointer is valid for numkeys bytes while SDL is initialized.
             unsafe { std::slice::from_raw_parts(keys_ptr, usize::try_from(numkeys).unwrap_or(512)) }
         };
-        if key_down(keys, SDL_SCANCODE_ESCAPE) {
-            return Ok(());
-        }
         if mouse.enabled {
             let mut dx = 0_i32;
             let mut dy = 0_i32;
@@ -1181,7 +1532,11 @@ pub(crate) fn run_window(
         let eye = [player[0], player[1], player[2] + eye_height];
         let (forward, _right, _up) = angle_vectors(&[pitch, yaw, 0.0_f32]);
 
-        let clear = base_color();
+        let clear = if ui_fullscreen {
+            [0.0_f32, 0.0_f32, 0.0_f32]
+        } else {
+            base_color()
+        };
         // SAFETY: context is current; plain GL state calls.
         unsafe {
             glClearColor(clear[0], clear[1], clear[2], 1.0_f32);
@@ -1211,31 +1566,33 @@ pub(crate) fn run_window(
         // SAFETY: view is a valid column-major 4x4 matrix.
         unsafe { glLoadMatrixf(view.as_ptr()) };
 
-        for surface in &map.surfaces {
-            let Some(texture) = texture_ids.get(surface.shader).copied().flatten() else {
-                continue;
-            };
-            let lightmap = surface
-                .lightmap
-                .and_then(|index| lightmap_ids.get(index).copied())
-                .unwrap_or(fallback_lm);
-            // SAFETY: context is current; texture id belongs to our GL texture.
-            unsafe { glActiveTexture(GL_TEXTURE0) };
-            // SAFETY: context is current; bind base texture on unit 0.
-            unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
-            // SAFETY: context is current; select lightmap unit.
-            unsafe { glActiveTexture(GL_TEXTURE1) };
-            // SAFETY: context is current; bind lightmap texture on unit 1.
-            unsafe { glBindTexture(GL_TEXTURE_2D, lightmap) };
-            let count = c_int::try_from(surface.num_indexes).unwrap_or(c_int::MAX);
-            // SAFETY: parse validated first_index + num_indexes <= indices.len()
-            // and all indices < vertex_count; positions stay live in the loop.
-            let ptr = unsafe { map.indices.as_ptr().add(surface.first_index) }.cast::<c_void>();
-            // SAFETY: indices and vertex/texture-coord arrays are valid for this draw call.
-            unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+        if !ui_fullscreen {
+            for surface in &map.surfaces {
+                let Some(texture) = texture_ids.get(surface.shader).copied().flatten() else {
+                    continue;
+                };
+                let lightmap = surface
+                    .lightmap
+                    .and_then(|index| lightmap_ids.get(index).copied())
+                    .unwrap_or(fallback_lm);
+                // SAFETY: context is current; texture id belongs to our GL texture.
+                unsafe { glActiveTexture(GL_TEXTURE0) };
+                // SAFETY: context is current; bind base texture on unit 0.
+                unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+                // SAFETY: context is current; select lightmap unit.
+                unsafe { glActiveTexture(GL_TEXTURE1) };
+                // SAFETY: context is current; bind lightmap texture on unit 1.
+                unsafe { glBindTexture(GL_TEXTURE_2D, lightmap) };
+                let count = c_int::try_from(surface.num_indexes).unwrap_or(c_int::MAX);
+                // SAFETY: parse validated first_index + num_indexes <= indices.len()
+                // and all indices < vertex_count; positions stay live in the loop.
+                let ptr = unsafe { map.indices.as_ptr().add(surface.first_index) }.cast::<c_void>();
+                // SAFETY: indices and vertex/texture-coord arrays are valid for this draw call.
+                unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+            }
         }
 
-        if !marker_positions.is_empty() {
+        if !ui_fullscreen && !marker_positions.is_empty() {
             // SAFETY: marker buffers live through the loop; restore map pointers after.
             unsafe { glVertexPointer(3, GL_FLOAT, 0, marker_positions.as_ptr().cast::<c_void>()) };
             // SAFETY: marker texcoords match marker vertices.
@@ -1266,17 +1623,37 @@ pub(crate) fn run_window(
             // SAFETY: restore map texcoords.
             unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>()) };
         }
-        draw_crosshair(
-            map,
-            [
-                weapon_count,
-                ammo_count,
-                armor_count,
-                health_count,
-                item_count,
-            ],
-            fire_flash > 0,
-        );
+        if !ui_fullscreen {
+            draw_crosshair(
+                map,
+                [
+                    weapon_count,
+                    ammo_count,
+                    armor_count,
+                    health_count,
+                    item_count,
+                ],
+                fire_flash > 0,
+            );
+        }
+        if let Some(runtime) = ui_runtime.as_ref() {
+            ensure_ui_textures(
+                runtime,
+                paks,
+                &shader_info,
+                white_texture,
+                fallback_id,
+                &mut ui_textures,
+            );
+            draw_ui_layer(
+                runtime,
+                &ui_textures,
+                fallback_id,
+                map,
+                width_i32,
+                height_i32,
+            );
+        }
         if let Some(path) = screenshot
             && frame + 1 == frames.unwrap_or(1)
         {
@@ -1293,5 +1670,42 @@ pub(crate) fn run_window(
         }
         // SAFETY: SDL_Delay accepts milliseconds.
         unsafe { SDL_Delay(FRAME_DELAY_MS) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_sdl_keys_to_q3_keycodes() {
+        assert_eq!(q3_key_from_sym(27), Some(27));
+        assert_eq!(q3_key_from_sym(i32::from(b'A')), Some(i32::from(b'a')));
+        assert_eq!(q3_key_from_sym(0x4000_0052), Some(132));
+        assert_eq!(q3_key_from_sym(0x4000_0051), Some(133));
+        assert_eq!(q3_key_from_sym(0x4000_003A), Some(145));
+        assert_eq!(q3_key_from_sym(0x4000_0058), Some(169));
+        assert_eq!(q3_key_from_sym(0x4000_00E1), Some(138));
+        assert_eq!(q3_key_from_sym(0x7fff_ffff), None);
+    }
+
+    #[test]
+    fn maps_sdl_mouse_buttons() {
+        assert_eq!(q3_mouse_key(1), Some(178));
+        assert_eq!(q3_mouse_key(2), Some(180));
+        assert_eq!(q3_mouse_key(3), Some(179));
+        assert_eq!(q3_mouse_key(4), Some(181));
+        assert_eq!(q3_mouse_key(5), Some(182));
+        assert_eq!(q3_mouse_key(9), None);
+    }
+
+    #[test]
+    fn scales_mouse_delta_to_virtual_screen() {
+        assert_eq!(scale_mouse_delta(0, 640, 1280), 0);
+        assert_eq!(scale_mouse_delta(10, 640, 1280), 5);
+        assert_eq!(scale_mouse_delta(-10, 640, 1280), -5);
+        assert_eq!(scale_mouse_delta(1, 640, 1920), 1);
+        assert_eq!(scale_mouse_delta(-1, 480, 1440), -1);
+        assert_eq!(scale_mouse_delta(48, 480, 720), 32);
     }
 }

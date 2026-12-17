@@ -94,7 +94,8 @@ after the window is proven on real assets.
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
 | `code/qcommon/vm_interpreted.c` (`VM_PrepareInterpreter`, `VM_CallInterpreted`, 60 opcodes) | `crates/qcommon/src/vm.rs` (`Vm`, `prepare_interpreter`, `call_interpreted`) | ported portable QVM interpreter (bytecode expansion/jump translation, integer/float ops, branches, calls, syscalls, stack frames, block copy); native JIT path in `vm.c` remains deferred |
-| Real `vm/ui.qvm` runtime (original UI bytecode on Rust QVM interpreter) | `crates/q3ui/src/ui_vm.rs` (`UiVmRuntime`, `UiVmHost`, `DrawCall`, cvars/FS/shaders/sounds/fonts/math/memory/UI traps) | runs original `ui.qvm` from latest `.pk3`: `UI_GETAPIVERSION`=4, `UI_INIT` (33 arenas/32 bots parsed), main-menu shader/sound registration, `UI_SET_ACTIVE_MENU(MAIN)`, `UI_REFRESH` emitting real draw syscalls; integration test asserts rendering call traffic |
+| Real `vm/ui.qvm` runtime (original UI bytecode on Rust QVM interpreter) | `crates/q3ui/src/ui_vm.rs` (`UiVmRuntime`, `UiVmHost`, `DrawCall`, cvars/FS/shaders/sounds/fonts/math/memory/CD-key/key/fullscreen/UI traps) | runs original `ui.qvm` from latest `.pk3`: `UI_GETAPIVERSION`=4, `UI_INIT` (33 arenas/32 bots parsed), Menu_Cache registration, CD-key validation, `UIMENU_MAIN` fullscreen flag, `UI_REFRESH` with per-draw colors; integration test asserts real main-menu draw traffic |
+| Real `q3_ui` window presentation | `crates/client/src/platform.rs`, `ui_present.rs` | loads `vm/ui.qvm` into the SDL/GL client, uploads registered UI shader textures, renders draw calls as textured alpha-blended quads in 2D ortho with 640x480 UI scaling, forwards SDL keys/mouse/buttons to `UI_KEY_EVENT`/`UI_MOUSE_EVENT`, black-clears fullscreen menu, toggles in-game menu on Escape |
 | `code/q3_ui/ui_atoms.c` text rendering + lifecycle/primitives + init/event/refresh + argv/cvar/console dispatch, `ui_qmenu.c` menu framework + widget/menu drawing, `ui_mfield.c` field editing/drawing/init/key, `ui_gameinfo.c` memory pool + `UI_ParseInfos`, `ui_credits.c` credit draw layouts | `crates/q3ui` (`types.rs`, `text.rs`, `qmenu.rs`, `atoms.rs`, `field_menu.rs`, `gameinfo.rs`, `credits_draw.rs`) | ported foundation: text/style/color rendering, menu init/bounds/cursor/navigation/widget keys/draw, mfield init/key/edit/draw, `UiSys` trap boundary incl. argv/cvar/console dispatch, menu stack/lifecycle, init scaling, key/mouse/refresh, 2D primitives, 128K info pool + `{key value}` infos parser, credit-screen text draw functions; 65 unit tests (C-reference differential wiring for UI next) |
 | `code/qcommon/vm.c` symbols/helpers (`ParseHex`, `VM_SymbolToValue`, `VM_ValueToSymbol`, `VM_ValueToFunctionSymbol`, `VM_BlockCopy`, `VM_Call` arg packing) | `crates/qcommon/src/vm.rs` (`parse_hex`, `VmSymbol`, `Vm::{load_symbols_text, symbol_to_value, value_to_symbol, value_to_function_symbol, block_copy, call}`) | ported; `.map` parser uses `COM_Parse` and instruction-index translation |
 | `code/qcommon/vm.c` `VM_LoadQVM` | `crates/qcommon/src/vm.rs` `Vm::parse_qvm`, `Vm::from_qvm` | ported header validation, data/literal/bss power-of-two allocation and byte swap, VER2 jump-table targets, setup of programStack/stackBottom |
@@ -124,7 +125,8 @@ after the window is proven on real assets.
   | `vm qvm loader`: VER2/1.32b header, data/literal/bss layout, jump targets, end-to-end run, bad magic/truncated rejection | 7 comparisons | 0 |
   | `vm symbols/helpers`: `.map` token parsing, hex/symbol lookup, block copy bounds, `VM_Call` arg packing | 1 comparison + unit checks | 0 |
   | `q3_ui` foundation: text rendering, menu framework/navigation/widget keys+draw, mfield init/key/edit/draw, menu stack/lifecycle, init scaling, argv/cvar/console dispatch, key/mouse/refresh, 2D primitives, gameinfo pool/info parser, credits draw | 65 Rust unit tests (not differential yet) | 0 |
-  | Real `vm/ui.qvm` runtime via Rust QVM interpreter: API v4, UI_INIT arena/bot parsing, Menu_Cache registration, UIMENU_MAIN, UI_REFRESH draw calls | 1 asset-backed integration test (real pak0/pak8 assets) | 0 |
+  | Real `vm/ui.qvm` runtime via Rust QVM interpreter: API v4, UI_INIT arena/bot parsing, Menu_Cache registration, CD-key validation, UIMENU_MAIN fullscreen, UI_REFRESH draw calls/colors | 1 asset-backed integration test (real pak0/pak8 assets) + 3 host unit tests | 0 |
+  | Client UI presentation: SDL key/mouse mapping, texture candidates, quad vertices, host shader handle lookup | 7 client unit tests + asset-backed window screenshot | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -210,12 +212,12 @@ after the window is proven on real assets.
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features -- --nocapture` — 97
+- `cargo test --offline --all-targets --all-features -- --nocapture` — 107
   tests passed; counts above (78,573 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 97 passed.
+- `cargo test --offline --release --all-targets --all-features` — 107 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -266,8 +268,33 @@ increments the counter. Smoke `--frames 20 --map q3dm1` exit 0.
 - `cargo fmt --all -- --check` — OK (only port-created Rust files).
 - `cargo run --offline -q -p ioquake3 -- --frames 5 --map q3dm1` — window/GL
   real-asset smoke test exited 0 on local display (q3dm1 from pak0.pk3).
+  `--frames 8 --width 1280 --height 720 --screenshot PATH` renders the real
+  `vm/ui.qvm` Quake III main menu (title art via cut_frame, items, copyright,
+  cursor, 4:3 centered in widescreen with black bars) to PNG.
   `cargo clippy --all-targets --all-features` — 0 warnings/errors including
   the `ioquake3` client crate.
+
+### HW9 — real `q3_ui` bytecode rendered in the client window
+
+The SDL/GL thin client now loads `vm/ui.qvm` from the `.pk3` search path into
+`ioq3_q3ui::ui_vm::UiVmRuntime` at startup, calls `UI_GETAPIVERSION`/`UI_INIT`/
+`UI_SET_ACTIVE_MENU(UIMENU_MAIN)`, and refreshes the genuine Quake III UI
+bytecode every frame. The host implements CD-key validation (`UI_GET_CDKEY` /
+`UI_VERIFY_CDKEY`) so `UI_MainMenu` opens the real main menu instead of the CD
+key prompt, tracks key states/overstrike/catcher, and records per-draw color in
+`R_DrawStretchPic`. `crates/client/src/ui_present.rs` builds textured quad
+vertices and resolves shader textures from `scripts/*.shader` + `.pk3` art;
+`platform.rs` uploads/caches UI shader textures, draws the 2D ortho overlay
+with alpha blending and 640x480 UI scaling, suppresses the 3D map/crosshair
+while a fullscreen UI menu is active, and forwards SDL key/mouse/button events
+(mapped to Q3 keycodes, scaled to 640x480 virtual units) to the UI VM. Escape
+opens the in-game menu when the UI catcher is inactive. Verified by the
+asset-backed integration test (`UI_MAIN` -> `UI_IS_FULLSCREEN` ->
+`UI_REFRESH` >100 draw calls with colors) and a 1280x720 real-asset
+screenshot showing the Quake III main menu. Known gap: the 3D banner model in
+the main-menu header (`banner5.md3`) is captured as `R_AddRefEntityToScene` but
+still requires an MD3/model renderer; UI sounds/cinematics also remain
+host stubs.
 - Source-side sanitizer run (ASan/UBSan) on the full C build was not run in
   this session; the uninitialized `seq` byte is an MSan-class finding and is
   recorded above. The C reference library was compiled and exercised through
