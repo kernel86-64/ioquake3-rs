@@ -436,3 +436,28 @@ impl NetAdr {
         }
     }
 }
+
+impl NetAdr {
+    /// `Sys_IsLANAddress` (RFC1918 IPv4, loopback, IPv6 link-local/ULA; the C
+    /// version additionally checks discovered local interfaces).
+    #[must_use]
+    pub const fn is_lan_address(self) -> bool {
+        match self.kind {
+            NetAdrType::Loopback => true,
+            NetAdrType::Ip => {
+                if self.ip[0] == 10 || self.ip[0] == 127 {
+                    return true;
+                }
+                if self.ip[0] == 172 && (self.ip[1] & 0xf0) == 16 {
+                    return true;
+                }
+                self.ip[0] == 192 && self.ip[1] == 168
+            }
+            NetAdrType::Ip6 => {
+                (self.ip6[0] == 0xfe && (self.ip6[1] & 0xc0) == 0x80)
+                    || (self.ip6[0] & 0xfe) == 0xfc
+            }
+            _ => false,
+        }
+    }
+}

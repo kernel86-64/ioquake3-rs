@@ -108,6 +108,39 @@ fn net_compare_addr_matches_c() {
             }
         }
     }
+    let lan_ips = [
+        [10, 0, 0, 1],
+        [10, 255, 255, 255],
+        [172, 15, 0, 1],
+        [172, 16, 0, 1],
+        [172, 31, 255, 255],
+        [172, 32, 0, 1],
+        [192, 168, 0, 1],
+        [192, 169, 0, 1],
+        [127, 0, 0, 1],
+        [8, 8, 8, 8],
+    ];
+    let lan_ip6s: [[u8; 16]; 6] = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfe, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    ];
+    for &kind in &types {
+        for ip in lan_ips {
+            for ip6 in lan_ip6s {
+                let a = mk(kind, ip, ip6, 0);
+                let ra = ref_adr(&a);
+                cases += 1;
+                if a.is_lan_address() != c::is_lan(&ra) {
+                    diffs += 1;
+                    eprintln!("DIFF is_lan kind={} {ip:?} {ip6:?}", kind_index(kind));
+                }
+            }
+        }
+    }
     for kind in [
         NetAdrType::Loopback,
         NetAdrType::Bot,
