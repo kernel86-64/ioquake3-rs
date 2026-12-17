@@ -188,20 +188,24 @@ after the window is proven on real assets.
 - Decide whether to fix the `mdfour` zero-length quirk after parity proof.
 - Fix C `Huff_Compress` uninitialized-byte/maxoffset UB and then remove the
   skipped cases from the harness (or document the intended truncation rule).
-- Port delta entity/playerstate tables and `MSG_Copy` in the next qcommon
-  slice.
-- Continue leaf-first with `q_shared`, `cmd`/`cvar`, `files`, `vm`, then
-  server/game/botlib/client/renderer waves. Local Q3 assets are recorded in
+- Port `MSG_Copy` convenience semantics and remaining `net_ip` hostname/socket
+  helpers.
+- Continue leaf-first with full `files`/FS VFS, `vm`, `cm_load`/`cm_trace`/
+  `cm_patch`, remaining botlib parser/struct/AI modules, then server/game/
+  client/renderer waves. Local Q3 assets are recorded in
   `docs/porting/ASSETS.md`.
 
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features -- --nocapture` — 17
+- `cargo test --offline --all-targets --all-features -- --nocapture` — 25
   tests passed; counts above (77,996 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
+- `cargo test --offline --release --all-targets --all-features` — 25 passed.
+- Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
+  `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
 ### HW7 — item entity markers
 
