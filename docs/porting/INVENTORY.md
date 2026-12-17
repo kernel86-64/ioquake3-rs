@@ -99,7 +99,9 @@ Ported so far (phase 2/3 start):
    path conversion/traversal/gamedir, file-list sort, id-pak/existence), and
    `common.c` `Com_StringContains`/`Com_Filter`/`Com_FilterPath`.
 7. `botlib/l_crc.c` + `l_libvar.c` leaf modules.
-8. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
+8. `vm_interpreted.c` portable QVM interpreter (`Vm::prepare_interpreter`,
+   `Vm::call_interpreted`, all 60 opcodes, syscall stack protocol).
+9. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
    and lightmaps, shader scripts, Bezier patches, walking collision/movement,
    item markers/pickup, crosshair/HUD, screenshot capture, SDL2/GL window.
 

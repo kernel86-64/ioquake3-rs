@@ -38,6 +38,8 @@ fn main() {
     println!("cargo:rerun-if-changed=c/netip_ref.c");
     println!("cargo:rerun-if-changed=c/files_ref.c");
     println!("cargo:rerun-if-changed=c/common_ref.c");
+    println!("cargo:rerun-if-changed=c/vm_ref.c");
+    println!("cargo:rerun-if-changed=../../code/qcommon/vm_interpreted.c");
     println!("cargo:rerun-if-changed=c/botlib_ref.c");
     println!("cargo:rustc-link-lib=m");
 
@@ -65,6 +67,8 @@ fn main() {
         .file("../../code/botlib/l_libvar.c")
         .file("../../code/botlib/be_ai_gen.c")
         .file("c/botlib_ref.c")
+        .file("../../code/qcommon/vm_interpreted.c")
+        .file("c/vm_ref.c")
         .compile("ioq3_c_reference");
 
     let mut netip = cc::Build::new();
@@ -102,6 +106,7 @@ fn main() {
     common
         .include(&qcommon)
         .warnings(false)
+        .define("Hunk_AllocDebug", "ref_common_Hunk_AllocDebug")
         .define("Com_Filter", "ref_common_Com_Filter")
         .define("Com_FilterPath", "ref_common_Com_FilterPath")
         .define("Com_StringContains", "ref_common_Com_StringContains")

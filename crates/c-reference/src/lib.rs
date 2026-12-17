@@ -16,6 +16,7 @@ pub mod net_ip;
 pub mod poly;
 pub mod q_math;
 pub mod q_shared;
+pub mod vm;
 
 /// Mirror of the C `usercmd_t` layout from `q_shared.h`.
 #[repr(C)]

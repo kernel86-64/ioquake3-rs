@@ -13,9 +13,13 @@ void QDECL Com_Printf(const char *fmt, ...) {
 }
 
 void QDECL Com_Error(int code, const char *fmt, ...) {
+    va_list ap;
     (void)code;
-    (void)fmt;
-    fprintf(stderr, "C reference Com_Error called\n");
+    va_start(ap, fmt);
+    fprintf(stderr, "C reference Com_Error: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
     abort();
 }
 
@@ -83,5 +87,9 @@ void *GetClearedMemory(unsigned long size) { void *p = calloc(1, (size_t)size); 
 void FreeMemory(void *ptr) { free(ptr); }
 void *Z_MallocDebug(int size, char *label, char *file, int line) {
     (void)label; (void)file; (void)line;
+    return calloc(1, size > 0 ? (size_t)size : 1);
+}
+void *Hunk_AllocDebug(int size, ha_pref preference, char *label, char *file, int line) {
+    (void)preference; (void)label; (void)file; (void)line;
     return calloc(1, size > 0 ? (size_t)size : 1);
 }
