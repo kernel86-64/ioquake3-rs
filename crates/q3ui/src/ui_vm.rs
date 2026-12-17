@@ -1,0 +1,580 @@
+//! Runtime for the original `vm/ui.qvm` bytecode using the Rust QVM interpreter.
+//!
+//! The host implements the `UI_*` syscall surface needed to initialize the
+//! original Quake III UI QVM, open menus, refresh/draw and handle basic input.
+//! This allows running the genuine `q3_ui` bytecode side-by-side with the
+//! native Rust `q3_ui` port.
+
+use std::collections::HashMap;
+
+use ioq3_qcommon::pak::PakSet;
+use ioq3_qcommon::vm::{Vm, VmError};
+
+/// Captured `UI_R_DrawStretchPic` call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawCall {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub s0: f32,
+    pub t0: f32,
+    pub s1: f32,
+    pub t1: f32,
+    pub shader: i32,
+}
+
+/// Cvar value mirrored into the UI VM.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CvarValue {
+    pub string: String,
+    pub value: f32,
+    pub integer: i32,
+}
+
+/// Syscall host state for the UI QVM.
+#[derive(Debug, Default)]
+pub struct UiVmHost {
+    pub cvars: HashMap<String, CvarValue>,
+    pub prints: Vec<String>,
+    pub commands: Vec<String>,
+    pub shaders: Vec<String>,
+    pub sounds: Vec<String>,
+    pub models: Vec<String>,
+    pub fonts: Vec<String>,
+    pub draws: Vec<DrawCall>,
+    pub render_scenes: usize,
+    pub sounds_played: Vec<(i32, i32)>,
+    pub catcher: i32,
+    pub overstrike: i32,
+    pub time_ms: i32,
+    pub vid_width: i32,
+    pub vid_height: i32,
+    pub argv: Vec<Vec<u8>>,
+    pub unhandled: Vec<i32>,
+    cvar_handles: HashMap<i32, String>,
+    next_cvar_handle: i32,
+    files: HashMap<i32, (Vec<u8>, usize)>,
+    next_file_handle: i32,
+    next_shader: i32,
+    next_sound: i32,
+    next_model: i32,
+    color: Option<[f32; 4]>,
+}
+
+fn bits_f32(v: i32) -> f32 {
+    f32::from_ne_bytes(v.to_ne_bytes())
+}
+
+fn f32_bits(v: f32) -> i32 {
+    i32::from_ne_bytes(v.to_ne_bytes())
+}
+
+fn masked(ptr: i32, mask: u32) -> usize {
+    let raw = u32::from_ne_bytes(ptr.to_ne_bytes()) & mask;
+    usize::try_from(raw).unwrap_or(0)
+}
+
+fn read_cstr(image: &[u8], ptr: i32, mask: u32) -> String {
+    let start = masked(ptr, mask);
+    let mut out = Vec::new();
+    if let Some(bytes) = image.get(start..) {
+        for &byte in bytes {
+            if byte == 0 {
+                break;
+            }
+            out.push(byte);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_bytes(image: &mut [u8], ptr: i32, mask: u32, data: &[u8]) {
+    let start = masked(ptr, mask);
+    let Some(slice) = image.get_mut(start..) else {
+        return;
+    };
+    let n = data.len().min(slice.len());
+    slice[..n].copy_from_slice(&data[..n]);
+}
+
+fn write_i32(image: &mut [u8], ptr: i32, mask: u32, value: i32) {
+    write_bytes(image, ptr, mask, &value.to_ne_bytes());
+}
+
+fn write_str(image: &mut [u8], ptr: i32, mask: u32, cap: i32, text: &str) {
+    let cap = usize::try_from(cap.max(0)).unwrap_or(0);
+    if cap == 0 {
+        return;
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.truncate(cap - 1);
+    bytes.push(0);
+    write_bytes(image, ptr, mask, &bytes);
+}
+
+impl UiVmHost {
+    /// Create a fresh host with default 640x480 GL config and zeroed state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            time_ms: 1000,
+            vid_width: 640,
+            vid_height: 480,
+            next_cvar_handle: 1,
+            next_file_handle: 1,
+            next_shader: 1,
+            next_sound: 1,
+            next_model: 1,
+            ..Self::default()
+        }
+    }
+
+    fn set_cvar(&mut self, name: String, value: String) {
+        let parsed_float = value.parse::<f32>().unwrap_or(0.0);
+        let parsed_int = value.parse::<i32>().unwrap_or(0);
+        self.cvars.insert(
+            name,
+            CvarValue {
+                string: value,
+                value: parsed_float,
+                integer: parsed_int,
+            },
+        );
+    }
+
+    fn write_vmcvar(image: &mut [u8], ptr: i32, mask: u32, handle: i32, value: &CvarValue) {
+        let base = masked(ptr, mask);
+        if base + 272 > image.len() {
+            return;
+        }
+        image[base..base + 272].fill(0);
+        image[base..base + 4].copy_from_slice(&handle.to_ne_bytes());
+        image[base + 8..base + 12].copy_from_slice(&value.value.to_ne_bytes());
+        image[base + 12..base + 16].copy_from_slice(&value.integer.to_ne_bytes());
+        let mut text = value.string.as_bytes().to_vec();
+        text.truncate(255);
+        text.push(0);
+        image[base + 16..base + 16 + text.len()].copy_from_slice(&text);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "central UI trap dispatcher mirrors CL_UISystemCalls"
+    )]
+    fn syscall(
+        &mut self,
+        parms: &mut [i32; 16],
+        image: &mut [u8],
+        mask: u32,
+        paks: &PakSet,
+    ) -> i32 {
+        let num = parms[0];
+        match num {
+            0 | 1 => {
+                self.prints.push(read_cstr(image, parms[1], mask));
+                0
+            }
+            2 => self.time_ms,
+            17 | 21..=24 | 28 | 33..=36 | 39 | 45 | 53 | 54 | 56 | 62..=64 | 81 => 0,
+            3 => {
+                let name = read_cstr(image, parms[1], mask);
+                let value = read_cstr(image, parms[2], mask);
+                self.set_cvar(name, value);
+                0
+            }
+            4 => {
+                let name = read_cstr(image, parms[1], mask);
+                f32_bits(self.cvars.get(&name).map_or(0.0, |c| c.value))
+            }
+            5 => {
+                let name = read_cstr(image, parms[1], mask);
+                let value = self
+                    .cvars
+                    .get(&name)
+                    .map_or(String::new(), |c| c.string.clone());
+                write_str(image, parms[2], mask, parms[3], &value);
+                0
+            }
+            6 => {
+                let name = read_cstr(image, parms[1], mask);
+                let value = bits_f32(parms[2]);
+                self.set_cvar(name, value.to_string());
+                0
+            }
+            7 => {
+                let name = read_cstr(image, parms[1], mask);
+                self.cvars.remove(&name);
+                0
+            }
+            8 => {
+                let name = read_cstr(image, parms[1], mask);
+                if !self.cvars.contains_key(&name) {
+                    let value = read_cstr(image, parms[2], mask);
+                    self.set_cvar(name, value);
+                }
+                0
+            }
+            9 => {
+                write_str(image, parms[2], mask, parms[3], "");
+                0
+            }
+            10 => i32::try_from(self.argv.len()).unwrap_or(i32::MAX),
+            11 => {
+                let idx = usize::try_from(parms[1]).unwrap_or(usize::MAX);
+                let value = self.argv.get(idx).map_or(&[][..], Vec::as_slice);
+                let text = String::from_utf8_lossy(value);
+                write_str(image, parms[2], mask, parms[3], &text);
+                0
+            }
+            12 => {
+                self.commands.push(read_cstr(image, parms[2], mask));
+                0
+            }
+            13 => {
+                let name = read_cstr(image, parms[1], mask);
+                let Some(data) = paks.read_file(&name).ok().flatten() else {
+                    write_i32(image, parms[2], mask, 0);
+                    return 0;
+                };
+                let handle = self.next_file_handle;
+                self.next_file_handle = self.next_file_handle.saturating_add(1);
+                let len = i32::try_from(data.len()).unwrap_or(i32::MAX);
+                self.files.insert(handle, (data, 0));
+                write_i32(image, parms[2], mask, handle);
+                len
+            }
+            14 => {
+                let handle = parms[3];
+                let cap = usize::try_from(parms[2].max(0)).unwrap_or(0);
+                if let Some((data, pos)) = self.files.get_mut(&handle) {
+                    let n = cap.min(data.len().saturating_sub(*pos));
+                    if let Some(chunk) = data.get(*pos..*pos + n) {
+                        write_bytes(image, parms[1], mask, chunk);
+                    }
+                    *pos += n;
+                    i32::try_from(n).unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+            15 => parms[2].max(0),
+            16 => {
+                self.files.remove(&parms[1]);
+                0
+            }
+            18 => {
+                let name = read_cstr(image, parms[1], mask);
+                self.models.push(name);
+                let h = self.next_model;
+                self.next_model = self.next_model.saturating_add(1);
+                h
+            }
+            19 => {
+                let h = self.next_model;
+                self.next_model = self.next_model.saturating_add(1);
+                h
+            }
+            20 => {
+                let name = read_cstr(image, parms[1], mask);
+                self.shaders.push(name);
+                let h = self.next_shader;
+                self.next_shader = self.next_shader.saturating_add(1);
+                h
+            }
+            25 => {
+                self.render_scenes += 1;
+                0
+            }
+            26 => {
+                if parms[1] != 0 {
+                    let base = masked(parms[1], mask);
+                    if let Some(c) = image.get(base..base + 16) {
+                        let mut color = [0.0_f32; 4];
+                        for (i, slot) in color.iter_mut().enumerate() {
+                            *slot = bits_f32(i32::from_ne_bytes([
+                                c[i * 4],
+                                c[i * 4 + 1],
+                                c[i * 4 + 2],
+                                c[i * 4 + 3],
+                            ]));
+                        }
+                        self.color = Some(color);
+                    }
+                } else {
+                    self.color = None;
+                }
+                0
+            }
+            27 => {
+                self.draws.push(DrawCall {
+                    x: bits_f32(parms[1]),
+                    y: bits_f32(parms[2]),
+                    w: bits_f32(parms[3]),
+                    h: bits_f32(parms[4]),
+                    s0: bits_f32(parms[5]),
+                    t0: bits_f32(parms[6]),
+                    s1: bits_f32(parms[7]),
+                    t1: bits_f32(parms[8]),
+                    shader: parms[9],
+                });
+                0
+            }
+            31 => {
+                let name = read_cstr(image, parms[1], mask);
+                self.sounds.push(name);
+                let h = self.next_sound;
+                self.next_sound = self.next_sound.saturating_add(1);
+                h
+            }
+            32 => {
+                self.sounds_played.push((parms[1], parms[2]));
+                0
+            }
+            37 => self.overstrike,
+            38 => {
+                self.overstrike = parms[1];
+                0
+            }
+            40 => self.catcher,
+            41 => {
+                self.catcher = parms[1];
+                0
+            }
+            42 => {
+                write_str(image, parms[1], mask, parms[2], "");
+                0
+            }
+            43 => {
+                let base = masked(parms[1], mask);
+                if base + 11_332 <= image.len() {
+                    image[base..base + 11_332].fill(0);
+                    image[base + 11_288..base + 11_292].copy_from_slice(&0_i32.to_ne_bytes());
+                    image[base + 11_304..base + 11_308]
+                        .copy_from_slice(&self.vid_width.to_ne_bytes());
+                    image[base + 11_308..base + 11_312]
+                        .copy_from_slice(&self.vid_height.to_ne_bytes());
+                }
+                0
+            }
+            44 => {
+                let base = masked(parms[1], mask);
+                if let Some(slice) = image.get_mut(base..base.saturating_add(3_084)) {
+                    slice.fill(0);
+                }
+                0
+            }
+            50 => {
+                let name = read_cstr(image, parms[2], mask);
+                let init = read_cstr(image, parms[3], mask);
+                if !self.cvars.contains_key(&name) {
+                    self.set_cvar(name.clone(), init);
+                }
+                let handle =
+                    if let Some((h, _)) = self.cvar_handles.iter().find(|(_, n)| **n == name) {
+                        *h
+                    } else {
+                        let h = self.next_cvar_handle;
+                        self.next_cvar_handle = self.next_cvar_handle.saturating_add(1);
+                        self.cvar_handles.insert(h, name.clone());
+                        h
+                    };
+                if let Some(value) = self.cvars.get(&name) {
+                    Self::write_vmcvar(image, parms[1], mask, handle, value);
+                }
+                0
+            }
+            51 => {
+                let base = masked(parms[1], mask);
+                if base + 4 <= image.len() {
+                    let handle = i32::from_ne_bytes([
+                        image[base],
+                        image[base + 1],
+                        image[base + 2],
+                        image[base + 3],
+                    ]);
+                    if let Some(name) = self.cvar_handles.get(&handle)
+                        && let Some(value) = self.cvars.get(name)
+                    {
+                        Self::write_vmcvar(image, parms[1], mask, handle, value);
+                    }
+                }
+                0
+            }
+            52 => 1024 * 1024,
+            55 => {
+                let name = read_cstr(image, parms[1], mask);
+                self.fonts.push(name);
+                0
+            }
+            86 => {
+                let handle = parms[1];
+                let offset = parms[2];
+                let origin = parms[3];
+                if let Some((data, pos)) = self.files.get_mut(&handle) {
+                    let computed = match origin {
+                        0 => offset,
+                        1 => i32::try_from(*pos).unwrap_or(0) + offset,
+                        _ => i32::try_from(data.len()).unwrap_or(0) + offset,
+                    };
+                    *pos = usize::try_from(computed.max(0))
+                        .unwrap_or(0)
+                        .min(data.len());
+                }
+                0
+            }
+            100 => {
+                let base = masked(parms[1], mask);
+                let value = u8::try_from(parms[2] & 0xff).unwrap_or(0);
+                let len = usize::try_from(parms[3].max(0)).unwrap_or(0);
+                if let Some(slice) = image.get_mut(base..base.saturating_add(len)) {
+                    slice.fill(value);
+                }
+                0
+            }
+            101 => {
+                let dst = masked(parms[1], mask);
+                let src = masked(parms[2], mask);
+                let len = usize::try_from(parms[3].max(0)).unwrap_or(0);
+                if let (Some(copy), Some(dest)) = (
+                    image.get(src..src.saturating_add(len)).map(<[u8]>::to_vec),
+                    image.get_mut(dst..dst.saturating_add(len)),
+                ) {
+                    dest.copy_from_slice(&copy);
+                }
+                0
+            }
+            102 => {
+                let dst = masked(parms[1], mask);
+                let src = masked(parms[2], mask);
+                let len = usize::try_from(parms[3].max(0)).unwrap_or(0);
+                if dst.saturating_add(len) <= image.len() {
+                    for i in 0..len {
+                        let byte = image.get(src.saturating_add(i)).copied().unwrap_or(0);
+                        image[dst + i] = byte;
+                        if byte == 0 {
+                            for slot in image.iter_mut().skip(dst + i + 1).take(len - i - 1) {
+                                *slot = 0;
+                            }
+                            break;
+                        }
+                    }
+                }
+                parms[1]
+            }
+            103 => f32_bits(bits_f32(parms[1]).sin()),
+            104 => f32_bits(bits_f32(parms[1]).cos()),
+            105 => f32_bits(bits_f32(parms[1]).atan2(bits_f32(parms[2]))),
+            106 => f32_bits(bits_f32(parms[1]).sqrt()),
+            107 => f32_bits(bits_f32(parms[1]).floor()),
+            108 => f32_bits(bits_f32(parms[1]).ceil()),
+            other => {
+                self.unhandled.push(other);
+                0
+            }
+        }
+    }
+}
+
+/// Owns the UI QVM interpreter plus syscall host state.
+#[derive(Debug)]
+pub struct UiVmRuntime {
+    pub vm: Vm,
+    pub host: UiVmHost,
+    paks: PakSet,
+}
+
+impl UiVmRuntime {
+    /// Load and prepare a UI QVM (`vm/ui.qvm`) with its asset archive set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the QVM header/bytecode is invalid.
+    pub fn new(qvm: &[u8], paks: PakSet) -> Result<Self, VmError> {
+        let vm = Vm::from_qvm(qvm)?;
+        Ok(Self {
+            vm,
+            host: UiVmHost::new(),
+            paks,
+        })
+    }
+
+    /// Call `vmMain(command, args...)` with 12 argument words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn call(&mut self, command: i32, args: &[i32; 12]) -> Result<i32, VmError> {
+        let mask = self.vm.data_mask;
+        let Self { vm, host, paks } = self;
+        vm.call_mem(command, args, |parms, image| {
+            host.syscall(parms, image, mask, paks)
+        })
+    }
+
+    /// `UI_GETAPIVERSION`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn api_version(&mut self) -> Result<i32, VmError> {
+        self.call(0, &[0; 12])
+    }
+
+    /// `UI_INIT` (`active` matches `clc.state >= CA_AUTHORIZING && < CA_ACTIVE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn init(&mut self, active: i32) -> Result<i32, VmError> {
+        let mut args = [0_i32; 12];
+        args[0] = active;
+        self.call(1, &args)
+    }
+
+    /// `UI_REFRESH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn refresh(&mut self, realtime: i32) -> Result<i32, VmError> {
+        let mut args = [0_i32; 12];
+        args[0] = realtime;
+        self.call(5, &args)
+    }
+
+    /// `UI_SET_ACTIVE_MENU`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn set_active_menu(&mut self, menu: i32) -> Result<i32, VmError> {
+        let mut args = [0_i32; 12];
+        args[0] = menu;
+        self.call(7, &args)
+    }
+
+    /// `UI_KEY_EVENT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn key_event(&mut self, key: i32, down: i32) -> Result<i32, VmError> {
+        let mut args = [0_i32; 12];
+        args[0] = key;
+        args[1] = down;
+        self.call(3, &args)
+    }
+
+    /// `UI_MOUSE_EVENT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn mouse_event(&mut self, dx: i32, dy: i32) -> Result<i32, VmError> {
+        let mut args = [0_i32; 12];
+        args[0] = dx;
+        args[1] = dy;
+        self.call(4, &args)
+    }
+}

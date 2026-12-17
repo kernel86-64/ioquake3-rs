@@ -212,13 +212,15 @@ impl PakSet {
         Ok(Self { archives })
     }
 
-    /// Read one file from the first archive that contains it.
+    /// Read one file from the highest-priority (latest) archive containing it.
+    ///
+    /// Later `.pk3` files override earlier ones, matching Quake search-path order.
     ///
     /// # Errors
     ///
     /// Returns an error on I/O or decompression errors.
     pub fn read_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
-        for archive in &self.archives {
+        for archive in self.archives.iter().rev() {
             if let Some(bytes) = archive.read(entry_name)? {
                 return Ok(Some(bytes));
             }

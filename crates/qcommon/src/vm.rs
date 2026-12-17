@@ -367,10 +367,10 @@ impl Vm {
         clippy::float_cmp,
         reason = "direct port of the VM_CallInterpreted opcode switch with C numeric semantics"
     )]
-    pub fn call_interpreted(
+    pub fn call_interpreted_mem(
         &mut self,
         args: &[i32],
-        mut system_call: impl FnMut(&mut [i32; MAX_VMSYSCALL_ARGS]) -> i32,
+        mut system_call: impl FnMut(&mut [i32; MAX_VMSYSCALL_ARGS], &mut [u8]) -> i32,
     ) -> Result<i32, VmError> {
         let mut image = self.data_base.clone();
         let code_image = self.code_base.clone();
@@ -499,7 +499,7 @@ impl Vm {
                             let addr = program_stack + 4 + i32::try_from(i * 4).unwrap_or(0);
                             *slot = read_i32(&image, raw_addr(addr)?)?;
                         }
-                        let r = system_call(&mut parms);
+                        let r = system_call(&mut parms, &mut image);
                         op_stack_ofs = op_stack_ofs.wrapping_add(1);
                         op_stack[usize::from(op_stack_ofs)] = r;
                         program_counter = read_i32(&image, raw_addr(program_stack)?)?;
@@ -1023,6 +1023,39 @@ impl Vm {
         let copy = self.data_base[src_u..src_u + n].to_vec();
         self.data_base[dest_u..dest_u + n].copy_from_slice(&copy);
         Ok(())
+    }
+
+    /// `VM_CallInterpreted` with a syscall callback that only sees the 16
+    /// parameter words (compatibility wrapper around [`Self::call_interpreted_mem`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VmError`] for invalid program counters, stack misuse,
+    /// out-of-range data access, or division by zero.
+    pub fn call_interpreted(
+        &mut self,
+        args: &[i32],
+        mut system_call: impl FnMut(&mut [i32; MAX_VMSYSCALL_ARGS]) -> i32,
+    ) -> Result<i32, VmError> {
+        self.call_interpreted_mem(args, |parms, _image| system_call(parms))
+    }
+
+    /// `VM_CallInterpreted` while exposing VM data memory to the syscall
+    /// callback (needed for pointer arguments such as strings/structs).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VmError`] from [`Self::call_interpreted_mem`].
+    pub fn call_mem(
+        &mut self,
+        callnum: i32,
+        args: &[i32; MAX_VMMAIN_ARGS - 1],
+        system_call: impl FnMut(&mut [i32; MAX_VMSYSCALL_ARGS], &mut [u8]) -> i32,
+    ) -> Result<i32, VmError> {
+        let mut full = [0_i32; MAX_VMMAIN_ARGS];
+        full[0] = callnum;
+        full[1..].copy_from_slice(args);
+        self.call_interpreted_mem(&full, system_call)
     }
 
     /// `VM_Call` convenience: `args[0]` is `callnum`, followed by up to 12

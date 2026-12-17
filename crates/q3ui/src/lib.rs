@@ -7,3 +7,4 @@ pub mod gameinfo;
 pub mod qmenu;
 pub mod text;
 pub mod types;
+pub mod ui_vm;
