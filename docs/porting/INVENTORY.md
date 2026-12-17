@@ -77,18 +77,37 @@ Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
 
 Ported so far (phase 2/3 start):
 
-1. `md4` (`Com_BlockChecksum`), `md5` streaming digest, adaptive Huffman
-   (`Huff_Compress`/`Huff_Decompress` and tree primitives), and `msg`
-   non-delta bit/number/string IO, `MSG_HashKey`, usercmd key deltas.
+1. `md4` (`Com_BlockChecksum`, `Com_MD4File`), `md5` streaming digest +
+   `Com_MD5File`, adaptive Huffman (`Huff_Compress`/`Huff_Decompress` and
+   tree primitives), and `msg` bit/number/string IO, `MSG_HashKey`,
+   usercmd key deltas, integer/float delta-key/angle helpers, entityState
+   deltas and playerState deltas (48/51 C field tables mirrored in safe Rust).
 2. `q_math.c` in full: RNG, scalar clamps, vertex-normal direction table,
    colors, plane/geometry, rotations, `vectoangles`, `AngleVectors`,
    matrices, bounds, projection, `Q_rsqrt`/`Q_fabs`/`Q_isnan`/`Q_acos`, and
    all vector macro/function forms.
+3. `q_shared.c`: strings, paths/extensions, byte-order swaps, info strings,
+   parser tokens/matrices, `COM_Compress`, hex, skip charset/tokens.
+4. `cmd.c` core (tokenizer, cbuf, registry, args/args buffers, wait,
+   dispatch, safe remove), `cvar.c` core (get/set/set2/value/safe, flags,
+   cheat state, unset/restart, info strings, ranges, descriptions) and
+   `net_chan.c` packet/fragment layer.
+5. `cm_polylib.c` windings (base/clip/chop/plane/area/bounds/center/reverse/
+   side/hull/colinear) and `net_ip.c` comparisons/string formatting/LAN
+   classification.
+6. `files.c` pure helpers (filename/path compare, extensions/demo protocol,
+   path conversion/traversal/gamedir, file-list sort, id-pak/existence), and
+   `common.c` `Com_StringContains`/`Com_Filter`/`Com_FilterPath`.
+7. `botlib/l_crc.c` + `l_libvar.c` leaf modules.
+8. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
+   and lightmaps, shader scripts, Bezier patches, walking collision/movement,
+   item markers/pickup, crosshair/HUD, screenshot capture, SDL2/GL window.
 
-Deferred to the next slice with the same seam: delta entity/playerstate
-field tables, `MSG_Copy` semantics if needed by callers, `q_shared.c`
-(strings, info strings, parser, byte order), `files`/`FS_*`, and the rest of
-`qcommon`. Local Q3 assets path is in `docs/porting/ASSETS.md`.
+Deferred to the next slices with the same seam: `MSG_Copy` convenience,
+`files.c` full search-path/pak VFS and writer functions, `net_ip` socket and
+hostname resolution, `cm_load`/`cm_trace`/`cm_patch`, `vm*`, remaining
+`botlib` parser/struct/AI modules, renderer/server/game/client modules. Local
+Q3 assets path is in `docs/porting/ASSETS.md`.
 
 ## Known source quirks and contract notes
 
@@ -109,3 +128,14 @@ field tables, `MSG_Copy` semantics if needed by callers, `q_shared.c`
 - C `Com_Error` aborts on invalid `MSG_*` bit widths / bad buffer copies;
   Rust returns a typed error or preserves the `overflowed` flag (recorded in
   the contract as an intended divergence for invalid programmer input).
+
+- `Com_SkipTokens` post-increments before its NUL check, reading one byte past
+  the string when the loop starts at NUL or after a trailing separator run;
+  Rust treats NUL as terminator and skips 47 affected C cases.
+- `AngleVectors` stores `sr/sp/sy/cr/cp/cy` in function-static floats and is
+  not re-entrant; the test-only C wrapper serializes calls with a mutex.
+- `Com_Filter` can read past the name NUL for `?`/`[` classes when the name
+  ends early; Rust clamps reads and skips 190 affected C cases.
+- `FS_idPak` returns `i < numPaks` after the fixed 9-iteration loop even when
+  nothing matched (`i == 9`), so `numPaks > 9` reports true for non-pak names;
+  preserved for parity.
