@@ -213,7 +213,7 @@ after the window is proven on real assets.
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 59 passed (release re-run pending after atoms slice).
+- `cargo test --offline --release --all-targets --all-features` — 59 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
