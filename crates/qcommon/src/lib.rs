@@ -1,5 +1,7 @@
 //! Ported `qcommon` leaf modules from ioquake3.
 
+pub mod cm_bounds;
+pub mod cm_load;
 pub mod cm_polylib;
 pub mod cmd;
 pub mod cvar;

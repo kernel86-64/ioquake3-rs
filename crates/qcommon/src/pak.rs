@@ -3,13 +3,16 @@
 //! This is a thin-client shortcut; the full `qcommon/files.c` port will later
 //! replace it while keeping the same lookup behavior.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
+
+use crate::files::{is_ext, path_cmp};
 
 /// Default local Quake III asset directory.
 pub const DEFAULT_BASEDIR: &str = "/mnt/TOSHIBA2TB/Games/q3a/baseq3";
@@ -17,6 +20,12 @@ pub const DEFAULT_BASEDIR: &str = "/mnt/TOSHIBA2TB/Games/q3a/baseq3";
 /// Asset loading error.
 #[derive(Debug)]
 pub struct AssetError(String);
+
+impl AssetError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
 
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -283,6 +292,17 @@ struct ZipEntry {
     local_header: usize,
 }
 
+/// Normalize a qpath for case- and separator-insensitive lookups, matching
+/// `FS_FilenameCompare` (`\` and `:` compare as `/`, ASCII is folded).
+fn normalize_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\\' | ':' => '/',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 struct PakArchive {
     name: String,
@@ -336,7 +356,7 @@ impl PakArchive {
                 .get(name_start..name_end)
                 .ok_or_else(|| AssetError(format!("{name}: truncated central directory")))?;
             let entry_name = String::from_utf8_lossy(raw_name).into_owned();
-            entries_lower.insert(entry_name.to_ascii_lowercase(), entry_name.clone());
+            entries_lower.insert(normalize_name(&entry_name), entry_name.clone());
             entries.insert(
                 entry_name,
                 ZipEntry {
@@ -359,8 +379,12 @@ impl PakArchive {
         })
     }
 
+    fn contains(&self, entry_name: &str) -> bool {
+        self.entries_lower.contains_key(&normalize_name(entry_name))
+    }
+
     fn read(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
-        let Some(actual) = self.entries_lower.get(&entry_name.to_ascii_lowercase()) else {
+        let Some(actual) = self.entries_lower.get(&normalize_name(entry_name)) else {
             return Ok(None);
         };
         let entry_name = actual.as_str();
@@ -403,6 +427,74 @@ impl PakArchive {
     }
 }
 
+fn open_directory_archives(basedir: &Path) -> Result<Vec<PakArchive>, AssetError> {
+    let entries = fs::read_dir(basedir)
+        .map_err(|e| AssetError(format!("open basedir {}: {e}", basedir.display())))?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
+        })
+        .collect();
+    paths.sort();
+    let mut archives = Vec::new();
+    for path in paths {
+        archives.push(PakArchive::open(&path)?);
+    }
+    Ok(archives)
+}
+
+/// List matching files from `archives` (later archives have higher priority).
+///
+/// Mirrors the non-recursive `FS_GetFileList` directory filter: `dir` is a
+/// directory prefix (empty for root), entries ending in `/` are directories and
+/// skipped, and only entries directly inside `dir` are returned. Returned names
+/// are relative to `dir` (basenames) and sorted with [`path_cmp`].
+fn file_list_from_archives(archives: &[PakArchive], dir: &str, ext: &str) -> Vec<String> {
+    let dir_norm = normalize_name(dir);
+    let dir_norm = dir_norm.trim_matches('/');
+    let prefix = if dir_norm.is_empty() {
+        String::new()
+    } else {
+        format!("{dir_norm}/")
+    };
+    let ext_bytes = ext.as_bytes();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for archive in archives.iter().rev() {
+        for entry_name in archive.entries_lower.values() {
+            let entry_norm = normalize_name(entry_name);
+            if entry_norm.ends_with('/') {
+                continue;
+            }
+            if !prefix.is_empty() && !entry_norm.starts_with(&prefix) {
+                continue;
+            }
+            let Some(rel) = entry_name.get(prefix.len()..) else {
+                continue;
+            };
+            if rel.is_empty() || rel.contains(['/', '\\', ':']) {
+                continue;
+            }
+            if !is_ext(rel.as_bytes(), ext_bytes, rel.len()) {
+                continue;
+            }
+            let key = rel.to_ascii_lowercase();
+            if seen.insert(key) {
+                names.push(rel.to_string());
+            }
+        }
+    }
+    names.sort_by(|a, b| {
+        let order = path_cmp(a.as_bytes(), b.as_bytes());
+        if order == 0 { a.cmp(b) } else { order.cmp(&0) }
+    });
+    names
+}
+
 /// Collection of `.pk3` archives in a base directory.
 #[derive(Debug)]
 pub struct PakSet {
@@ -416,26 +508,41 @@ impl PakSet {
     ///
     /// Returns an error on I/O or ZIP parsing errors.
     pub fn open(basedir: &Path) -> Result<Self, AssetError> {
-        let entries = fs::read_dir(basedir)
-            .map_err(|e| AssetError(format!("open basedir {}: {e}", basedir.display())))?;
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
-            })
-            .collect();
-        paths.sort();
-        let mut archives = Vec::new();
-        for path in paths {
-            archives.push(PakArchive::open(&path)?);
-        }
+        let archives = open_directory_archives(basedir)?;
         if archives.is_empty() {
             return err(format!("no .pk3 files found in {}", basedir.display()));
         }
         Ok(Self { archives })
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            archives: Vec::new(),
+        }
+    }
+
+    /// Append the archives from `basedir` (in filename order) and return their
+    /// range in the combined archive list. Missing/no-pk3 directories yield an
+    /// empty range; I/O and ZIP errors are reported.
+    pub(crate) fn append_directory(&mut self, basedir: &Path) -> Result<Range<usize>, AssetError> {
+        let mut archives = open_directory_archives(basedir)?;
+        let start = self.archives.len();
+        let count = archives.len();
+        self.archives.append(&mut archives);
+        Ok(start..start + count)
+    }
+
+    /// Number of loaded `.pk3` archives.
+    pub fn archive_count(&self) -> usize {
+        self.archives.len()
+    }
+
+    /// File names of loaded `.pk3` archives, in load order.
+    pub fn archive_names(&self) -> Vec<String> {
+        self.archives
+            .iter()
+            .map(|archive| archive.name.clone())
+            .collect()
     }
 
     /// Read one file from the highest-priority (latest) archive containing it.
@@ -446,12 +553,56 @@ impl PakSet {
     ///
     /// Returns an error on I/O or decompression errors.
     pub fn read_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
-        for archive in self.archives.iter().rev() {
+        self.read_file_in_range(0..self.archives.len(), entry_name)
+    }
+
+    pub(crate) fn read_file_in_range(
+        &self,
+        archives: Range<usize>,
+        entry_name: &str,
+    ) -> Result<Option<Vec<u8>>, AssetError> {
+        let Some(slice) = self.archives.get(archives) else {
+            return Ok(None);
+        };
+        for archive in slice.iter().rev() {
             if let Some(bytes) = archive.read(entry_name)? {
                 return Ok(Some(bytes));
             }
         }
         Ok(None)
+    }
+
+    /// Whether any loaded archive contains `entry_name` (case- and
+    /// separator-insensitive).
+    pub fn contains_file(&self, entry_name: &str) -> bool {
+        self.contains_file_in_range(0..self.archives.len(), entry_name)
+    }
+
+    pub(crate) fn contains_file_in_range(&self, archives: Range<usize>, entry_name: &str) -> bool {
+        self.archives
+            .get(archives)
+            .is_some_and(|slice| slice.iter().any(|archive| archive.contains(entry_name)))
+    }
+
+    /// List files in archive directory `dir` matching `ext`.
+    ///
+    /// Results mirror `FS_GetFileList`: names are relative to `dir` (basenames),
+    /// directory entries are skipped, extension matching is case-insensitive
+    /// (empty matches all), duplicates are removed keeping the latest archive
+    /// occurrence, and the result is sorted with [`path_cmp`].
+    pub fn file_list(&self, dir: &str, ext: &str) -> Vec<String> {
+        file_list_from_archives(&self.archives, dir, ext)
+    }
+
+    pub(crate) fn file_list_in_range(
+        &self,
+        archives: Range<usize>,
+        dir: &str,
+        ext: &str,
+    ) -> Vec<String> {
+        self.archives
+            .get(archives)
+            .map_or_else(Vec::new, |slice| file_list_from_archives(slice, dir, ext))
     }
 
     /// Load the first matching texture image for a shader path.
@@ -798,6 +949,216 @@ fn parse_shader_scripts(bytes: &[u8], out: &mut HashMap<String, ShaderInfo>) {
         if !tail.is_empty() {
             parser.statement(tail);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_zip {
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Build a ZIP archive of uncompressed stored entries for tests.
+    pub(crate) fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let data_len = u32::try_from(data.len()).unwrap_or(0);
+            let name_len = u16::try_from(name_bytes.len()).unwrap_or(0);
+            let local_offset = u32::try_from(out.len()).unwrap_or(0);
+            push_u32(&mut out, 0x0403_4b50);
+            push_u16(&mut out, 20);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u32(&mut out, 0);
+            push_u32(&mut out, data_len);
+            push_u32(&mut out, data_len);
+            push_u16(&mut out, name_len);
+            push_u16(&mut out, 0);
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            push_u32(&mut central, 0x0201_4b50);
+            push_u16(&mut central, 20);
+            push_u16(&mut central, 20);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u32(&mut central, 0);
+            push_u32(&mut central, data_len);
+            push_u32(&mut central, data_len);
+            push_u16(&mut central, name_len);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u16(&mut central, 0);
+            push_u32(&mut central, 0);
+            push_u32(&mut central, local_offset);
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = u32::try_from(out.len()).unwrap_or(0);
+        let cd_size = u32::try_from(central.len()).unwrap_or(0);
+        let count = u16::try_from(entries.len()).unwrap_or(0);
+        out.extend_from_slice(&central);
+        push_u32(&mut out, 0x0605_4b50);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, count);
+        push_u16(&mut out, count);
+        push_u32(&mut out, cd_size);
+        push_u32(&mut out, cd_offset);
+        push_u16(&mut out, 0);
+        out
+    }
+}
+
+#[cfg(test)]
+mod vfs_tests {
+    use super::test_zip::make_stored_zip;
+    use super::*;
+
+    #[test]
+    fn synthetic_pak_set_metadata_contains_and_file_list() {
+        let dir = std::env::temp_dir().join(format!("ioq3_pak_vfs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create pak test dir");
+        let pak0 = make_stored_zip(&[
+            ("scripts/", b""),
+            ("scripts/Old.Arena", b"old"),
+            ("scripts/b.arena", b"b0"),
+            ("scripts/sub/nested.arena", b"nested"),
+            ("root.txt", b"root0"),
+            ("dup.txt", b"low"),
+        ]);
+        let pak1 = make_stored_zip(&[
+            ("scripts/B.arena", b"b1"),
+            ("scripts/gfx.shader", b"shader"),
+            ("DUP.TXT", b"high"),
+        ]);
+        fs::write(dir.join("pak0.pk3"), pak0).expect("write pak0");
+        fs::write(dir.join("pak1.pk3"), pak1).expect("write pak1");
+
+        let set = PakSet::open(&dir).expect("open synthetic paks");
+        assert_eq!(set.archive_count(), 2, "archive count");
+        assert_eq!(
+            set.archive_names(),
+            vec!["pak0.pk3".to_string(), "pak1.pk3".to_string()],
+            "archive names sorted"
+        );
+        assert!(set.contains_file("scripts/old.arena"), "case-insensitive");
+        assert!(
+            set.contains_file("SCRIPTS\\OLD.ARENA"),
+            "separator-insensitive"
+        );
+        assert!(!set.contains_file("scripts/missing.arena"), "missing");
+        assert_eq!(
+            set.read_file("scripts/b.arena").expect("read b"),
+            Some(b"b1".to_vec()),
+            "later pak wins case-insensitively"
+        );
+        assert_eq!(
+            set.read_file("DUP.TXT").expect("read dup"),
+            Some(b"high".to_vec()),
+            "later pak wins"
+        );
+
+        let arenas = set.file_list("scripts", ".arena");
+        assert_eq!(
+            arenas,
+            vec!["B.arena".to_string(), "Old.Arena".to_string()],
+            "dedup keeps latest casing, basenames only, sorted"
+        );
+        let arenas_upper_dir = set.file_list("SCRIPTS/", ".ARENA");
+        assert_eq!(arenas_upper_dir, arenas, "dir/ext case-insensitive");
+        let all_scripts = set.file_list("scripts", "");
+        assert!(
+            all_scripts.contains(&"B.arena".to_string()),
+            "all ext arena"
+        );
+        assert!(
+            all_scripts.contains(&"Old.Arena".to_string()),
+            "all ext old arena"
+        );
+        assert!(
+            all_scripts.contains(&"gfx.shader".to_string()),
+            "all ext shader"
+        );
+        assert!(
+            all_scripts.iter().all(|name| !name.contains('/')),
+            "no subdir files"
+        );
+        let root_txt = set.file_list("", ".TXT");
+        assert_eq!(
+            root_txt,
+            vec!["DUP.TXT".to_string(), "root.txt".to_string()],
+            "root listing dedup and sort"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_pak_set_metadata_and_listing() {
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 paks");
+        assert!(paks.archive_count() >= 10, "expected at least 10 paks");
+        let names = paks.archive_names();
+        assert!(names.contains(&"pak0.pk3".to_string()), "pak0 present");
+        assert!(names.contains(&"twpak0.pk3".to_string()), "twpak0 present");
+        assert!(paks.contains_file("scripts/arenas.txt"), "arenas.txt");
+        assert!(
+            paks.contains_file("SCRIPTS/ARENAS.TXT"),
+            "arenas case-insensitive"
+        );
+        assert!(!paks.contains_file("scripts/does_not_exist.txt"), "missing");
+        let read = paks
+            .read_file("scripts/arenas.txt")
+            .expect("read arenas.txt");
+        assert!(
+            read.is_some_and(|bytes| !bytes.is_empty()),
+            "arenas.txt nonempty"
+        );
+
+        let arenas = paks.file_list("scripts", ".arena");
+        assert!(
+            arenas.contains(&"q3tourney6_ctf.arena".to_string()),
+            "expected q3tourney6_ctf.arena in {arenas:?}"
+        );
+        assert!(
+            arenas.contains(&"promaps.arena".to_string()),
+            "expected promaps.arena in {arenas:?}"
+        );
+        assert!(
+            arenas.iter().all(|name| !name.contains('/')),
+            "arena list basenames"
+        );
+        let shaders = paks.file_list("scripts", ".shader");
+        assert!(
+            shaders.contains(&"gfx.shader".to_string()),
+            "expected gfx.shader in list"
+        );
+        let shaders_upper = paks.file_list("SCRIPTS/", ".SHADER");
+        assert_eq!(shaders_upper, shaders, "case-insensitive dir/ext");
+        let mut sorted = shaders.clone();
+        sorted.sort_by(|a, b| path_cmp(a.as_bytes(), b.as_bytes()).cmp(&0));
+        assert_eq!(shaders, sorted, "file_list sorted by path_cmp");
+        let mut seen = HashSet::new();
+        assert!(
+            shaders
+                .iter()
+                .all(|name| seen.insert(name.to_ascii_lowercase())),
+            "no duplicate shader names"
+        );
     }
 }
 
