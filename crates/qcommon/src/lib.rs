@@ -5,6 +5,7 @@ pub mod cmd;
 pub mod cvar;
 pub mod entity_state;
 pub mod files;
+pub mod filters;
 pub mod huffman;
 pub mod md4;
 pub mod md5;

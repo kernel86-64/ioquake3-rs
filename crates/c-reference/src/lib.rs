@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 
 pub mod botlib;
 pub mod cmd;
+pub mod common;
 pub mod cvar;
 pub mod files;
 pub mod net;
