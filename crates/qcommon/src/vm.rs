@@ -129,6 +129,19 @@ pub struct Vm {
     pub data_alloc: usize,
     /// VER2 jump table targets (native ints).
     pub jump_table_targets: Vec<i32>,
+    /// Parsed VM symbol table (from `vm/<name>.map`).
+    pub symbols: Vec<VmSymbol>,
+}
+
+/// One QVM map symbol (`vmSymbol_t`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmSymbol {
+    /// Code offset or raw non-instruction value.
+    pub sym_value: i32,
+    /// Profiling hit count.
+    pub profile_count: i32,
+    /// Symbol name.
+    pub sym_name: String,
 }
 
 /// Parsed QVM image (header + initialized data + code + jump table).
@@ -869,5 +882,164 @@ impl Vm {
         vm.prepare_interpreter(&parsed.code, parsed.instruction_count)?;
         vm.code_length = parsed.code_length;
         Ok(vm)
+    }
+}
+
+/// `ParseHex`: accumulate hex digits, ignoring non-hex characters.
+#[must_use]
+pub fn parse_hex(text: &[u8]) -> i32 {
+    let mut value = 0_i32;
+    for &c in text {
+        let digit = match c {
+            b'0'..=b'9' => i32::from(c - b'0'),
+            b'a'..=b'f' => i32::from(c - b'a') + 10,
+            b'A'..=b'F' => i32::from(c - b'A') + 10,
+            _ => continue,
+        };
+        value = value.wrapping_mul(16).wrapping_add(digit);
+    }
+    value
+}
+
+impl Vm {
+    /// `VM_SymbolToValue`.
+    #[must_use]
+    pub fn symbol_to_value(&self, symbol: &str) -> i32 {
+        self.symbols
+            .iter()
+            .find(|s| s.sym_name == symbol)
+            .map_or(0, |s| s.sym_value)
+    }
+
+    /// `VM_ValueToFunctionSymbol`; returns `None` when there are no symbols.
+    #[must_use]
+    pub fn value_to_function_symbol(&self, value: i32) -> Option<&VmSymbol> {
+        let mut selected = self.symbols.first()?;
+        for symbol in self.symbols.iter().skip(1) {
+            if symbol.sym_value <= value {
+                selected = symbol;
+            } else {
+                break;
+            }
+        }
+        Some(selected)
+    }
+
+    /// `VM_ValueToSymbol`.
+    #[must_use]
+    pub fn value_to_symbol(&self, value: i32) -> String {
+        let Some(symbol) = self.value_to_function_symbol(value) else {
+            return "NO SYMBOLS".to_string();
+        };
+        if value == symbol.sym_value {
+            symbol.sym_name.clone()
+        } else {
+            format!("{}+{}", symbol.sym_name, value - symbol.sym_value)
+        }
+    }
+
+    /// Parse a `vm/<name>.map` text through `COM_Parse`, mirroring the token
+    /// and code-instruction conversion in `VM_LoadSymbols`.
+    pub fn load_symbols_text(&mut self, text: &[u8]) -> usize {
+        let mut parser = crate::q_shared::Parser::new();
+        parser.begin_parse_session(b"vmsymbols");
+        let mut cursor: Option<&[u8]> = Some(text);
+        let mut count = 0_usize;
+        loop {
+            let segment_token = parser.parse(&mut cursor);
+            if segment_token.is_empty() {
+                break;
+            }
+            let segment = parse_hex(&segment_token);
+            if segment != 0 {
+                let _ = parser.parse(&mut cursor);
+                let _ = parser.parse(&mut cursor);
+                continue;
+            }
+            let value_token = parser.parse(&mut cursor);
+            if value_token.is_empty() {
+                break;
+            }
+            let mut value = parse_hex(&value_token);
+            let name_token = parser.parse(&mut cursor);
+            if name_token.is_empty() {
+                break;
+            }
+            if value >= 0
+                && let Ok(index) = usize::try_from(value)
+                && index < self.instruction_count
+                && let Some(&offset) = self.instruction_pointers.get(index)
+            {
+                value = i32::try_from(offset).unwrap_or(i32::MAX);
+            }
+            self.symbols.push(VmSymbol {
+                sym_value: value,
+                profile_count: 0,
+                sym_name: String::from_utf8_lossy(&name_token).into_owned(),
+            });
+            count += 1;
+        }
+        count
+    }
+
+    /// `VM_BlockCopy`: validated copy within the masked data space.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::DataOutOfRange`] when source/destination or the
+    /// range exceed the data mask/buffer.
+    pub fn block_copy(&mut self, dest: u32, src: u32, n: usize) -> Result<(), VmError> {
+        let mask = self.data_mask;
+        let Ok(n_u32) = u32::try_from(n) else {
+            return Err(VmError::DataOutOfRange);
+        };
+        let src_end = src.wrapping_add(n_u32);
+        let dest_end = dest.wrapping_add(n_u32);
+        if (dest & mask) != dest
+            || (src & mask) != src
+            || (dest_end & mask) != dest_end
+            || (src_end & mask) != src_end
+        {
+            return Err(VmError::DataOutOfRange);
+        }
+        let Ok(dest_u) = usize::try_from(dest) else {
+            return Err(VmError::DataOutOfRange);
+        };
+        let Ok(src_u) = usize::try_from(src) else {
+            return Err(VmError::DataOutOfRange);
+        };
+        let Ok(n) = usize::try_from(n_u32) else {
+            return Err(VmError::DataOutOfRange);
+        };
+        if dest_u
+            .checked_add(n)
+            .is_none_or(|e| e > self.data_base.len())
+            || src_u
+                .checked_add(n)
+                .is_none_or(|e| e > self.data_base.len())
+        {
+            return Err(VmError::DataOutOfRange);
+        }
+        let copy = self.data_base[src_u..src_u + n].to_vec();
+        self.data_base[dest_u..dest_u + n].copy_from_slice(&copy);
+        Ok(())
+    }
+
+    /// `VM_Call` convenience: `args[0]` is `callnum`, followed by up to 12
+    /// `vmMain` arguments; the prepared interpreter receives all 13 words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from [`Vm::call_interpreted`].
+    pub fn call(
+        &mut self,
+        callnum: i32,
+        args: &[i32; MAX_VMMAIN_ARGS - 1],
+        system_call: impl FnMut(&mut [i32; MAX_VMSYSCALL_ARGS]) -> i32,
+    ) -> Result<i32, VmError> {
+        let mut full = [0_i32; MAX_VMMAIN_ARGS];
+        full[0] = callnum;
+        full[1..].copy_from_slice(args);
+        self.call_interpreted(&full, system_call)
     }
 }

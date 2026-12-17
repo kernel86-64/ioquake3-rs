@@ -540,3 +540,43 @@ fn vm_qvm_loader_matches_loaded_interpreter() {
     println!("vm qvm loader: {cases} comparisons, {diffs} differences");
     assert_eq!(diffs, 0);
 }
+
+#[test]
+fn vm_symbols_and_helpers() {
+    assert_eq!(parse_hex(b"0"), 0);
+    assert_eq!(parse_hex(b"1aF"), 0x1af);
+    assert_eq!(parse_hex(b"zz12-34"), 0x1234);
+    let mut vm = Vm::new(64, 32, 0);
+    vm.data_base[0..4].copy_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(vm.block_copy(10, 0, 4), Ok(()));
+    assert_eq!(&vm.data_base[10..14], &[1, 2, 3, 4]);
+    assert_eq!(vm.block_copy(60, 0, 8), Err(VmError::DataOutOfRange));
+    let (code, n) = unary_prog(OP_NEGI, 5);
+    let mut vm = Vm::new(1024, 900, 100);
+    vm.prepare_interpreter(&code, n).expect("prepare");
+    let parsed = vm.load_symbols_text(b"00000000 00000000 zero\n00000000 00000002 at2\n");
+    assert_eq!(parsed, 2);
+    assert_eq!(vm.symbol_to_value("zero"), 0);
+    assert_eq!(vm.symbol_to_value("at2"), 3);
+    assert_eq!(vm.symbol_to_value("missing"), 0);
+    assert_eq!(vm.value_to_symbol(0), "zero");
+    assert_eq!(vm.value_to_symbol(2), "zero+2");
+    assert_eq!(vm.value_to_symbol(3), "at2");
+    assert_eq!(
+        vm.value_to_function_symbol(3).map(|s| s.sym_name.as_str()),
+        Some("at2")
+    );
+    let empty = Vm::new(16, 8, 0);
+    assert_eq!(empty.value_to_symbol(1), "NO SYMBOLS");
+    // VM_Call convenience: callnum + 12 args map to VM_CallInterpreted's 13 words.
+    let (code, n) = binary_prog(OP_SUB, 100, 37);
+    let mut r2 = Vm::new(1024, 900, 100);
+    r2.prepare_interpreter(&code, n).expect("prepare");
+    let rr = r2.call(7, &[25; 12], |_| 0).expect("rust call");
+    let mut cargs = [0_i32; 13];
+    cargs[0] = 7;
+    cargs[1..].fill(25);
+    let (cr, _, _) = c::run(&code, n, &vec![0_u8; 1024], 900, 100, &cargs, 0);
+    assert_eq!(rr, cr);
+    assert_eq!(rr, 63);
+}
