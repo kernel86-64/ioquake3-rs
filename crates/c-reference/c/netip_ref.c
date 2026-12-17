@@ -65,3 +65,14 @@ int ref_ip_is_lan(int type, const unsigned char *ip, const unsigned char *ip6, u
     a.port = port;
     return Sys_IsLANAddress(a) ? 1 : 0;
 }
+
+qboolean ref_ip_Sys_StringToAdr(const char *s, netadr_t *a, netadrtype_t family);
+int ref_ip_string_to_adr(const char *s, int family, unsigned char *ip, unsigned char *ip6, int *out_type) {
+    netadr_t a;
+    memset(&a, 0, sizeof(a));
+    if (!ref_ip_Sys_StringToAdr(s, &a, (netadrtype_t)family)) return 0;
+    if (ip) memcpy(ip, a.ip, 4);
+    if (ip6) memcpy(ip6, a.ip6, 16);
+    *out_type = (int)a.type;
+    return 1;
+}

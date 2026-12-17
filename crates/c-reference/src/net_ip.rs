@@ -29,6 +29,13 @@ unsafe extern "C" {
     ) -> c_int;
     fn ref_ip_is_local(kind: c_int, ip: *const u8, ip6: *const u8, port: u16) -> c_int;
     fn ref_ip_is_lan(kind: c_int, ip: *const u8, ip6: *const u8, port: u16) -> c_int;
+    fn ref_ip_string_to_adr(
+        s: *const c_char,
+        family: c_int,
+        ip: *mut u8,
+        ip6: *mut u8,
+        out_type: *mut c_int,
+    ) -> c_int;
     fn ref_ip_adr_to_string(
         kind: c_int,
         ip: *const u8,
@@ -124,4 +131,24 @@ pub fn adr_to_string(a: &RefAdrSlice<'_>, with_port: bool) -> Vec<u8> {
 pub fn is_lan(a: &RefAdrSlice<'_>) -> bool {
     // SAFETY: all pointers reference valid 4/16-byte arrays for the call.
     unsafe { ref_ip_is_lan(a.kind, a.ip.as_ptr(), a.ip6.as_ptr(), a.port) != 0 }
+}
+
+/// Wrapper around C `Sys_StringToAdr` (numeric addresses, explicit family).
+#[must_use]
+pub fn string_to_adr(s: &[u8], family: i32) -> Option<(i32, [u8; 4], [u8; 16])> {
+    let cs = std::ffi::CString::new(s).unwrap_or_default();
+    let mut ip = [0_u8; 4];
+    let mut ip6 = [0_u8; 16];
+    let mut kind = 0_i32;
+    // SAFETY: pointers reference valid writable arrays; cs is NUL-terminated.
+    let ok = unsafe {
+        ref_ip_string_to_adr(
+            cs.as_ptr(),
+            family,
+            ip.as_mut_ptr(),
+            ip6.as_mut_ptr(),
+            &raw mut kind,
+        )
+    };
+    if ok == 0 { None } else { Some((kind, ip, ip6)) }
 }

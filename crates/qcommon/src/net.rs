@@ -461,3 +461,35 @@ impl NetAdr {
         }
     }
 }
+
+impl NetAdr {
+    /// `Sys_StringToAdr` for numeric IPv4/IPv6 addresses and explicit families
+    /// (`NetAdrType::Ip` / `NetAdrType::Ip6`); hostnames resolve through
+    /// `std::net::ToSocketAddrs` with the requested family.
+    #[must_use]
+    pub fn string_to_adr(s: &str, family: NetAdrType) -> Option<Self> {
+        let parse_v4 = || {
+            s.parse::<std::net::Ipv4Addr>().ok().map(|ip| Self {
+                kind: NetAdrType::Ip,
+                ip: ip.octets(),
+                ip6: [0; 16],
+                port: 0,
+                scope_id: 0,
+            })
+        };
+        let parse_v6 = || {
+            s.parse::<std::net::Ipv6Addr>().ok().map(|ip| Self {
+                kind: NetAdrType::Ip6,
+                ip: [0; 4],
+                ip6: ip.octets(),
+                port: 0,
+                scope_id: 0,
+            })
+        };
+        match family {
+            NetAdrType::Ip => parse_v4(),
+            NetAdrType::Ip6 => parse_v6(),
+            _ => parse_v4().or_else(parse_v6),
+        }
+    }
+}

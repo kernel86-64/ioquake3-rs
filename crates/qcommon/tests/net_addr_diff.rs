@@ -178,6 +178,29 @@ fn net_compare_addr_matches_c() {
             }
         }
     }
+    for (text, family) in [
+        ("127.0.0.1", NetAdrType::Ip),
+        ("0.0.0.0", NetAdrType::Ip),
+        ("255.255.255.255", NetAdrType::Ip),
+        ("10.20.30.40", NetAdrType::Ip),
+        ("::1", NetAdrType::Ip6),
+        ("::", NetAdrType::Ip6),
+        ("fe80::1", NetAdrType::Ip6),
+        ("2001:db8::1234:5678", NetAdrType::Ip6),
+        ("not-an-address", NetAdrType::Ip),
+        ("127.0.0.1", NetAdrType::Ip6),
+        ("::1", NetAdrType::Ip),
+    ] {
+        cases += 1;
+        let r = NetAdr::string_to_adr(text, family);
+        let cv = c::string_to_adr(text.as_bytes(), kind_index(family));
+        let rv = r.map(|a| (kind_index(a.kind), a.ip.to_vec(), a.ip6.to_vec()));
+        let cvv = cv.map(|(k, ip, ip6)| (k, ip.to_vec(), ip6.to_vec()));
+        if rv != cvv {
+            diffs += 1;
+            eprintln!("DIFF string_to_adr {text:?} {family:?}: rust={rv:?} c={cvv:?}");
+        }
+    }
     println!("net addr compare: {cases} comparisons, {diffs} differences");
     assert_eq!(diffs, 0);
 }

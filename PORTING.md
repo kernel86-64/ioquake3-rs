@@ -87,7 +87,7 @@ after the window is proven on real assets.
 | `code/qcommon/cm_polylib.c` (`BaseWindingForPlane`, `ClipWindingEpsilon`, `ChopWindingInPlace`, `ChopWinding`, `WindingPlane/Area/Bounds/Center`, `ReverseWinding`, `WindingOnPlaneSide`, `AddWindingToConvexHull`, `RemoveColinearPoints`) | `crates/qcommon/src/cm_polylib.rs` (`Winding`, `base_winding_for_plane`, `clip_winding_epsilon`, `chop_*`, `winding_*`, `reverse_winding`, `add_winding_to_convex_hull`, `remove_colinear_points`) | ported; arena-count `AllocWinding`/`FreeWinding` bookkeeping not needed |
 | `code/qcommon/common.c` string filters (`Com_StringContains`, `Com_Filter`, `Com_FilterPath`) | `crates/qcommon/src/filters.rs` | ported (wildcards `*`/`?`/`[a-z]`/`[[`, case folding, path normalization/MAX_QPATH; 190 C-UB past-NUL inputs skipped) |
 | `code/qcommon/files.c` pure path helpers (`FS_FilenameCompare`, `FS_PathCmp`, `FS_IsExt`, `FS_ConvertPath`, `FS_CheckDirTraversal`, `FS_InvalidGameDir`, `FS_SortFileList`, `FS_IsDemoExt`, `FS_idPak`, `FS_FileInPathExists`) | `crates/qcommon/src/files.rs` | ported; C reference builds `files.c` in a separate renamed-symbol archive |
-| `code/qcommon/net_ip.c` `NET_CompareBaseAdrMask`/`NET_CompareBaseAdr`/`NET_CompareAdr`/`NET_IsLocalAddress`/`NET_AdrToString`/`NET_AdrToStringwPort`/`Sys_IsLANAddress` | `crates/qcommon/src/net.rs` `NetAdr::{compare_base_adr_mask, compare_base_adr, compare_adr, is_local_address, adr_to_string, adr_to_string_with_port, is_lan_address}` | ported for loopback/bot/IPv4/IPv6; C reference compiles `net_ip.c` in a separate renamed-symbol archive |
+| `code/qcommon/net_ip.c` `NET_CompareBaseAdrMask`/`NET_CompareBaseAdr`/`NET_CompareAdr`/`NET_IsLocalAddress`/`NET_AdrToString`/`NET_AdrToStringwPort`/`Sys_IsLANAddress`, `Sys_StringToAdr` (numeric) | `crates/qcommon/src/net.rs` `NetAdr::{compare_base_adr_mask, compare_base_adr, compare_adr, is_local_address, adr_to_string, adr_to_string_with_port, is_lan_address, string_to_adr}` | ported for loopback/bot/IPv4/IPv6; C reference compiles `net_ip.c` in a separate renamed-symbol archive |
 | `code/qcommon/q_shared.c` `Com_SkipCharset`/`Com_SkipTokens` | `crates/qcommon/src/q_shared.rs` `com_skip_charset`, `com_skip_tokens` | ported (offsets; C string terminates at NUL) |
 | `code/botlib/be_ai_gen.c` (`GeneticSelection`, `GeneticParentsAndChildSelection`) | `crates/botlib/src/genetic.rs` | ported deterministic weighted selection; C's `random() * numranks` fallback is UB, Rust uses a caller-supplied fallback seed |
 | `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory.c`/`l_precomp`/`l_script`/`l_struct` next |
@@ -127,7 +127,7 @@ after the window is proven on real assets.
   | `botlib` leaf: CRC init/byte/string/continue, libvar parser/CRUD, deterministic genetic selection/parents | 61 comparisons | 0 |
   | `q_shared` skip charset/tokens (inputs/seps incl NUL, token counts -1..4; 47 C-UB past-NUL cases skipped) | 443 comparisons | 0 |
   | `cm_polylib`: base windings, clip/chop across planes/eps, plane/area/bounds/center/reverse/side/hull/colinear | 2,863 comparisons | 0 |
-  | `net_ip`: 8 address types squared, IPv4/IPv6 bytes, masks -5..200, ports, local/string/LAN checks | 25,120 comparisons | 0 |
+  | `net_ip`: 8 address types squared, IPv4/IPv6 bytes, masks -5..200, ports, local/string/LAN/numeric-parse checks | 25,131 comparisons | 0 |
   | `files` pure helpers: filename/path comparisons, extensions/namelen, conversion, traversal/gamedir checks, file-list sort, demo extensions/legacy protocols, id-pak/existence checks | 4,818 comparisons | 0 |
   | `filters`: string contains + wildcard filter/filter_path matrices (190 C-UB past-NUL inputs skipped) | 1,004 comparisons | 0 |
 
@@ -201,7 +201,7 @@ after the window is proven on real assets.
 
 - `cargo build --offline --all-targets --all-features` — OK.
 - `cargo test --offline --all-targets --all-features -- --nocapture` — 26
-  tests passed; counts above (78,020 field comparisons, 0 differences on
+  tests passed; counts above (78,031 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
