@@ -53,3 +53,14 @@ cannot merge them with `workspace = true`): `missing_docs`, `exhaustive_enums`,
 `missing_panics_doc`, `missing_errors_doc`, `print_stdout`, `print_stderr`.
 Binary members omit them. Parity contract: `PARITY-CONTRACT.md`; notes:
 `PORTING.md`.
+
+## Git workflow (ioquake3-rs)
+
+- Repository: `origin` = `https://github.com/kernel86-64/ioquake3-rs.git`
+  (do not push unless asked); upstream ioq3 is kept as `upstream`.
+- Commit author/committer: `kernel86-64 <kernel86-64@users.noreply.github.com>`.
+- Make one focused commit per logical change; keep `cargo fmt --all -- --check`
+  and `cargo clippy --offline --all-targets --all-features` at zero warnings
+  and run the differential tests before committing.
+- Keep the unmodified C tree until the phase-5 parity cut-over; C reference
+  code lives only in `crates/c-reference` (test support).
