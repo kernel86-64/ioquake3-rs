@@ -654,7 +654,8 @@ impl Msg {
         }
     }
 
-    fn write_delta_key(&mut self, key: i32, old_v: i32, new_v: i32, bits: i32) {
+    /// `MSG_WriteDeltaKey`.
+    pub fn write_delta_key(&mut self, key: i32, old_v: i32, new_v: i32, bits: i32) {
         if old_v == new_v {
             self.write_bits_valid(0, 1);
             return;
@@ -663,13 +664,50 @@ impl Msg {
         self.write_bits_valid(new_v ^ key, bits);
     }
 
-    fn read_delta_key(&mut self, key: i32, old_v: i32, bits: i32) -> i32 {
+    /// `MSG_ReadDeltaKey`.
+    pub fn read_delta_key(&mut self, key: i32, old_v: i32, bits: i32) -> i32 {
         if self.read_bits_valid(1) != 0 {
             let mask = KBITMASK
                 .get(usize::try_from(bits - 1).unwrap_or(0))
                 .copied()
                 .unwrap_or(0);
             self.read_bits_valid(bits) ^ (key & mask.cast_signed())
+        } else {
+            old_v
+        }
+    }
+
+    /// `MSG_WriteAngle`.
+    pub fn write_angle(&mut self, f: f32) {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "C MSG_WriteAngle truncates f*256/360 to int before masking"
+        )]
+        let angle = ((f * 256.0_f32 / 360.0_f32) as i32) & 255;
+        self.write_byte(angle);
+    }
+
+    /// `MSG_WriteDeltaKeyFloat`.
+    #[expect(
+        clippy::float_cmp,
+        reason = "C MSG_WriteDeltaKeyFloat compares floats with =="
+    )]
+    pub fn write_delta_key_float(&mut self, key: i32, old_v: f32, new_v: f32) {
+        if old_v == new_v {
+            self.write_bits_valid(0, 1);
+            return;
+        }
+        let bits = i32::from_ne_bytes(new_v.to_bits().to_ne_bytes());
+        self.write_bits_valid(1, 1);
+        self.write_bits_valid(bits ^ key, 32);
+    }
+
+    /// `MSG_ReadDeltaKeyFloat`.
+    pub fn read_delta_key_float(&mut self, key: i32, old_v: f32) -> f32 {
+        if self.read_bits_valid(1) != 0 {
+            let bits = self.read_bits_valid(32) ^ key;
+            f32::from_ne_bytes(bits.to_ne_bytes())
         } else {
             old_v
         }

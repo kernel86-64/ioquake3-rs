@@ -94,6 +94,17 @@ unsafe extern "C" {
     fn ref_msg_read_data(r: *mut RawRefMsg, data: *mut c_void, len: c_int);
     fn ref_msg_lookahead_byte(r: *mut RawRefMsg) -> c_int;
     fn ref_msg_hash_key(string: *const c_char, maxlen: c_int) -> c_int;
+    fn ref_msg_write_delta_key(
+        r: *mut RawRefMsg,
+        key: c_int,
+        old_v: c_int,
+        new_v: c_int,
+        bits: c_int,
+    );
+    fn ref_msg_read_delta_key(r: *mut RawRefMsg, key: c_int, old_v: c_int, bits: c_int) -> c_int;
+    fn ref_msg_write_delta_key_float(r: *mut RawRefMsg, key: c_int, old_v: f32, new_v: f32);
+    fn ref_msg_read_delta_key_float(r: *mut RawRefMsg, key: c_int, old_v: f32) -> f32;
+    fn ref_msg_write_angle(r: *mut RawRefMsg, f: f32);
     fn ref_msg_write_delta_entity(
         r: *mut RawRefMsg,
         from_words: *const c_int,
@@ -490,6 +501,38 @@ impl RefMsg {
     pub fn lookahead_byte(&mut self) -> i32 {
         // SAFETY: `self.ptr` is a live allocation from ref_msg_new.
         unsafe { ref_msg_lookahead_byte(self.ptr) }
+    }
+
+    /// `MSG_WriteDeltaKey`.
+    pub fn write_delta_key(&mut self, key: i32, old_v: i32, new_v: i32, bits: i32) {
+        // SAFETY: self.ptr is live and all scalar arguments are plain values.
+        unsafe { ref_msg_write_delta_key(self.ptr, key, old_v, new_v, bits) };
+    }
+
+    /// `MSG_ReadDeltaKey`.
+    #[must_use]
+    pub fn read_delta_key(&mut self, key: i32, old_v: i32, bits: i32) -> i32 {
+        // SAFETY: self.ptr is live and all scalar arguments are plain values.
+        unsafe { ref_msg_read_delta_key(self.ptr, key, old_v, bits) }
+    }
+
+    /// `MSG_WriteDeltaKeyFloat`.
+    pub fn write_delta_key_float(&mut self, key: i32, old_v: f32, new_v: f32) {
+        // SAFETY: self.ptr is live and all scalar arguments are plain values.
+        unsafe { ref_msg_write_delta_key_float(self.ptr, key, old_v, new_v) };
+    }
+
+    /// `MSG_ReadDeltaKeyFloat`.
+    #[must_use]
+    pub fn read_delta_key_float(&mut self, key: i32, old_v: f32) -> f32 {
+        // SAFETY: self.ptr is live and all scalar arguments are plain values.
+        unsafe { ref_msg_read_delta_key_float(self.ptr, key, old_v) }
+    }
+
+    /// `MSG_WriteAngle`.
+    pub fn write_angle(&mut self, f: f32) {
+        // SAFETY: self.ptr is live and f is a plain scalar.
+        unsafe { ref_msg_write_angle(self.ptr, f) };
     }
 
     /// Write an `entityState_t` delta from raw 52-word C-layout images.

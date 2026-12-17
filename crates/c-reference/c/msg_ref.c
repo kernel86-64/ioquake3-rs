@@ -214,3 +214,19 @@ void ref_msg_read_delta_playerstate(ref_msg_t *r, const int *from_words, int *to
     MSG_ReadDeltaPlayerstate(&r->m, (has_from && from_words != NULL) ? &from : NULL, &to);
     memcpy(to_words, &to, sizeof(to));
 }
+
+void ref_msg_write_delta_key(ref_msg_t *r, int key, int oldV, int newV, int bits) {
+    MSG_WriteDeltaKey(&r->m, key, oldV, newV, bits);
+}
+int ref_msg_read_delta_key(ref_msg_t *r, int key, int oldV, int bits) {
+    return MSG_ReadDeltaKey(&r->m, key, oldV, bits);
+}
+void ref_msg_write_delta_key_float(ref_msg_t *r, int key, float oldV, float newV) {
+    MSG_WriteDeltaKeyFloat(&r->m, key, oldV, newV);
+}
+float ref_msg_read_delta_key_float(ref_msg_t *r, int key, float oldV) {
+    return MSG_ReadDeltaKeyFloat(&r->m, key, oldV);
+}
+void ref_msg_write_angle(ref_msg_t *r, float f) {
+    MSG_WriteAngle(&r->m, f);
+}
