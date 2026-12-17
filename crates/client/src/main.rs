@@ -1,0 +1,133 @@
+//! Rust client thin-track binary: window milestone HW1 (assets + BSP draw).
+
+mod bsp;
+mod collision;
+mod platform;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Clone, Debug)]
+struct Options {
+    width: u32,
+    height: u32,
+    frames: Option<u32>,
+    basedir: PathBuf,
+    map: String,
+    pos: Option<[f32; 3]>,
+    yaw: Option<f32>,
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut options = Options {
+        width: 1280,
+        height: 720,
+        frames: None,
+        basedir: PathBuf::from(ioq3_qcommon::pak::DEFAULT_BASEDIR),
+        map: "q3dm1".to_string(),
+        pos: None,
+        yaw: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match arg.as_str() {
+            "--width" => {
+                let v = value("--width")?;
+                options.width = v
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --width {v:?}: {e}"))?;
+            }
+            "--height" => {
+                let v = value("--height")?;
+                options.height = v
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --height {v:?}: {e}"))?;
+            }
+            "--frames" => {
+                let v = value("--frames")?;
+                options.frames = Some(
+                    v.parse::<u32>()
+                        .map_err(|e| format!("invalid --frames {v:?}: {e}"))?,
+                );
+            }
+            "--basedir" => {
+                options.basedir = PathBuf::from(value("--basedir")?);
+            }
+            "--map" => {
+                options.map = value("--map")?;
+            }
+            "--yaw" => {
+                let v = value("--yaw")?;
+                options.yaw = Some(
+                    v.parse::<f32>()
+                        .map_err(|e| format!("invalid --yaw {v:?}: {e}"))?,
+                );
+            }
+            "--pos" => {
+                let mut coords = [0.0_f32; 3];
+                for (axis, slot) in ["x", "y", "z"].iter().zip(coords.iter_mut()) {
+                    let v = value("--pos")?;
+                    *slot = v
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid --pos {axis} {v:?}: {e}"))?;
+                }
+                options.pos = Some(coords);
+            }
+            "--help" | "-h" => {
+                return Err(
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG]"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if options.width == 0 || options.height == 0 {
+        return Err("width and height must be greater than zero".to_string());
+    }
+    Ok(options)
+}
+
+fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    let paks = ioq3_qcommon::pak::PakSet::open(&options.basedir)?;
+    let bytes = paks.load_bsp(&options.map)?;
+    let map = bsp::parse(&bytes)?;
+    eprintln!(
+        "ioquake3: loaded {} ({} vertices, {} renderable surfaces, radius {:.0})",
+        options.map,
+        map.vertex_count,
+        map.surfaces.len(),
+        map.radius
+    );
+    platform::run_window(
+        options.width,
+        options.height,
+        options.frames,
+        &map,
+        &paks,
+        options.pos,
+        options.yaw,
+    )?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ioquake3: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

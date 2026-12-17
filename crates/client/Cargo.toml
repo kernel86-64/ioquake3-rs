@@ -1,0 +1,17 @@
+[package]
+name = "ioquake3"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "ioquake3"
+path = "src/main.rs"
+
+[dependencies]
+ioq3-qcommon = { path = "../qcommon" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tga"] }
+
+[lints]
+workspace = true
