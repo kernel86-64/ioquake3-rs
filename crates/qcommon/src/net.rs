@@ -407,3 +407,32 @@ impl NetAdr {
         matches!(self.kind, NetAdrType::Loopback)
     }
 }
+
+impl NetAdr {
+    /// `NET_AdrToString` for loopback, bot, IPv4 and IPv6 addresses.
+    #[must_use]
+    pub fn adr_to_string(&self) -> String {
+        match self.kind {
+            NetAdrType::Loopback => "loopback".to_string(),
+            NetAdrType::Bot => "bot".to_string(),
+            NetAdrType::Ip => std::net::Ipv4Addr::from(self.ip).to_string(),
+            NetAdrType::Ip6 => std::net::Ipv6Addr::from(self.ip6).to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// `NET_AdrToStringwPort`; C stores ports in network byte order and prints
+    /// them with `ntohs`, matching `u16::from_be` here.
+    #[must_use]
+    pub fn adr_to_string_with_port(&self) -> String {
+        match self.kind {
+            NetAdrType::Loopback => "loopback".to_string(),
+            NetAdrType::Bot => "bot".to_string(),
+            NetAdrType::Ip => format!("{}:{}", self.adr_to_string(), u16::from_be(self.port)),
+            NetAdrType::Ip6 => {
+                format!("[{}]:{}", self.adr_to_string(), u16::from_be(self.port))
+            }
+            _ => String::new(),
+        }
+    }
+}

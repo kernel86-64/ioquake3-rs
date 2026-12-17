@@ -104,6 +104,43 @@ fn net_compare_addr_matches_c() {
             }
         }
     }
+    for kind in [
+        NetAdrType::Loopback,
+        NetAdrType::Bot,
+        NetAdrType::Ip,
+        NetAdrType::Ip6,
+    ] {
+        for ip in v4s {
+            for ip6 in v6s {
+                for port in [0_u16, 1, 0x1234, 0xbeef] {
+                    let a = mk(kind, ip, ip6, port);
+                    let ra = ref_adr(&a);
+                    cases += 1;
+                    let r = a.adr_to_string();
+                    let cv = c::adr_to_string(&ra, false);
+                    if r.as_bytes() != cv.as_slice() {
+                        diffs += 1;
+                        eprintln!(
+                            "DIFF to_string kind={}: rust={r:?} c={:?}",
+                            kind_index(kind),
+                            String::from_utf8_lossy(&cv)
+                        );
+                    }
+                    cases += 1;
+                    let r = a.adr_to_string_with_port();
+                    let cv = c::adr_to_string(&ra, true);
+                    if r.as_bytes() != cv.as_slice() {
+                        diffs += 1;
+                        eprintln!(
+                            "DIFF to_string_port kind={}: rust={r:?} c={:?}",
+                            kind_index(kind),
+                            String::from_utf8_lossy(&cv)
+                        );
+                    }
+                }
+            }
+        }
+    }
     println!("net addr compare: {cases} comparisons, {diffs} differences");
     assert_eq!(diffs, 0);
 }

@@ -31,3 +31,26 @@ int ref_ip_is_local(int type, const unsigned char *ip, const unsigned char *ip6,
     memcpy(a.ip, ip, 4); memcpy(a.ip6, ip6, 16); a.port = port;
     return ref_real_NET_IsLocalAddress(a) != 0;
 }
+
+const char *ref_ip_NET_AdrToString(netadr_t a);
+const char *NET_AdrToStringwPort(netadr_t a);
+
+static void ref_ip_make(int type, const unsigned char *ip, const unsigned char *ip6, unsigned short port, netadr_t *a) {
+    memset(a, 0, sizeof(*a));
+    a->type = (netadrtype_t)type;
+    if (ip) memcpy(a->ip, ip, 4);
+    if (ip6) memcpy(a->ip6, ip6, 16);
+    a->port = port;
+}
+int ref_ip_adr_to_string(int type, const unsigned char *ip, const unsigned char *ip6, unsigned short port, int with_port, char *out, int cap) {
+    netadr_t a;
+    const char *s;
+    int n;
+    ref_ip_make(type, ip, ip6, port, &a);
+    s = with_port ? NET_AdrToStringwPort(a) : ref_ip_NET_AdrToString(a);
+    n = (int)strlen(s);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, s, (size_t)n);
+    out[n] = 0;
+    return n;
+}

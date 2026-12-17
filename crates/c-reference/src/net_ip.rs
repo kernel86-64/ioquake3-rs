@@ -1,5 +1,5 @@
 //! Safe wrappers around C `net_ip.c` address comparison functions.
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int};
 
 unsafe extern "C" {
     fn ref_ip_compare_base_mask(
@@ -24,6 +24,15 @@ unsafe extern "C" {
         bport: u16,
     ) -> c_int;
     fn ref_ip_is_local(kind: c_int, ip: *const u8, ip6: *const u8, port: u16) -> c_int;
+    fn ref_ip_adr_to_string(
+        kind: c_int,
+        ip: *const u8,
+        ip6: *const u8,
+        port: u16,
+        with_port: c_int,
+        out: *mut c_char,
+        cap: c_int,
+    ) -> c_int;
 }
 
 /// Address fields passed to C `NET_Compare*` wrappers.
@@ -81,4 +90,26 @@ pub fn compare_adr(a: &RefAdrSlice<'_>, b: &RefAdrSlice<'_>) -> bool {
 pub fn is_local(a: &RefAdrSlice<'_>) -> bool {
     // SAFETY: all pointers reference valid 4/16-byte arrays for the call.
     unsafe { ref_ip_is_local(a.kind, a.ip.as_ptr(), a.ip6.as_ptr(), a.port) != 0 }
+}
+
+/// Wrapper around C `NET_AdrToString` / `NET_AdrToStringwPort`.
+#[must_use]
+pub fn adr_to_string(a: &RefAdrSlice<'_>, with_port: bool) -> Vec<u8> {
+    let mut out = [0_i8; 256];
+    // SAFETY: all pointers reference valid arrays; out has 256 writable bytes.
+    unsafe {
+        ref_ip_adr_to_string(
+            a.kind,
+            a.ip.as_ptr(),
+            a.ip6.as_ptr(),
+            a.port,
+            i32::from(with_port),
+            out.as_mut_ptr(),
+            256,
+        );
+    }
+    // SAFETY: wrapper NUL-terminates out and returns its length.
+    let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), out.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    bytes[..end].to_vec()
 }
