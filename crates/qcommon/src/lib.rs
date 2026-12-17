@@ -1,0 +1,27 @@
+//! Ported `qcommon` leaf modules from ioquake3.
+
+pub mod cm_polylib;
+pub mod cmd;
+pub mod cvar;
+pub mod huffman;
+pub mod md4;
+pub mod md5;
+pub mod msg;
+mod msg_hdata;
+pub mod net;
+pub mod pak;
+pub mod q_math;
+mod q_math_tables;
+pub mod q_shared;
+
+/// Compute the ioq3 block checksum (MD4 digest XOR-reduced to 32 bits).
+#[must_use]
+pub fn block_checksum(buffer: &[u8]) -> u32 {
+    md4::block_checksum(buffer)
+}
+
+/// Compute the ioq3 MD5 digest of a byte slice.
+#[must_use]
+pub fn md5_digest(data: &[u8]) -> [u8; 16] {
+    md5::md5(data)
+}
