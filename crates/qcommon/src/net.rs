@@ -351,3 +351,59 @@ impl NetChan {
         true
     }
 }
+
+impl NetAdr {
+    /// `NET_CompareBaseAdrMask`: compare addresses without ports, honoring a
+    /// CIDR prefix length (`netmask < 0` or out of range means full length).
+    #[must_use]
+    pub fn compare_base_adr_mask(a: Self, b: Self, mut netmask: i32) -> bool {
+        if a.kind != b.kind {
+            return false;
+        }
+        if a.kind == NetAdrType::Loopback {
+            return true;
+        }
+        let (bytes_a, bytes_b, max_bits): (&[u8], &[u8], i32) = match a.kind {
+            NetAdrType::Ip => (&a.ip, &b.ip, 32),
+            NetAdrType::Ip6 => (&a.ip6, &b.ip6, 128),
+            _ => return false,
+        };
+        if !(0..=max_bits).contains(&netmask) {
+            netmask = max_bits;
+        }
+        let curbyte = usize::try_from(netmask >> 3).unwrap_or(0);
+        if curbyte > 0 && bytes_a[..curbyte] != bytes_b[..curbyte] {
+            return false;
+        }
+        let bits = netmask & 0x07;
+        if bits == 0 {
+            return true;
+        }
+        let cmpmask = u8::try_from((1_i32 << bits) - 1).unwrap_or(0) << (8 - bits);
+        (bytes_a[curbyte] & cmpmask) == (bytes_b[curbyte] & cmpmask)
+    }
+
+    /// `NET_CompareBaseAdr` (full 32/128-bit prefix, ignores port).
+    #[must_use]
+    pub fn compare_base_adr(a: Self, b: Self) -> bool {
+        Self::compare_base_adr_mask(a, b, -1)
+    }
+
+    /// `NET_CompareAdr` (address plus port for IP/IP6).
+    #[must_use]
+    pub fn compare_adr(a: Self, b: Self) -> bool {
+        if !Self::compare_base_adr(a, b) {
+            return false;
+        }
+        match a.kind {
+            NetAdrType::Ip | NetAdrType::Ip6 => a.port == b.port,
+            _ => true,
+        }
+    }
+
+    /// `NET_IsLocalAddress`.
+    #[must_use]
+    pub const fn is_local_address(self) -> bool {
+        matches!(self.kind, NetAdrType::Loopback)
+    }
+}

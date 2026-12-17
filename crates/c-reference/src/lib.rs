@@ -10,6 +10,7 @@ pub mod botlib;
 pub mod cmd;
 pub mod cvar;
 pub mod net;
+pub mod net_ip;
 pub mod poly;
 pub mod q_math;
 pub mod q_shared;

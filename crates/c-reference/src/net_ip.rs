@@ -1,0 +1,84 @@
+//! Safe wrappers around C `net_ip.c` address comparison functions.
+use std::ffi::c_int;
+
+unsafe extern "C" {
+    fn ref_ip_compare_base_mask(
+        at: c_int,
+        aip: *const u8,
+        aip6: *const u8,
+        aport: u16,
+        bt: c_int,
+        bip: *const u8,
+        bip6: *const u8,
+        bport: u16,
+        netmask: c_int,
+    ) -> c_int;
+    fn ref_ip_compare_adr(
+        at: c_int,
+        aip: *const u8,
+        aip6: *const u8,
+        aport: u16,
+        bt: c_int,
+        bip: *const u8,
+        bip6: *const u8,
+        bport: u16,
+    ) -> c_int;
+    fn ref_ip_is_local(kind: c_int, ip: *const u8, ip6: *const u8, port: u16) -> c_int;
+}
+
+/// Address fields passed to C `NET_Compare*` wrappers.
+#[derive(Debug)]
+pub struct RefAdrSlice<'a> {
+    /// `netadrtype_t` numeric value.
+    pub kind: i32,
+    /// IPv4 bytes.
+    pub ip: &'a [u8; 4],
+    /// IPv6 bytes.
+    pub ip6: &'a [u8; 16],
+    /// Port (host layout; C only compares equality).
+    pub port: u16,
+}
+
+/// Wrapper around C `NET_CompareBaseAdrMask`.
+#[must_use]
+pub fn compare_base_mask(a: &RefAdrSlice<'_>, b: &RefAdrSlice<'_>, netmask: i32) -> bool {
+    // SAFETY: all pointers reference valid 4/16-byte arrays for the call.
+    unsafe {
+        ref_ip_compare_base_mask(
+            a.kind,
+            a.ip.as_ptr(),
+            a.ip6.as_ptr(),
+            a.port,
+            b.kind,
+            b.ip.as_ptr(),
+            b.ip6.as_ptr(),
+            b.port,
+            netmask,
+        ) != 0
+    }
+}
+
+/// Wrapper around C `NET_CompareAdr`.
+#[must_use]
+pub fn compare_adr(a: &RefAdrSlice<'_>, b: &RefAdrSlice<'_>) -> bool {
+    // SAFETY: all pointers reference valid 4/16-byte arrays for the call.
+    unsafe {
+        ref_ip_compare_adr(
+            a.kind,
+            a.ip.as_ptr(),
+            a.ip6.as_ptr(),
+            a.port,
+            b.kind,
+            b.ip.as_ptr(),
+            b.ip6.as_ptr(),
+            b.port,
+        ) != 0
+    }
+}
+
+/// Wrapper around C `NET_IsLocalAddress`.
+#[must_use]
+pub fn is_local(a: &RefAdrSlice<'_>) -> bool {
+    // SAFETY: all pointers reference valid 4/16-byte arrays for the call.
+    unsafe { ref_ip_is_local(a.kind, a.ip.as_ptr(), a.ip6.as_ptr(), a.port) != 0 }
+}
