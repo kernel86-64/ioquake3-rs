@@ -105,9 +105,14 @@ Ported so far (phase 2/3 start):
 10. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
    and lightmaps, shader scripts, Bezier patches, walking collision/movement,
    item markers/pickup, crosshair/HUD, screenshot capture, SDL2/GL window,
-   real `q3_ui` VM menu rendering, and drop-down console (`~`) with
-   scrollback, typing (`SDL_TEXTINPUT`), history, Tab completion, builtins and
-   shared cvar/command execution (16 console + 4 font/color tests).
+   real `q3_ui` VM menu rendering, drop-down console (`~`) with scrollback,
+   typing (`SDL_TEXTINPUT`), history, Tab completion, builtins and shared
+   cvar/command execution, corrected BSP local surface index remapping and
+   spawn-floor collision, overbright lightmaps, transparent shader pass,
+   MD3 static model parser + textured spinning pickup item models, and the
+   3D main-menu `banner5.md3` logo (16 console + 4 font/color + 7 md3 + 2
+   md3-normal + item-map/lightmap/SDL/collision regression tests; 144
+   workspace tests total).
 
 Deferred to the next slices with the same seam: `MSG_Copy` convenience,
 `files.c` full search-path/pak VFS and writer functions, `net_ip` socket and

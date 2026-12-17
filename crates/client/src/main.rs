@@ -4,6 +4,9 @@ mod bsp;
 mod collision;
 mod console;
 mod console_font;
+mod item_models;
+mod md3;
+mod md3_normal;
 mod platform;
 mod ui_present;
 
@@ -25,6 +28,7 @@ struct Options {
     screenshot: Option<PathBuf>,
     console_open: bool,
     console_cmd: Option<String>,
+    no_ui: bool,
 }
 
 #[expect(
@@ -46,6 +50,7 @@ fn parse_args() -> Result<Options, String> {
         screenshot: None,
         console_open: false,
         console_cmd: None,
+        no_ui: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -103,6 +108,9 @@ fn parse_args() -> Result<Options, String> {
             "--console-cmd" => {
                 options.console_cmd = Some(value("--console-cmd")?);
             }
+            "--no-ui" => {
+                options.no_ui = true;
+            }
             "--yaw" => {
                 let v = value("--yaw")?;
                 options.yaw = Some(
@@ -122,7 +130,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -170,6 +178,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.screenshot.as_deref(),
         options.console_open,
         options.console_cmd.as_deref(),
+        !options.no_ui,
     )?;
     Ok(())
 }

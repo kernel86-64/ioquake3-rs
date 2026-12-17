@@ -54,6 +54,7 @@ pub struct UiVmHost {
     pub argv: Vec<Vec<u8>>,
     pub unhandled: Vec<i32>,
     pub keys_down: HashSet<i32>,
+    pub entity_model: Option<i32>,
     cvar_handles: HashMap<i32, String>,
     next_cvar_handle: i32,
     files: HashMap<i32, (Vec<u8>, usize)>,
@@ -282,8 +283,23 @@ impl UiVmHost {
                 0
             }
             2 => self.time_ms,
+            21 => {
+                self.entity_model = None;
+                0
+            }
+            22 => {
+                if parms[1] != 0 {
+                    let base = masked(parms[1], mask);
+                    if let Some(bytes) = image.get(base + 8..base + 12) {
+                        let handle = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        self.entity_model = Some(handle);
+                    }
+                }
+                0
+            }
             17
-            | 21..=24
+            | 23
+            | 24
             | 28
             | 35
             | 45
@@ -727,6 +743,7 @@ impl<'a> UiVmRuntime<'a> {
     /// Returns [`VmError`] from QVM execution.
     pub fn refresh(&mut self, realtime: i32) -> Result<i32, VmError> {
         self.host.draws.clear();
+        self.host.entity_model = None;
         let mut args = [0_i32; 12];
         args[0] = realtime;
         self.call(5, &args)

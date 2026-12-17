@@ -97,6 +97,9 @@ after the window is proven on real assets.
 | Real `vm/ui.qvm` runtime (original UI bytecode on Rust QVM interpreter) | `crates/q3ui/src/ui_vm.rs` (`UiVmRuntime`, `UiVmHost`, `DrawCall`, cvars/FS/shaders/sounds/fonts/math/memory/CD-key/key/fullscreen/UI traps) | runs original `ui.qvm` from latest `.pk3`: `UI_GETAPIVERSION`=4, `UI_INIT` (33 arenas/32 bots parsed), Menu_Cache registration, CD-key validation, `UIMENU_MAIN` fullscreen flag, `UI_REFRESH` with per-draw colors; integration test asserts real main-menu draw traffic |
 | Real `q3_ui` window presentation | `crates/client/src/platform.rs`, `ui_present.rs` | loads `vm/ui.qvm` into the SDL/GL client, uploads registered UI shader textures, renders draw calls as textured alpha-blended quads in 2D ortho with 640x480 UI scaling, forwards SDL keys/mouse/buttons to `UI_KEY_EVENT`/`UI_MOUSE_EVENT`, black-clears fullscreen menu, toggles in-game menu on Escape |
 | Drop-down console (`~` / `Shift+Esc`) port | `crates/client/src/console.rs`, `console_font.rs`, `platform.rs` | SDL_TEXTINPUT/key routing, `KEYCATCH_CONSOLE`-style input capture, wrapped 512-line scrollback, notify toasts, blinking cursor, `con_scale`/`scr_conspeed`/`con_autoclear`/`con_notify*` cvars, 64-entry history, word editing, Tab completion (commands + cvars), builtins `echo/clear/set/seta/sets/setu/toggle/print/cmdlist/cvarlist/quit` + `CmdSystem` dispatch, UI-VM cvar/command bridge, textured `console` + `bigchars` rendering |
+| `code/qcommon/qfiles.h` MD3 static meshes + `tr_model.c` `R_LoadMD3`, `tr_surface.c` lat/lng normals | `crates/client/src/md3.rs`, `md3_normal.rs` | safe frame-0 MD3 parsing (header/frame/surface chain bounds, shader, triangle/tri-st/xyz-normal streaming, degenerate triangle skipping, local index validation, `1/64` position scale, packed lat/lng normal decode) with synthetic rejection + asset-backed tests |
+| `code/renderergl1/tr_bsp.c` lightmap overbright shift, `tr_shader.c` shader stage flags, `bg_itemlist` pickup model lookup | `crates/qcommon/src/pak.rs`, `crates/client/src/item_models.rs`, `platform.rs` | `R_ColorShiftLightingBytes` (shift 2) lightmap upload, shader `surfaceparm sky/trans`, `blendfunc` additive/alpha and `animMap`/second map parsing, transparent world pass with depth-mask/blend handling, item classname -> MD3 pickup model map and spinning textured item models, main-menu 3D banner5.md3 refentity render |
+| `code/qcommon/bsp`/`tr_bsp.c` per-surface draw vertex/index ranges + `collision.rs` spawn floor | `crates/client/src/bsp.rs`, `collision.rs` | remaps local surface indexes by `firstVert`, validates vertex/index ranges before/after patch tessellation; q3dm1 spawn floor regression test confirms all `info_player_deathmatch` spawns have floors (fixes falling through map on load) |
 | `code/q3_ui/ui_atoms.c` text rendering + lifecycle/primitives + init/event/refresh + argv/cvar/console dispatch, `ui_qmenu.c` menu framework + widget/menu drawing, `ui_mfield.c` field editing/drawing/init/key, `ui_gameinfo.c` memory pool + `UI_ParseInfos`, `ui_credits.c` credit draw layouts | `crates/q3ui` (`types.rs`, `text.rs`, `qmenu.rs`, `atoms.rs`, `field_menu.rs`, `gameinfo.rs`, `credits_draw.rs`) | ported foundation: text/style/color rendering, menu init/bounds/cursor/navigation/widget keys/draw, mfield init/key/edit/draw, `UiSys` trap boundary incl. argv/cvar/console dispatch, menu stack/lifecycle, init scaling, key/mouse/refresh, 2D primitives, 128K info pool + `{key value}` infos parser, credit-screen text draw functions; 65 unit tests (C-reference differential wiring for UI next) |
 | `code/qcommon/vm.c` symbols/helpers (`ParseHex`, `VM_SymbolToValue`, `VM_ValueToSymbol`, `VM_ValueToFunctionSymbol`, `VM_BlockCopy`, `VM_Call` arg packing) | `crates/qcommon/src/vm.rs` (`parse_hex`, `VmSymbol`, `Vm::{load_symbols_text, symbol_to_value, value_to_symbol, value_to_function_symbol, block_copy, call}`) | ported; `.map` parser uses `COM_Parse` and instruction-index translation |
 | `code/qcommon/vm.c` `VM_LoadQVM` | `crates/qcommon/src/vm.rs` `Vm::parse_qvm`, `Vm::from_qvm` | ported header validation, data/literal/bss power-of-two allocation and byte swap, VER2 jump-table targets, setup of programStack/stackBottom |
@@ -129,6 +132,7 @@ after the window is proven on real assets.
   | Real `vm/ui.qvm` runtime via Rust QVM interpreter: API v4, UI_INIT arena/bot parsing, Menu_Cache registration, CD-key validation, UIMENU_MAIN fullscreen, UI_REFRESH draw calls/colors | 2 asset-backed integration tests (real pak0/pak8 assets) + 3 host unit tests | 0 |
   | Client UI presentation: SDL key/mouse mapping, texture candidates, quad vertices, host shader handle lookup | 7 client unit tests + asset-backed window screenshot | 0 |
   | Client console: scrollback/wrap/colors, line editor, history, completion, builtins/cvars, notify/scrollback, SDL layout/mappings, console rendering | 22 client unit tests (16 console state + 4 font/color helpers + 2 platform mappings) + window screenshots (`--console`, `--console-cmd`) | 0 |
+  | World/3D rendering: BSP surface-index remap + spawn-floor collision, MD3 parser + packed normal decoder, item pickup models, shader flags + lightmap overbright, model normal shading/blending | 14 new tests across client/qcommon (144 workspace tests debug+release) + real-asset q3dm1/q3dm7/menu screenshots | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -219,7 +223,7 @@ after the window is proven on real assets.
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 130 passed.
+- `cargo test --offline --release --all-targets --all-features` — 144 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -334,9 +338,49 @@ toasts. `console_font.rs` holds glyph UV geometry and `^N` color parsing.
 CLI helpers `--console` (open at startup) and `--console-cmd CMD` (execute
 command(s) via `;`/newlines) are added for automation/screenshot verification.
 
-Verified: 22 new client unit tests (130 workspace tests debug+release);
+Verified: 22 new client unit tests (130 workspace tests at that milestone);
 `cargo clippy --offline --all-targets --all-features` zero warnings; 1280x720
 real-asset screenshots with `--console --console-cmd "echo hello from quake
 console; print con_scale"` and `--console-cmd "clear; set con_scale 2; echo
 scaled console; print con_scale"` show scrollback, command output, prompt,
 cursor, `con_scale` scaling and textures over the live Q3 main menu.
+
+### HW11 — correct BSP world geometry, spawn floor, normal 3D rendering
+
+Fixed the root BSP geometry bug: IBSP v46 `drawIndexes` are local to each
+surface's `firstVert` vertex range, but the thin client had been drawing them
+as global drawVert indexes. `bsp.rs` now keeps the raw index lump separate and
+remaps planar/triangle-soup indexes (`global = firstVert + local`) while
+keeping tessellated patch indexes global, validating vertex/index ranges,
+triple alignment and final index bounds. `collision.rs` gains an asset-backed
+q3dm1 regression test that every `info_player_deathmatch` spawn (and
+`map.spawn`) has a floor within 0.5 units of `origin.z - 24` and >8000
+collision triangles; the player no longer falls through the floor on map
+load, and the world renders with its real gothic geometry.
+
+World/3D rendering now matches Q3 gl1 more closely:
+- lightmaps are uploaded through `R_ColorShiftLightingBytes` overbright shift
+  (`shift = 2`, max-normalized) for correct windowed brightness;
+- `ShaderInfo` captures `surfaceparm sky`/`trans`, `blendfunc` additive vs
+  alpha, a second `map`/`animMap` target; transparent shader surfaces draw in
+  a second pass with depth writes disabled and per-surface additive/alpha
+  blending (grates, glass, flames, sky) while opaque surfaces draw first;
+- added a safe MD3 static model parser (`md3.rs`) and packed-normal decoder
+  (`md3_normal.rs`), with synthetic malformed-file rejection tests and
+  asset-backed plasma/banner tests;
+- item entities map to their real `bg_itemlist` pickup MD3 models
+  (`item_models.rs`): health crosses, armor/shard, ammo boxes and weapons
+  render as spinning, textured 3D models instead of placeholder cubes and
+  disappear when collected; model shader names with extensions fall back to
+  stripped shader-script names;
+- the original UI VM's `R_AddRefEntityToScene` entity model handle is captured
+  in `UiVmHost::entity_model`, and the real `models/mapobjects/banner/banner5.md3`
+  "Quake III Arena" logo is rendered through a top 640x120 perspective viewport
+  with gentle `Main_MenuDraw` yaw sway in the main menu;
+- added `--no-ui` to bypass the VM menu for direct spawn/world screenshots.
+
+Verified on real assets: q3dm1/q3dm7 load and render correctly (q3dm1 stays on
+its spawn floor after 180 frames; q3dm7 3D wall torch model visible), main
+menu renders the 3D banner logo, item models show textures/normal shading in
+q3dm1/q3dm7, and `cargo fmt --check` / `cargo clippy --all-targets
+--all-features` are clean (144 workspace tests debug+release).

@@ -61,6 +61,10 @@ fn runs_real_ui_qvm_main_menu() {
     assert_eq!(runtime.refresh(0), Ok(0));
     assert!(runtime.host.render_scenes >= 1);
     assert!(
+        runtime.host.entity_model.is_some(),
+        "main menu should submit its banner model entity"
+    );
+    assert!(
         runtime.host.draws.len() > 100,
         "draws={}",
         runtime.host.draws.len()
