@@ -108,7 +108,7 @@ fn net_compare_addr_matches_c() {
             }
         }
     }
-    let lan_ips = [
+    let lan_v4 = [
         [10, 0, 0, 1],
         [10, 255, 255, 255],
         [172, 15, 0, 1],
@@ -120,7 +120,7 @@ fn net_compare_addr_matches_c() {
         [127, 0, 0, 1],
         [8, 8, 8, 8],
     ];
-    let lan_ip6s: [[u8; 16]; 6] = [
+    let lan_v6: [[u8; 16]; 6] = [
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         [0xfe, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
@@ -129,8 +129,8 @@ fn net_compare_addr_matches_c() {
         [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
     ];
     for &kind in &types {
-        for ip in lan_ips {
-            for ip6 in lan_ip6s {
+        for ip in lan_v4 {
+            for ip6 in lan_v6 {
                 let a = mk(kind, ip, ip6, 0);
                 let ra = ref_adr(&a);
                 cases += 1;
