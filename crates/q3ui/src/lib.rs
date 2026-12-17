@@ -1,7 +1,9 @@
 //! Native Rust port of the Quake III `q3_ui` module.
 
 pub mod atoms;
+pub mod credits_draw;
 pub mod field_menu;
+pub mod gameinfo;
 pub mod qmenu;
 pub mod text;
 pub mod types;

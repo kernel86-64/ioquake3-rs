@@ -116,6 +116,9 @@ dependencies = [
 [[package]]
 name = "ioq3-q3ui"
 version = "0.1.0"
+dependencies = [
+ "ioq3-qcommon",
+]
 
 [[package]]
 name = "ioq3-qcommon"
