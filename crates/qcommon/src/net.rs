@@ -1,6 +1,7 @@
 //! Port of the netchan packet/fragment layer in `code/qcommon/net_chan.c`.
 
 use std::fmt;
+use std::net::ToSocketAddrs;
 
 use crate::msg::Msg;
 
@@ -486,10 +487,42 @@ impl NetAdr {
                 scope_id: 0,
             })
         };
-        match family {
+        let numeric = match family {
             NetAdrType::Ip => parse_v4(),
             NetAdrType::Ip6 => parse_v6(),
             _ => parse_v4().or_else(parse_v6),
+        };
+        if numeric.is_some() {
+            return numeric;
+        }
+        // Hostname resolution through `getaddrinfo`-equivalent lookup; prefer
+        // the requested family and otherwise IPv4 before IPv6 like Q3's
+        // default NET_ENABLEV4 priority.
+        let addrs = (s, 0_u16).to_socket_addrs().ok()?;
+        let wants_ipv4 = matches!(
+            family,
+            NetAdrType::Ip | NetAdrType::Bad | NetAdrType::Unspec | NetAdrType::Broadcast
+        );
+        let mut ipv6_fallback = None;
+        for addr in addrs {
+            let resolved = crate::net_ip::socket_addr_to_net_adr(addr);
+            if wants_ipv4 && resolved.kind == NetAdrType::Ip {
+                return Some(resolved);
+            }
+            if family == NetAdrType::Ip6 && resolved.kind == NetAdrType::Ip6 {
+                return Some(resolved);
+            }
+            if resolved.kind == NetAdrType::Ip6 && ipv6_fallback.is_none() {
+                ipv6_fallback = Some(resolved);
+            }
+        }
+        if family == NetAdrType::Ip
+            || family == NetAdrType::Loopback
+            || family == NetAdrType::Multicast6
+        {
+            None
+        } else {
+            ipv6_fallback
         }
     }
 }
