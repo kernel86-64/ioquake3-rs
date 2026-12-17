@@ -125,7 +125,7 @@ after the window is proven on real assets.
   | `vm qvm loader`: VER2/1.32b header, data/literal/bss layout, jump targets, end-to-end run, bad magic/truncated rejection | 7 comparisons | 0 |
   | `vm symbols/helpers`: `.map` token parsing, hex/symbol lookup, block copy bounds, `VM_Call` arg packing | 1 comparison + unit checks | 0 |
   | `q3_ui` foundation: text rendering, menu framework/navigation/widget keys+draw, mfield init/key/edit/draw, menu stack/lifecycle, init scaling, argv/cvar/console dispatch, key/mouse/refresh, 2D primitives, gameinfo pool/info parser, credits draw | 65 Rust unit tests (not differential yet) | 0 |
-  | Real `vm/ui.qvm` runtime via Rust QVM interpreter: API v4, UI_INIT arena/bot parsing, Menu_Cache registration, CD-key validation, UIMENU_MAIN fullscreen, UI_REFRESH draw calls/colors | 1 asset-backed integration test (real pak0/pak8 assets) + 3 host unit tests | 0 |
+  | Real `vm/ui.qvm` runtime via Rust QVM interpreter: API v4, UI_INIT arena/bot parsing, Menu_Cache registration, CD-key validation, UIMENU_MAIN fullscreen, UI_REFRESH draw calls/colors | 2 asset-backed integration tests (real pak0/pak8 assets) + 3 host unit tests | 0 |
   | Client UI presentation: SDL key/mouse mapping, texture candidates, quad vertices, host shader handle lookup | 7 client unit tests + asset-backed window screenshot | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
@@ -217,7 +217,7 @@ after the window is proven on real assets.
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 107 passed.
+- `cargo test --offline --release --all-targets --all-features` — 108 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -294,7 +294,11 @@ asset-backed integration test (`UI_MAIN` -> `UI_IS_FULLSCREEN` ->
 screenshot showing the Quake III main menu. Known gap: the 3D banner model in
 the main-menu header (`banner5.md3`) is captured as `R_AddRefEntityToScene` but
 still requires an MD3/model renderer; UI sounds/cinematics also remain
-host stubs.
+host stubs. Null VM syscall pointer arguments now map to NULL (avoiding a
+data-segment-0 clobber when `UI_CVAR_REGISTER` passes a null `vmCvar_t*`),
+and LAN/ping/cinematic server-browser traps have zeroed host stubs so all
+seven main-menu items open drawable submenus with no unhandled syscalls
+(second asset-backed integration test traverses every item).
 - Source-side sanitizer run (ASan/UBSan) on the full C build was not run in
   this session; the uninitialized `seq` byte is an MSan-class finding and is
   recorded above. The C reference library was compiled and exercised through

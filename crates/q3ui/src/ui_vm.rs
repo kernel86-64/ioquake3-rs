@@ -79,6 +79,9 @@ fn masked(ptr: i32, mask: u32) -> usize {
 }
 
 fn read_cstr(image: &[u8], ptr: i32, mask: u32) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
     let start = masked(ptr, mask);
     let mut out = Vec::new();
     if let Some(bytes) = image.get(start..) {
@@ -93,6 +96,9 @@ fn read_cstr(image: &[u8], ptr: i32, mask: u32) -> String {
 }
 
 fn write_bytes(image: &mut [u8], ptr: i32, mask: u32, data: &[u8]) {
+    if ptr == 0 {
+        return;
+    }
     let start = masked(ptr, mask);
     let Some(slice) = image.get_mut(start..) else {
         return;
@@ -235,6 +241,9 @@ impl UiVmHost {
     }
 
     fn write_vmcvar(image: &mut [u8], ptr: i32, mask: u32, handle: i32, value: &CvarValue) {
+        if ptr == 0 {
+            return;
+        }
         let base = masked(ptr, mask);
         if base + 272 > image.len() {
             return;
@@ -268,7 +277,42 @@ impl UiVmHost {
                 0
             }
             2 => self.time_ms,
-            17 | 21..=24 | 28 | 35 | 45 | 56 | 62..=64 | 87 | 88 => 0,
+            17
+            | 21..=24
+            | 28
+            | 35
+            | 45
+            | 47
+            | 56
+            | 62..=64
+            | 68..=74
+            | 76..=80
+            | 83..=85
+            | 87
+            | 88 => 0,
+            46 | 65 => 0,
+            48 => {
+                write_str(image, parms[2], mask, parms[3], "");
+                write_i32(image, parms[4], mask, 0);
+                0
+            }
+            49 => {
+                write_str(image, parms[2], mask, parms[3], "");
+                0
+            }
+            66 => {
+                write_str(image, parms[3], mask, parms[4], "");
+                0
+            }
+            67 => {
+                write_str(image, parms[3], mask, parms[4], "");
+                0
+            }
+            75 => -1,
+            82 => {
+                write_str(image, parms[2], mask, parms[3], "");
+                0
+            }
             33 => {
                 let key = parms[1];
                 let text = key_to_string(key);
@@ -454,6 +498,9 @@ impl UiVmHost {
                 0
             }
             43 => {
+                if parms[1] == 0 {
+                    return 0;
+                }
                 let base = masked(parms[1], mask);
                 if base + 11_332 <= image.len() {
                     image[base..base + 11_332].fill(0);
@@ -466,6 +513,9 @@ impl UiVmHost {
                 0
             }
             44 => {
+                if parms[1] == 0 {
+                    return 0;
+                }
                 let base = masked(parms[1], mask);
                 if let Some(slice) = image.get_mut(base..base.saturating_add(3_084)) {
                     slice.fill(0);
@@ -487,12 +537,17 @@ impl UiVmHost {
                         self.cvar_handles.insert(h, name.clone());
                         h
                     };
-                if let Some(value) = self.cvars.get(&name) {
+                if parms[1] != 0
+                    && let Some(value) = self.cvars.get(&name)
+                {
                     Self::write_vmcvar(image, parms[1], mask, handle, value);
                 }
                 0
             }
             51 => {
+                if parms[1] == 0 {
+                    return 0;
+                }
                 let base = masked(parms[1], mask);
                 if base + 4 <= image.len() {
                     let handle = i32::from_ne_bytes([

@@ -3,6 +3,24 @@ use std::path::Path;
 use ioq3_q3ui::ui_vm::UiVmRuntime;
 use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
 
+#[expect(
+    clippy::expect_used,
+    clippy::missing_assert_message,
+    reason = "shared asset-backed test setup helper"
+)]
+fn open_main_menu(paks: &PakSet) -> UiVmRuntime<'_> {
+    let qvm = paks
+        .read_file("vm/ui.qvm")
+        .expect("read ui.qvm")
+        .expect("ui.qvm missing");
+    let mut runtime = UiVmRuntime::new(&qvm, paks).expect("load ui.qvm");
+    runtime.set_vid_size(1280, 720);
+    assert_eq!(runtime.init(0), Ok(0));
+    assert_eq!(runtime.set_active_menu(1), Ok(0));
+    assert_eq!(runtime.refresh(1000), Ok(0));
+    runtime
+}
+
 #[test]
 fn runs_real_ui_qvm_main_menu() {
     if !Path::new(DEFAULT_BASEDIR).exists() {
@@ -84,4 +102,34 @@ fn runs_real_ui_qvm_main_menu() {
     assert!(runtime.host.draws.len() > 100);
     assert_eq!(runtime.key_event(133, 0), Ok(0));
     assert!(runtime.host.keys_down.is_empty());
+}
+
+#[test]
+fn main_menu_submenus_draw_without_unhandled_syscalls() {
+    if !Path::new(DEFAULT_BASEDIR).exists() {
+        eprintln!("skipping real UI QVM test: assets directory missing");
+        return;
+    }
+    let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open paks");
+    for downs in 0..7 {
+        let mut runtime = open_main_menu(&paks);
+        for step in 0..downs {
+            assert_eq!(runtime.key_event(133, 1), Ok(0));
+            assert_eq!(runtime.key_event(133, 0), Ok(0));
+            assert_eq!(runtime.refresh(1016 + step * 16), Ok(0));
+        }
+        runtime.host.unhandled.clear();
+        assert_eq!(runtime.key_event(13, 1), Ok(0));
+        assert_eq!(runtime.key_event(13, 0), Ok(0));
+        assert_eq!(runtime.refresh(2000), Ok(0));
+        assert!(
+            !runtime.host.draws.is_empty(),
+            "submenu downs={downs} emitted no draws"
+        );
+        assert!(
+            runtime.host.unhandled.is_empty(),
+            "submenu downs={downs} unhandled={:?}",
+            runtime.host.unhandled
+        );
+    }
 }
