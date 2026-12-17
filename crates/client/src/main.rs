@@ -16,6 +16,7 @@ struct Options {
     map: String,
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
+    fov: f32,
     screenshot: Option<PathBuf>,
 }
 
@@ -28,6 +29,7 @@ fn parse_args() -> Result<Options, String> {
         map: "q3dm1".to_string(),
         pos: None,
         yaw: None,
+        fov: 60.0,
         screenshot: None,
     };
     let mut args = std::env::args().skip(1);
@@ -62,6 +64,12 @@ fn parse_args() -> Result<Options, String> {
             "--map" => {
                 options.map = value("--map")?;
             }
+            "--fov" => {
+                let v = value("--fov")?;
+                options.fov = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --fov {v:?}: {e}"))?;
+            }
             "--screenshot" => {
                 options.screenshot = Some(PathBuf::from(value("--screenshot")?));
             }
@@ -84,7 +92,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -93,6 +101,9 @@ fn parse_args() -> Result<Options, String> {
     }
     if options.width == 0 || options.height == 0 {
         return Err("width and height must be greater than zero".to_string());
+    }
+    if !(1.0..179.0).contains(&options.fov) {
+        return Err(format!("fov {} out of range 1..179", options.fov));
     }
     Ok(options)
 }
@@ -116,6 +127,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         &paks,
         options.pos,
         options.yaw,
+        options.fov,
         options.screenshot.as_deref(),
     )?;
     Ok(())

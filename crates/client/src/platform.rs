@@ -716,6 +716,7 @@ pub(crate) fn run_window(
     paks: &PakSet,
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
+    fov: f32,
     screenshot: Option<&std::path::Path>,
 ) -> Result<(), PlatformError> {
     let width_i32 = c_int::try_from(width).unwrap_or(1280);
@@ -915,7 +916,7 @@ pub(crate) fn run_window(
     unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
 
     let aspect = f64::from(width.max(1)) / f64::from(height.max(1));
-    let tan_half_fov = 0.577_350_269_f64;
+    let tan_half_fov = f64::from((fov.to_radians() * 0.5_f32).tan());
     let map_radius = f64::from(map.radius);
     let collider = Collider::from_map(map);
     eprintln!(
