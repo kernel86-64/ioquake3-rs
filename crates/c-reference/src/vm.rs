@@ -1,6 +1,10 @@
 //! Safe wrappers around the C `vm_interpreted.c` reference.
 use std::ffi::c_int;
 
+/// C interpreter reference keeps globals (`currentVM`, syscall log/mode), so
+/// parallel test threads must serialize calls into `ref_vm_run`.
+static VM_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 unsafe extern "C" {
     fn ref_vm_prepare(
         code: *const u8,
@@ -65,6 +69,9 @@ pub fn run(
     args: &[i32; 13],
     syscall_mode: i32,
 ) -> (i32, Vec<u8>, Vec<[i32; 16]>) {
+    let _guard = VM_RUN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out_data = vec![0_u8; data_init.len()];
     let mut sys_log = vec![0_i32; 256 * 16];
     let mut sys_calls = 0_i32;
