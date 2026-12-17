@@ -220,6 +220,11 @@ impl UiVmHost {
         }
     }
 
+    /// Set a cvar string value from the client console/sync path.
+    pub fn set_cvar_from_string(&mut self, name: &str, value: &str) {
+        self.set_cvar(name.to_string(), value.to_string());
+    }
+
     /// Return the registered shader name for a VM shader handle.
     #[must_use]
     pub fn shader_name(&self, handle: i32) -> Option<&str> {

@@ -96,6 +96,7 @@ after the window is proven on real assets.
 | `code/qcommon/vm_interpreted.c` (`VM_PrepareInterpreter`, `VM_CallInterpreted`, 60 opcodes) | `crates/qcommon/src/vm.rs` (`Vm`, `prepare_interpreter`, `call_interpreted`) | ported portable QVM interpreter (bytecode expansion/jump translation, integer/float ops, branches, calls, syscalls, stack frames, block copy); native JIT path in `vm.c` remains deferred |
 | Real `vm/ui.qvm` runtime (original UI bytecode on Rust QVM interpreter) | `crates/q3ui/src/ui_vm.rs` (`UiVmRuntime`, `UiVmHost`, `DrawCall`, cvars/FS/shaders/sounds/fonts/math/memory/CD-key/key/fullscreen/UI traps) | runs original `ui.qvm` from latest `.pk3`: `UI_GETAPIVERSION`=4, `UI_INIT` (33 arenas/32 bots parsed), Menu_Cache registration, CD-key validation, `UIMENU_MAIN` fullscreen flag, `UI_REFRESH` with per-draw colors; integration test asserts real main-menu draw traffic |
 | Real `q3_ui` window presentation | `crates/client/src/platform.rs`, `ui_present.rs` | loads `vm/ui.qvm` into the SDL/GL client, uploads registered UI shader textures, renders draw calls as textured alpha-blended quads in 2D ortho with 640x480 UI scaling, forwards SDL keys/mouse/buttons to `UI_KEY_EVENT`/`UI_MOUSE_EVENT`, black-clears fullscreen menu, toggles in-game menu on Escape |
+| Drop-down console (`~` / `Shift+Esc`) port | `crates/client/src/console.rs`, `console_font.rs`, `platform.rs` | SDL_TEXTINPUT/key routing, `KEYCATCH_CONSOLE`-style input capture, wrapped 512-line scrollback, notify toasts, blinking cursor, `con_scale`/`scr_conspeed`/`con_autoclear`/`con_notify*` cvars, 64-entry history, word editing, Tab completion (commands + cvars), builtins `echo/clear/set/seta/sets/setu/toggle/print/cmdlist/cvarlist/quit` + `CmdSystem` dispatch, UI-VM cvar/command bridge, textured `console` + `bigchars` rendering |
 | `code/q3_ui/ui_atoms.c` text rendering + lifecycle/primitives + init/event/refresh + argv/cvar/console dispatch, `ui_qmenu.c` menu framework + widget/menu drawing, `ui_mfield.c` field editing/drawing/init/key, `ui_gameinfo.c` memory pool + `UI_ParseInfos`, `ui_credits.c` credit draw layouts | `crates/q3ui` (`types.rs`, `text.rs`, `qmenu.rs`, `atoms.rs`, `field_menu.rs`, `gameinfo.rs`, `credits_draw.rs`) | ported foundation: text/style/color rendering, menu init/bounds/cursor/navigation/widget keys/draw, mfield init/key/edit/draw, `UiSys` trap boundary incl. argv/cvar/console dispatch, menu stack/lifecycle, init scaling, key/mouse/refresh, 2D primitives, 128K info pool + `{key value}` infos parser, credit-screen text draw functions; 65 unit tests (C-reference differential wiring for UI next) |
 | `code/qcommon/vm.c` symbols/helpers (`ParseHex`, `VM_SymbolToValue`, `VM_ValueToSymbol`, `VM_ValueToFunctionSymbol`, `VM_BlockCopy`, `VM_Call` arg packing) | `crates/qcommon/src/vm.rs` (`parse_hex`, `VmSymbol`, `Vm::{load_symbols_text, symbol_to_value, value_to_symbol, value_to_function_symbol, block_copy, call}`) | ported; `.map` parser uses `COM_Parse` and instruction-index translation |
 | `code/qcommon/vm.c` `VM_LoadQVM` | `crates/qcommon/src/vm.rs` `Vm::parse_qvm`, `Vm::from_qvm` | ported header validation, data/literal/bss power-of-two allocation and byte swap, VER2 jump-table targets, setup of programStack/stackBottom |
@@ -127,6 +128,7 @@ after the window is proven on real assets.
   | `q3_ui` foundation: text rendering, menu framework/navigation/widget keys+draw, mfield init/key/edit/draw, menu stack/lifecycle, init scaling, argv/cvar/console dispatch, key/mouse/refresh, 2D primitives, gameinfo pool/info parser, credits draw | 65 Rust unit tests (not differential yet) | 0 |
   | Real `vm/ui.qvm` runtime via Rust QVM interpreter: API v4, UI_INIT arena/bot parsing, Menu_Cache registration, CD-key validation, UIMENU_MAIN fullscreen, UI_REFRESH draw calls/colors | 2 asset-backed integration tests (real pak0/pak8 assets) + 3 host unit tests | 0 |
   | Client UI presentation: SDL key/mouse mapping, texture candidates, quad vertices, host shader handle lookup | 7 client unit tests + asset-backed window screenshot | 0 |
+  | Client console: scrollback/wrap/colors, line editor, history, completion, builtins/cvars, notify/scrollback, SDL layout/mappings, console rendering | 22 client unit tests (16 console state + 4 font/color helpers + 2 platform mappings) + window screenshots (`--console`, `--console-cmd`) | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -217,7 +219,7 @@ after the window is proven on real assets.
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 108 passed.
+- `cargo test --offline --release --all-targets --all-features` — 130 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -303,3 +305,38 @@ seven main-menu items open drawable submenus with no unhandled syscalls
   this session; the uninitialized `seq` byte is an MSan-class finding and is
   recorded above. The C reference library was compiled and exercised through
   the differential tests.
+
+### HW10 — drop-down console (`~`) with commands, cvars, history and completion
+
+`crates/client/src/console.rs` ports the console state machine from
+`cl_console.c`/`cl_keys.c`: bounded wrapped scrollback with Q3 `^N` color
+codes and notify timestamps, animated 0.5-screen drop-down using `scr_conspeed`,
+`con_autoclear` toggle behavior, cursor/backspace/delete/arrow/Home/End/Ctrl
+word movement, Ctrl+L clear, 64-entry command history with draft restore, and
+Tab completion (longest common prefix + cycling) over commands and cvars.
+Builtins `echo`, `clear`, `toggleconsole`, `togglemenu`, `quit`/`exit`,
+`cmdlist`, `cvarlist`, `set`/`seta`/`sets`/`setu`, `toggle`, `print`, `map`,
+`connect` and silent thin-client network/vid stubs execute through
+`qcommon::cmd::CmdSystem` and `qcommon::cvar::CvarSystem`; unknown commands
+print a diagnostic. `exec_ui_command` splits UI-generated commands
+(newlines/semicolons) so the UI VM's `UI_CMD_EXECUTETEXT` output runs through
+the same console, and UI/cvar state is synchronised both ways each frame
+(`UI_CVAR_*`, `UI_PRINT`, `UI_CMD_EXECUTETEXT`).
+
+`platform.rs` captures SDL2 `SDL_TEXTINPUT` for printable typing, detects
+`` ` ``/`~` (symbol or grave scancode) and `Shift+Esc` as the console toggle
+(with text-input swallowing so `~`/`` ` `` does not type into the line),
+routes editing keys via Q3 keycodes, blocks game movement/mouse look while
+the console is open, and draws the console in 2D GL using the real
+`console` background shader and `gfx/2d/bigchars` 16x16 atlas with Q3 color
+table, red separator line, prompt/cursor, version tag and translucent notify
+toasts. `console_font.rs` holds glyph UV geometry and `^N` color parsing.
+CLI helpers `--console` (open at startup) and `--console-cmd CMD` (execute
+command(s) via `;`/newlines) are added for automation/screenshot verification.
+
+Verified: 22 new client unit tests (130 workspace tests debug+release);
+`cargo clippy --offline --all-targets --all-features` zero warnings; 1280x720
+real-asset screenshots with `--console --console-cmd "echo hello from quake
+console; print con_scale"` and `--console-cmd "clear; set con_scale 2; echo
+scaled console; print con_scale"` show scrollback, command output, prompt,
+cursor, `con_scale` scaling and textures over the live Q3 main menu.

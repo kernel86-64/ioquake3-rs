@@ -104,7 +104,10 @@ Ported so far (phase 2/3 start):
    `Vm::call_interpreted`, all 60 opcodes, syscall stack protocol).
 10. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
    and lightmaps, shader scripts, Bezier patches, walking collision/movement,
-   item markers/pickup, crosshair/HUD, screenshot capture, SDL2/GL window.
+   item markers/pickup, crosshair/HUD, screenshot capture, SDL2/GL window,
+   real `q3_ui` VM menu rendering, and drop-down console (`~`) with
+   scrollback, typing (`SDL_TEXTINPUT`), history, Tab completion, builtins and
+   shared cvar/command execution (16 console + 4 font/color tests).
 
 Deferred to the next slices with the same seam: `MSG_Copy` convenience,
 `files.c` full search-path/pak VFS and writer functions, `net_ip` socket and

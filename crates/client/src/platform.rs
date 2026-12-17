@@ -7,8 +7,12 @@ use std::io::Cursor;
 
 use crate::bsp::BspMap;
 use crate::collision::Collider;
+use crate::console::ConsoleState;
+use crate::console_font::{
+    COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
+};
 use crate::ui_present::{quad_vertices, texture_candidates};
-use ioq3_q3ui::ui_vm::UiVmRuntime;
+use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
 use ioq3_qcommon::pak::{PakSet, ShaderInfo};
 use ioq3_qcommon::q_math::{
     angle_vectors, cross_product, dot_product, vector_add, vector_length, vector_normalize,
@@ -27,6 +31,7 @@ const SDL_KEYUP: u32 = 0x301;
 const SDL_MOUSEMOTION: u32 = 0x400;
 const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
+const SDL_TEXTINPUT: u32 = 0x303;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
 const GL_DEPTH_TEST: u32 = 0x0b71;
@@ -131,6 +136,21 @@ impl SdlEvent {
     fn data_u8(&self, offset: usize) -> u8 {
         self.data_bytes::<1>(offset).map_or(0, |byte| byte[0])
     }
+
+    fn data_u16(&self, offset: usize) -> u16 {
+        self.data_bytes::<2>(offset).map_or(0, u16::from_ne_bytes)
+    }
+
+    fn text_bytes(&self) -> &[u8] {
+        let Some(text) = self.data.get(8..40) else {
+            return &[];
+        };
+        let len = text
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(text.len());
+        text.get(..len).unwrap_or(&[])
+    }
 }
 
 #[link(name = "SDL2")]
@@ -160,6 +180,7 @@ unsafe extern "C" {
     fn SDL_GetMouseState(x: *mut c_int, y: *mut c_int) -> u32;
     fn SDL_GetTicks() -> u32;
     fn SDL_SetWindowTitle(window: *mut c_void, title: *const c_char);
+    fn SDL_StartTextInput();
 }
 
 #[link(name = "GL")]
@@ -734,13 +755,14 @@ const Q3_MOUSE1: i32 = 178;
 
 fn q3_key_from_sym(sym: i32) -> Option<i32> {
     match sym {
-        9 | 13 | 27 | 127 => Some(sym),
+        8 => Some(127),
+        9 | 13 | 27 => Some(sym),
+        127 | 0x4000_004C => Some(140),
         0x4000_0039 => Some(129),
         0x4000_003A..=0x4000_0045 => Some(145 + (sym - 0x4000_003A)),
         0x4000_0049 => Some(139),
         0x4000_004A => Some(143),
         0x4000_004B => Some(142),
-        0x4000_004C => Some(140),
         0x4000_004D => Some(144),
         0x4000_004E => Some(141),
         0x4000_004F => Some(135),
@@ -754,6 +776,24 @@ fn q3_key_from_sym(sym: i32) -> Option<i32> {
         32..=126 => u8::try_from(sym)
             .ok()
             .map(|byte| i32::from(byte.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+fn console_key_from_sym(sym: i32) -> Option<i32> {
+    match sym {
+        8 => Some(127),
+        9 | 13 | 27 => Some(sym),
+        127 | 0x4000_004C => Some(140),
+        0x4000_004A => Some(143),
+        0x4000_004B => Some(142),
+        0x4000_004D => Some(144),
+        0x4000_004E => Some(141),
+        0x4000_004F => Some(135),
+        0x4000_0050 => Some(134),
+        0x4000_0051 => Some(133),
+        0x4000_0052 => Some(132),
+        0x4000_0058 => Some(169),
         _ => None,
     }
 }
@@ -878,24 +918,10 @@ fn ensure_ui_textures(
     }
 }
 
-#[expect(
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "fixed-function UI overlay pass: state save, draw loop and restore kept together"
-)]
-fn draw_ui_layer(
-    runtime: &UiVmRuntime<'_>,
-    textures: &[Option<u32>],
-    fallback_id: u32,
-    map: &BspMap,
-    width: i32,
-    height: i32,
-) {
-    if runtime.host.draws.is_empty() {
-        return;
-    }
-    // SAFETY: context is current; fixed-function state for a 2D top-left UI overlay.
+fn begin_2d_pass(width: i32, height: i32) {
+    // SAFETY: context is current; fixed-function state for a 2D top-left overlay.
     unsafe { glDisable(GL_DEPTH_TEST) };
-    // SAFETY: context is current; bind texture unit 1 and disable it for UI.
+    // SAFETY: context is current; bind texture unit 1 and disable it for overlay.
     unsafe { glActiveTexture(GL_TEXTURE1) };
     // SAFETY: context is current.
     unsafe { glDisable(GL_TEXTURE_2D) };
@@ -903,7 +929,7 @@ fn draw_ui_layer(
     unsafe { glActiveTexture(GL_TEXTURE0) };
     // SAFETY: context is current.
     unsafe { glEnable(GL_TEXTURE_2D) };
-    // SAFETY: context is current; enable alpha blending for UI art/text.
+    // SAFETY: context is current; enable alpha blending for overlay art/text.
     unsafe { glEnable(GL_BLEND) };
     // SAFETY: context is current; standard alpha blend.
     unsafe { glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) };
@@ -929,35 +955,16 @@ fn draw_ui_layer(
     unsafe { glMatrixMode(GL_PROJECTION) };
     // SAFETY: context is current.
     unsafe { glLoadIdentity() };
-    // SAFETY: top-left origin pixel ortho volume for UI coordinates.
+    // SAFETY: top-left origin pixel ortho volume for overlay coordinates.
     unsafe { glOrtho(0.0, f64::from(width), f64::from(height), 0.0, -1.0, 1.0) };
     // SAFETY: context is current; modelview reset.
     unsafe { glMatrixMode(GL_MODELVIEW) };
     // SAFETY: context is current.
     unsafe { glLoadIdentity() };
-    for draw in &runtime.host.draws {
-        let texture = usize::try_from(draw.shader.checked_sub(1).unwrap_or(-1))
-            .ok()
-            .and_then(|index| textures.get(index).copied().flatten())
-            .unwrap_or(fallback_id);
-        // SAFETY: context is current and texture id was uploaded on this context.
-        unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
-        // SAFETY: plain color call with UI draw color.
-        unsafe {
-            glColor4f(draw.color[0], draw.color[1], draw.color[2], draw.color[3]);
-        };
-        let vertices = quad_vertices(draw);
-        // SAFETY: immediate-mode textured triangles; vertices are local data.
-        unsafe {
-            glBegin(GL_TRIANGLES);
-            for vertex in &vertices {
-                glTexCoord2f(vertex.u, vertex.v);
-                glVertex2f(vertex.x, vertex.y);
-            }
-            glEnd();
-        }
-    }
-    // SAFETY: context is current; disable blending after UI pass.
+}
+
+fn end_2d_pass(map: &BspMap) {
+    // SAFETY: context is current; disable blending after overlay pass.
     unsafe { glDisable(GL_BLEND) };
     // SAFETY: context is current; restore opaque white for map rendering.
     unsafe { glColor4f(1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32) };
@@ -995,6 +1002,314 @@ fn draw_ui_layer(
     }
 }
 
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "background UI draw list pass: state setup, quads and restore"
+)]
+fn draw_ui_layer(
+    runtime: &UiVmRuntime<'_>,
+    textures: &[Option<u32>],
+    fallback_id: u32,
+    map: &BspMap,
+    width: i32,
+    height: i32,
+) {
+    if runtime.host.draws.is_empty() {
+        return;
+    }
+    begin_2d_pass(width, height);
+    for draw in &runtime.host.draws {
+        let texture = draw
+            .shader
+            .checked_sub(1)
+            .and_then(|value| usize::try_from(value).ok())
+            .and_then(|index| textures.get(index).copied().flatten())
+            .unwrap_or(fallback_id);
+        // SAFETY: context is current and texture id was uploaded on this context.
+        unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+        // SAFETY: plain color call with UI draw color.
+        unsafe {
+            glColor4f(draw.color[0], draw.color[1], draw.color[2], draw.color[3]);
+        };
+        let vertices = quad_vertices(draw);
+        // SAFETY: immediate-mode textured triangles; vertices are local data.
+        unsafe {
+            glBegin(GL_TRIANGLES);
+            for vertex in &vertices {
+                glTexCoord2f(vertex.u, vertex.v);
+                glVertex2f(vertex.x, vertex.y);
+            }
+            glEnd();
+        }
+    }
+    end_2d_pass(map);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immediate-mode textured quad helper needs position, size and 4 UVs"
+)]
+fn draw_textured_quad(x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
+    let vertices = [
+        (x, y, u0, v0),
+        (x + w, y, u1, v0),
+        (x + w, y + h, u1, v1),
+        (x, y, u0, v0),
+        (x + w, y + h, u1, v1),
+        (x, y + h, u0, v1),
+    ];
+    // SAFETY: context is current; begins immediate-mode triangle batch.
+    unsafe { glBegin(GL_TRIANGLES) };
+    for (vx, vy, u, v) in vertices {
+        // SAFETY: context is current; immediate-mode texture coordinate call.
+        unsafe { glTexCoord2f(u, v) };
+        // SAFETY: context is current; immediate-mode vertex call.
+        unsafe { glVertex2f(vx, vy) };
+    }
+    // SAFETY: context is current; closes immediate-mode batch.
+    unsafe { glEnd() };
+}
+
+fn draw_raw_glyphs(
+    text: &[u8],
+    x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    font_texture: u32,
+    color: [f32; 4],
+) {
+    // SAFETY: context is current; font atlas texture id uploaded on this context.
+    unsafe { glBindTexture(GL_TEXTURE_2D, font_texture) };
+    // SAFETY: plain color call.
+    unsafe { glColor4f(color[0], color[1], color[2], color[3]) };
+    let mut cursor_x = x;
+    for &byte in text {
+        if byte > 32 && byte != 127 {
+            let (u0, v0, u1, v1) = glyph_uv(byte);
+            draw_textured_quad(cursor_x, y, char_w, char_h, u0, v0, u1, v1);
+        }
+        cursor_x += char_w;
+    }
+}
+
+fn draw_colored_glyphs(text: &[u8], x: f32, y: f32, char_w: f32, char_h: f32, font_texture: u32) {
+    // SAFETY: context is current; font atlas texture id uploaded on this context.
+    unsafe { glBindTexture(GL_TEXTURE_2D, font_texture) };
+    let mut cursor_x = x;
+    for cell in parse_colored(text) {
+        if cell.ch > 32 && cell.ch != 127 {
+            let color = COLOR_TABLE[usize::from(cell.color & 7)];
+            // SAFETY: plain color call for current glyph.
+            unsafe { glColor4f(color[0], color[1], color[2], color[3]) };
+            let (u0, v0, u1, v1) = glyph_uv(cell.ch);
+            draw_textured_quad(cursor_x, y, char_w, char_h, u0, v0, u1, v1);
+        }
+        cursor_x += char_w;
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "screen extent and positive scale are small non-negative values"
+)]
+fn console_columns(width: i32, scale: f32) -> usize {
+    let char_w = f64::from(SMALLCHAR_WIDTH * scale.clamp(1.0, 4.0));
+    let cols = (f64::from(width) / char_w).floor() as i64;
+    usize::try_from(cols.saturating_sub(2).max(20)).unwrap_or(80)
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "screen fraction 0..1 times positive pixel extent fits i32"
+)]
+fn frac_to_px(frac: f32, extent: i32) -> i32 {
+    (frac * int_to_f32(extent)) as i32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "row capacity from non-negative pixel height and positive cell height"
+)]
+fn row_capacity(height_px: f32, char_h: f32) -> usize {
+    if height_px <= 0.0 || char_h <= 0.0 {
+        return 0;
+    }
+    let rows = (height_px / char_h).floor() as i64;
+    usize::try_from(rows.max(0)).unwrap_or(0)
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "small console/glyph counts converted to f32 coordinates"
+)]
+fn usize_to_f32(value: usize) -> f32 {
+    value as f32
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "console overlay renderer needs console state, textures, target size and map for state restore"
+)]
+fn draw_console_layer(
+    console: &ConsoleState,
+    console_texture: u32,
+    font_texture: u32,
+    white_texture: u32,
+    map: &BspMap,
+    width: i32,
+    height: i32,
+    now_ms: u32,
+    show_notify: bool,
+) {
+    let scale = console.cvar_float("con_scale").clamp(1.0, 4.0);
+    let char_w = SMALLCHAR_WIDTH * scale;
+    let char_h = SMALLCHAR_HEIGHT * scale;
+    let width_f = int_to_f32(width);
+    let frac = console.display_frac();
+    if frac > 0.0 {
+        let lines_px = frac_to_px(frac, height);
+        if lines_px > 0 {
+            let lines_f = int_to_f32(lines_px);
+            begin_2d_pass(width, height);
+            // SAFETY: context is current; console texture id uploaded on this context.
+            unsafe { glBindTexture(GL_TEXTURE_2D, console_texture) };
+            // SAFETY: plain color call with slight translucency.
+            unsafe { glColor4f(1.0_f32, 1.0_f32, 1.0_f32, 0.94_f32) };
+            draw_textured_quad(0.0, 0.0, width_f, lines_f, 0.0, 0.0, 1.0, 1.0);
+            // SAFETY: context is current.
+            unsafe { glBindTexture(GL_TEXTURE_2D, white_texture) };
+            // SAFETY: red separator line under console.
+            unsafe { glColor4f(1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32) };
+            draw_textured_quad(
+                0.0,
+                (lines_f - 2.0).max(0.0),
+                width_f,
+                2.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            let input_y = lines_f - 2.0 * char_h;
+            let scroll = console.scroll();
+            if scroll > 0 {
+                draw_raw_glyphs(
+                    b"^^^^",
+                    char_w,
+                    input_y - char_h,
+                    char_w,
+                    char_h,
+                    font_texture,
+                    [1.0, 0.0, 0.0, 1.0],
+                );
+            }
+            let text_bottom = if scroll > 0 {
+                input_y - char_h
+            } else {
+                input_y
+            };
+            let rows = row_capacity(text_bottom, char_h);
+            let visible = console.visible_lines(rows);
+            let count = usize_to_f32(visible.len());
+            for (index, line) in visible.iter().enumerate() {
+                let y = text_bottom - (count - usize_to_f32(index)) * char_h;
+                draw_colored_glyphs(line, char_w, y, char_w, char_h, font_texture);
+            }
+            draw_raw_glyphs(
+                b"]",
+                char_w,
+                input_y,
+                char_w,
+                char_h,
+                font_texture,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            draw_raw_glyphs(
+                console.input(),
+                2.0 * char_w,
+                input_y,
+                char_w,
+                char_h,
+                font_texture,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            if (now_ms / 400).is_multiple_of(2) {
+                let cursor_x = 2.0 * char_w + usize_to_f32(console.cursor()) * char_w;
+                // SAFETY: context is current.
+                unsafe { glBindTexture(GL_TEXTURE_2D, white_texture) };
+                // SAFETY: plain color call for cursor block.
+                unsafe { glColor4f(1.0_f32, 1.0_f32, 1.0_f32, 0.85_f32) };
+                draw_textured_quad(cursor_x, input_y, 2.0, char_h, 0.0, 0.0, 0.0, 0.0);
+            }
+            let version = b"Q3 1.32b";
+            let version_x = width_f - (usize_to_f32(version.len()) + 1.0) * char_w;
+            draw_raw_glyphs(
+                version,
+                version_x,
+                lines_f - char_h,
+                char_w,
+                char_h,
+                font_texture,
+                [1.0, 0.0, 0.0, 1.0],
+            );
+            end_2d_pass(map);
+            return;
+        }
+    }
+    if !console.is_open() && show_notify {
+        let notify = console.notify_lines(now_ms, 8);
+        if !notify.is_empty() {
+            let rows = notify.len();
+            begin_2d_pass(width, height);
+            // SAFETY: context is current.
+            unsafe { glBindTexture(GL_TEXTURE_2D, white_texture) };
+            // SAFETY: plain color call for translucent toast background.
+            unsafe { glColor4f(0.0_f32, 0.0_f32, 0.0_f32, 0.35_f32) };
+            draw_textured_quad(
+                0.0,
+                0.0,
+                width_f,
+                usize_to_f32(rows) * char_h + 8.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            for (index, line) in notify.iter().enumerate() {
+                draw_colored_glyphs(
+                    line,
+                    char_w,
+                    4.0 + usize_to_f32(index) * char_h,
+                    char_w,
+                    char_h,
+                    font_texture,
+                );
+            }
+            end_2d_pass(map);
+        }
+    }
+}
+
+fn sync_host_cvars_to_console(host: &UiVmHost, console: &mut ConsoleState) {
+    for (name, value) in &host.cvars {
+        console.set_cvar_external(name, &value.string);
+    }
+}
+
+fn sync_console_cvars_to_host(console: &ConsoleState, host: &mut UiVmHost) {
+    for name in console.cvar_names() {
+        let value = console.cvar_string(&name);
+        host.set_cvar_from_string(&name, &value);
+    }
+}
+
 /// Open a window with an OpenGL context and render the parsed BSP map.
 ///
 /// # Errors
@@ -1019,6 +1334,8 @@ pub(crate) fn run_window(
     sensitivity: f32,
     noclip: bool,
     screenshot: Option<&std::path::Path>,
+    console_open: bool,
+    console_cmd: Option<&str>,
 ) -> Result<(), PlatformError> {
     let width_i32 = c_int::try_from(width).unwrap_or(1280);
     let height_i32 = c_int::try_from(height).unwrap_or(720);
@@ -1061,6 +1378,8 @@ pub(crate) fn run_window(
     let _ = unsafe { SDL_GL_SetSwapInterval(1) };
     // SAFETY: context is current and dimensions are valid.
     unsafe { glViewport(0, 0, width_i32, height_i32) };
+    // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing.
+    unsafe { SDL_StartTextInput() };
 
     let shader_info = paks
         .shader_info()
@@ -1119,6 +1438,48 @@ pub(crate) fn run_window(
     let white_texture = upload_texture(1, 1, GL_RGBA, &white_pixel);
     let mut ui_runtime = open_ui_runtime(paks, width_i32, height_i32);
     let mut ui_textures: Vec<Option<u32>> = Vec::new();
+    let mut console = ConsoleState::new();
+    let console_texture =
+        load_ui_shader_texture("console", paks, &shader_info, white_texture, fallback_id);
+    let console_font_texture = load_ui_shader_texture(
+        "gfx/2d/bigchars",
+        paks,
+        &shader_info,
+        white_texture,
+        fallback_id,
+    );
+    console.set_columns(console_columns(width_i32, console.cvar_float("con_scale")));
+    console.print(&format!(
+        "ioquake3 (Rust port) - map loaded: {} vertices, {} surfaces, {} entities\n",
+        map.vertex_count,
+        map.surfaces.len(),
+        map.entities.len()
+    ));
+    console.print(
+        "Press ~ or ` to open the console. Commands: echo, set, toggle, print, cvarlist, cmdlist, quit\n",
+    );
+    if let Some(runtime) = ui_runtime.as_mut() {
+        sync_host_cvars_to_console(&runtime.host, &mut console);
+        for line in runtime.host.prints.drain(..) {
+            console.print(&line);
+        }
+        for command in runtime.host.commands.drain(..) {
+            console.exec_ui_command(&command);
+        }
+        sync_console_cvars_to_host(&console, &mut runtime.host);
+    }
+    if console_open {
+        console.open();
+    }
+    if let Some(command) = console_cmd {
+        console.exec_ui_command(command);
+        if let Some(runtime) = ui_runtime.as_mut() {
+            sync_console_cvars_to_host(&console, &mut runtime.host);
+        }
+    }
+    if console.take_quit() {
+        return Ok(());
+    }
     let (marker_positions, marker_texcoords, marker_draws, marker_origins) = build_marker_mesh(map);
     let mut collected = vec![false; marker_origins.len()];
     let mut fire_flash = 0_u32;
@@ -1256,20 +1617,41 @@ pub(crate) fn run_window(
     let mut frame = 0_u32;
     let mut fps = 60.0_f32;
     let mut ui_fullscreen = false;
+    let mut swallow_text_input = false;
     loop {
         // SAFETY: event is a valid writable SDL_Event-sized buffer.
         while unsafe { SDL_PollEvent(&raw mut event) } != 0 {
             if event.kind == SDL_QUIT {
                 return Ok(());
             }
-            let Some(runtime) = ui_runtime.as_mut() else {
-                continue;
-            };
-            let ui_catcher = runtime.host.catcher & KEYCATCH_UI != 0;
             match event.kind {
                 SDL_KEYDOWN | SDL_KEYUP => {
                     let down = event.kind == SDL_KEYDOWN;
-                    if let Some(key) = q3_key_from_sym(event.data_i32(20)) {
+                    let scancode = event.data_i32(16);
+                    let sym = event.data_i32(20);
+                    let mods = event.data_u16(24);
+                    let shift = mods & 0x0003 != 0;
+                    let ctrl = mods & 0x00C0 != 0;
+                    if down && (sym == 96 || sym == 126 || scancode == 53 || (sym == 27 && shift)) {
+                        console.toggle();
+                        swallow_text_input = true;
+                        continue;
+                    }
+                    if console.is_open() {
+                        if down && sym == 27 {
+                            console.close();
+                            continue;
+                        }
+                        if down && let Some(key) = console_key_from_sym(sym) {
+                            console.handle_key(key, ctrl, shift);
+                        }
+                        continue;
+                    }
+                    let Some(runtime) = ui_runtime.as_mut() else {
+                        continue;
+                    };
+                    let ui_catcher = runtime.host.catcher & KEYCATCH_UI != 0;
+                    if let Some(key) = q3_key_from_sym(sym) {
                         if ui_catcher {
                             if let Err(error) = runtime.key_event(key, i32::from(down)) {
                                 eprintln!("ioquake3: UI key event: {error}");
@@ -1282,7 +1664,32 @@ pub(crate) fn run_window(
                         }
                     }
                 }
-                SDL_MOUSEMOTION if ui_catcher => {
+                SDL_TEXTINPUT => {
+                    let text = event.text_bytes();
+                    if swallow_text_input {
+                        swallow_text_input = false;
+                        if text == b"`" || text == b"~" {
+                            continue;
+                        }
+                    }
+                    if console.is_open() {
+                        for &byte in text {
+                            if (32..=126).contains(&byte) {
+                                console.handle_char(char::from(byte));
+                            }
+                        }
+                    }
+                }
+                SDL_MOUSEMOTION => {
+                    if console.is_open() {
+                        continue;
+                    }
+                    let Some(runtime) = ui_runtime.as_mut() else {
+                        continue;
+                    };
+                    if runtime.host.catcher & KEYCATCH_UI == 0 {
+                        continue;
+                    }
                     let dx = scale_mouse_delta(event.data_i32(28), 640, width_i32);
                     let dy = scale_mouse_delta(event.data_i32(32), 480, height_i32);
                     if (dx != 0 || dy != 0)
@@ -1291,7 +1698,16 @@ pub(crate) fn run_window(
                         eprintln!("ioquake3: UI mouse event: {error}");
                     }
                 }
-                SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP if ui_catcher => {
+                SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
+                    if console.is_open() {
+                        continue;
+                    }
+                    let Some(runtime) = ui_runtime.as_mut() else {
+                        continue;
+                    };
+                    if runtime.host.catcher & KEYCATCH_UI == 0 {
+                        continue;
+                    }
                     let down = event.kind == SDL_MOUSEBUTTONDOWN;
                     if let Some(key) = q3_mouse_key(event.data_u8(16))
                         && let Err(error) = runtime.key_event(key, i32::from(down))
@@ -1311,19 +1727,41 @@ pub(crate) fn run_window(
             ticks_to_seconds(now.wrapping_sub(prev_ticks)).min(0.1_f32)
         };
         prev_ticks = now;
+        console.update(now, dt * 1000.0_f32);
+        let console_scale = console.cvar_float("con_scale").clamp(1.0, 4.0);
+        let columns = console_columns(width_i32, console_scale);
+        if console.columns() != columns {
+            console.set_columns(columns);
+        }
+        let now_i32 = i32::try_from(now & 0x7fff_ffff).unwrap_or(0);
+        let mut refresh_error = None;
         if let Some(runtime) = ui_runtime.as_mut() {
-            let now_i32 = i32::try_from(now & 0x7fff_ffff).unwrap_or(0);
+            sync_console_cvars_to_host(&console, &mut runtime.host);
             runtime.set_time_ms(now_i32);
             match runtime.refresh(now_i32) {
                 Ok(_) => {
                     ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
+                    sync_host_cvars_to_console(&runtime.host, &mut console);
+                    for line in runtime.host.prints.drain(..) {
+                        console.print(&line);
+                    }
+                    for command in runtime.host.commands.drain(..) {
+                        console.exec_ui_command(&command);
+                    }
+                    sync_console_cvars_to_host(&console, &mut runtime.host);
                 }
                 Err(error) => {
-                    eprintln!("ioquake3: UI refresh: {error}");
-                    ui_runtime = None;
-                    ui_fullscreen = false;
+                    refresh_error = Some(error);
                 }
             }
+        }
+        if let Some(error) = refresh_error {
+            eprintln!("ioquake3: UI refresh: {error}");
+            ui_runtime = None;
+            ui_fullscreen = false;
+        }
+        if console.should_quit() {
+            return Ok(());
         }
         if dt > 0.0_f32 {
             fps = fps * 0.9_f32 + (1.0_f32 / dt) * 0.1_f32;
@@ -1365,7 +1803,9 @@ pub(crate) fn run_window(
             // SAFETY: pointer is valid for numkeys bytes while SDL is initialized.
             unsafe { std::slice::from_raw_parts(keys_ptr, usize::try_from(numkeys).unwrap_or(512)) }
         };
-        if mouse.enabled {
+        let console_open = console.is_open();
+        let game_key = |scancode: usize| !console_open && key_down(keys, scancode);
+        if mouse.enabled && !console_open {
             let mut dx = 0_i32;
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
@@ -1380,7 +1820,7 @@ pub(crate) fn run_window(
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
         let mouse_buttons = unsafe { SDL_GetMouseState(&raw mut mouse_x, &raw mut mouse_y) };
-        let firing = key_down(keys, SDL_SCANCODE_F) || mouse_buttons & 1 != 0;
+        let firing = game_key(SDL_SCANCODE_F) || (!console_open && mouse_buttons & 1 != 0);
         if firing {
             let (aim, _, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
             let eye = [player[0], player[1], player[2] + 26.0_f32];
@@ -1418,7 +1858,7 @@ pub(crate) fn run_window(
         } else {
             fire_flash = fire_flash.saturating_sub(1);
         }
-        let crouching = key_down(keys, SDL_SCANCODE_LCTRL) || key_down(keys, SDL_SCANCODE_C);
+        let crouching = game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C);
         let target_eye = if crouching {
             CROUCH_EYE_HEIGHT
         } else {
@@ -1429,27 +1869,27 @@ pub(crate) fn run_window(
         if noclip {
             let (fly_forward, fly_right, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
             let mut fly = [0.0_f32; 3];
-            if key_down(keys, SDL_SCANCODE_W) {
+            if game_key(SDL_SCANCODE_W) {
                 fly = vector_add(&fly, &fly_forward);
             }
-            if key_down(keys, SDL_SCANCODE_S) {
+            if game_key(SDL_SCANCODE_S) {
                 fly = vector_subtract(&fly, &fly_forward);
             }
-            if key_down(keys, SDL_SCANCODE_D) {
+            if game_key(SDL_SCANCODE_D) {
                 fly = vector_add(&fly, &fly_right);
             }
-            if key_down(keys, SDL_SCANCODE_A) {
+            if game_key(SDL_SCANCODE_A) {
                 fly = vector_subtract(&fly, &fly_right);
             }
-            if key_down(keys, SDL_SCANCODE_SPACE) {
+            if game_key(SDL_SCANCODE_SPACE) {
                 fly[2] += 1.0_f32;
             }
-            if key_down(keys, SDL_SCANCODE_LCTRL) || key_down(keys, SDL_SCANCODE_C) {
+            if game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C) {
                 fly[2] -= 1.0_f32;
             }
             if vector_length(&fly) > 0.0_f32 {
                 let _ = vector_normalize(&mut fly);
-                let speed = if key_down(keys, SDL_SCANCODE_LSHIFT) {
+                let speed = if game_key(SDL_SCANCODE_LSHIFT) {
                     SPRINT_SPEED
                 } else {
                     MOVE_SPEED
@@ -1462,23 +1902,23 @@ pub(crate) fn run_window(
             vel_z = 0.0_f32;
             on_ground = false;
         } else {
-            if key_down(keys, SDL_SCANCODE_W) {
+            if game_key(SDL_SCANCODE_W) {
                 wish = vector_add(&wish, &forward_h);
             }
-            if key_down(keys, SDL_SCANCODE_S) {
+            if game_key(SDL_SCANCODE_S) {
                 wish = vector_subtract(&wish, &forward_h);
             }
-            if key_down(keys, SDL_SCANCODE_D) {
+            if game_key(SDL_SCANCODE_D) {
                 wish = vector_add(&wish, &right_h);
             }
-            if key_down(keys, SDL_SCANCODE_A) {
+            if game_key(SDL_SCANCODE_A) {
                 wish = vector_subtract(&wish, &right_h);
             }
             if vector_length(&wish) > 0.0_f32 {
                 let _ = vector_normalize(&mut wish);
                 let speed = if crouching {
                     CROUCH_SPEED
-                } else if key_down(keys, SDL_SCANCODE_LSHIFT) {
+                } else if game_key(SDL_SCANCODE_LSHIFT) {
                     SPRINT_SPEED
                 } else {
                     MOVE_SPEED
@@ -1490,7 +1930,7 @@ pub(crate) fn run_window(
             move_player_axis(&collider, &mut player, dx, 0);
             move_player_axis(&collider, &mut player, dy, 1);
 
-            if key_down(keys, SDL_SCANCODE_SPACE) && on_ground {
+            if game_key(SDL_SCANCODE_SPACE) && on_ground {
                 vel_z = JUMP_SPEED;
             }
             let old_z = player[2];
@@ -1654,6 +2094,17 @@ pub(crate) fn run_window(
                 height_i32,
             );
         }
+        draw_console_layer(
+            &console,
+            console_texture,
+            console_font_texture,
+            white_texture,
+            map,
+            width_i32,
+            height_i32,
+            now,
+            !ui_fullscreen,
+        );
         if let Some(path) = screenshot
             && frame + 1 == frames.unwrap_or(1)
         {
@@ -1687,6 +2138,33 @@ mod tests {
         assert_eq!(q3_key_from_sym(0x4000_0058), Some(169));
         assert_eq!(q3_key_from_sym(0x4000_00E1), Some(138));
         assert_eq!(q3_key_from_sym(0x7fff_ffff), None);
+    }
+
+    #[test]
+    fn maps_sdl_backspace_delete_and_console_keys() {
+        assert_eq!(q3_key_from_sym(8), Some(127));
+        assert_eq!(q3_key_from_sym(127), Some(140));
+        assert_eq!(console_key_from_sym(8), Some(127));
+        assert_eq!(console_key_from_sym(127), Some(140));
+        assert_eq!(console_key_from_sym(0x4000_004C), Some(140));
+        assert_eq!(console_key_from_sym(0x4000_0052), Some(132));
+        assert_eq!(console_key_from_sym(0x4000_0058), Some(169));
+        assert_eq!(console_key_from_sym(96), None);
+        assert_eq!(console_columns(1280, 1.0), 158);
+        assert_eq!(console_columns(640, 4.0), 20);
+    }
+
+    #[test]
+    fn sdl_event_accessors_match_sdl2_layout() {
+        let mut event = SdlEvent::default();
+        event.data[16..20].copy_from_slice(&0x4000_0052_i32.to_ne_bytes());
+        event.data[20..22].copy_from_slice(&0x0003_u16.to_ne_bytes());
+        event.data[8..14].copy_from_slice(b"hello\0");
+        assert_eq!(event.data_i32(20), 0x4000_0052);
+        assert_eq!(event.data_u16(24), 0x0003);
+        assert_eq!(event.text_bytes(), b"hello");
+        assert_eq!(event.data_u8(12), b'h');
+        assert_eq!(event.data_u8(17), 0);
     }
 
     #[test]
