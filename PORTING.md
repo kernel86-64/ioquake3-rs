@@ -133,6 +133,7 @@ after the window is proven on real assets.
   | Client UI presentation: SDL key/mouse mapping, texture candidates, quad vertices, host shader handle lookup | 7 client unit tests + asset-backed window screenshot | 0 |
   | Client console: scrollback/wrap/colors, line editor, history, completion, builtins/cvars, notify/scrollback, SDL layout/mappings, console rendering | 22 client unit tests (16 console state + 4 font/color helpers + 2 platform mappings) + window screenshots (`--console`, `--console-cmd`) | 0 |
   | World/3D rendering: BSP surface-index remap + spawn-floor collision, MD3 parser + packed normal decoder, item pickup models, shader flags + lightmap overbright, model normal shading/blending | 14 new tests across client/qcommon (144 workspace tests debug+release) + real-asset q3dm1/q3dm7/menu screenshots | 0 |
+  | Multi-stage shader parser + stage renderer, sky/trans blend modes, tcMod scroll/rotate/scale/turb, animMap cycling, first-person plasma viewmodel with bob/fire-kick | 8 new tests (4 pak shader parser, 3 view_bob, 1 viewmodel viewport/anim; 152 workspace tests debug+release) + real-asset screenshots | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -223,7 +224,7 @@ after the window is proven on real assets.
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 144 passed.
+- `cargo test --offline --release --all-targets --all-features` — 152 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -384,3 +385,27 @@ its spawn floor after 180 frames; q3dm7 3D wall torch model visible), main
 menu renders the 3D banner logo, item models show textures/normal shading in
 q3dm1/q3dm7, and `cargo fmt --check` / `cargo clippy --all-targets
 --all-features` are clean (144 workspace tests debug+release).
+
+### HW12 — multi-stage Q3 shader rendering + first-person weapon viewmodel
+
+`crates/qcommon/src/pak.rs` now parses full multi-stage shader scripts with a
+brace-aware state machine: `BlendFactor`, `RgbGen`, `AlphaGen`, `TcGen`,
+`TcMod` (scroll/scale/rotate/turb/stretch), `ShaderStage` (map/animMap,
+blendFunc aliases, depthWrite, lightmap/white/none special maps), `SkyParms`,
+`cull`, `fog` and surfaceparm lists, while preserving the old fallback fields.
+
+`crates/client/src/platform.rs` builds `PreparedShader`/`PreparedStage`
+texture sets and renders BSP world surfaces through single-unit stage passes
+(lightmap `$lightmap`, texture, additive/alpha/multiply blend functions,
+`animMap` frame cycling, `tcMod` texture-matrix scrolling/rotation/scaling,
+`GL_LEQUAL` coplanar passes) with opaque/transparent passes and per-stage
+blend state. This restores real world textures under lightmaps and animated
+sky/flame/liquid layers (`q3dm1`, `q3dm7` real-asset screenshots verified).
+
+First-person 3D weapon viewmodel: `models/weapons2/plasma/plasma.md3` is
+loaded with the existing MD3/texture pipeline and drawn in a dedicated
+lower-right 3D viewport (`draw_viewmodel`) with textured/shaded/fire-blended
+surfaces, movement bob/roll (`view_bob.rs`: `weapon_bob`, `fire_kick`), and
+fire recoil; hidden while a fullscreen menu is active. The main menu continues
+to show the 3D banner5.md3 logo. Added parser/shader/viewmodel/anim unit tests
+(152 workspace tests debug+release), clippy/fmt clean.

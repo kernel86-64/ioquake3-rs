@@ -9,6 +9,7 @@ mod md3;
 mod md3_normal;
 mod platform;
 mod ui_present;
+mod view_bob;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

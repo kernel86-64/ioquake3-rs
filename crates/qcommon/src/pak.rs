@@ -41,13 +41,225 @@ fn usize_at(data: &[u8], off: usize) -> Option<usize> {
     u32_at(data, off).and_then(|v| usize::try_from(v).ok())
 }
 
+/// Blend factor from a `blendFunc` shader directive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BlendFactor {
+    #[default]
+    One,
+    Zero,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstColor,
+    OneMinusDstColor,
+    SrcColor,
+    OneMinusSrcColor,
+    SrcAlphaSaturate,
+    DstAlpha,
+    OneMinusDstAlpha,
+}
+
+impl BlendFactor {
+    /// Parse a Quake III blend factor name (case-insensitive, optional `GL_` prefix).
+    pub fn parse(token: &str) -> Option<Self> {
+        let token = token.trim_matches('"').to_ascii_lowercase();
+        let normalized = token.strip_prefix("gl_").unwrap_or(token.as_str());
+        let factor = match normalized {
+            "one" => Self::One,
+            "zero" => Self::Zero,
+            "src_alpha" | "srcalpha" => Self::SrcAlpha,
+            "one_minus_src_alpha" | "oneminussrcalpha" | "om_src_alpha" => Self::OneMinusSrcAlpha,
+            "dst_color" | "dstcolor" => Self::DstColor,
+            "one_minus_dst_color" | "oneminusdstcolor" => Self::OneMinusDstColor,
+            "src_color" | "srccolor" => Self::SrcColor,
+            "one_minus_src_color" | "oneminussrccolor" => Self::OneMinusSrcColor,
+            "src_alpha_saturate" | "srcalphasaturate" => Self::SrcAlphaSaturate,
+            "dst_alpha" | "dstalpha" => Self::DstAlpha,
+            "one_minus_dst_alpha" | "oneminusdstalpha" => Self::OneMinusDstAlpha,
+            _ => return None,
+        };
+        Some(factor)
+    }
+}
+
+/// RGB generation mode for a shader stage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RgbGen {
+    #[default]
+    Identity,
+    IdentityLighting,
+    Entity,
+    OneMinusEntity,
+    Vertex,
+    OneMinusVertex,
+    Wave,
+    ExactVertex,
+    ExactEntity,
+    Custom,
+}
+
+/// Alpha generation mode for a shader stage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AlphaGen {
+    #[default]
+    Identity,
+    Wave,
+    OneMinusEntity,
+    Entity,
+    Vertex,
+    OneMinusVertex,
+    Custom,
+}
+
+/// Texture coordinate generation mode for a shader stage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TcGen {
+    #[default]
+    Texture,
+    Lightmap,
+    Identity,
+    Environment,
+    Vector,
+}
+
+/// Texture coordinate animation/modifier for a shader stage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TcMod {
+    Scroll {
+        scroll: [f32; 2],
+    },
+    Scale {
+        scale: [f32; 2],
+    },
+    Rotate {
+        speed: f32,
+    },
+    Stretch {
+        amplitude: f32,
+        waveform: f32,
+    },
+    Turb {
+        amplitude: f32,
+        frequency: f32,
+        phase: f32,
+    },
+}
+
+fn parse_f32_token(tokens: &[&str], index: usize) -> Option<f32> {
+    tokens.get(index)?.trim_matches('"').parse::<f32>().ok()
+}
+
+impl TcMod {
+    /// Parse a `tcMod` directive from tokens, with or without a leading `tcMod`.
+    pub fn parse(tokens: &[&str]) -> Option<Self> {
+        let tokens = if tokens
+            .first()
+            .is_some_and(|token| token.eq_ignore_ascii_case("tcmod"))
+        {
+            tokens.get(1..)?
+        } else {
+            tokens
+        };
+        let kind = *tokens.first()?;
+        let args = tokens.get(1..).unwrap_or_default();
+        let modifier = match kind.to_ascii_lowercase().as_str() {
+            "scroll" => Self::Scroll {
+                scroll: [
+                    parse_f32_token(args, 0).unwrap_or(0.0),
+                    parse_f32_token(args, 1).unwrap_or(0.0),
+                ],
+            },
+            "scale" => Self::Scale {
+                scale: [
+                    parse_f32_token(args, 0).unwrap_or(1.0),
+                    parse_f32_token(args, 1).unwrap_or(1.0),
+                ],
+            },
+            "rotate" => Self::Rotate {
+                speed: parse_f32_token(args, 0).unwrap_or(0.0),
+            },
+            "stretch" => {
+                let numbers: Vec<f32> = args
+                    .iter()
+                    .filter_map(|token| token.trim_matches('"').parse::<f32>().ok())
+                    .collect();
+                let amplitude = numbers.first().copied().unwrap_or(0.0);
+                let waveform = numbers.get(1).copied().unwrap_or(0.0);
+                Self::Stretch {
+                    amplitude,
+                    waveform,
+                }
+            }
+            "turb" => Self::Turb {
+                amplitude: parse_f32_token(args, 0).unwrap_or(0.0),
+                frequency: parse_f32_token(args, 1).unwrap_or(0.0),
+                phase: parse_f32_token(args, 2).unwrap_or(0.0),
+            },
+            _ => return None,
+        };
+        Some(modifier)
+    }
+}
+
+/// One render stage of a shader, parsed from a nested `{ ... }` block.
+#[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent shader stage map and depth flags"
+)]
+pub struct ShaderStage {
+    pub map_image: Option<String>,
+    pub anim_frames: Vec<String>,
+    pub anim_freq: f32,
+    pub blend_src: BlendFactor,
+    pub blend_dst: BlendFactor,
+    pub blend_func_set: bool,
+    pub rgb_gen: RgbGen,
+    pub alpha_gen: AlphaGen,
+    pub tc_gen: TcGen,
+    pub tc_mods: Vec<TcMod>,
+    pub depth_write: bool,
+    pub is_lightmap: bool,
+    pub is_white: bool,
+    pub is_none: bool,
+}
+
+impl Default for ShaderStage {
+    fn default() -> Self {
+        Self {
+            map_image: None,
+            anim_frames: Vec::new(),
+            anim_freq: 0.0,
+            blend_src: BlendFactor::One,
+            blend_dst: BlendFactor::Zero,
+            blend_func_set: false,
+            rgb_gen: RgbGen::Identity,
+            alpha_gen: AlphaGen::Identity,
+            tc_gen: TcGen::Texture,
+            tc_mods: Vec::new(),
+            depth_write: false,
+            is_lightmap: false,
+            is_white: false,
+            is_none: false,
+        }
+    }
+}
+
+/// Sky box parameters from a `skyparms` directive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkyParms {
+    pub outerbox: Option<String>,
+    pub cloud_height: f32,
+    pub innerbox: Option<String>,
+}
+
 /// Minimal shader-script info needed by the thin renderer.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors independent shader script surface flags and blend mode"
 )]
 pub struct ShaderInfo {
+    // Single-stage fallback fields kept for existing renderer/client paths.
     pub editor_image: Option<String>,
     pub map_image: Option<String>,
     pub map_image2: Option<String>,
@@ -55,6 +267,12 @@ pub struct ShaderInfo {
     pub sky: bool,
     pub transparent: bool,
     pub blend_add: bool,
+    // Full multi-stage shader metadata.
+    pub stages: Vec<ShaderStage>,
+    pub skyparms: Option<SkyParms>,
+    pub cull_none: bool,
+    pub fog: bool,
+    pub surfaceparms: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -309,117 +527,276 @@ impl PakSet {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "linear shader script parser kept together for parity review"
-)]
-fn parse_shader_scripts(bytes: &[u8], out: &mut HashMap<String, ShaderInfo>) {
-    let text = String::from_utf8_lossy(bytes);
-    let mut current = String::new();
-    let mut info = ShaderInfo::default();
-    let mut depth = 0_usize;
-    for raw_line in text.lines() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
+fn clean_path(token: &str) -> String {
+    token.trim_matches('"').to_string()
+}
+
+fn record_fallback_map(info: &mut ShaderInfo, target: &str) {
+    if target.starts_with('$') || target.starts_with('*') {
+        return;
+    }
+    if info.map_image.is_none() {
+        info.map_image = Some(target.to_string());
+    } else if info.map_image2.is_none() && info.map_image.as_deref() != Some(target) {
+        info.map_image2 = Some(target.to_string());
+    }
+}
+
+fn parse_rgb_gen(token: &str) -> RgbGen {
+    match token.to_ascii_lowercase().as_str() {
+        "identitylighting" | "identity_lighting" => RgbGen::IdentityLighting,
+        "entity" => RgbGen::Entity,
+        "oneminusentity" | "one_minus_entity" => RgbGen::OneMinusEntity,
+        "vertex" => RgbGen::Vertex,
+        "oneminusvertex" | "one_minus_vertex" => RgbGen::OneMinusVertex,
+        "wave" => RgbGen::Wave,
+        "exactvertex" | "exact_vertex" => RgbGen::ExactVertex,
+        "exactentity" | "exact_entity" => RgbGen::ExactEntity,
+        "custom" => RgbGen::Custom,
+        _ => RgbGen::Identity,
+    }
+}
+
+fn parse_alpha_gen(token: &str) -> AlphaGen {
+    match token.to_ascii_lowercase().as_str() {
+        "wave" => AlphaGen::Wave,
+        "oneminusentity" | "one_minus_entity" => AlphaGen::OneMinusEntity,
+        "entity" => AlphaGen::Entity,
+        "vertex" => AlphaGen::Vertex,
+        "oneminusvertex" | "one_minus_vertex" => AlphaGen::OneMinusVertex,
+        "custom" => AlphaGen::Custom,
+        _ => AlphaGen::Identity,
+    }
+}
+
+fn parse_tc_gen(token: &str) -> TcGen {
+    match token.to_ascii_lowercase().as_str() {
+        "lightmap" => TcGen::Lightmap,
+        "identity" => TcGen::Identity,
+        "environment" => TcGen::Environment,
+        "vector" => TcGen::Vector,
+        _ => TcGen::Texture,
+    }
+}
+
+fn parse_blend_args(args: &[&str]) -> (BlendFactor, BlendFactor) {
+    let Some(first) = args.first() else {
+        return (BlendFactor::One, BlendFactor::Zero);
+    };
+    match first.trim_matches('"').to_ascii_lowercase().as_str() {
+        "add" | "gl_add" => return (BlendFactor::One, BlendFactor::One),
+        "blend" => return (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha),
+        "filter" => return (BlendFactor::DstColor, BlendFactor::Zero),
+        _ => {}
+    }
+    let src = BlendFactor::parse(first).unwrap_or_default();
+    let dst = args
+        .get(1)
+        .and_then(|token| BlendFactor::parse(token))
+        .unwrap_or(BlendFactor::Zero);
+    (src, dst)
+}
+
+fn parse_shader_top_level(statement: &str, info: &mut ShaderInfo) {
+    let mut parts = statement.split_whitespace();
+    let Some(directive) = parts.next() else {
+        return;
+    };
+    if directive.eq_ignore_ascii_case("qer_editorimage") {
+        if let Some(path) = parts.next() {
+            info.editor_image = Some(clean_path(path));
         }
-        if depth == 0 {
-            if line == "{" {
-                depth = 1;
-            } else if let Some(header) = line.strip_suffix('{') {
-                current = header.trim().to_string();
-                info = ShaderInfo::default();
-                depth = 1;
-            } else {
-                current = line.to_string();
-                info = ShaderInfo::default();
-            }
-            continue;
-        }
-        let opens = line.matches('{').count();
-        let closes = line.matches('}').count();
-        if opens == 0 && closes == 0 {
-            let mut parts = line.split_whitespace();
-            match parts.next() {
-                Some("qer_editorimage") if depth == 1 => {
-                    if let Some(path) = parts.next() {
-                        info.editor_image = Some(path.trim_matches('"').to_string());
-                    }
+    } else if directive.eq_ignore_ascii_case("surfaceparm") {
+        if let Some(name) = parts.next() {
+            let name = clean_path(name).to_ascii_lowercase();
+            info.surfaceparms.push(name.clone());
+            match name.as_str() {
+                "nodraw" => info.nodraw = true,
+                "fog" => {
+                    // Fog volumes are skipped as opaque geometry until the
+                    // volumetric fog pass exists; keeps existing behavior.
+                    info.fog = true;
+                    info.nodraw = true;
                 }
-                Some("surfaceparm") if depth == 1 => {
-                    // Fog volumes are not rendered as opaque geometry until the
-                    // volumetric fog pass exists; skipping avoids checker walls.
-                    match parts.next() {
-                        Some("nodraw" | "fog") => info.nodraw = true,
-                        Some("sky") => info.sky = true,
-                        Some("trans") => info.transparent = true,
-                        _ => {}
-                    }
-                }
-                Some("map") => {
-                    if let Some(target) = parts.next()
-                        && !target.starts_with('$')
-                        && !target.starts_with('*')
-                    {
-                        let target = target.trim_matches('"').to_string();
-                        if info.map_image.is_none() {
-                            info.map_image = Some(target);
-                        } else if info.map_image2.is_none()
-                            && info.map_image.as_deref() != Some(target.as_str())
-                        {
-                            info.map_image2 = Some(target);
-                        }
-                    }
-                }
-                Some("animMap") => {
-                    let _freq = parts.next();
-                    if let Some(target) = parts.next()
-                        && !target.starts_with('$')
-                        && !target.starts_with('*')
-                    {
-                        let target = target.trim_matches('"').to_string();
-                        if info.map_image.is_none() {
-                            info.map_image = Some(target);
-                        } else if info.map_image2.is_none()
-                            && info.map_image.as_deref() != Some(target.as_str())
-                        {
-                            info.map_image2 = Some(target);
-                        }
-                    }
-                }
-                Some("blendfunc") => {
-                    let rest: Vec<&str> = parts.collect();
-                    let joined = rest.join(" ").to_ascii_lowercase();
-                    let ones = rest
-                        .iter()
-                        .filter(|token| {
-                            token.eq_ignore_ascii_case("gl_one")
-                                || token.eq_ignore_ascii_case("one")
-                        })
-                        .count();
-                    if joined.contains("add") || ones >= 2 {
-                        info.blend_add = true;
-                        info.transparent = true;
-                    } else if joined.contains("blend")
-                        || joined.contains("src_alpha")
-                        || joined.contains("one_minus_src_alpha")
-                    {
-                        info.transparent = true;
-                    }
-                }
-                Some("alphafunc") => {
-                    info.transparent = true;
-                }
+                "sky" => info.sky = true,
+                "trans" => info.transparent = true,
                 _ => {}
             }
         }
-        depth = depth.saturating_add(opens).saturating_sub(closes);
-        if depth == 0 {
-            if !current.is_empty() {
-                out.insert(current.clone(), info.clone());
+    } else if directive.eq_ignore_ascii_case("skyparms") {
+        let mut sky_parms = SkyParms::default();
+        if let Some(outer) = parts.next()
+            && outer != "-"
+        {
+            sky_parms.outerbox = Some(clean_path(outer));
+        }
+        if let Some(height) = parts.next()
+            && let Ok(height) = height.trim_matches('"').parse::<f32>()
+        {
+            sky_parms.cloud_height = height;
+        }
+        if let Some(inner) = parts.next()
+            && inner != "-"
+        {
+            sky_parms.innerbox = Some(clean_path(inner));
+        }
+        info.skyparms = Some(sky_parms);
+        info.sky = true;
+    } else if directive.eq_ignore_ascii_case("cull")
+        && let Some(mode) = parts.next()
+    {
+        match mode.to_ascii_lowercase().as_str() {
+            "none" | "disable" | "twosided" => info.cull_none = true,
+            "back" | "front" => info.cull_none = false,
+            _ => {}
+        }
+    }
+}
+
+fn parse_shader_stage(statement: &str, stage: &mut ShaderStage, info: &mut ShaderInfo) {
+    let mut parts = statement.split_whitespace();
+    let Some(directive) = parts.next() else {
+        return;
+    };
+    if directive.eq_ignore_ascii_case("map") {
+        let Some(path) = parts.next() else {
+            return;
+        };
+        let path = clean_path(path);
+        if path.eq_ignore_ascii_case("$lightmap") {
+            stage.is_lightmap = true;
+        } else if path.eq_ignore_ascii_case("$whiteimage")
+            || path.eq_ignore_ascii_case("$white")
+            || path.eq_ignore_ascii_case("*white")
+        {
+            stage.is_white = true;
+        } else if path.eq_ignore_ascii_case("$none") {
+            stage.is_none = true;
+        }
+        if !path.starts_with('$') && !path.starts_with('*') {
+            if stage.map_image.is_none() {
+                stage.map_image = Some(path.clone());
             }
-            current.clear();
-            info = ShaderInfo::default();
+            record_fallback_map(info, &path);
+        }
+    } else if directive.eq_ignore_ascii_case("animMap") {
+        if let Some(freq) = parts.next() {
+            stage.anim_freq = freq.trim_matches('"').parse::<f32>().unwrap_or(0.0);
+        }
+        let frames: Vec<String> = parts
+            .map(clean_path)
+            .filter(|path| !path.is_empty() && !path.starts_with('$') && !path.starts_with('*'))
+            .collect();
+        if let Some(first) = frames.first() {
+            stage.map_image = Some(first.clone());
+            record_fallback_map(info, first);
+        }
+        stage.anim_frames = frames;
+    } else if directive.eq_ignore_ascii_case("blendfunc") {
+        let args: Vec<&str> = parts.collect();
+        let (src, dst) = parse_blend_args(&args);
+        stage.blend_src = src.clone();
+        stage.blend_dst = dst.clone();
+        stage.blend_func_set = true;
+        if src == BlendFactor::One && dst == BlendFactor::One {
+            info.blend_add = true;
+            info.transparent = true;
+        } else if !(src == BlendFactor::One && dst == BlendFactor::Zero) {
+            info.transparent = true;
+        }
+    } else if directive.eq_ignore_ascii_case("rgbgen") {
+        if let Some(mode) = parts.next() {
+            stage.rgb_gen = parse_rgb_gen(mode);
+        }
+    } else if directive.eq_ignore_ascii_case("alphagen") {
+        if let Some(mode) = parts.next() {
+            stage.alpha_gen = parse_alpha_gen(mode);
+        }
+    } else if directive.eq_ignore_ascii_case("tcgen") {
+        if let Some(mode) = parts.next() {
+            stage.tc_gen = parse_tc_gen(mode);
+        }
+    } else if directive.eq_ignore_ascii_case("tcmod") {
+        let args: Vec<&str> = parts.collect();
+        if let Some(modifier) = TcMod::parse(&args) {
+            stage.tc_mods.push(modifier);
+        }
+    } else if directive.eq_ignore_ascii_case("depthwrite") {
+        stage.depth_write = true;
+    } else if directive.eq_ignore_ascii_case("alphafunc") {
+        info.transparent = true;
+    }
+}
+
+struct ShaderScriptParser<'a> {
+    out: &'a mut HashMap<String, ShaderInfo>,
+    current_name: Option<String>,
+    current_info: Option<ShaderInfo>,
+    current_stage: Option<ShaderStage>,
+}
+
+impl<'a> ShaderScriptParser<'a> {
+    fn new(out: &'a mut HashMap<String, ShaderInfo>) -> Self {
+        Self {
+            out,
+            current_name: None,
+            current_info: None,
+            current_stage: None,
+        }
+    }
+
+    fn statement(&mut self, statement: &str) {
+        match statement {
+            "{" => {
+                if self.current_name.is_some() && self.current_info.is_none() {
+                    self.current_info = Some(ShaderInfo::default());
+                } else if self.current_info.is_some() && self.current_stage.is_none() {
+                    self.current_stage = Some(ShaderStage::default());
+                }
+            }
+            "}" => {
+                if let Some(stage) = self.current_stage.take() {
+                    if let Some(info) = self.current_info.as_mut() {
+                        info.stages.push(stage);
+                    }
+                } else if let (Some(name), Some(info)) =
+                    (self.current_name.take(), self.current_info.take())
+                {
+                    self.out.insert(name, info);
+                }
+            }
+            _ => {
+                if self.current_name.is_none() {
+                    self.current_name = Some(statement.to_string());
+                } else if let Some(stage) = self.current_stage.as_mut() {
+                    if let Some(info) = self.current_info.as_mut() {
+                        parse_shader_stage(statement, stage, info);
+                    }
+                } else if let Some(info) = self.current_info.as_mut() {
+                    parse_shader_top_level(statement, info);
+                }
+            }
+        }
+    }
+}
+
+fn parse_shader_scripts(bytes: &[u8], out: &mut HashMap<String, ShaderInfo>) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut parser = ShaderScriptParser::new(out);
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("");
+        let mut rest = line;
+        while let Some(pos) = rest.find(['{', '}']) {
+            let before = rest[..pos].trim();
+            if !before.is_empty() {
+                parser.statement(before);
+            }
+            parser.statement(&rest[pos..=pos]);
+            rest = &rest[pos + 1..];
+        }
+        let tail = rest.trim();
+        if !tail.is_empty() {
+            parser.statement(tail);
         }
     }
 }
@@ -474,5 +851,214 @@ textures/test/flame
         let flame = out.get("textures/test/flame").expect("flame shader");
         assert_eq!(flame.map_image.as_deref(), Some("textures/test/f1.tga"));
         assert!(flame.blend_add);
+    }
+
+    #[test]
+    fn blend_factor_and_tcmod_parse_directly() {
+        assert_eq!(BlendFactor::parse("GL_ONE"), Some(BlendFactor::One));
+        assert_eq!(
+            BlendFactor::parse("one_minus_src_alpha"),
+            Some(BlendFactor::OneMinusSrcAlpha)
+        );
+        assert_eq!(BlendFactor::parse("not_a_factor"), None);
+        assert_eq!(
+            TcMod::parse(&["scroll", "0.5", "0.25"]),
+            Some(TcMod::Scroll {
+                scroll: [0.5, 0.25]
+            })
+        );
+        assert_eq!(
+            TcMod::parse(&["tcMod", "rotate", "90"]),
+            Some(TcMod::Rotate { speed: 90.0 })
+        );
+        assert_eq!(TcMod::parse(&["unknown", "1"]), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single synthetic shader exercises every stage directive together"
+    )]
+    fn shader_parser_builds_full_multistage_metadata() {
+        let script = br"
+textures/test/full {
+	qer_editorimage textures/test/editor.tga
+	surfaceparm fog
+	surfaceparm nomipmaps
+	surfaceparm nopicmip
+	cull none
+	skyparms env/xnight2 384 env/inner
+	{
+		map $lightmap
+		tcgen lightmap
+		depthWrite
+	}
+	{
+		map textures/test/base.tga
+		blendFunc GL_DST_COLOR GL_ZERO
+		tcMod scroll 0.1 0.2
+		tcMod scale 2 3
+		tcMod rotate 45
+	}
+	{
+		animMap 8 textures/test/f1.tga textures/test/f2.tga
+		blendfunc add
+		rgbGen wave sin 0 1 0 1
+		alphaGen wave
+		tcgen environment
+		tcMod turb 0 .5 0 9.6
+		tcMod stretch sin .8 .2 0 .2
+		alphaFunc GT0
+	}
+}
+textures/test/culled
+{
+	cull disable
+	surfaceparm sky
+	{
+		map textures/test/c.tga
+		blendfunc blend
+	}
+}
+";
+        let mut out = HashMap::new();
+        parse_shader_scripts(script, &mut out);
+        let full = out.get("textures/test/full").expect("full shader");
+        assert_eq!(full.stages.len(), 3);
+        assert_eq!(
+            full.editor_image.as_deref(),
+            Some("textures/test/editor.tga")
+        );
+        assert!(full.fog);
+        assert!(full.nodraw);
+        assert!(full.cull_none);
+        assert!(full.sky);
+        assert_eq!(full.surfaceparms, vec!["fog", "nomipmaps", "nopicmip"]);
+        assert_eq!(
+            full.skyparms,
+            Some(SkyParms {
+                outerbox: Some("env/xnight2".to_string()),
+                cloud_height: 384.0,
+                innerbox: Some("env/inner".to_string()),
+            })
+        );
+        assert_eq!(full.map_image.as_deref(), Some("textures/test/base.tga"));
+        assert_eq!(full.map_image2.as_deref(), Some("textures/test/f1.tga"));
+        assert!(full.transparent);
+        assert!(full.blend_add);
+
+        let lightmap = &full.stages[0];
+        assert!(lightmap.is_lightmap);
+        assert_eq!(lightmap.map_image, None);
+        assert_eq!(lightmap.tc_gen, TcGen::Lightmap);
+        assert!(lightmap.depth_write);
+        assert!(!lightmap.blend_func_set);
+        assert_eq!(lightmap.blend_src, BlendFactor::One);
+        assert_eq!(lightmap.blend_dst, BlendFactor::Zero);
+
+        let base = &full.stages[1];
+        assert_eq!(base.map_image.as_deref(), Some("textures/test/base.tga"));
+        assert!(base.blend_func_set);
+        assert_eq!(base.blend_src, BlendFactor::DstColor);
+        assert_eq!(base.blend_dst, BlendFactor::Zero);
+        assert_eq!(
+            base.tc_mods,
+            vec![
+                TcMod::Scroll { scroll: [0.1, 0.2] },
+                TcMod::Scale { scale: [2.0, 3.0] },
+                TcMod::Rotate { speed: 45.0 },
+            ]
+        );
+
+        let anim = &full.stages[2];
+        assert_eq!(
+            anim.anim_frames,
+            vec!["textures/test/f1.tga", "textures/test/f2.tga"]
+        );
+        assert!((anim.anim_freq - 8.0).abs() < f32::EPSILON);
+        assert_eq!(anim.map_image.as_deref(), Some("textures/test/f1.tga"));
+        assert!(anim.blend_func_set);
+        assert_eq!(anim.blend_src, BlendFactor::One);
+        assert_eq!(anim.blend_dst, BlendFactor::One);
+        assert_eq!(anim.rgb_gen, RgbGen::Wave);
+        assert_eq!(anim.alpha_gen, AlphaGen::Wave);
+        assert_eq!(anim.tc_gen, TcGen::Environment);
+        assert!(matches!(
+            anim.tc_mods.as_slice(),
+            [TcMod::Turb {
+                amplitude: 0.0,
+                frequency,
+                phase: 0.0,
+            }, TcMod::Stretch {
+                amplitude: 0.8,
+                waveform: 0.2,
+            }] if (*frequency - 0.5).abs() < f32::EPSILON
+        ));
+
+        let culled = out.get("textures/test/culled").expect("culled shader");
+        assert!(culled.cull_none);
+        assert!(culled.sky);
+        assert!(culled.transparent);
+        assert!(!culled.blend_add);
+        assert_eq!(culled.stages.len(), 1);
+        assert_eq!(culled.stages[0].blend_src, BlendFactor::SrcAlpha);
+        assert_eq!(culled.stages[0].blend_dst, BlendFactor::OneMinusSrcAlpha);
+    }
+
+    #[test]
+    fn asset_shaders_parse_full_metadata() {
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 paks");
+        let shaders = paks.shader_info().expect("parse shader scripts");
+        assert!(
+            shaders.len() > 1000,
+            "expected over 1000 shaders, got {}",
+            shaders.len()
+        );
+
+        let tim_hell = shaders
+            .get("textures/skies/tim_hell")
+            .expect("tim_hell shader");
+        assert!(tim_hell.sky);
+        let skyparms = tim_hell.skyparms.as_ref().expect("tim_hell skyparms");
+        assert!((skyparms.cloud_height - 384.0).abs() < f32::EPSILON);
+        assert!(tim_hell.stages.len() >= 2);
+        assert_eq!(
+            tim_hell.map_image.as_deref(),
+            Some("textures/skies/killsky_1.tga")
+        );
+        assert!(tim_hell.stages.iter().any(|stage| {
+            stage.tc_mods.iter().any(|tc_mod| {
+                matches!(tc_mod, TcMod::Scroll { scroll } if (scroll[0] - 0.05).abs() < 0.001)
+            })
+        }));
+
+        let rust_trans = shaders
+            .get("textures/gothic_trim/pitted_rust2_trans")
+            .expect("pitted_rust2_trans shader");
+        assert!(rust_trans.transparent);
+        assert!(rust_trans.stages.len() >= 2);
+        assert!(rust_trans.stages[0].is_lightmap);
+        assert_eq!(rust_trans.stages[1].blend_src, BlendFactor::DstColor);
+        assert_eq!(rust_trans.stages[1].blend_dst, BlendFactor::Zero);
+
+        let flame = shaders
+            .get("textures/sfx/flame1_hell")
+            .expect("flame1_hell shader");
+        assert!(flame.transparent);
+        assert!(flame.blend_add);
+        assert!(
+            flame
+                .stages
+                .iter()
+                .any(|stage| !stage.anim_frames.is_empty())
+        );
+        assert!(flame.stages[0].anim_frames.len() >= 2);
+
+        let caulk = shaders.get("textures/common/caulk").expect("caulk shader");
+        assert!(caulk.nodraw);
     }
 }

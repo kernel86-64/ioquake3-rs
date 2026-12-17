@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::io::Cursor;
 
-use crate::bsp::BspMap;
+use crate::bsp::{BspMap, Surface};
 use crate::collision::Collider;
 use crate::console::ConsoleState;
 use crate::console_font::{
@@ -15,7 +15,7 @@ use crate::item_models::model_for_classname;
 use crate::md3::parse as parse_md3;
 use crate::ui_present::{quad_vertices, texture_candidates};
 use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
-use ioq3_qcommon::pak::{PakSet, ShaderInfo};
+use ioq3_qcommon::pak::{BlendFactor, PakSet, ShaderInfo, TcGen, TcMod};
 use ioq3_qcommon::q_math::{
     angle_vectors, cross_product, dot_product, vector_add, vector_length, vector_normalize,
     vector_scale, vector_subtract,
@@ -37,6 +37,8 @@ const SDL_TEXTINPUT: u32 = 0x303;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
 const GL_DEPTH_TEST: u32 = 0x0b71;
+const GL_LEQUAL: u32 = 0x0203;
+const GL_LESS: u32 = 0x0201;
 const GL_VERTEX_ARRAY: u32 = 0x8074;
 const GL_COLOR_ARRAY: u32 = 0x8076;
 const GL_PROJECTION: u32 = 0x1701;
@@ -44,7 +46,15 @@ const GL_MODELVIEW: u32 = 0x1700;
 const GL_TRIANGLES: u32 = 0x0004;
 const GL_BLEND: u32 = 0x0be2;
 const GL_SRC_ALPHA: u32 = 0x0302;
+const GL_ZERO: u32 = 0x0000;
 const GL_ONE: u32 = 0x0001;
+const GL_ONE_MINUS_SRC_COLOR: u32 = 0x0301;
+const GL_DST_COLOR: u32 = 0x0306;
+const GL_ONE_MINUS_DST_COLOR: u32 = 0x0307;
+const GL_DST_ALPHA: u32 = 0x0304;
+const GL_ONE_MINUS_DST_ALPHA: u32 = 0x0305;
+const GL_SRC_ALPHA_SATURATE: u32 = 0x0308;
+const GL_TEXTURE: u32 = 0x1702;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_LINES: u32 = 0x0001;
 const GL_UNSIGNED_INT: u32 = 0x1405;
@@ -212,6 +222,7 @@ unsafe extern "C" {
     fn glPopMatrix();
     fn glTranslatef(x: f32, y: f32, z: f32);
     fn glRotatef(angle: f32, x: f32, y: f32, z: f32);
+    fn glScalef(x: f32, y: f32, z: f32);
     fn glBlendFunc(source: u32, destination: u32);
     fn glTexCoord2f(s: f32, t: f32);
     fn glVertex2f(x: f32, y: f32);
@@ -232,6 +243,7 @@ unsafe extern "C" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glDisable(cap: u32);
     fn glDepthMask(flag: u8);
+    fn glDepthFunc(func: u32);
     fn glDisableClientState(array: u32);
     fn glGenTextures(count: c_int, textures: *mut u32);
     fn glBindTexture(target: u32, texture: u32);
@@ -717,6 +729,373 @@ fn draw_crosshair(map: &BspMap, counts: [u32; 5], fire_flash: bool) {
 }
 
 #[derive(Debug)]
+struct PreparedStage {
+    is_lightmap: bool,
+    is_white: bool,
+    is_none: bool,
+    textures: Vec<u32>,
+    anim_freq: f32,
+    blend_src: u32,
+    blend_dst: u32,
+    tc_gen: TcGen,
+    tc_mods: Vec<TcMod>,
+}
+
+#[derive(Debug)]
+struct PreparedShader {
+    stages: Vec<PreparedStage>,
+    transparent: bool,
+    fallback_texture: Option<u32>,
+    fallback_add: bool,
+}
+
+fn blend_factor_gl(factor: &BlendFactor) -> u32 {
+    match factor {
+        BlendFactor::One => GL_ONE,
+        BlendFactor::Zero => GL_ZERO,
+        BlendFactor::SrcAlpha => GL_SRC_ALPHA,
+        BlendFactor::OneMinusSrcAlpha => GL_ONE_MINUS_SRC_ALPHA,
+        BlendFactor::DstColor => GL_DST_COLOR,
+        BlendFactor::OneMinusDstColor => GL_ONE_MINUS_DST_COLOR,
+        BlendFactor::SrcColor => GL_SRC_COLOR,
+        BlendFactor::OneMinusSrcColor => GL_ONE_MINUS_SRC_COLOR,
+        BlendFactor::SrcAlphaSaturate => GL_SRC_ALPHA_SATURATE,
+        BlendFactor::DstAlpha => GL_DST_ALPHA,
+        BlendFactor::OneMinusDstAlpha => GL_ONE_MINUS_DST_ALPHA,
+    }
+}
+
+fn load_stage_texture(
+    path: &str,
+    paks: &PakSet,
+    cache: &mut HashMap<String, u32>,
+    white_texture: u32,
+    fallback_id: u32,
+) -> u32 {
+    if path == "$whiteimage" || path == "$white" || path == "*white" {
+        return white_texture;
+    }
+    if path.is_empty() || path.starts_with('$') || path.starts_with('*') {
+        return fallback_id;
+    }
+    if let Some(&id) = cache.get(path) {
+        return id;
+    }
+    let id = match paks.load_texture(path) {
+        Ok(Some(bytes)) => {
+            if let Some((w, h, rgba)) = decode_texture(&bytes) {
+                upload_texture(w, h, GL_RGBA, &rgba)
+            } else {
+                eprintln!("ioquake3: cannot decode stage texture {path}");
+                fallback_id
+            }
+        }
+        Ok(None) => {
+            eprintln!("ioquake3: missing stage texture {path}");
+            fallback_id
+        }
+        Err(error) => {
+            eprintln!("ioquake3: stage texture {path}: {error}");
+            fallback_id
+        }
+    };
+    cache.insert(path.to_string(), id);
+    id
+}
+
+fn prepare_shaders(
+    map: &BspMap,
+    shader_info: &HashMap<String, ShaderInfo>,
+    texture_ids: &[Option<u32>],
+    paks: &PakSet,
+    white_texture: u32,
+    fallback_id: u32,
+) -> Vec<PreparedShader> {
+    let mut cache: HashMap<String, u32> = HashMap::new();
+    let mut out = Vec::with_capacity(map.shaders.len());
+    for (index, name) in map.shaders.iter().enumerate() {
+        let fallback_texture = texture_ids.get(index).copied().flatten();
+        let Some(info) = shader_info.get(name) else {
+            out.push(PreparedShader {
+                stages: Vec::new(),
+                transparent: false,
+                fallback_texture,
+                fallback_add: false,
+            });
+            continue;
+        };
+        if info.stages.is_empty() {
+            out.push(PreparedShader {
+                stages: Vec::new(),
+                transparent: info.transparent || info.blend_add,
+                fallback_texture,
+                fallback_add: info.blend_add,
+            });
+            continue;
+        }
+        let mut transparent = info
+            .surfaceparms
+            .iter()
+            .any(|parm| parm.eq_ignore_ascii_case("trans"));
+        let mut stages = Vec::with_capacity(info.stages.len());
+        for stage in &info.stages {
+            let blend_src = blend_factor_gl(&stage.blend_src);
+            let blend_dst = blend_factor_gl(&stage.blend_dst);
+            if !matches!(
+                (blend_src, blend_dst),
+                (GL_ONE | GL_DST_COLOR, GL_ZERO) | (GL_ZERO, GL_SRC_COLOR)
+            ) {
+                transparent = true;
+            }
+            let mut textures = Vec::new();
+            if !(stage.is_lightmap || stage.is_white || stage.is_none) {
+                if !stage.anim_frames.is_empty() {
+                    for frame in &stage.anim_frames {
+                        textures.push(load_stage_texture(
+                            frame,
+                            paks,
+                            &mut cache,
+                            white_texture,
+                            fallback_id,
+                        ));
+                    }
+                } else if let Some(path) = &stage.map_image {
+                    textures.push(load_stage_texture(
+                        path,
+                        paks,
+                        &mut cache,
+                        white_texture,
+                        fallback_id,
+                    ));
+                }
+            }
+            stages.push(PreparedStage {
+                is_lightmap: stage.is_lightmap,
+                is_white: stage.is_white,
+                is_none: stage.is_none,
+                textures,
+                anim_freq: stage.anim_freq,
+                blend_src,
+                blend_dst,
+                tc_gen: stage.tc_gen.clone(),
+                tc_mods: stage.tc_mods.clone(),
+            });
+        }
+        out.push(PreparedShader {
+            stages,
+            transparent,
+            fallback_texture,
+            fallback_add: false,
+        });
+    }
+    out
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "animation frame index from non-negative elapsed seconds and frequency"
+)]
+fn anim_frame_index(now_ms: u32, freq: f32, frames: usize) -> usize {
+    if frames <= 1 || freq <= 0.0_f32 || !freq.is_finite() {
+        return 0;
+    }
+    let elapsed = ticks_to_seconds(now_ms) * freq;
+    if elapsed <= 0.0_f32 {
+        return 0;
+    }
+    (elapsed as usize).checked_rem(frames).unwrap_or(0)
+}
+
+fn stage_frame_texture(stage: &PreparedStage, now_ms: u32, fallback: u32) -> u32 {
+    if stage.textures.is_empty() {
+        return fallback;
+    }
+    let index = anim_frame_index(now_ms, stage.anim_freq, stage.textures.len());
+    stage.textures.get(index).copied().unwrap_or(fallback)
+}
+
+fn apply_tc_mods(mods: &[TcMod], now_ms: u32) {
+    let time_s = ticks_to_seconds(now_ms);
+    // SAFETY: context is current; operate on the texture matrix for stage scrolling.
+    unsafe { glMatrixMode(GL_TEXTURE) };
+    // SAFETY: context is current; start from identity texture transform.
+    unsafe { glLoadIdentity() };
+    for modifier in mods {
+        match modifier {
+            TcMod::Scroll { scroll } => {
+                // SAFETY: context is current; scroll stage UVs over time.
+                unsafe { glTranslatef(scroll[0] * time_s, scroll[1] * time_s, 0.0_f32) };
+            }
+            TcMod::Scale { scale } => {
+                // SAFETY: context is current; scale stage UVs.
+                unsafe { glScalef(scale[0], scale[1], 1.0_f32) };
+            }
+            TcMod::Rotate { speed } => {
+                // SAFETY: context is current; rotate stage UVs over time.
+                unsafe { glRotatef(speed * time_s, 0.0_f32, 0.0_f32, 1.0_f32) };
+            }
+            TcMod::Stretch {
+                amplitude,
+                waveform,
+            } => {
+                let amount = 1.0_f32 + amplitude * (time_s * waveform).sin();
+                // SAFETY: context is current; stretch stage UVs sinusoidally.
+                unsafe { glScalef(amount, amount, 1.0_f32) };
+            }
+            TcMod::Turb {
+                amplitude,
+                frequency,
+                phase,
+            } => {
+                let angle = time_s * frequency + phase;
+                // SAFETY: context is current; approximate turbulent UV wobble.
+                unsafe {
+                    glTranslatef(
+                        angle.sin() * amplitude,
+                        (angle * 1.3_f32).cos() * amplitude * 0.6_f32,
+                        0.0_f32,
+                    );
+                }
+            }
+        }
+    }
+    // SAFETY: context is current; restore modelview matrix mode.
+    unsafe { glMatrixMode(GL_MODELVIEW) };
+}
+
+fn reset_texture_matrix() {
+    // SAFETY: context is current; reset stage texture matrix.
+    unsafe { glMatrixMode(GL_TEXTURE) };
+    // SAFETY: context is current.
+    unsafe { glLoadIdentity() };
+    // SAFETY: context is current; restore modelview matrix mode.
+    unsafe { glMatrixMode(GL_MODELVIEW) };
+}
+
+fn draw_surface_stages(
+    surface: &Surface,
+    shader: &PreparedShader,
+    map: &BspMap,
+    lightmap_ids: &[u32],
+    fallback_lm: u32,
+    white_texture: u32,
+    now_ms: u32,
+) {
+    let Some(indices) = map
+        .indices
+        .get(surface.first_index..surface.first_index.saturating_add(surface.num_indexes))
+    else {
+        return;
+    };
+    if indices.is_empty() {
+        return;
+    }
+    let count = c_int::try_from(indices.len()).unwrap_or(c_int::MAX);
+    let ptr = indices.as_ptr().cast::<c_void>();
+    let lightmap = surface
+        .lightmap
+        .and_then(|index| lightmap_ids.get(index).copied())
+        .unwrap_or(fallback_lm);
+    if shader.stages.is_empty() {
+        let Some(texture) = shader.fallback_texture else {
+            return;
+        };
+        if let Some(lm) = surface
+            .lightmap
+            .and_then(|index| lightmap_ids.get(index).copied())
+        {
+            // SAFETY: context is current; bind surface lightmap on unit 0.
+            unsafe { glBindTexture(GL_TEXTURE_2D, lm) };
+            // SAFETY: context is current; lightmap UVs for this surface.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.lightcoords.as_ptr().cast::<c_void>());
+            }
+            // SAFETY: context is current; lightmap overwrites color as first stage.
+            unsafe { glBlendFunc(GL_ONE, GL_ZERO) };
+            // SAFETY: indices and vertex arrays are valid for this surface.
+            unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+            // SAFETY: context is current; bind base texture for multiply stage.
+            unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+            // SAFETY: context is current; base texture UVs.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>());
+            }
+            let (src, dst) = if shader.transparent {
+                if shader.fallback_add {
+                    (GL_ONE, GL_ONE)
+                } else {
+                    (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+                }
+            } else {
+                (GL_DST_COLOR, GL_ZERO)
+            };
+            // SAFETY: context is current; stage blend function.
+            unsafe { glBlendFunc(src, dst) };
+            // SAFETY: indices and vertex arrays are valid for this surface.
+            unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+        } else {
+            // SAFETY: context is current; bind base texture on unit 0.
+            unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+            // SAFETY: context is current; base texture UVs.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>());
+            }
+            let (src, dst) = if shader.transparent {
+                if shader.fallback_add {
+                    (GL_ONE, GL_ONE)
+                } else {
+                    (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+                }
+            } else {
+                (GL_ONE, GL_ZERO)
+            };
+            // SAFETY: context is current; stage blend function.
+            unsafe { glBlendFunc(src, dst) };
+            // SAFETY: indices and vertex arrays are valid for this surface.
+            unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+        }
+        return;
+    }
+    for stage in &shader.stages {
+        if stage.is_none {
+            continue;
+        }
+        let texture = if stage.is_lightmap {
+            lightmap
+        } else if stage.is_white {
+            white_texture
+        } else {
+            stage_frame_texture(stage, now_ms, fallback_lm)
+        };
+        // SAFETY: context is current; bind stage texture on unit 0.
+        unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+        if stage.is_lightmap || matches!(stage.tc_gen, TcGen::Lightmap) {
+            // SAFETY: context is current; lightmap UVs for this surface.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.lightcoords.as_ptr().cast::<c_void>());
+            }
+        } else {
+            // SAFETY: context is current; base texture UVs.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>());
+            }
+        }
+        // SAFETY: context is current; per-stage blend function.
+        unsafe { glBlendFunc(stage.blend_src, stage.blend_dst) };
+        if !stage.tc_mods.is_empty() {
+            apply_tc_mods(&stage.tc_mods, now_ms);
+        }
+        // SAFETY: indices and vertex arrays are valid for this surface.
+        unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+        if !stage.tc_mods.is_empty() {
+            reset_texture_matrix();
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ModelSurfaceDraw {
     texture: u32,
     positions: Vec<f32>,
@@ -892,31 +1271,36 @@ fn draw_prepared_model_surfaces(surfaces: &[ModelSurfaceDraw]) {
     unsafe { glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) };
 }
 
-fn prepare_ui_banner(
+const VIEWMODEL_FOV_DEG: f32 = 40.0;
+const VIEWMODEL_TRANSLATE: [f32; 3] = [46.0, -10.0, -8.5];
+const WEAPON_MODEL_PATH: &str = "models/weapons2/plasma/plasma.md3";
+
+fn prepare_model_path(
+    path: &str,
     paks: &PakSet,
     shader_info: &HashMap<String, ShaderInfo>,
     white_texture: u32,
     fallback_id: u32,
 ) -> Option<PreparedModel> {
-    const BANNER_PATH: &str = "models/mapobjects/banner/banner5.md3";
-    let bytes = match paks.read_file(BANNER_PATH) {
+    let bytes = match paks.read_file(path) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return None,
         Err(error) => {
-            eprintln!("ioquake3: UI banner {BANNER_PATH}: {error}");
+            eprintln!("ioquake3: model {path}: {error}");
             return None;
         }
     };
     let model = match parse_md3(&bytes) {
         Ok(model) => model,
         Err(error) => {
-            eprintln!("ioquake3: parse UI banner {BANNER_PATH}: {error}");
+            eprintln!("ioquake3: parse model {path}: {error}");
             return None;
         }
     };
     eprintln!(
-        "ioquake3: UI banner model {} surfaces {}",
+        "ioquake3: model {} ({} frames, {} surfaces)",
         model.name,
+        model.frame_count,
         model.surfaces.len()
     );
     let mut surfaces = Vec::with_capacity(model.surfaces.len());
@@ -951,6 +1335,149 @@ fn prepare_ui_banner(
         });
     }
     Some(PreparedModel { surfaces })
+}
+
+fn prepare_ui_banner(
+    paks: &PakSet,
+    shader_info: &HashMap<String, ShaderInfo>,
+    white_texture: u32,
+    fallback_id: u32,
+) -> Option<PreparedModel> {
+    prepare_model_path(
+        "models/mapobjects/banner/banner5.md3",
+        paks,
+        shader_info,
+        white_texture,
+        fallback_id,
+    )
+}
+
+fn viewmodel_viewport(width: i32, height: i32) -> (i32, i32, i32, i32) {
+    let vx = width.saturating_mul(45) / 100;
+    let vw = width - vx;
+    let vh = height.saturating_mul(70) / 100;
+    (vx, 0, vw, vh)
+}
+
+fn draw_viewmodel(
+    model: &PreparedModel,
+    map: &BspMap,
+    width: i32,
+    height: i32,
+    now_ms: u32,
+    speed_frac: f32,
+    kick: f32,
+) {
+    if model.surfaces.is_empty() || width <= 0 || height <= 0 {
+        return;
+    }
+    let (vx, vy, vw, vh) = viewmodel_viewport(width, height);
+    if vw <= 0 || vh <= 0 {
+        return;
+    }
+    // SAFETY: context is current; dedicate bottom-right viewport to the weapon.
+    unsafe { glViewport(vx, vy, vw, vh) };
+    // SAFETY: context is current; depth mask must be on before clearing depth.
+    unsafe { glDepthMask(1) };
+    // SAFETY: context is current; clear depth only so weapon draws in front of world.
+    unsafe { glClear(GL_DEPTH_BUFFER_BIT) };
+    // SAFETY: context is current; enable depth testing for opaque weapon pass.
+    unsafe { glEnable(GL_DEPTH_TEST) };
+    // SAFETY: context is current; start with blending disabled.
+    unsafe { glDisable(GL_BLEND) };
+    // SAFETY: context is current; use base unit for weapon textures.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current; disable lightmap unit while drawing weapon.
+    unsafe { glActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glDisable(GL_TEXTURE_2D) };
+    // SAFETY: context is current.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; weapon arrays live on client unit 0.
+    unsafe { glClientActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_VERTEX_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: context is current; per-vertex normal shading colors.
+    unsafe { glEnableClientState(GL_COLOR_ARRAY) };
+    // SAFETY: plain white modulation for weapon textures.
+    unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
+    // SAFETY: context is current; override projection for viewmodel viewport.
+    unsafe { glMatrixMode(GL_PROJECTION) };
+    // SAFETY: context is current.
+    unsafe { glLoadIdentity() };
+    let aspect = f64::from(vw) / f64::from(vh);
+    let tan_v = f64::from((VIEWMODEL_FOV_DEG * 0.5_f32).to_radians().tan());
+    let tan_h = tan_v * aspect;
+    // SAFETY: valid perspective frustum for the dedicated viewmodel viewport.
+    unsafe { glFrustum(-tan_h, tan_h, -tan_v, tan_v, 1.0, 2000.0) };
+    // SAFETY: context is current; switch to modelview for camera transform.
+    unsafe { glMatrixMode(GL_MODELVIEW) };
+    let view = look_at(&[0.0, 0.0, 0.0], &[1.0, 0.0, 0.0], &[0.0, 0.0, 1.0]);
+    // SAFETY: view is a valid column-major 4x4 matrix looking along +X.
+    unsafe { glLoadMatrixf(view.as_ptr()) };
+    let time_s = ticks_to_seconds(now_ms % 600_000);
+    let bob = crate::view_bob::weapon_bob(time_s, speed_frac);
+    // SAFETY: context is current; push weapon transform.
+    unsafe { glPushMatrix() };
+    // SAFETY: context is current; position weapon lower-right and apply bob/kick.
+    unsafe {
+        glTranslatef(
+            VIEWMODEL_TRANSLATE[0] - kick * 2.5_f32,
+            VIEWMODEL_TRANSLATE[1] - bob[0],
+            VIEWMODEL_TRANSLATE[2] + bob[1],
+        );
+    };
+    // SAFETY: context is current; apply roll bob around view forward axis.
+    unsafe { glRotatef(bob[2], 1.0_f32, 0.0_f32, 0.0_f32) };
+    // SAFETY: context is current; angle barrel toward screen center and apply recoil pitch.
+    unsafe { glRotatef(5.0_f32, 0.0_f32, 0.0_f32, 1.0_f32) };
+    // SAFETY: context is current.
+    unsafe { glRotatef(-3.0_f32 - kick * 7.0_f32, 0.0_f32, 1.0_f32, 0.0_f32) };
+    draw_prepared_model_surfaces(&model.surfaces);
+    // SAFETY: context is current; pop weapon transform.
+    unsafe { glPopMatrix() };
+    // SAFETY: context is current; restore fixed-function color after color array.
+    unsafe { glDisableClientState(GL_COLOR_ARRAY) };
+    // SAFETY: context is current; restore full-window viewport.
+    unsafe { glViewport(0, 0, width, height) };
+    // SAFETY: context is current; restore depth and blend defaults for overlays.
+    unsafe { glDepthMask(1) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_DEPTH_TEST) };
+    // SAFETY: context is current.
+    unsafe { glDisable(GL_BLEND) };
+    // SAFETY: context is current; restore default alpha blend function.
+    unsafe { glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) };
+    // SAFETY: context is current; restore lightmap unit and map arrays.
+    unsafe { glActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current.
+    unsafe { glClientActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: lightcoords slice is a valid packed f32 uv array.
+    unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.lightcoords.as_ptr().cast::<c_void>()) };
+    // SAFETY: context is current.
+    unsafe { glClientActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_VERTEX_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: positions slice is a valid packed f32 xyz array.
+    unsafe { glVertexPointer(3, GL_FLOAT, 0, map.positions.as_ptr().cast::<c_void>()) };
+    // SAFETY: texcoords slice is a valid packed f32 st array.
+    unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>()) };
+    // SAFETY: plain white modulation for map rendering next frame.
+    unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
 }
 
 fn draw_ui_banner(model: &PreparedModel, map: &BspMap, width: i32, height: i32, now_ms: u32) {
@@ -2003,15 +2530,6 @@ pub(crate) fn run_window(
         texture_ids.push(Some(id));
     }
 
-    let shader_flags: Vec<(bool, bool)> = map
-        .shaders
-        .iter()
-        .map(|name| {
-            shader_info
-                .get(name)
-                .map_or((false, false), |info| (info.transparent, info.blend_add))
-        })
-        .collect();
     let white_lightmap = [255_u8, 255, 255];
     let fallback_lm = upload_texture(1, 1, GL_RGB, &white_lightmap);
     let lm_chunk = 128_usize * 128 * 3;
@@ -2022,6 +2540,14 @@ pub(crate) fn run_window(
     }
     let white_pixel = [255_u8, 255, 255, 255];
     let white_texture = upload_texture(1, 1, GL_RGBA, &white_pixel);
+    let prepared_shaders = prepare_shaders(
+        map,
+        &shader_info,
+        &texture_ids,
+        paks,
+        white_texture,
+        fallback_id,
+    );
     let mut ui_runtime = if ui_enabled {
         open_ui_runtime(paks, width_i32, height_i32)
     } else {
@@ -2033,6 +2559,13 @@ pub(crate) fn run_window(
     } else {
         None
     };
+    let viewmodel_model = prepare_model_path(
+        WEAPON_MODEL_PATH,
+        paks,
+        &shader_info,
+        white_texture,
+        fallback_id,
+    );
     let mut console = ConsoleState::new();
     let console_texture =
         load_ui_shader_texture("console", paks, &shader_info, white_texture, fallback_id);
@@ -2086,6 +2619,8 @@ pub(crate) fn run_window(
     );
     let mut collected = vec![false; marker_origins.len()];
     let mut fire_flash = 0_u32;
+    let mut was_firing = false;
+    let mut fire_age_s = 1.0_f32;
     let mut score = 0_u32;
     let mut weapon_count = 0_u32;
     let mut ammo_count = 0_u32;
@@ -2461,6 +2996,13 @@ pub(crate) fn run_window(
         } else {
             fire_flash = fire_flash.saturating_sub(1);
         }
+        if firing && !was_firing {
+            fire_age_s = 0.0_f32;
+        } else {
+            fire_age_s += dt;
+        }
+        was_firing = firing;
+        let fire_kick = crate::view_bob::fire_kick(fire_age_s);
         let crouching = game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C);
         let target_eye = if crouching {
             CROUCH_EYE_HEIGHT
@@ -2610,85 +3152,116 @@ pub(crate) fn run_window(
         unsafe { glLoadMatrixf(view.as_ptr()) };
 
         if !ui_fullscreen {
+            // SAFETY: context is current; world stages use texture unit 0 only.
+            unsafe { glActiveTexture(GL_TEXTURE1) };
+            // SAFETY: context is current; disable unit 1 while drawing shader stages.
+            unsafe { glDisable(GL_TEXTURE_2D) };
+            // SAFETY: context is current; bind base texture unit.
+            unsafe { glActiveTexture(GL_TEXTURE0) };
+            // SAFETY: context is current.
+            unsafe { glEnable(GL_TEXTURE_2D) };
+            // SAFETY: context is current; modulate stage texture with white color.
+            unsafe {
+                glTexEnvi(
+                    GL_TEXTURE_ENV,
+                    GL_TEXTURE_ENV_MODE,
+                    c_int::try_from(GL_MODULATE).unwrap_or(0),
+                );
+            };
+            // SAFETY: context is current; bind client arrays on unit 0.
+            unsafe { glClientActiveTexture(GL_TEXTURE0) };
+            // SAFETY: context is current.
+            unsafe { glEnableClientState(GL_VERTEX_ARRAY) };
+            // SAFETY: context is current.
+            unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+            // SAFETY: positions slice is valid for the whole frame.
+            unsafe { glVertexPointer(3, GL_FLOAT, 0, map.positions.as_ptr().cast::<c_void>()) };
+            // SAFETY: context is current; blend enabled for DST_COLOR multiply stages.
+            unsafe { glEnable(GL_BLEND) };
+            // SAFETY: context is current; multi-stage coplanar passes need <= depth test.
+            unsafe { glDepthFunc(GL_LEQUAL) };
+            // SAFETY: context is current; default blend before per-stage functions.
+            unsafe { glBlendFunc(GL_ONE, GL_ZERO) };
+            // SAFETY: context is current; plain white color modulation.
+            unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
             for surface in &map.surfaces {
-                let (transparent, _) = shader_flags
-                    .get(surface.shader)
-                    .copied()
-                    .unwrap_or((false, false));
-                if transparent {
+                if texture_ids.get(surface.shader).copied().flatten().is_none() {
                     continue;
                 }
-                let Some(texture) = texture_ids.get(surface.shader).copied().flatten() else {
+                let Some(shader) = prepared_shaders.get(surface.shader) else {
                     continue;
                 };
-                let lightmap = surface
-                    .lightmap
-                    .and_then(|index| lightmap_ids.get(index).copied())
-                    .unwrap_or(fallback_lm);
-                // SAFETY: context is current; texture id belongs to our GL texture.
-                unsafe { glActiveTexture(GL_TEXTURE0) };
-                // SAFETY: context is current; bind base texture on unit 0.
-                unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
-                // SAFETY: context is current; select lightmap unit.
-                unsafe { glActiveTexture(GL_TEXTURE1) };
-                // SAFETY: context is current; bind lightmap texture on unit 1.
-                unsafe { glBindTexture(GL_TEXTURE_2D, lightmap) };
-                let count = c_int::try_from(surface.num_indexes).unwrap_or(c_int::MAX);
-                // SAFETY: parse validated first_index + num_indexes <= indices.len()
-                // and all indices < vertex_count; positions stay live in the loop.
-                let ptr = unsafe { map.indices.as_ptr().add(surface.first_index) }.cast::<c_void>();
-                // SAFETY: indices and vertex/texture-coord arrays are valid for this draw call.
-                unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+                if shader.transparent {
+                    continue;
+                }
+                draw_surface_stages(
+                    surface,
+                    shader,
+                    map,
+                    &lightmap_ids,
+                    fallback_lm,
+                    white_texture,
+                    now,
+                );
             }
             // SAFETY: context is current; transparent surfaces must not write depth.
             unsafe { glDepthMask(0) };
-            // SAFETY: context is current; enable alpha blending for transparent layers.
-            unsafe { glEnable(GL_BLEND) };
-            // SAFETY: context is current; default alpha blend for transparent layers.
-            unsafe { glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) };
             for surface in &map.surfaces {
-                let (transparent, additive) = shader_flags
-                    .get(surface.shader)
-                    .copied()
-                    .unwrap_or((false, false));
-                if !transparent {
+                if texture_ids.get(surface.shader).copied().flatten().is_none() {
                     continue;
                 }
-                let Some(texture) = texture_ids.get(surface.shader).copied().flatten() else {
+                let Some(shader) = prepared_shaders.get(surface.shader) else {
                     continue;
                 };
-                let lightmap = surface
-                    .lightmap
-                    .and_then(|index| lightmap_ids.get(index).copied())
-                    .unwrap_or(fallback_lm);
-                // SAFETY: context is current; texture id belongs to our GL texture.
-                unsafe { glActiveTexture(GL_TEXTURE0) };
-                // SAFETY: context is current; bind base texture on unit 0.
-                unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
-                // SAFETY: context is current; select lightmap unit.
-                unsafe { glActiveTexture(GL_TEXTURE1) };
-                // SAFETY: context is current; bind lightmap texture on unit 1.
-                unsafe { glBindTexture(GL_TEXTURE_2D, lightmap) };
-                let (blend_src, blend_dst) = if additive {
-                    (GL_ONE, GL_ONE)
-                } else {
-                    (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-                };
-                // SAFETY: context is current; choose additive or alpha blending.
-                unsafe { glBlendFunc(blend_src, blend_dst) };
-                let count = c_int::try_from(surface.num_indexes).unwrap_or(c_int::MAX);
-                // SAFETY: parse validated first_index + num_indexes <= indices.len()
-                // and all indices < vertex_count; positions stay live in the loop.
-                let ptr = unsafe { map.indices.as_ptr().add(surface.first_index) }.cast::<c_void>();
-                // SAFETY: indices and vertex/texture-coord arrays are valid for this draw call.
-                unsafe { glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, ptr) };
+                if !shader.transparent {
+                    continue;
+                }
+                draw_surface_stages(
+                    surface,
+                    shader,
+                    map,
+                    &lightmap_ids,
+                    fallback_lm,
+                    white_texture,
+                    now,
+                );
             }
             // SAFETY: context is current; restore depth writes.
             unsafe { glDepthMask(1) };
-            // SAFETY: context is current; disable blending for the rest of the frame.
+            // SAFETY: context is current; disable blending for later overlays.
             unsafe { glDisable(GL_BLEND) };
             // SAFETY: context is current; restore default blend function.
             unsafe { glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) };
+            // SAFETY: context is current; restore default depth function.
+            unsafe { glDepthFunc(GL_LESS) };
+            // SAFETY: context is current; restore unit 1 lightmap state.
+            unsafe { glActiveTexture(GL_TEXTURE1) };
+            // SAFETY: context is current.
+            unsafe { glEnable(GL_TEXTURE_2D) };
+            // SAFETY: context is current; restore lightmap texcoord array.
+            unsafe { glClientActiveTexture(GL_TEXTURE1) };
+            // SAFETY: context is current.
+            unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+            // SAFETY: lightcoords slice is valid for the next frame.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.lightcoords.as_ptr().cast::<c_void>());
+            }
+            // SAFETY: context is current; restore base unit and map arrays.
+            unsafe { glClientActiveTexture(GL_TEXTURE0) };
+            // SAFETY: context is current.
+            unsafe { glActiveTexture(GL_TEXTURE0) };
+            // SAFETY: context is current.
+            unsafe { glEnableClientState(GL_VERTEX_ARRAY) };
+            // SAFETY: context is current.
+            unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+            // SAFETY: positions slice is valid for the next frame.
+            unsafe {
+                glVertexPointer(3, GL_FLOAT, 0, map.positions.as_ptr().cast::<c_void>());
+            }
+            // SAFETY: texcoords slice is valid for the next frame.
+            unsafe {
+                glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>());
+            }
         }
 
         if !ui_fullscreen {
@@ -2726,6 +3299,12 @@ pub(crate) fn run_window(
             unsafe { glVertexPointer(3, GL_FLOAT, 0, map.positions.as_ptr().cast::<c_void>()) };
             // SAFETY: restore map texcoords.
             unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>()) };
+        }
+        if !ui_fullscreen && let Some(viewmodel) = viewmodel_model.as_ref() {
+            let speed_frac = (vector_length(&wish) / MOVE_SPEED).clamp(0.0_f32, 1.0_f32);
+            draw_viewmodel(
+                viewmodel, map, width_i32, height_i32, now, speed_frac, fire_kick,
+            );
         }
         if !ui_fullscreen {
             draw_crosshair(
@@ -2770,10 +3349,6 @@ pub(crate) fn run_window(
                 })
                 .is_some_and(|name| name.contains("banner5"));
             if entity_is_banner {
-                eprintln!(
-                    "ioquake3: drawing banner entity {:?}",
-                    runtime.host.entity_model
-                );
                 draw_ui_banner(banner, map, width_i32, height_i32, now);
             }
         }
@@ -2838,6 +3413,15 @@ mod tests {
     }
 
     #[test]
+    fn animation_frame_index_cycles_by_frequency() {
+        assert_eq!(anim_frame_index(0, 8.0, 2), 0);
+        assert_eq!(anim_frame_index(125, 8.0, 2), 1);
+        assert_eq!(anim_frame_index(250, 8.0, 2), 0);
+        assert_eq!(anim_frame_index(1000, 0.0, 4), 0);
+        assert_eq!(anim_frame_index(1000, 8.0, 0), 0);
+    }
+
+    #[test]
     fn lightmap_overbright_shift_matches_q3_rules() {
         assert_eq!(shift_lighting_rgb([0, 0, 0]), [0, 0, 0]);
         assert_eq!(shift_lighting_rgb([10, 20, 30]), [40, 80, 120]);
@@ -2894,6 +3478,12 @@ mod tests {
         assert_eq!(dark[3], 255);
         assert!(bright[0] > dark[0]);
         assert_eq!(shade_md3_normal([0.0, 0.0, 10.0]), bright);
+    }
+
+    #[test]
+    fn viewmodel_viewport_covers_bottom_right_region() {
+        assert_eq!(viewmodel_viewport(1280, 720), (576, 0, 704, 504));
+        assert_eq!(viewmodel_viewport(640, 480), (288, 0, 352, 336));
     }
 
     #[test]
