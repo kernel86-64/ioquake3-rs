@@ -1,11 +1,16 @@
+use std::cell::Cell;
+
 use ioq3_q3ui::atoms::{
-    CHAN_LOCAL_SOUND, COLOR_BLACK, COLOR_WHITE, EXEC_APPEND, KEYCATCH_UI, MenuStack, UiSys,
-    ui_adjust_from640, ui_clamp_cvar, ui_cursor_in_rect, ui_draw_handle_pic, ui_draw_named_pic,
-    ui_draw_rect, ui_draw_text_box, ui_fill_rect, ui_force_menu_off, ui_is_fullscreen, ui_pop_menu,
-    ui_push_menu, ui_set_color, ui_start_demo_loop, ui_update_screen,
+    CHAN_LOCAL_SOUND, COLOR_BLACK, COLOR_WHITE, EXEC_APPEND, KEYCATCH_UI, MenuStack, SCREEN_HEIGHT,
+    SCREEN_WIDTH, UiSys, ui_adjust_from640, ui_clamp_cvar, ui_cursor_in_rect, ui_draw_handle_pic,
+    ui_draw_named_pic, ui_draw_rect, ui_draw_text_box, ui_fill_rect, ui_force_menu_off,
+    ui_init_scaling, ui_is_fullscreen, ui_key_event, ui_mouse_event, ui_pop_menu, ui_push_menu,
+    ui_refresh, ui_set_color, ui_shutdown, ui_start_demo_loop, ui_update_screen,
 };
 use ioq3_q3ui::qmenu::{
-    MAX_MENUDEPTH, MENU_OUT_SOUND, MenuCommon, MenuFramework, MenuItem, MenuKind, QMF_GRAYED,
+    K_DOWNARROW, K_MWHEELUP, MAX_MENUDEPTH, MENU_IN_SOUND, MENU_MOVE_SOUND, MENU_NULL_SOUND,
+    MENU_OUT_SOUND, MenuCommon, MenuFramework, MenuItem, MenuKind, QMF_GRAYED, QMF_HASMOUSEFOCUS,
+    QMF_INACTIVE, QMF_NODEFAULTINIT, QMF_SILENT,
 };
 use ioq3_q3ui::types::{BIGCHAR_HEIGHT, BIGCHAR_WIDTH, UiRender, UiState, Vec4};
 
@@ -64,6 +69,16 @@ impl MockSys {
             .iter()
             .filter_map(|event| match *event {
                 Event::SetColor(color) => Some(color),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sounds(&self) -> Vec<(i32, i32)> {
+        self.events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::StartLocalSound { sound, channel } => Some((sound, channel)),
                 _ => None,
             })
             .collect()
@@ -171,6 +186,21 @@ fn action(flags: u32) -> MenuItem {
     MenuItem {
         common: MenuCommon {
             flags,
+            ..MenuCommon::default()
+        },
+        kind: MenuKind::Action,
+        ..MenuItem::default()
+    }
+}
+
+fn bounded_item(flags: u32, left: i32, top: i32, right: i32, bottom: i32) -> MenuItem {
+    MenuItem {
+        common: MenuCommon {
+            flags: flags | QMF_NODEFAULTINIT,
+            left,
+            top,
+            right,
+            bottom,
             ..MenuCommon::default()
         },
         kind: MenuKind::Action,
@@ -634,4 +664,361 @@ fn cursor_in_rect_is_inclusive() {
     assert!(!ui_cursor_in_rect(&uis, 10, 21, 30, 40), "top outside");
     assert!(!ui_cursor_in_rect(&uis, 0, 20, 9, 40), "right outside");
     assert!(!ui_cursor_in_rect(&uis, 10, 0, 30, 19), "bottom outside");
+}
+
+#[test]
+fn ui_init_scaling_handles_wide_and_non_wide_screens() {
+    let mut uis = UiState::new();
+
+    ui_init_scaling(&mut uis, 640, 480);
+    assert_close(uis.xscale, 1.0, "640x480 xscale");
+    assert_close(uis.yscale, 1.0, "640x480 yscale");
+    assert_close(uis.bias, 0.0, "640x480 bias");
+
+    ui_init_scaling(&mut uis, 800, 600);
+    assert_close(uis.xscale, 1.25, "800x600 xscale");
+    assert_close(uis.yscale, 1.25, "800x600 yscale");
+    assert_close(uis.bias, 0.0, "800x600 bias");
+
+    ui_init_scaling(&mut uis, 1024, 768);
+    assert_close(uis.xscale, 1.6, "1024x768 xscale");
+    assert_close(uis.yscale, 1.6, "1024x768 yscale");
+    assert_close(uis.bias, 0.0, "1024x768 bias");
+
+    ui_init_scaling(&mut uis, 1280, 720);
+    assert_close(uis.yscale, 1.5, "1280x720 yscale");
+    assert_close(uis.xscale, 1.5, "wide xscale matches yscale");
+    assert_close(uis.bias, 160.0, "wide bias centers 4:3 content");
+
+    ui_shutdown();
+}
+
+#[test]
+fn ui_key_event_ignores_release_and_filters_sounds() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    let menu = menu_with(
+        false,
+        vec![
+            bounded_item(0, 0, 0, 100, 20),
+            bounded_item(0, 0, 30, 100, 50),
+        ],
+    );
+    ui_push_menu(&mut stack, &mut sys, menu);
+    sys.events.clear();
+
+    ui_key_event(&mut stack, &mut sys, K_DOWNARROW, false);
+    assert_eq!(
+        stack.active_menu().map(|menu| menu.cursor),
+        Some(0),
+        "key up leaves cursor unchanged"
+    );
+    assert_eq!(sys.events, Vec::new(), "key up has no traps");
+
+    ui_key_event(&mut stack, &mut sys, 0, true);
+    assert_eq!(sys.events, Vec::new(), "unbound key stays silent");
+
+    ui_key_event(&mut stack, &mut sys, K_DOWNARROW, true);
+    assert_eq!(
+        stack.active_menu().map(|menu| menu.cursor),
+        Some(1),
+        "down arrow moves cursor"
+    );
+    assert_eq!(
+        sys.sounds(),
+        vec![(MENU_MOVE_SOUND, CHAN_LOCAL_SOUND)],
+        "move sound plays on local channel"
+    );
+
+    let mut empty = MenuStack::new();
+    sys.events.clear();
+    ui_key_event(&mut empty, &mut sys, K_DOWNARROW, true);
+    assert_eq!(sys.events, Vec::new(), "no active menu ignores key");
+
+    // A scroll list with multiple columns returns MENU_NULL_SOUND on wheel up.
+    let mut scroll_stack = MenuStack::new();
+    let mut scroll_menu = MenuFramework::new(false, false, false);
+    scroll_menu
+        .add_item(MenuItem {
+            common: MenuCommon::default(),
+            kind: MenuKind::ScrollList {
+                oldvalue: 0,
+                curvalue: 0,
+                top: 0,
+                itemnames: vec!["A".to_string(), "B".to_string()],
+                width: 10,
+                height: 3,
+                columns: 2,
+                separation: 0,
+            },
+            ..MenuItem::default()
+        })
+        .expect("scroll list item fits");
+    ui_push_menu(&mut scroll_stack, &mut sys, scroll_menu);
+    sys.events.clear();
+    let sound = scroll_stack
+        .stack
+        .last_mut()
+        .expect("scroll menu")
+        .default_key(K_MWHEELUP, &scroll_stack.uis);
+    assert_eq!(sound, MENU_NULL_SOUND, "scroll list reports null sound");
+    ui_key_event(&mut scroll_stack, &mut sys, K_MWHEELUP, true);
+    assert_eq!(sys.events, Vec::new(), "MENU_NULL_SOUND is filtered");
+}
+
+#[test]
+fn ui_mouse_event_clamps_cursor_and_tracks_mouse_focus() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    stack.uis.xscale = 1.0;
+    stack.uis.bias = 10.0;
+    let menu = menu_with(
+        false,
+        vec![
+            bounded_item(0, 100, 50, 200, 100),
+            bounded_item(QMF_SILENT, 300, 50, 400, 100),
+            bounded_item(QMF_INACTIVE, 500, 50, 600, 100),
+        ],
+    );
+    ui_push_menu(&mut stack, &mut sys, menu);
+    sys.events.clear();
+
+    // Exact left/top boundary is inside.
+    ui_mouse_event(&mut stack, &mut sys, 100, 50);
+    assert_eq!((stack.uis.cursorx, stack.uis.cursory), (100, 50));
+    assert_eq!(stack.active_menu().map(|menu| menu.cursor), Some(0));
+    let active = stack.active_menu().expect("active menu");
+    assert_ne!(active.items[0].common.flags & QMF_HASMOUSEFOCUS, 0);
+    assert_eq!(sys.sounds(), Vec::new(), "same item plays no move sound");
+
+    // Exact right/bottom boundary is also inside.
+    ui_mouse_event(&mut stack, &mut sys, 100, 50);
+    assert_eq!((stack.uis.cursorx, stack.uis.cursory), (200, 100));
+    let active = stack.active_menu().expect("active menu");
+    assert_ne!(active.items[0].common.flags & QMF_HASMOUSEFOCUS, 0);
+    assert_eq!(sys.sounds(), Vec::new(), "still same item");
+
+    // One pixel outside clears focus on the current item.
+    ui_mouse_event(&mut stack, &mut sys, 1, 0);
+    assert_eq!(stack.uis.cursorx, 201);
+    let active = stack.active_menu().expect("active menu");
+    assert_eq!(active.items[0].common.flags & QMF_HASMOUSEFOCUS, 0);
+    assert_eq!(sys.sounds(), Vec::new(), "leaving item plays no sound");
+
+    // Silent item gains focus without a move sound; previous focus is cleared.
+    ui_mouse_event(&mut stack, &mut sys, 99, -50);
+    assert_eq!((stack.uis.cursorx, stack.uis.cursory), (300, 50));
+    let active = stack.active_menu().expect("active menu");
+    assert_eq!(active.cursor, 1);
+    assert_eq!(active.items[0].common.flags & QMF_HASMOUSEFOCUS, 0);
+    assert_ne!(active.items[1].common.flags & QMF_HASMOUSEFOCUS, 0);
+    assert_eq!(sys.sounds(), Vec::new(), "silent item stays silent");
+
+    // Returning to the non-silent item plays the move sound.
+    ui_mouse_event(&mut stack, &mut sys, -200, 0);
+    assert_eq!(stack.active_menu().map(|menu| menu.cursor), Some(0));
+    assert_eq!(sys.sounds(), vec![(MENU_MOVE_SOUND, CHAN_LOCAL_SOUND)]);
+
+    // Inactive items are skipped: no hit means the current item loses focus.
+    ui_mouse_event(&mut stack, &mut sys, 450, 0);
+    assert_eq!(stack.uis.cursorx, 550);
+    let active = stack.active_menu().expect("active menu");
+    assert_eq!(active.cursor, 0);
+    assert_eq!(active.items[0].common.flags & QMF_HASMOUSEFOCUS, 0);
+
+    // Clamp horizontally to [-bias, SCREEN_WIDTH + bias] and vertically to
+    // [0, SCREEN_HEIGHT].
+    ui_mouse_event(&mut stack, &mut sys, -10_000, -10_000);
+    assert_eq!((stack.uis.cursorx, stack.uis.cursory), (-10, 0));
+    ui_mouse_event(&mut stack, &mut sys, 10_000, 10_000);
+    assert_eq!(
+        (stack.uis.cursorx, stack.uis.cursory),
+        (SCREEN_WIDTH + 10, SCREEN_HEIGHT)
+    );
+}
+
+#[test]
+fn ui_refresh_early_returns_without_ui_catcher() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    stack.stack.push(menu_with(true, Vec::new()));
+    stack.uis.realtime = 100;
+    stack.uis.frametime = -1;
+    stack.uis.firstdraw = true;
+    stack.entersound = true;
+    sys.catcher = 0;
+
+    let mut draw_calls = 0;
+    let mut draw_menu = |_menu: &mut MenuFramework| {
+        draw_calls += 1;
+    };
+    ui_refresh(&mut stack, &mut sys, 150, &mut draw_menu);
+
+    assert_eq!(
+        stack.uis.frametime, 50,
+        "frametime updates before early return"
+    );
+    assert_eq!(
+        stack.uis.realtime, 150,
+        "realtime updates before early return"
+    );
+    assert_eq!(draw_calls, 0, "menu is not drawn without UI catcher");
+    assert!(stack.uis.firstdraw, "firstdraw is untouched");
+    assert!(stack.entersound, "enter sound waits for a rendered frame");
+    assert_eq!(sys.events, Vec::new(), "early return emits no traps");
+}
+
+#[test]
+fn ui_refresh_draws_fullscreen_menu_cursor_and_enter_sound() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    let mut menu = menu_with(true, vec![bounded_item(0, 0, 0, 100, 100)]);
+    menu.show_logo = true;
+    stack.stack.push(menu);
+    stack.uis.menu_back_shader = 31;
+    stack.uis.menu_back_no_logo_shader = 32;
+    stack.uis.cursor = 41;
+    stack.uis.cursorx = 100;
+    stack.uis.cursory = 200;
+    stack.uis.firstdraw = false;
+    stack.uis.realtime = 10;
+    stack.entersound = true;
+    sys.catcher = KEYCATCH_UI;
+
+    let mut draw_calls = 0;
+    let mut drawn_cursor = -1;
+    let mut draw_menu = |menu: &mut MenuFramework| {
+        draw_calls += 1;
+        drawn_cursor = menu.cursor;
+    };
+    ui_refresh(&mut stack, &mut sys, 40, &mut draw_menu);
+
+    assert_eq!(stack.uis.frametime, 30);
+    assert_eq!(stack.uis.realtime, 40);
+    assert_eq!(draw_calls, 1);
+    assert_eq!(drawn_cursor, 0);
+    assert!(!stack.entersound, "enter sound is consumed");
+
+    let pics = sys.pics();
+    assert_eq!(pics.len(), 2, "background and cursor draws recorded");
+    assert_pic_close(
+        &pics[0],
+        &PicCall {
+            x: 0.0,
+            y: 0.0,
+            w: 640.0,
+            h: 480.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 1.0,
+            t1: 1.0,
+            shader: 31,
+        },
+        "fullscreen logo background",
+    );
+    assert_pic_close(
+        &pics[1],
+        &PicCall {
+            x: 84.0,
+            y: 184.0,
+            w: 32.0,
+            h: 32.0,
+            s0: 0.0,
+            t0: 0.0,
+            s1: 1.0,
+            t1: 1.0,
+            shader: 41,
+        },
+        "cursor draw",
+    );
+    assert_eq!(sys.set_colors(), vec![None], "cursor draw resets color");
+    assert_eq!(
+        sys.sounds(),
+        vec![(MENU_IN_SOUND, CHAN_LOCAL_SOUND)],
+        "enter sound plays after drawing"
+    );
+}
+
+#[test]
+fn ui_refresh_uses_no_logo_background_and_skips_non_fullscreen_background() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    let mut menu = menu_with(true, Vec::new());
+    menu.show_logo = false;
+    stack.stack.push(menu);
+    stack.uis.menu_back_shader = 31;
+    stack.uis.menu_back_no_logo_shader = 32;
+    stack.uis.cursor = 41;
+    stack.uis.firstdraw = false;
+    stack.entersound = false;
+    sys.catcher = KEYCATCH_UI;
+
+    let draw_calls = Cell::new(0);
+    let mut draw_menu = |_menu: &mut MenuFramework| {
+        draw_calls.set(draw_calls.get() + 1);
+    };
+    ui_refresh(&mut stack, &mut sys, 0, &mut draw_menu);
+    let pics = sys.pics();
+    assert_eq!(pics.len(), 2, "no-logo background plus cursor");
+    assert_eq!(pics[0].shader, 32, "no-logo shader used");
+    assert_eq!(draw_calls.get(), 1);
+
+    // Non-fullscreen menus draw no background, only the cursor.
+    sys.events.clear();
+    stack.active_menu_mut().expect("active menu").fullscreen = false;
+    ui_refresh(&mut stack, &mut sys, 0, &mut draw_menu);
+    let pics = sys.pics();
+    assert_eq!(pics.len(), 1, "non-fullscreen draws only cursor");
+    assert_eq!(pics[0].shader, 41, "cursor shader");
+    assert_eq!(draw_calls.get(), 2);
+}
+
+#[test]
+fn ui_refresh_firstdraw_runs_mouse_event_once() {
+    let mut sys = MockSys::new();
+    let mut stack = MenuStack::new();
+    let menu = menu_with(false, vec![bounded_item(0, 0, 0, 100, 100)]);
+    stack.stack.push(menu);
+    stack.uis.xscale = 1.0;
+    stack.uis.bias = 0.0;
+    stack.uis.cursorx = 50;
+    stack.uis.cursory = 50;
+    stack.uis.cursor = 7;
+    stack.uis.firstdraw = true;
+    stack.entersound = false;
+    sys.catcher = KEYCATCH_UI;
+
+    let draw_calls = Cell::new(0);
+    let mut draw_menu = |_menu: &mut MenuFramework| {
+        draw_calls.set(draw_calls.get() + 1);
+    };
+    ui_refresh(&mut stack, &mut sys, 0, &mut draw_menu);
+    assert_eq!(draw_calls.get(), 1);
+    assert!(
+        !stack.uis.firstdraw,
+        "firstdraw is cleared after mouse event"
+    );
+    let active = stack.active_menu().expect("active menu");
+    assert_eq!(active.cursor, 0);
+    assert_ne!(
+        active.items[0].common.flags & QMF_HASMOUSEFOCUS,
+        0,
+        "cursor focus applied by firstdraw mouse event"
+    );
+
+    // A second refresh does not re-run the mouse event.
+    stack.active_menu_mut().expect("active menu").items[0]
+        .common
+        .flags &= !QMF_HASMOUSEFOCUS;
+    sys.events.clear();
+    ui_refresh(&mut stack, &mut sys, 0, &mut draw_menu);
+    assert_eq!(draw_calls.get(), 2);
+    assert_eq!(
+        stack.active_menu().expect("active menu").items[0]
+            .common
+            .flags
+            & QMF_HASMOUSEFOCUS,
+        0,
+        "firstdraw mouse event runs only once"
+    );
 }

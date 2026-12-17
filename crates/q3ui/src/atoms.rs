@@ -5,10 +5,15 @@
 //! `crate::text` and menu widgets/key handling live in `crate::qmenu`.
 
 use crate::qmenu::{
-    MAX_MENUDEPTH, MENU_OUT_SOUND, MenuFramework, QMF_GRAYED, QMF_INACTIVE, QMF_MOUSEONLY,
+    MAX_MENUDEPTH, MENU_IN_SOUND, MENU_MOVE_SOUND, MENU_NULL_SOUND, MENU_OUT_SOUND, MenuFramework,
+    QMF_GRAYED, QMF_HASMOUSEFOCUS, QMF_INACTIVE, QMF_MOUSEONLY, QMF_SILENT,
 };
 use crate::types::{BIGCHAR_HEIGHT, BIGCHAR_WIDTH, UiRender, UiState, Vec4};
 
+/// `SCREEN_WIDTH` from `ui_local.h`: the virtual 640x480 UI coordinate width.
+pub const SCREEN_WIDTH: i32 = 640;
+/// `SCREEN_HEIGHT` from `ui_local.h`: the virtual 640x480 UI coordinate height.
+pub const SCREEN_HEIGHT: i32 = 480;
 /// `EXEC_APPEND` from `q_shared.h`: append to the command buffer.
 pub const EXEC_APPEND: i32 = 2;
 /// `KEYCATCH_UI` from `q_shared.h`.
@@ -216,6 +221,206 @@ pub fn ui_is_fullscreen(stack: &MenuStack, sys: &mut impl UiSys) -> bool {
     stack.is_fullscreen(sys)
 }
 
+/// `UI_Shutdown`: no-op in the C implementation.
+pub const fn ui_shutdown() {}
+
+/// `UI_Init` scaling math: derive the 640x480 virtual scales and wide-screen bias.
+///
+/// Mirrors the C integer/float mix: the wide-screen test uses exact integer
+/// products, then the horizontal bias is expressed in virtual 640-wide units.
+pub fn ui_init_scaling(uis: &mut UiState, vid_width: i32, vid_height: i32) {
+    let width = f64::from(vid_width);
+    let height = f64::from(vid_height);
+    let screen_width = f64::from(SCREEN_WIDTH);
+    let screen_height = f64::from(SCREEN_HEIGHT);
+    let mut xscale = width * (1.0 / screen_width);
+    let yscale = height * (1.0 / screen_height);
+    let bias = if i64::from(vid_width) * i64::from(SCREEN_HEIGHT)
+        > i64::from(vid_height) * i64::from(SCREEN_WIDTH)
+    {
+        // wide screen
+        xscale = yscale;
+        0.5 * (width - (height * (screen_width / screen_height)))
+    } else {
+        // no wide screen
+        0.0
+    };
+    uis.bias = f32_from_f64(bias);
+    uis.xscale = f32_from_f64(xscale);
+    uis.yscale = f32_from_f64(yscale);
+}
+
+/// `UI_KeyEvent`: route a key press to the active menu and play its sound.
+///
+/// Key releases and an empty stack are ignored. The menu supplies the sound
+/// handle through [`MenuFramework::default_key`]; `MENU_NULL_SOUND` and
+/// non-positive results stay silent.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "C UI_KeyEvent takes a qboolean down parameter"
+)]
+pub fn ui_key_event(stack: &mut MenuStack, sys: &mut impl UiSys, key: i32, down: bool) {
+    if !down {
+        return;
+    }
+    let Some(menu) = stack.stack.last_mut() else {
+        return;
+    };
+    let sound = menu.default_key(key, &stack.uis);
+    if sound > 0 && sound != MENU_NULL_SOUND {
+        sys.s_start_local_sound(sound, CHAN_LOCAL_SOUND);
+    }
+}
+
+/// `UI_MouseEvent`: move the virtual cursor and update hovered-item focus.
+///
+/// The cursor is clamped to `[-bias, SCREEN_WIDTH + bias]` horizontally and
+/// `[0, SCREEN_HEIGHT]` vertically, where `bias` is the wide-screen horizontal
+/// inset converted back to 640-wide coordinates. Item regions use inclusive
+/// bounds and skip `QMF_GRAYED`/`QMF_INACTIVE` entries.
+pub fn ui_mouse_event(stack: &mut MenuStack, sys: &mut impl UiSys, dx: i32, dy: i32) {
+    let uis = &mut stack.uis;
+    let Some(menu) = stack.stack.last_mut() else {
+        return;
+    };
+
+    // convert X bias to 640 coords
+    let bias = i32_from_f32(uis.bias / uis.xscale);
+
+    // update mouse screen position
+    uis.cursorx = uis.cursorx.saturating_add(dx);
+    let min_x = bias.saturating_neg();
+    let max_x = SCREEN_WIDTH.saturating_add(bias);
+    if uis.cursorx < min_x {
+        uis.cursorx = min_x;
+    } else if uis.cursorx > max_x {
+        uis.cursorx = max_x;
+    }
+
+    uis.cursory = uis.cursory.saturating_add(dy);
+    uis.cursory = uis.cursory.clamp(0, SCREEN_HEIGHT);
+
+    // region test the active menu items
+    let hit = menu.items.iter().position(|item| {
+        let flags = item.common.flags;
+        if flags & (QMF_GRAYED | QMF_INACTIVE) != 0 {
+            return false;
+        }
+        !(uis.cursorx < item.common.left
+            || uis.cursorx > item.common.right
+            || uis.cursory < item.common.top
+            || uis.cursory > item.common.bottom)
+    });
+
+    let Some(item_index) = hit else {
+        // out of any region
+        if !menu.items.is_empty()
+            && let Some(cur_idx) = usize::try_from(menu.cursor).ok()
+            && let Some(cur) = menu.items.get_mut(cur_idx)
+        {
+            cur.common.flags &= !QMF_HASMOUSEFOCUS;
+        }
+        return;
+    };
+
+    let Ok(cursor) = i32::try_from(item_index) else {
+        return;
+    };
+
+    // set focus to item at cursor
+    if menu.cursor != cursor {
+        let _ = menu.set_cursor(cursor);
+        if let Some(prev_idx) = usize::try_from(menu.cursor_prev).ok()
+            && let Some(prev) = menu.items.get_mut(prev_idx)
+        {
+            prev.common.flags &= !QMF_HASMOUSEFOCUS;
+        }
+        if let Some(cur_idx) = usize::try_from(menu.cursor).ok()
+            && let Some(cur) = menu.items.get(cur_idx)
+            && cur.common.flags & QMF_SILENT == 0
+        {
+            sys.s_start_local_sound(MENU_MOVE_SOUND, CHAN_LOCAL_SOUND);
+        }
+    }
+
+    if let Some(cur_idx) = usize::try_from(menu.cursor).ok()
+        && let Some(cur) = menu.items.get_mut(cur_idx)
+    {
+        cur.common.flags |= QMF_HASMOUSEFOCUS;
+    }
+}
+
+/// `UI_Refresh`: update timing, draw the active menu/background and cursor,
+/// and flush the delayed enter sound.
+///
+/// The `NDEBUG`-gated debug coordinate text draw is text rendering and remains
+/// out of scope for this module.
+pub fn ui_refresh(
+    stack: &mut MenuStack,
+    sys: &mut impl UiSys,
+    realtime: i32,
+    draw_menu: &mut impl FnMut(&mut MenuFramework),
+) {
+    stack.uis.frametime = realtime - stack.uis.realtime;
+    stack.uis.realtime = realtime;
+
+    if sys.key_get_catcher() & KEYCATCH_UI == 0 {
+        return;
+    }
+
+    // TODO(port): call UI_UpdateCvars() here once the cvar cache is ported.
+
+    let mut handle_firstdraw = false;
+    if let Some(menu) = stack.stack.last_mut() {
+        if menu.fullscreen {
+            // draw the background
+            let shader = if menu.show_logo {
+                stack.uis.menu_back_shader
+            } else {
+                stack.uis.menu_back_no_logo_shader
+            };
+            ui_draw_handle_pic(
+                sys,
+                &stack.uis,
+                0.0,
+                0.0,
+                f32_from_i32(SCREEN_WIDTH),
+                f32_from_i32(SCREEN_HEIGHT),
+                shader,
+            );
+        }
+
+        draw_menu(menu);
+        handle_firstdraw = stack.uis.firstdraw;
+    }
+
+    if handle_firstdraw {
+        ui_mouse_event(stack, sys, 0, 0);
+        stack.uis.firstdraw = false;
+    }
+
+    // draw cursor
+    ui_set_color(sys, None);
+    let cursor_x = stack.uis.cursorx.saturating_sub(16);
+    let cursor_y = stack.uis.cursory.saturating_sub(16);
+    ui_draw_handle_pic(
+        sys,
+        &stack.uis,
+        f32_from_i32(cursor_x),
+        f32_from_i32(cursor_y),
+        32.0,
+        32.0,
+        stack.uis.cursor,
+    );
+
+    // delay playing the enter sound until after the menu has been drawn, to
+    // avoid delay while caching images
+    if stack.entersound {
+        sys.s_start_local_sound(MENU_IN_SOUND, CHAN_LOCAL_SOUND);
+        stack.entersound = false;
+    }
+}
+
 /// `UI_AdjustFrom640`: scale virtual 640x480 coordinates to the render target.
 #[must_use]
 pub const fn ui_adjust_from640(
@@ -346,6 +551,24 @@ pub fn ui_update_screen(sys: &mut impl UiSys) {
     reason = "C text box coordinates use integer screen units converted to float"
 )]
 const fn f32_from_i32(value: i32) -> f32 {
+    value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "C converts the float 640-coordinate mouse bias to int by truncation"
+)]
+const fn i32_from_f32(value: f32) -> i32 {
+    value as i32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "C evaluates UI_Init scaling in double precision then stores to float"
+)]
+const fn f32_from_f64(value: f64) -> f32 {
     value as f32
 }
 

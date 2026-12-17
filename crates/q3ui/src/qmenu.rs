@@ -7,9 +7,14 @@
     reason = "menu APIs mirror C boolean flags/parameters"
 )]
 
+use crate::atoms::{UiSys, ui_draw_handle_pic, ui_fill_rect};
+use crate::text::{
+    ui_draw_banner_string, ui_draw_char, ui_draw_proportional_string, ui_draw_string,
+};
 use crate::types::{
-    BIGCHAR_HEIGHT, BIGCHAR_WIDTH, PROP_GAP_WIDTH, PROP_HEIGHT, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH,
-    UiState, Vec4,
+    BIGCHAR_HEIGHT, BIGCHAR_WIDTH, PROP_GAP_WIDTH, PROP_HEIGHT, PULSE_DIVISOR, SMALLCHAR_HEIGHT,
+    SMALLCHAR_WIDTH, UI_BLINK, UI_CENTER, UI_INVERSE, UI_LEFT, UI_PULSE, UI_RIGHT, UI_SMALLFONT,
+    UiRender, UiState, Vec4,
 };
 
 pub const MAX_MENUDEPTH: usize = 8;
@@ -61,6 +66,33 @@ pub const MENU_MOVE_SOUND: i32 = 2;
 pub const MENU_OUT_SOUND: i32 = 3;
 pub const MENU_BUZZ_SOUND: i32 = 4;
 pub const MENU_NULL_SOUND: i32 = 5;
+
+/// `menu_text_color` and color palette from `ui_qmenu.c`.
+pub const MENU_TEXT_COLOR: Vec4 = [1.0, 1.0, 1.0, 1.0];
+pub const MENU_DIM_COLOR: Vec4 = [0.0, 0.0, 0.0, 0.75];
+pub const COLOR_BLACK: Vec4 = [0.0, 0.0, 0.0, 1.0];
+pub const COLOR_WHITE: Vec4 = [1.0, 1.0, 1.0, 1.0];
+pub const COLOR_YELLOW: Vec4 = [1.0, 1.0, 0.0, 1.0];
+pub const COLOR_BLUE: Vec4 = [0.0, 0.0, 1.0, 1.0];
+pub const COLOR_LIGHT_ORANGE: Vec4 = [1.0, 0.68, 0.0, 1.0];
+pub const COLOR_ORANGE: Vec4 = [1.0, 0.43, 0.0, 1.0];
+pub const COLOR_RED: Vec4 = [1.0, 0.0, 0.0, 1.0];
+pub const COLOR_DIM: Vec4 = [0.0, 0.0, 0.0, 0.25];
+pub const COLOR_MD_GREY: Vec4 = [0.5, 0.5, 0.5, 1.0];
+pub const PULSE_COLOR: Vec4 = [1.0, 1.0, 1.0, 1.0];
+pub const TEXT_COLOR_DISABLED: Vec4 = [0.5, 0.5, 0.5, 1.0];
+pub const TEXT_COLOR_NORMAL: Vec4 = [1.0, 0.43, 0.0, 1.0];
+pub const TEXT_COLOR_HIGHLIGHT: Vec4 = [1.0, 1.0, 0.0, 1.0];
+pub const LISTBAR_COLOR: Vec4 = [1.0, 0.43, 0.0, 0.30];
+pub const TEXT_COLOR_STATUS: Vec4 = [1.0, 1.0, 1.0, 1.0];
+
+/// Shader handles used by menu widgets (`sliderBar`/`sliderButton_*`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuShaders {
+    pub slider_bar: i32,
+    pub slider_button_0: i32,
+    pub slider_button_1: i32,
+}
 
 pub const K_TAB: i32 = 9;
 pub const K_ENTER: i32 = 13;
@@ -336,7 +368,7 @@ pub struct BitmapData {
     pub focus_shader: i32,
     pub width: i32,
     pub height: i32,
-    pub focus_color: Vec4,
+    pub focus_color: Option<Vec4>,
 }
 
 /// Widget-specific payload.
@@ -1239,5 +1271,517 @@ impl MenuFramework {
             cb(&mut self.items[idx], QM_GOTFOCUS);
         }
         sound
+    }
+}
+
+impl MenuFramework {
+    /// `Menu_Draw`: draw all visible items and the cursor statusbar callback.
+    pub fn draw(&mut self, render: &mut impl UiSys, uis: &UiState, shaders: &MenuShaders) {
+        let cursor = self.cursor;
+        for item in &mut self.items {
+            if item.common.flags & QMF_HIDDEN != 0 {
+                continue;
+            }
+            let focus = cursor == item.common.menu_position;
+            item.draw(render, uis, focus, shaders);
+        }
+        if let Some(item) = to_index(cursor).and_then(|idx| self.items.get_mut(idx))
+            && let Some(statusbar) = item.statusbar
+        {
+            statusbar(item, 0);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "direct port of ui_qmenu.c widget draw routines and C float checks"
+)]
+impl MenuItem {
+    /// Draw one widget according to its `MTYPE_*` payload.
+    pub fn draw(
+        &mut self,
+        render: &mut impl UiSys,
+        uis: &UiState,
+        focus: bool,
+        shaders: &MenuShaders,
+    ) {
+        // Avoid borrowing `self.kind` and `self.common` simultaneously.
+        let flags = self.common.flags;
+        let x = self.common.x;
+        let y = self.common.y;
+        let name = self.common.name.clone();
+        let common_left = self.common.left;
+        let common_right = self.common.right;
+        let common_top = self.common.top;
+        let common_bottom = self.common.bottom;
+        match &mut self.kind {
+            MenuKind::Null => {}
+            MenuKind::Action => {
+                let mut style = 0;
+                let mut color = MENU_TEXT_COLOR;
+                if flags & QMF_GRAYED != 0 {
+                    color = TEXT_COLOR_DISABLED;
+                } else if flags & QMF_PULSEIFFOCUS != 0 && focus {
+                    color = TEXT_COLOR_HIGHLIGHT;
+                    style = UI_PULSE;
+                } else if flags & QMF_HIGHLIGHT_IF_FOCUS != 0 && focus {
+                    color = TEXT_COLOR_HIGHLIGHT;
+                } else if flags & QMF_BLINK != 0 {
+                    style = UI_BLINK;
+                    color = TEXT_COLOR_HIGHLIGHT;
+                }
+                ui_draw_string(render, uis, x, y, name.as_bytes(), UI_LEFT | style, color);
+                if focus {
+                    ui_draw_char(
+                        render,
+                        uis,
+                        x - BIGCHAR_WIDTH,
+                        y,
+                        13,
+                        UI_LEFT | UI_BLINK,
+                        color,
+                    );
+                }
+            }
+            MenuKind::RadioButton { curvalue } => {
+                let (color, style) = if flags & QMF_GRAYED != 0 {
+                    (TEXT_COLOR_DISABLED, UI_LEFT | UI_SMALLFONT)
+                } else if focus {
+                    (TEXT_COLOR_HIGHLIGHT, UI_LEFT | UI_PULSE | UI_SMALLFONT)
+                } else {
+                    (TEXT_COLOR_NORMAL, UI_LEFT | UI_SMALLFONT)
+                };
+                if focus {
+                    ui_fill_rect(
+                        render,
+                        uis,
+                        f32_from_i32(common_left),
+                        f32_from_i32(common_top),
+                        f32_from_i32(common_right - common_left + 1),
+                        f32_from_i32(common_bottom - common_top + 1),
+                        LISTBAR_COLOR,
+                    );
+                    ui_draw_char(
+                        render,
+                        uis,
+                        x,
+                        y,
+                        13,
+                        UI_CENTER | UI_BLINK | UI_SMALLFONT,
+                        color,
+                    );
+                }
+                if !name.is_empty() {
+                    ui_draw_string(
+                        render,
+                        uis,
+                        x - SMALLCHAR_WIDTH,
+                        y,
+                        name.as_bytes(),
+                        UI_RIGHT | UI_SMALLFONT,
+                        color,
+                    );
+                }
+                let (shader, label) = if *curvalue == 0 {
+                    (uis.rb_off, "off")
+                } else {
+                    (uis.rb_on, "on")
+                };
+                ui_draw_handle_pic(
+                    render,
+                    uis,
+                    f32_from_i32(x + SMALLCHAR_WIDTH),
+                    f32_from_i32(y + 2),
+                    16.0,
+                    16.0,
+                    shader,
+                );
+                ui_draw_string(
+                    render,
+                    uis,
+                    x + SMALLCHAR_WIDTH + 16,
+                    y,
+                    label.as_bytes(),
+                    style,
+                    color,
+                );
+            }
+            MenuKind::Slider {
+                minvalue,
+                maxvalue,
+                curvalue,
+                range,
+            } => {
+                let (color, style) = if flags & QMF_GRAYED != 0 {
+                    (TEXT_COLOR_DISABLED, UI_SMALLFONT)
+                } else if focus {
+                    (TEXT_COLOR_HIGHLIGHT, UI_SMALLFONT | UI_PULSE)
+                } else {
+                    (TEXT_COLOR_NORMAL, UI_SMALLFONT)
+                };
+                ui_draw_string(
+                    render,
+                    uis,
+                    x - SMALLCHAR_WIDTH,
+                    y,
+                    name.as_bytes(),
+                    UI_RIGHT | style,
+                    color,
+                );
+                render.r_set_color(Some(color));
+                ui_draw_handle_pic(
+                    render,
+                    uis,
+                    f32_from_i32(x + SMALLCHAR_WIDTH),
+                    f32_from_i32(y),
+                    96.0,
+                    16.0,
+                    shaders.slider_bar,
+                );
+                render.r_set_color(None);
+                if *maxvalue > *minvalue {
+                    *range = ((*curvalue - *minvalue) / (*maxvalue - *minvalue)).clamp(0.0, 1.0);
+                } else {
+                    *range = 0.0;
+                }
+                let button = if style & UI_PULSE != 0 {
+                    shaders.slider_button_1
+                } else {
+                    shaders.slider_button_0
+                };
+                ui_draw_handle_pic(
+                    render,
+                    uis,
+                    f32_from_i32(
+                        x + 2 * SMALLCHAR_WIDTH
+                            + i32_from_f32(
+                                f32_from_i32((SLIDER_RANGE - 1) * SMALLCHAR_WIDTH) * *range,
+                            ),
+                    ) - 2.0,
+                    f32_from_i32(y - 2),
+                    12.0,
+                    20.0,
+                    button,
+                );
+            }
+            MenuKind::SpinControl {
+                curvalue,
+                itemnames,
+            } => {
+                let mut style = UI_SMALLFONT;
+                let color = if flags & QMF_GRAYED != 0 {
+                    TEXT_COLOR_DISABLED
+                } else if focus {
+                    style |= UI_PULSE;
+                    TEXT_COLOR_HIGHLIGHT
+                } else if flags & QMF_BLINK != 0 {
+                    style |= UI_BLINK;
+                    TEXT_COLOR_HIGHLIGHT
+                } else {
+                    TEXT_COLOR_NORMAL
+                };
+                if focus {
+                    ui_fill_rect(
+                        render,
+                        uis,
+                        f32_from_i32(common_left),
+                        f32_from_i32(common_top),
+                        f32_from_i32(common_right - common_left + 1),
+                        f32_from_i32(common_bottom - common_top + 1),
+                        LISTBAR_COLOR,
+                    );
+                    ui_draw_char(
+                        render,
+                        uis,
+                        x,
+                        y,
+                        13,
+                        UI_CENTER | UI_BLINK | UI_SMALLFONT,
+                        color,
+                    );
+                }
+                ui_draw_string(
+                    render,
+                    uis,
+                    x - SMALLCHAR_WIDTH,
+                    y,
+                    name.as_bytes(),
+                    style | UI_RIGHT,
+                    color,
+                );
+                let text = itemnames
+                    .get(usize::try_from(*curvalue).unwrap_or(0))
+                    .map_or("", String::as_str);
+                ui_draw_string(
+                    render,
+                    uis,
+                    x + SMALLCHAR_WIDTH,
+                    y,
+                    text.as_bytes(),
+                    style | UI_LEFT,
+                    color,
+                );
+            }
+            MenuKind::ScrollList {
+                curvalue,
+                top,
+                itemnames,
+                width,
+                height,
+                columns,
+                separation,
+                ..
+            } => {
+                let mut cx = x;
+                for column in 0..*columns {
+                    let mut cy = y;
+                    let base = *top + column * *height;
+                    for i in base..base + *height {
+                        if i >= i32::try_from(itemnames.len()).unwrap_or(i32::MAX) {
+                            break;
+                        }
+                        let (color, mut style) = if i == *curvalue {
+                            let mut u = f32_from_i32(x - 2);
+                            if flags & QMF_CENTER_JUSTIFY != 0 {
+                                u -= f32_from_i32(*width * SMALLCHAR_WIDTH) / 2.0 + 1.0;
+                            }
+                            ui_fill_rect(
+                                render,
+                                uis,
+                                u,
+                                f32_from_i32(cy),
+                                f32_from_i32(*width * SMALLCHAR_WIDTH),
+                                f32_from_i32(SMALLCHAR_HEIGHT + 2),
+                                LISTBAR_COLOR,
+                            );
+                            if focus {
+                                (TEXT_COLOR_HIGHLIGHT, UI_PULSE | UI_LEFT | UI_SMALLFONT)
+                            } else {
+                                (TEXT_COLOR_HIGHLIGHT, UI_LEFT | UI_SMALLFONT)
+                            }
+                        } else {
+                            (TEXT_COLOR_NORMAL, UI_LEFT | UI_SMALLFONT)
+                        };
+                        if flags & QMF_CENTER_JUSTIFY != 0 {
+                            style |= crate::types::UI_CENTER;
+                        }
+                        if let Some(text) = itemnames.get(usize::try_from(i).unwrap_or(0)) {
+                            ui_draw_string(render, uis, cx, cy, text.as_bytes(), style, color);
+                        }
+                        cy += SMALLCHAR_HEIGHT;
+                    }
+                    cx += (*width + *separation) * SMALLCHAR_WIDTH;
+                }
+            }
+            MenuKind::Text {
+                string,
+                style,
+                color,
+                text_kind,
+            } => {
+                let drawcolor = if flags & QMF_GRAYED != 0 {
+                    TEXT_COLOR_DISABLED
+                } else {
+                    *color
+                };
+                match text_kind {
+                    TextKind::Text => {
+                        let mut buff = name.clone();
+                        buff.push_str(string);
+                        ui_draw_string(render, uis, x, y, buff.as_bytes(), *style, drawcolor);
+                    }
+                    TextKind::Proportional => {
+                        let mut drawstyle = *style;
+                        if flags & QMF_PULSEIFFOCUS != 0 {
+                            if focus {
+                                drawstyle |= UI_PULSE;
+                            } else {
+                                drawstyle |= UI_INVERSE;
+                            }
+                        }
+                        ui_draw_proportional_string(
+                            render,
+                            uis,
+                            x,
+                            y,
+                            string.as_bytes(),
+                            drawstyle,
+                            drawcolor,
+                        );
+                    }
+                    TextKind::Banner => {
+                        ui_draw_banner_string(
+                            render,
+                            uis,
+                            x,
+                            y,
+                            string.as_bytes(),
+                            *style,
+                            drawcolor,
+                        );
+                    }
+                }
+            }
+            MenuKind::Bitmap(bitmap) => {
+                let mut bx = f32_from_i32(x);
+                let by = f32_from_i32(y);
+                let w = f32_from_i32(bitmap.width);
+                let h = f32_from_i32(bitmap.height);
+                if flags & QMF_RIGHT_JUSTIFY != 0 {
+                    bx -= w;
+                } else if flags & QMF_CENTER_JUSTIFY != 0 {
+                    bx -= w / 2.0;
+                }
+                if !name.is_empty() && bitmap.shader == 0 {
+                    bitmap.shader = render.r_register_shader_no_mip(&name);
+                    if bitmap.shader == 0 && !bitmap.errorpic.is_empty() {
+                        bitmap.shader = render.r_register_shader_no_mip(&bitmap.errorpic);
+                    }
+                }
+                if !bitmap.focuspic.is_empty() && bitmap.focus_shader == 0 {
+                    bitmap.focus_shader = render.r_register_shader_no_mip(&bitmap.focuspic);
+                }
+                if flags & QMF_GRAYED != 0 {
+                    if bitmap.shader != 0 {
+                        render.r_set_color(Some(COLOR_MD_GREY));
+                        ui_draw_handle_pic(render, uis, bx, by, w, h, bitmap.shader);
+                        render.r_set_color(None);
+                    }
+                } else {
+                    if bitmap.shader != 0 {
+                        ui_draw_handle_pic(render, uis, bx, by, w, h, bitmap.shader);
+                    }
+                    if (flags & (QMF_PULSE | QMF_PULSEIFFOCUS)) != 0 && focus {
+                        let mut color = bitmap.focus_color.unwrap_or(PULSE_COLOR);
+                        let alpha = 0.5 + 0.5 * (f32_from_i32(uis.realtime) / PULSE_DIVISOR).sin();
+                        color[3] = alpha;
+                        render.r_set_color(Some(color));
+                        ui_draw_handle_pic(render, uis, bx, by, w, h, bitmap.focus_shader);
+                        render.r_set_color(None);
+                    } else if (flags & QMF_HIGHLIGHT) != 0
+                        || ((flags & QMF_HIGHLIGHT_IF_FOCUS) != 0 && focus)
+                    {
+                        if let Some(color) = bitmap.focus_color {
+                            render.r_set_color(Some(color));
+                            ui_draw_handle_pic(render, uis, bx, by, w, h, bitmap.focus_shader);
+                            render.r_set_color(None);
+                        } else {
+                            ui_draw_handle_pic(render, uis, bx, by, w, h, bitmap.focus_shader);
+                        }
+                    }
+                }
+            }
+            MenuKind::Field { field } => {
+                let (w, style) = if flags & QMF_SMALLFONT != 0 {
+                    (SMALLCHAR_WIDTH, UI_SMALLFONT)
+                } else {
+                    (BIGCHAR_WIDTH, crate::types::UI_BIGFONT)
+                };
+                let mut draw_style = style;
+                let color = if flags & QMF_GRAYED != 0 {
+                    TEXT_COLOR_DISABLED
+                } else if focus {
+                    draw_style |= UI_PULSE;
+                    TEXT_COLOR_HIGHLIGHT
+                } else {
+                    TEXT_COLOR_NORMAL
+                };
+                if focus {
+                    ui_fill_rect(
+                        render,
+                        uis,
+                        f32_from_i32(common_left),
+                        f32_from_i32(common_top),
+                        f32_from_i32(common_right - common_left + 1),
+                        f32_from_i32(common_bottom - common_top + 1),
+                        LISTBAR_COLOR,
+                    );
+                    ui_draw_char(render, uis, x, y, 13, UI_CENTER | UI_BLINK | style, color);
+                }
+                if !name.is_empty() {
+                    ui_draw_string(
+                        render,
+                        uis,
+                        x - w,
+                        y,
+                        name.as_bytes(),
+                        draw_style | UI_RIGHT,
+                        color,
+                    );
+                }
+                field.draw(render, uis, x + w, y, draw_style, color);
+            }
+        }
+    }
+}
+
+impl MField {
+    /// `MField_Draw`: horizontally scrolling field text plus blinking cursor
+    /// (insert-mode cursor glyph 10; overstrike glyph 11 is supplied separately).
+    pub fn draw(
+        &mut self,
+        render: &mut impl UiRender,
+        uis: &UiState,
+        x: i32,
+        y: i32,
+        style: i32,
+        color: Vec4,
+    ) {
+        let draw_len = self.width_in_chars;
+        let len = self.len() + 1;
+        let prestep = if len <= draw_len {
+            0
+        } else {
+            if self.scroll + draw_len > len {
+                self.scroll = len - draw_len;
+                if self.scroll < 0 {
+                    self.scroll = 0;
+                }
+            }
+            self.scroll
+        };
+        let mut draw_len = draw_len;
+        if prestep + draw_len > len {
+            draw_len = len - prestep;
+        }
+        if draw_len >= 1024 {
+            return;
+        }
+        let start = usize::try_from(prestep).unwrap_or(0).min(self.buffer.len());
+        let take = usize::try_from(draw_len.max(0))
+            .unwrap_or(0)
+            .min(self.buffer.len().saturating_sub(start));
+        let str_slice = &self.buffer[start..start + take];
+        ui_draw_string(render, uis, x, y, str_slice, style, color);
+        if style & UI_PULSE == 0 {
+            return;
+        }
+        let mut cursor_style = (style & !UI_PULSE) | UI_BLINK;
+        let charw = if style & UI_SMALLFONT != 0 {
+            SMALLCHAR_WIDTH
+        } else if style & crate::types::UI_GIANTFONT != 0 {
+            crate::types::GIANTCHAR_WIDTH
+        } else {
+            BIGCHAR_WIDTH
+        };
+        let mut cx = x;
+        if style & crate::types::UI_CENTER != 0 {
+            let n = i32::try_from(str_slice.len()).unwrap_or(0);
+            cx -= n * charw / 2;
+        } else if style & UI_RIGHT != 0 {
+            let n = i32::try_from(str_slice.len()).unwrap_or(0);
+            cx -= n * charw;
+        }
+        cursor_style &= !(crate::types::UI_CENTER | UI_RIGHT);
+        ui_draw_char(
+            render,
+            uis,
+            cx + (self.cursor - prestep) * charw,
+            y,
+            10,
+            cursor_style,
+            color,
+        );
     }
 }
