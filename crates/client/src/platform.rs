@@ -704,6 +704,7 @@ fn build_marker_mesh(map: &BspMap) -> MarkerMesh {
 /// Returns [`PlatformError`] when SDL cannot initialize, create the window or
 /// context, or make the context current.
 #[expect(
+    clippy::fn_params_excessive_bools,
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single thin-client render loop kept together while the real renderer is being ported"
@@ -718,6 +719,7 @@ pub(crate) fn run_window(
     start_yaw: Option<f32>,
     fov: f32,
     sensitivity: f32,
+    noclip: bool,
     screenshot: Option<&std::path::Path>,
 ) -> Result<(), PlatformError> {
     let width_i32 = c_int::try_from(width).unwrap_or(1280);
@@ -1065,18 +1067,6 @@ pub(crate) fn run_window(
         } else {
             fire_flash = fire_flash.saturating_sub(1);
         }
-        if key_down(keys, SDL_SCANCODE_W) {
-            wish = vector_add(&wish, &forward_h);
-        }
-        if key_down(keys, SDL_SCANCODE_S) {
-            wish = vector_subtract(&wish, &forward_h);
-        }
-        if key_down(keys, SDL_SCANCODE_D) {
-            wish = vector_add(&wish, &right_h);
-        }
-        if key_down(keys, SDL_SCANCODE_A) {
-            wish = vector_subtract(&wish, &right_h);
-        }
         let crouching = key_down(keys, SDL_SCANCODE_LCTRL) || key_down(keys, SDL_SCANCODE_C);
         let target_eye = if crouching {
             CROUCH_EYE_HEIGHT
@@ -1085,45 +1075,95 @@ pub(crate) fn run_window(
         };
         let eye_step = CROUCH_EYE_SPEED * dt;
         eye_height += (target_eye - eye_height).clamp(-eye_step, eye_step);
-        if vector_length(&wish) > 0.0_f32 {
-            let _ = vector_normalize(&mut wish);
-            let speed = if crouching {
-                CROUCH_SPEED
-            } else if key_down(keys, SDL_SCANCODE_LSHIFT) {
-                SPRINT_SPEED
-            } else {
-                MOVE_SPEED
-            };
-            wish = vector_scale(&wish, speed);
-        }
-        let dx = wish[0] * dt;
-        let dy = wish[1] * dt;
-        move_player_axis(&collider, &mut player, dx, 0);
-        move_player_axis(&collider, &mut player, dy, 1);
-
-        if key_down(keys, SDL_SCANCODE_SPACE) && on_ground {
-            vel_z = JUMP_SPEED;
-        }
-        let old_z = player[2];
-        let floor = collider.floor_height(player[0], player[1], old_z + STEP_HEIGHT, 6000.0_f32);
-        if let Some(floor_z) = floor
-            && vel_z <= 0.0_f32
-            && floor_z >= old_z - 0.01_f32
-            && floor_z <= old_z + STEP_HEIGHT
-        {
-            player[2] = floor_z;
+        if noclip {
+            let (fly_forward, fly_right, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
+            let mut fly = [0.0_f32; 3];
+            if key_down(keys, SDL_SCANCODE_W) {
+                fly = vector_add(&fly, &fly_forward);
+            }
+            if key_down(keys, SDL_SCANCODE_S) {
+                fly = vector_subtract(&fly, &fly_forward);
+            }
+            if key_down(keys, SDL_SCANCODE_D) {
+                fly = vector_add(&fly, &fly_right);
+            }
+            if key_down(keys, SDL_SCANCODE_A) {
+                fly = vector_subtract(&fly, &fly_right);
+            }
+            if key_down(keys, SDL_SCANCODE_SPACE) {
+                fly[2] += 1.0_f32;
+            }
+            if key_down(keys, SDL_SCANCODE_LCTRL) || key_down(keys, SDL_SCANCODE_C) {
+                fly[2] -= 1.0_f32;
+            }
+            if vector_length(&fly) > 0.0_f32 {
+                let _ = vector_normalize(&mut fly);
+                let speed = if key_down(keys, SDL_SCANCODE_LSHIFT) {
+                    SPRINT_SPEED
+                } else {
+                    MOVE_SPEED
+                };
+                fly = vector_scale(&fly, speed * dt);
+            }
+            player[0] += fly[0];
+            player[1] += fly[1];
+            player[2] += fly[2];
             vel_z = 0.0_f32;
-            on_ground = true;
-        } else {
             on_ground = false;
-            vel_z = (vel_z - GRAVITY * dt).max(-2000.0_f32);
-            player[2] += vel_z * dt;
+        } else {
+            if key_down(keys, SDL_SCANCODE_W) {
+                wish = vector_add(&wish, &forward_h);
+            }
+            if key_down(keys, SDL_SCANCODE_S) {
+                wish = vector_subtract(&wish, &forward_h);
+            }
+            if key_down(keys, SDL_SCANCODE_D) {
+                wish = vector_add(&wish, &right_h);
+            }
+            if key_down(keys, SDL_SCANCODE_A) {
+                wish = vector_subtract(&wish, &right_h);
+            }
+            if vector_length(&wish) > 0.0_f32 {
+                let _ = vector_normalize(&mut wish);
+                let speed = if crouching {
+                    CROUCH_SPEED
+                } else if key_down(keys, SDL_SCANCODE_LSHIFT) {
+                    SPRINT_SPEED
+                } else {
+                    MOVE_SPEED
+                };
+                wish = vector_scale(&wish, speed);
+            }
+            let dx = wish[0] * dt;
+            let dy = wish[1] * dt;
+            move_player_axis(&collider, &mut player, dx, 0);
+            move_player_axis(&collider, &mut player, dy, 1);
+
+            if key_down(keys, SDL_SCANCODE_SPACE) && on_ground {
+                vel_z = JUMP_SPEED;
+            }
+            let old_z = player[2];
+            let floor =
+                collider.floor_height(player[0], player[1], old_z + STEP_HEIGHT, 6000.0_f32);
             if let Some(floor_z) = floor
-                && player[2] <= floor_z
+                && vel_z <= 0.0_f32
+                && floor_z >= old_z - 0.01_f32
+                && floor_z <= old_z + STEP_HEIGHT
             {
                 player[2] = floor_z;
                 vel_z = 0.0_f32;
                 on_ground = true;
+            } else {
+                on_ground = false;
+                vel_z = (vel_z - GRAVITY * dt).max(-2000.0_f32);
+                player[2] += vel_z * dt;
+                if let Some(floor_z) = floor
+                    && player[2] <= floor_z
+                {
+                    player[2] = floor_z;
+                    vel_z = 0.0_f32;
+                    on_ground = true;
+                }
             }
         }
         if player[2] < map.center[2] - map.radius * 2.0_f32 {

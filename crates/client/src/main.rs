@@ -18,9 +18,14 @@ struct Options {
     yaw: Option<f32>,
     fov: f32,
     sensitivity: f32,
+    noclip: bool,
     screenshot: Option<PathBuf>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLI flag parser lists all thin-client options in one match"
+)]
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
         width: 1280,
@@ -32,6 +37,7 @@ fn parse_args() -> Result<Options, String> {
         yaw: None,
         fov: 60.0,
         sensitivity: 1.0,
+        noclip: false,
         screenshot: None,
     };
     let mut args = std::env::args().skip(1);
@@ -78,6 +84,9 @@ fn parse_args() -> Result<Options, String> {
                     .parse::<f32>()
                     .map_err(|e| format!("invalid --sens {v:?}: {e}"))?;
             }
+            "--noclip" => {
+                options.noclip = true;
+            }
             "--screenshot" => {
                 options.screenshot = Some(PathBuf::from(value("--screenshot")?));
             }
@@ -100,7 +109,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -143,6 +152,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.yaw,
         options.fov,
         options.sensitivity,
+        options.noclip,
         options.screenshot.as_deref(),
     )?;
     Ok(())
