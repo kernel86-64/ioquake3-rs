@@ -3,6 +3,7 @@
 #include <string.h>
 int FS_PathCmp(const char *s1, const char *s2);
 qboolean FS_IsExt(const char *filename, const char *ext, int namelen);
+qboolean FS_IsDemoExt(const char *filename, int namelen);
 void FS_ConvertPath(char *s);
 void FS_SortFileList(char **filelist, int numfiles);
 
@@ -43,4 +44,18 @@ void ref_files_sort_list(const char *const *items, int count, char *out, int out
         }
     }
     free(list);
+}
+
+/* Definitions normally from common.c, isolated in the files reference archive. */
+int demo_protocols[] = { 67, 66, 0 };
+static cvar_t ref_com_protocol;
+static cvar_t ref_com_legacyprotocol;
+cvar_t *com_protocol = &ref_com_protocol;
+cvar_t *com_legacyprotocol = &ref_com_legacyprotocol;
+void ref_files_set_protocols(int p, int legacy) {
+    ref_com_protocol.integer = p;
+    ref_com_legacyprotocol.integer = legacy;
+}
+int ref_files_is_demo_ext(const char *filename, int namelen) {
+    return FS_IsDemoExt(filename, namelen) ? 1 : 0;
 }

@@ -8,6 +8,8 @@ unsafe extern "C" {
     fn ref_files_convert_path(s: *mut c_char);
     fn ref_files_check_dir_traversal(s: *const c_char) -> c_int;
     fn ref_files_invalid_game_dir(s: *const c_char) -> c_int;
+    fn ref_files_set_protocols(p: c_int, legacy: c_int);
+    fn ref_files_is_demo_ext(filename: *const c_char, namelen: c_int) -> c_int;
     fn ref_files_sort_list(
         items: *const *const c_char,
         count: c_int,
@@ -108,4 +110,15 @@ pub fn sort_file_list(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
         pos += n;
     }
     result
+}
+
+/// Wrapper around C `FS_IsDemoExt`; sets C `com_protocol` first.
+#[must_use]
+pub fn is_demo_ext(filename: &[u8], namelen: usize, protocol: i32, legacy_protocol: i32) -> bool {
+    let f = cs(filename);
+    // SAFETY: f is a valid NUL-terminated string; protocol setters have no pointers.
+    unsafe {
+        ref_files_set_protocols(protocol, legacy_protocol);
+        ref_files_is_demo_ext(f.as_ptr(), c_int::try_from(namelen).unwrap_or(c_int::MAX)) != 0
+    }
 }

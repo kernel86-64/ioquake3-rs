@@ -126,3 +126,67 @@ pub fn sort_file_list(filelist: &mut [Vec<u8>]) {
         *slot = item;
     }
 }
+
+/// `FS_IsDemoExt`; `demo_protocols` corresponds to the C `demo_protocols[]`
+/// terminator list (67, 66 in ioq3 common.c) and `legacy_protocol` to
+/// `com_legacyprotocol` (68 for standard ioq3).
+#[must_use]
+pub fn is_demo_ext(
+    filename: &[u8],
+    protocol: i32,
+    legacy_protocol: i32,
+    demo_protocols: &[i32],
+) -> bool {
+    let s = c_bytes(filename);
+    let Some(dot) = s.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let after_dot = &s[dot + 1..];
+    if after_dot.len() < 3
+        || !after_dot[..3]
+            .iter()
+            .zip(b"dm_".iter())
+            .all(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+    {
+        return false;
+    }
+    let rest = &after_dot[3..];
+    let parsed = c_atoi(rest);
+    if parsed == protocol || parsed == legacy_protocol {
+        return true;
+    }
+    for &candidate in demo_protocols {
+        if candidate == 0 {
+            break;
+        }
+        if candidate == parsed {
+            return true;
+        }
+    }
+    false
+}
+
+fn c_atoi(s: &[u8]) -> i32 {
+    let mut i = 0_usize;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if let Some(&sign) = s.get(i) {
+        if sign == b'-' || sign == b'+' {
+            neg = sign == b'-';
+            i += 1;
+        }
+    }
+    let mut value = 0_i32;
+    while let Some(&digit) = s.get(i) {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i32::from(digit - b'0'));
+        i += 1;
+    }
+    if neg { value.saturating_neg() } else { value }
+}

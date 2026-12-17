@@ -83,6 +83,59 @@ fn files_pure_helpers_match_c() {
             }
         }
     }
+    for &proto in &[71_i32, 68, 67, 66, 0, 1, -1] {
+        for name in strings {
+            cases += 1;
+            let r = is_demo_ext(name, proto, 68, &[67, 66]);
+            let cv = c::is_demo_ext(name, name.len(), proto, 68);
+            if r != cv {
+                diffs += 1;
+                eprintln!("DIFF is_demo_ext {name:?} proto {proto}: rust={r} c={cv}");
+            }
+            for namelen in [0_usize, name.len(), name.len() + 3] {
+                cases += 1;
+                if is_demo_ext(name, proto, 68, &[67, 66])
+                    != c::is_demo_ext(name, namelen, proto, 68)
+                {
+                    diffs += 1;
+                    eprintln!("DIFF is_demo_ext namelen {name:?} {namelen} proto {proto}");
+                }
+            }
+        }
+    }
+    let demo_names: &[&[u8]] = &[
+        b"a.dm_68",
+        b"a.dm_67",
+        b"a.dm_66",
+        b"a.dm_65",
+        b"a.DM_68",
+        b"a.dm_",
+        b"a.dm_x",
+        b"a.dm_+68",
+        b"a.dm_ 68",
+        b"a.dm_068",
+        b"a.dm_68.txt",
+        b"a.dm_999999999999",
+        b"a.dm_-1",
+        b".dm_68",
+        b"nodot",
+        b"a.dm_68\x00junk",
+    ];
+    for &name in demo_names {
+        for &proto in &[71_i32, 68, 67, 66, 0, -1] {
+            for &legacy in &[68_i32, 67, 0, -1] {
+                cases += 1;
+                let r = is_demo_ext(name, proto, legacy, &[67, 66]);
+                let cv = c::is_demo_ext(name, name.len(), proto, legacy);
+                if r != cv {
+                    diffs += 1;
+                    eprintln!(
+                        "DIFF is_demo_ext2 {name:?} proto {proto} legacy {legacy}: rust={r} c={cv}"
+                    );
+                }
+            }
+        }
+    }
     let sort_cases: &[Vec<Vec<u8>>] = &[
         vec![
             b"b.txt".to_vec(),
