@@ -3,6 +3,7 @@
 mod bsp;
 mod collision;
 mod platform;
+mod ui_present;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

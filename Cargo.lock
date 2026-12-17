@@ -133,6 +133,7 @@ name = "ioquake3"
 version = "0.1.0"
 dependencies = [
  "image",
+ "ioq3-q3ui",
  "ioq3-qcommon",
 ]
 

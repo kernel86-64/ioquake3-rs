@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ioq3-qcommon = { path = "../qcommon" }
+ioq3-q3ui = { path = "../q3ui" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tga"] }
 
 [lints]
