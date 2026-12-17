@@ -79,6 +79,40 @@ fn files_pure_helpers_match_c() {
             }
         }
     }
+    let sort_cases: &[Vec<Vec<u8>>] = &[
+        vec![
+            b"b.txt".to_vec(),
+            b"A.txt".to_vec(),
+            b"c\\d".to_vec(),
+            b"c:d".to_vec(),
+            b"a/b".to_vec(),
+        ],
+        vec![
+            b"z".to_vec(),
+            b"Z".to_vec(),
+            b"a".to_vec(),
+            b"..".to_vec(),
+            b".".to_vec(),
+            b"".to_vec(),
+        ],
+        vec![
+            b"pak2.pk3".to_vec(),
+            b"pak10.pk3".to_vec(),
+            b"pak1.pk3".to_vec(),
+        ],
+        vec![],
+        vec![b"only".to_vec()],
+    ];
+    for list in sort_cases {
+        cases += 1;
+        let mut r = list.clone();
+        sort_file_list(&mut r);
+        let cv = c::sort_file_list(list);
+        if r != cv {
+            diffs += 1;
+            eprintln!("DIFF sort list {list:?}: rust={r:?} c={cv:?}");
+        }
+    }
     println!("files helpers: {cases} comparisons, {diffs} differences");
     assert_eq!(diffs, 0);
 }

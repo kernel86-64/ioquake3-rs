@@ -8,6 +8,13 @@ unsafe extern "C" {
     fn ref_files_convert_path(s: *mut c_char);
     fn ref_files_check_dir_traversal(s: *const c_char) -> c_int;
     fn ref_files_invalid_game_dir(s: *const c_char) -> c_int;
+    fn ref_files_sort_list(
+        items: *const *const c_char,
+        count: c_int,
+        out: *mut c_char,
+        outcap: c_int,
+        lengths: *mut c_int,
+    );
 }
 
 fn cs(b: &[u8]) -> CString {
@@ -74,4 +81,31 @@ pub fn invalid_game_dir(s: &[u8]) -> bool {
     let a = cs(s);
     // SAFETY: a is a valid NUL-terminated string.
     unsafe { ref_files_invalid_game_dir(a.as_ptr()) != 0 }
+}
+
+/// Wrapper around C `FS_SortFileList`.
+#[must_use]
+pub fn sort_file_list(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let strings: Vec<CString> = items.iter().map(|item| cs(item)).collect();
+    let ptrs: Vec<*const c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+    let mut out = [0_u8; 8192];
+    let mut lengths = vec![0_i32; strings.len()];
+    // SAFETY: all pointers reference valid arrays for the call; strings stay alive.
+    unsafe {
+        ref_files_sort_list(
+            ptrs.as_ptr(),
+            c_int::try_from(strings.len()).unwrap_or(0),
+            out.as_mut_ptr().cast::<c_char>(),
+            8192,
+            lengths.as_mut_ptr(),
+        );
+    }
+    let mut result = Vec::with_capacity(items.len());
+    let mut pos = 0_usize;
+    for len in lengths {
+        let n = usize::try_from(len).unwrap_or(0);
+        result.push(out[pos..pos + n].to_vec());
+        pos += n;
+    }
+    result
 }

@@ -108,3 +108,21 @@ pub fn invalid_game_dir(gamedir: &[u8]) -> bool {
     let s = c_bytes(gamedir);
     s == b"." || s == b".." || s.contains(&b'/') || s.contains(&b'\\')
 }
+
+/// `FS_SortFileList`: stable insertion sort using [`path_cmp`].
+pub fn sort_file_list(filelist: &mut [Vec<u8>]) {
+    let mut sorted: Vec<Vec<u8>> = Vec::with_capacity(filelist.len());
+    for item in filelist.iter() {
+        let mut pos = sorted.len();
+        for (j, existing) in sorted.iter().enumerate() {
+            if path_cmp(item, existing) < 0 {
+                pos = j;
+                break;
+            }
+        }
+        sorted.insert(pos, item.clone());
+    }
+    for (slot, item) in filelist.iter_mut().zip(sorted) {
+        *slot = item;
+    }
+}

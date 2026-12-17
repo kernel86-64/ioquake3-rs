@@ -4,6 +4,7 @@
 int FS_PathCmp(const char *s1, const char *s2);
 qboolean FS_IsExt(const char *filename, const char *ext, int namelen);
 void FS_ConvertPath(char *s);
+void FS_SortFileList(char **filelist, int numfiles);
 
 int ref_files_filename_compare(const char *s1, const char *s2) {
     return FS_FilenameCompare(s1, s2) ? 1 : 0;
@@ -22,4 +23,24 @@ int ref_files_check_dir_traversal(const char *s) {
 }
 int ref_files_invalid_game_dir(const char *s) {
     return FS_InvalidGameDir(s) ? 1 : 0;
+}
+
+#include <stdlib.h>
+void ref_files_sort_list(const char *const *items, int count, char *out, int outcap, int *lengths) {
+    char **list;
+    int i, pos = 0;
+    if (count <= 0) return;
+    list = (char **)malloc((size_t)count * sizeof(char *));
+    if (!list) return;
+    for (i = 0; i < count; i++) list[i] = (char *)items[i];
+    FS_SortFileList(list, count);
+    for (i = 0; i < count; i++) {
+        int len = (int)strlen(list[i]);
+        lengths[i] = len;
+        if (pos + len <= outcap) {
+            memcpy(out + pos, list[i], (size_t)len);
+            pos += len;
+        }
+    }
+    free(list);
 }
