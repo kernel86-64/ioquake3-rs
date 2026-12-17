@@ -90,7 +90,7 @@ after the window is proven on real assets.
 | `code/qcommon/net_ip.c` `NET_CompareBaseAdrMask`/`NET_CompareBaseAdr`/`NET_CompareAdr`/`NET_IsLocalAddress`/`NET_AdrToString`/`NET_AdrToStringwPort`/`Sys_IsLANAddress`, `Sys_StringToAdr` (numeric) | `crates/qcommon/src/net.rs` `NetAdr::{compare_base_adr_mask, compare_base_adr, compare_adr, is_local_address, adr_to_string, adr_to_string_with_port, is_lan_address, string_to_adr}` | ported for loopback/bot/IPv4/IPv6; C reference compiles `net_ip.c` in a separate renamed-symbol archive |
 | `code/qcommon/q_shared.c` `Com_SkipCharset`/`Com_SkipTokens` | `crates/qcommon/src/q_shared.rs` `com_skip_charset`, `com_skip_tokens` | ported (offsets; C string terminates at NUL) |
 | `code/botlib/be_ai_gen.c` (`GeneticSelection`, `GeneticParentsAndChildSelection`) | `crates/botlib/src/genetic.rs` | ported deterministic weighted selection; C's `random() * numranks` fallback is UB, Rust uses a caller-supplied fallback seed |
-| `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory.c`/`l_precomp`/`l_script`/`l_struct` next |
+| `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory`/`l_precomp`/`l_script`/`l_struct` ported in `memory.rs`, `precomp.rs`, `script.rs`, `structs.rs` |
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
 | `code/qcommon/vm_interpreted.c` (`VM_PrepareInterpreter`, `VM_CallInterpreted`, 60 opcodes) | `crates/qcommon/src/vm.rs` (`Vm`, `prepare_interpreter`, `call_interpreted`) | ported portable QVM interpreter (bytecode expansion/jump translation, integer/float ops, branches, calls, syscalls, stack frames, block copy); native JIT path in `vm.c` remains deferred |
@@ -136,6 +136,8 @@ after the window is proven on real assets.
   | Multi-stage shader parser + stage renderer, sky/trans blend modes, tcMod scroll/rotate/scale/turb, animMap cycling, first-person plasma viewmodel with bob/fire-kick | 8 new tests (4 pak shader parser, 3 view_bob, 1 viewmodel viewport/anim; 152 workspace tests debug+release) + real-asset screenshots | 0 |
   | Weapon slot switching (1..9) + `--weapon` and BSP PVS/leaf visibility culling | 5 new tests (2 weapon-select mapping, 3 BSP visibility synthetic/q3dm1; 157 workspace tests debug+release) + real-asset screenshots (`pvs_dm1`, `pvs_dm7`, rocket viewmodel) | 0 |
   | Collision BSP loader (`cm_load.c`) + bounds/vector helpers (`cm_test.c`/`cm_trace.c`) + VFS search-path/loose-file/pak writer (`files.c`/`pak.rs`) | 14 new tests (5 cm_load synthetic/q3dm1, 3 cm_bounds, 6 VFS/PakSet; 171 workspace tests debug+release) | 0 |
+  | `cm_test`/`cm_trace`/`cm_patch` collision queries and patch integration, UDP socket/hostname networking, `common.c` command-line/frame-time helpers, real BSP collision in thin client, `--pitch` | 41 new qcommon/client tests; 258 workspace tests debug+release; q3dm1/q3dm7 real-asset screenshots | 0 |
+  | `botlib` `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct` parsers and tokenizers, `ioq3-game` crate (`bg_public`, `bg_misc` item/trajectory/playerstate helpers, `g_mem`) | 87 new tests (botlib 30, game 18, plus supporting tests); 258 workspace tests debug+release | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -221,12 +223,11 @@ after the window is proven on real assets.
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features -- --nocapture` — 171
-  tests passed; counts above (78,573 field comparisons, 0 differences on
-  compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
-  past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
-  C UB).
-- `cargo test --offline --release --all-targets --all-features` — 171 passed.
+- `cargo test --offline --all-targets --all-features` — 258 tests passed
+  (debug); counts above (78,573 field comparisons, 0 differences on compared
+  cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens` past-NUL
+  cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as C UB).
+- `cargo test --offline --release --all-targets --all-features` — 258 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -477,3 +478,90 @@ maps without a valid outer environment (e.g. `blacksky`) keep the normal
 shader path. Added `env/space1` and `env/xnight2` fallbacks when a declared
 outer box is unavailable. Real-asset screenshot `skybox_dm8_view.png` shows
 the asteroid skybox behind the arena geometry.
+
+### HW16 — collision trace/queries, real BSP client collision and botlib log
+
+Ported `code/qcommon/cm_trace.c` into `crates/qcommon/src/cm_trace.rs`:
+brush box/sphere testing, position tests, brush/BSP tree sweeps, capsule
+plane expansion, `box_trace` / `transformed_box_trace` (model origin/angle
+transformation, plane transpose, world-space endpos), honoring `startsolid`,
+`allsolid`, `fraction`, hit plane/surfaceFlags/contents. Patch and special
+capsule/box model handles are documented follow-ups. Tests cover synthetic
+floor/wall/inside/capsule/transformed traces plus q3dm1 spawn/floor traces.
+
+Ported `code/qcommon/cm_test.c` helpers into `crates/qcommon/src/cm_test.rs`:
+`box_leafnums`, `box_brushes`, `transformed_point_contents`, `cluster_pvs`,
+area flood (`flood_area_connections`), `adjust_area_portal_state`,
+`areas_connected`, `write_area_bits`; `ClipMap` now stores per-area flood
+state (`CArea`) and floods areas at load time. Tests validate q3dm1 spawn
+leaf/brush listings, transformed contents/PVS rows, and two-area portal
+open/close flood graph + bitset writes.
+
+Thin client real collision: `crates/client/src/collision.rs` now wraps the
+real `qcommon::cm_load::ClipMap`, uses `box_trace` for player movement and
+floor snapping (player box `[-15,-15,-24]..[15,15,32]`, `MASK_PLAYERSOLID`
+without body entities), and `main.rs` loads the collision BSP from the same
+asset bytes. The temporary triangle-mesh collider was removed; q3dm1
+deathmatch spawn regression test and q3dm1/q3dm7 real-asset screenshots pass.
+Also added `--pitch DEG` CLI camera pitch for skybox/ceiling inspection.
+
+Ported `code/botlib/l_log.c` into `crates/botlib/src/log.rs` (`LogFile`
+open/close/shutdown/write/timestamped write/flush/state, exact C timestamp
+format quirk preserved) with temp-directory round-trip tests. Added new
+`crates/game` crate for the background/game module wave (`bg_public`).
+
+### HW17 — patch collision, UDP sockets and common helpers
+
+Ported `code/qcommon/cm_patch.c` into `crates/qcommon/src/cm_patch.rs`:
+grid transposition/subdivision, degenerate column removal, plane dedup with
+`MAX_PATCH_PLANES` cap, facet/border/bevel generation, `PatchCollision` bounds,
+point/box/capsule patch traces and position tests. `cm_load.rs` parses
+`LUMP_SURFACES`/`LUMP_DRAWVERTS`, builds per-surface `CPatch` collision data in
+`ClipMap::patches` (q3dm1 loads real map patches), and `cm_trace.rs` checks
+patches in leaf position tests and sweeps with `surfaceFlags`/contents
+updates. Tests: 4 patch synthetic/flat/dome/position cases, q3dm1 asset patch
+presence, existing trace tests. (``cm_trace.rs`` now includes patch collision
+described here; earlier HW16 text referred to it as a follow-up at that
+milestone.)
+
+Added `crates/qcommon/src/net_ip.rs`: `NetAdr` <-> `SocketAddr` conversion
+(IPv4/IPv6/loopback/broadcast), `NetSocket` bind/send/recv/nonblocking wrapper
+with loopback UDP round-trip tests, and `NetAdr::string_to_adr` hostname
+resolution via `ToSocketAddrs` (preferring requested/IPv4 family).
+Added `crates/qcommon/src/common.rs`: `parse_command_line`, `info_print`,
+`modify_msec` (fixedtime/timescale/camera/dedicated/single-player clamp and
+hitch warning) and `time_val`, with unit tests.
+
+### HW18 — botlib parser/memory modules and initial game crate
+
+Ported botlib leaf modules in `crates/botlib`:
+- `l_precomp.c` -> `precomp.rs`: token heap/types, punctuation tables,
+  comments/strings/numbers, `#include` virtual/file loader + include paths,
+  `#define`/`#undef` macros (object/function-like, stringize `#`, paste `##`,
+  recursion guard), conditionals and integer/float expression evaluator,
+  builtins, `$eval*`/`#eval*`, expect/check/unread/skip helpers.
+- `l_script.c` -> `script.rs`: legacy `Script` tokenizer/loader with
+  punctuation table, whitespace/comments/escapes/string/name/number/literal/
+  primitive tokenization, signed number readers, flags/reset/EOF/line/skip,
+  unread/expect/check helpers, diagnostics.
+- `l_struct.c` -> `structs.rs`: `FieldDef`/`StructDef` metadata with
+  `FT_CHAR/INT/FLOAT/STRING/STRUCT/ARRAY/BOUNDED/UNSIGNED`, safe byte-buffer
+  `read_structure` (bounds/type validation, nested structs, arrays) and
+  C-format `write_structure`/`write_indent`/`write_float`, round-trip tests.
+- `l_memory.c` -> `memory.rs`: safe handle-based `BotMemory` block tracker
+  (`Zone`/`Hunk` kinds, stats, allocate/free/double-free guard, accessors).
+- `l_log.c` -> `log.rs`: `LogFile` open/close/shutdown/write/timestamped
+  write/flush with C timestamp formatting quirk and temp-dir tests.
+
+Added `crates/game` crate: `bg_public.rs` (config strings, gametypes, PM/weapon/
+powerup/stat/event/entity flags, item/team/mask constants, `GItem`/`Pmove`),
+`bg_misc.rs` (complete baseq3 `bg_itemlist` table and lookups, item touch/grab
+rules, trajectory evaluation/delta for all `TR_*` types, event ring, jump pad,
+playerstate->entitystate normal/extrapolated with snap, eventnames),
+and `g_mem.rs` (`GameMemory` 256 KiB 32-byte aligned pool with write/read/status).
+`bg_pmove.rs`/`bg_slidemove.rs` are module stubs ready for the next physics
+slice.
+
+Verified at this stop point: **258 workspace tests debug+release**, clippy
+`--all-targets --all-features` zero warnings, `cargo fmt --all -- --check`
+clean; qcommon 63 tests, botlib 49 lib tests, game 18 tests, client 52 tests.

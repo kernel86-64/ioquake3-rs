@@ -116,8 +116,13 @@ Ported so far (phase 2/3 start):
    first-person plasma weapon viewmodel with bob/fire kick, weapon slot
    switching (1..9 / `--weapon`), BSP PVS/leaf visibility culling, cubemap
    skybox rendering from `skyparms`, `cm_load.c` collision BSP loader,
-   `cm_bounds` vector math and `files::FileSystem` VFS; 171 workspace tests
-   total).
+   `cm_bounds` vector math and `files::FileSystem` VFS, `cm_test.c` leaf /
+   brush / PVS / area-portal queries, `cm_trace.c` brush/BSP sweep traces
+   (now driving real client movement collision), `cm_patch.c` Bezier patch
+   collision integrated into `ClipMap`, UDP socket/hostname helpers, botlib
+   `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct`, `common.c` helpers,
+   and the new `crates/game` crate (`bg_public`, `bg_misc`, `g_mem`);
+   258 workspace tests total; see `PORTING.md` HW16-HW18).
 
 Deferred to the next slices with the same seam: `MSG_Copy` convenience,
 `files.c` full search-path/pak VFS and writer functions, `net_ip` socket and
