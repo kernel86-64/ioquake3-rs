@@ -89,6 +89,7 @@ after the window is proven on real assets.
 | `code/qcommon/files.c` pure path helpers (`FS_FilenameCompare`, `FS_PathCmp`, `FS_IsExt`, `FS_ConvertPath`, `FS_CheckDirTraversal`, `FS_InvalidGameDir`, `FS_SortFileList`, `FS_IsDemoExt`, `FS_idPak`, `FS_FileInPathExists`) | `crates/qcommon/src/files.rs` | ported; C reference builds `files.c` in a separate renamed-symbol archive |
 | `code/qcommon/net_ip.c` `NET_CompareBaseAdrMask`/`NET_CompareBaseAdr`/`NET_CompareAdr`/`NET_IsLocalAddress`/`NET_AdrToString`/`NET_AdrToStringwPort`/`Sys_IsLANAddress` | `crates/qcommon/src/net.rs` `NetAdr::{compare_base_adr_mask, compare_base_adr, compare_adr, is_local_address, adr_to_string, adr_to_string_with_port, is_lan_address}` | ported for loopback/bot/IPv4/IPv6; C reference compiles `net_ip.c` in a separate renamed-symbol archive |
 | `code/qcommon/q_shared.c` `Com_SkipCharset`/`Com_SkipTokens` | `crates/qcommon/src/q_shared.rs` `com_skip_charset`, `com_skip_tokens` | ported (offsets; C string terminates at NUL) |
+| `code/botlib/be_ai_gen.c` (`GeneticSelection`, `GeneticParentsAndChildSelection`) | `crates/botlib/src/genetic.rs` | ported deterministic weighted selection; C's `random() * numranks` fallback is UB, Rust uses a caller-supplied fallback seed |
 | `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory.c`/`l_precomp`/`l_script`/`l_struct` next |
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
@@ -123,7 +124,7 @@ after the window is proven on real assets.
   | `cvar` core: init/cheats, Get/Set/Set2/SetValue, ROM/INIT/LATCH/CHEAT, range validation, user/VM/server flags, unset/restart, info strings, descriptions | 409 comparisons | 0 |
   | `netchan`: tx/fragments client/server compat both, rx fragment assembly, out-of-order/duplicate/bad-checksum, msg state & stats | 2,914 comparisons | 0 |
   | `md5_file`: files 0..5000 bytes, length limits, prefixes (incl NUL) | 140 comparisons | 0 |
-  | `botlib` leaf: CRC init/byte/string/continue, libvar string parser, create/get/set/change/clear | 41 comparisons | 0 |
+  | `botlib` leaf: CRC init/byte/string/continue, libvar parser/CRUD, deterministic genetic selection/parents | 61 comparisons | 0 |
   | `q_shared` skip charset/tokens (inputs/seps incl NUL, token counts -1..4; 47 C-UB past-NUL cases skipped) | 443 comparisons | 0 |
   | `cm_polylib`: base windings, clip/chop across planes/eps, plane/area/bounds/center/reverse/side/hull/colinear | 2,863 comparisons | 0 |
   | `net_ip`: 8 address types squared, IPv4/IPv6 bytes, masks -5..200, ports, local/string/LAN checks | 25,120 comparisons | 0 |
@@ -200,7 +201,7 @@ after the window is proven on real assets.
 
 - `cargo build --offline --all-targets --all-features` — OK.
 - `cargo test --offline --all-targets --all-features -- --nocapture` — 26
-  tests passed; counts above (78,000 field comparisons, 0 differences on
+  tests passed; counts above (78,020 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).

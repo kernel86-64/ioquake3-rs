@@ -18,6 +18,7 @@ fn main() {
         "../../code/qcommon/cm_polylib.c",
         "../../code/botlib/l_crc.c",
         "../../code/botlib/l_libvar.c",
+        "../../code/botlib/be_ai_gen.c",
         "../../code/qcommon/q_shared.h",
         "../../code/qcommon/qcommon.h",
     ] {
@@ -62,6 +63,7 @@ fn main() {
         .file("c/net_ref.c")
         .file("../../code/botlib/l_crc.c")
         .file("../../code/botlib/l_libvar.c")
+        .file("../../code/botlib/be_ai_gen.c")
         .file("c/botlib_ref.c")
         .compile("ioq3_c_reference");
 

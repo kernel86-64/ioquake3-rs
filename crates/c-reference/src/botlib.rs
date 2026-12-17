@@ -4,7 +4,7 @@
     reason = "test-only C reference FFI wrappers; pointers come from valid Rust buffers"
 )]
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
     fn ref_crc_init(c: *mut u16);
@@ -22,6 +22,14 @@ unsafe extern "C" {
     fn ref_libvar_exists(name: *const c_char) -> i32;
     fn ref_libvar_changed(name: *const c_char) -> i32;
     fn ref_libvar_set_not_modified(name: *const c_char);
+    fn ref_genetic_selection(numranks: c_int, rankings: *const f32) -> c_int;
+    fn ref_genetic_parents_and_child(
+        numranks: c_int,
+        ranks: *const f32,
+        p1: *mut c_int,
+        p2: *mut c_int,
+        child: *mut c_int,
+    ) -> c_int;
 }
 fn cs(v: &[u8]) -> CString {
     CString::new(v).unwrap_or_default()
@@ -100,4 +108,43 @@ pub fn libvar_changed(name: &[u8]) -> bool {
 pub fn libvar_set_not_modified(name: &[u8]) {
     let n = cs(name);
     unsafe { ref_libvar_set_not_modified(n.as_ptr()) };
+}
+
+/// Wrapper around C `GeneticSelection` (deterministic sum > 0 paths).
+#[must_use]
+pub fn genetic_selection(rankings: &[f32]) -> i32 {
+    // SAFETY: rankings has numranks readable floats; C copies them to a local array.
+    unsafe {
+        ref_genetic_selection(
+            i32::try_from(rankings.len()).unwrap_or(0),
+            rankings.as_ptr(),
+        )
+    }
+}
+
+/// Wrapper around C `GeneticParentsAndChildSelection` returning indices.
+#[must_use]
+pub fn genetic_parents_and_child(ranks: &[f32]) -> Option<(usize, usize, usize)> {
+    let mut p1 = 0_i32;
+    let mut p2 = 0_i32;
+    let mut child = 0_i32;
+    // SAFETY: all pointers are valid for the call; C copies input ranks.
+    let ok = unsafe {
+        ref_genetic_parents_and_child(
+            i32::try_from(ranks.len()).unwrap_or(0),
+            ranks.as_ptr(),
+            &raw mut p1,
+            &raw mut p2,
+            &raw mut child,
+        )
+    };
+    if ok == 1 {
+        Some((
+            usize::try_from(p1).unwrap_or(0),
+            usize::try_from(p2).unwrap_or(0),
+            usize::try_from(child).unwrap_or(0),
+        ))
+    } else {
+        None
+    }
 }
