@@ -728,6 +728,160 @@ fn draw_crosshair(map: &BspMap, counts: [u32; 5], fire_flash: bool) {
     unsafe { glActiveTexture(GL_TEXTURE0) };
 }
 
+fn load_sky_face(prefix: &str, suffix: &str, paks: &PakSet) -> Option<u32> {
+    let name = format!("{prefix}_{suffix}");
+    let bytes = match paks.load_texture(&name) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(error) => {
+            eprintln!("ioquake3: skybox {name}: {error}");
+            return None;
+        }
+    };
+    let (w, h, rgba) = decode_texture(&bytes)?;
+    Some(upload_texture(w, h, GL_RGBA, &rgba))
+}
+
+fn prepare_skybox(
+    map: &BspMap,
+    shader_info: &HashMap<String, ShaderInfo>,
+    paks: &PakSet,
+) -> Option<[u32; 6]> {
+    const SUFFIXES: [&str; 6] = ["ft", "bk", "lf", "rt", "up", "dn"];
+    let preferred = map.shaders.iter().find_map(|name| {
+        let info = shader_info.get(name)?;
+        if info.sky {
+            info.skyparms
+                .as_ref()
+                .and_then(|params| params.outerbox.clone())
+        } else {
+            None
+        }
+    })?;
+    for prefix in [preferred.as_str(), "env/space1", "env/xnight2"] {
+        let mut faces = [0_u32; 6];
+        let mut ok = true;
+        for (slot, suffix) in SUFFIXES.iter().enumerate() {
+            if let Some(texture) = load_sky_face(prefix, suffix, paks) {
+                faces[slot] = texture;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(faces);
+        }
+    }
+    eprintln!("ioquake3: no skybox faces found for {preferred:?}");
+    None
+}
+
+fn sky_face_corners(face: usize, r: f32) -> [[f32; 3]; 4] {
+    match face {
+        0 => [[r, r, r], [r, -r, r], [r, -r, -r], [r, r, -r]],
+        1 => [[-r, -r, r], [-r, r, r], [-r, r, -r], [-r, -r, -r]],
+        2 => [[-r, r, r], [r, r, r], [r, r, -r], [-r, r, -r]],
+        3 => [[r, -r, r], [-r, -r, r], [-r, -r, -r], [r, -r, -r]],
+        4 => [[-r, r, r], [r, r, r], [r, -r, r], [-r, -r, r]],
+        _ => [[-r, -r, -r], [r, -r, -r], [r, r, -r], [-r, r, -r]],
+    }
+}
+
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "skybox cube pass toggles client arrays and restores fixed-function state"
+)]
+fn draw_skybox(faces: &[u32; 6], map: &BspMap, eye: [f32; 3]) {
+    const CORNER_ORDER: [usize; 6] = [0, 1, 2, 0, 2, 3];
+    const CORNER_UV: [[f32; 2]; 6] = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ];
+    let r = map.radius.max(512.0_f32);
+    // SAFETY: context is current; skybox uses immediate mode so disable client arrays.
+    unsafe { glDisableClientState(GL_VERTEX_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glDisableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glClientActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glDisableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: context is current; disable lightmap unit during skybox.
+    unsafe { glActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glDisable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; use unit 0 for sky faces.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; modulate sky texture by white.
+    unsafe {
+        glTexEnvi(
+            GL_TEXTURE_ENV,
+            GL_TEXTURE_ENV_MODE,
+            c_int::try_from(GL_MODULATE).unwrap_or(0),
+        );
+    };
+    // SAFETY: context is current; skybox draws behind world without depth writes.
+    unsafe { glDisable(GL_DEPTH_TEST) };
+    // SAFETY: context is current.
+    unsafe { glDisable(GL_BLEND) };
+    // SAFETY: context is current; plain white sky color.
+    unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
+    // SAFETY: context is current; push view transform for camera-centered cube.
+    unsafe { glPushMatrix() };
+    // SAFETY: context is current; center skybox on camera eye.
+    unsafe { glTranslatef(eye[0], eye[1], eye[2]) };
+    for (face, &texture) in faces.iter().enumerate() {
+        // SAFETY: texture uploaded on this context.
+        unsafe { glBindTexture(GL_TEXTURE_2D, texture) };
+        let corners = sky_face_corners(face, r);
+        // SAFETY: immediate-mode skybox face triangles.
+        unsafe {
+            glBegin(GL_TRIANGLES);
+            for (corner, uv) in CORNER_ORDER.iter().zip(CORNER_UV.iter()) {
+                glTexCoord2f(uv[0], uv[1]);
+                let point = corners[*corner];
+                glVertex3f(point[0], point[1], point[2]);
+            }
+            glEnd();
+        }
+    }
+    // SAFETY: context is current; restore camera view transform.
+    unsafe { glPopMatrix() };
+    // SAFETY: context is current; restore depth testing for world.
+    unsafe { glEnable(GL_DEPTH_TEST) };
+    // SAFETY: context is current; restore unit 1 lightmap state.
+    unsafe { glClientActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: lightcoords slice is valid for the next pass.
+    unsafe {
+        glTexCoordPointer(2, GL_FLOAT, 0, map.lightcoords.as_ptr().cast::<c_void>());
+    }
+    // SAFETY: context is current.
+    unsafe { glActiveTexture(GL_TEXTURE1) };
+    // SAFETY: context is current.
+    unsafe { glEnable(GL_TEXTURE_2D) };
+    // SAFETY: context is current; restore unit 0 map arrays.
+    unsafe { glActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glClientActiveTexture(GL_TEXTURE0) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_VERTEX_ARRAY) };
+    // SAFETY: context is current.
+    unsafe { glEnableClientState(GL_TEXTURE_COORD_ARRAY) };
+    // SAFETY: positions slice valid for map rendering.
+    unsafe { glVertexPointer(3, GL_FLOAT, 0, map.positions.as_ptr().cast::<c_void>()) };
+    // SAFETY: texcoords slice valid for map rendering.
+    unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>()) };
+}
+
 #[derive(Debug)]
 struct PreparedStage {
     is_lightmap: bool,
@@ -2562,6 +2716,7 @@ pub(crate) fn run_window(
         white_texture,
         fallback_id,
     );
+    let skybox_faces = prepare_skybox(map, &shader_info, paks);
     let mut ui_runtime = if ui_enabled {
         open_ui_runtime(paks, width_i32, height_i32)
     } else {
@@ -3186,6 +3341,9 @@ pub(crate) fn run_window(
             .as_ref()
             .and_then(|visibility| visibility.visible_surfaces_from_point(eye));
         if !ui_fullscreen {
+            if let Some(faces) = &skybox_faces {
+                draw_skybox(faces, map, eye);
+            }
             // SAFETY: context is current; world stages use texture unit 0 only.
             unsafe { glActiveTexture(GL_TEXTURE1) };
             // SAFETY: context is current; disable unit 1 while drawing shader stages.
@@ -3225,6 +3383,15 @@ pub(crate) fn run_window(
                 {
                     continue;
                 }
+                if skybox_faces.is_some()
+                    && map
+                        .shaders
+                        .get(surface.shader)
+                        .and_then(|name| shader_info.get(name))
+                        .is_some_and(|info| info.sky)
+                {
+                    continue;
+                }
                 if texture_ids.get(surface.shader).copied().flatten().is_none() {
                     continue;
                 }
@@ -3250,6 +3417,15 @@ pub(crate) fn run_window(
                 if pvs_visible
                     .as_ref()
                     .is_some_and(|mask| !mask.get(surface_index).copied().unwrap_or(true))
+                {
+                    continue;
+                }
+                if skybox_faces.is_some()
+                    && map
+                        .shaders
+                        .get(surface.shader)
+                        .and_then(|name| shader_info.get(name))
+                        .is_some_and(|info| info.sky)
                 {
                     continue;
                 }

@@ -135,6 +135,7 @@ after the window is proven on real assets.
   | World/3D rendering: BSP surface-index remap + spawn-floor collision, MD3 parser + packed normal decoder, item pickup models, shader flags + lightmap overbright, model normal shading/blending | 14 new tests across client/qcommon (144 workspace tests debug+release) + real-asset q3dm1/q3dm7/menu screenshots | 0 |
   | Multi-stage shader parser + stage renderer, sky/trans blend modes, tcMod scroll/rotate/scale/turb, animMap cycling, first-person plasma viewmodel with bob/fire-kick | 8 new tests (4 pak shader parser, 3 view_bob, 1 viewmodel viewport/anim; 152 workspace tests debug+release) + real-asset screenshots | 0 |
   | Weapon slot switching (1..9) + `--weapon` and BSP PVS/leaf visibility culling | 5 new tests (2 weapon-select mapping, 3 BSP visibility synthetic/q3dm1; 157 workspace tests debug+release) + real-asset screenshots (`pvs_dm1`, `pvs_dm7`, rocket viewmodel) | 0 |
+  | Collision BSP loader (`cm_load.c`) + bounds/vector helpers (`cm_test.c`/`cm_trace.c`) + VFS search-path/loose-file/pak writer (`files.c`/`pak.rs`) | 14 new tests (5 cm_load synthetic/q3dm1, 3 cm_bounds, 6 VFS/PakSet; 171 workspace tests debug+release) | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -220,12 +221,12 @@ after the window is proven on real assets.
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features -- --nocapture` — 107
+- `cargo test --offline --all-targets --all-features -- --nocapture` — 171
   tests passed; counts above (78,573 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 157 passed.
+- `cargo test --offline --release --all-targets --all-features` — 171 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -435,3 +436,44 @@ Verified: 157 workspace tests debug+release, clippy/fmt zero warnings, real
 screenshots (`pvs_dm1.png`, `pvs_dm7.png`, `pvs_rocket.png`). Subagent work
 split: DeepSeek Flash PVS/leaf parser, DeepSeek Free weapon-switching
 integration (completed before its free usage limit), Qwen weapon slot mapping.
+
+### HW14 — collision BSP loader, bounds math and filesystem VFS
+
+Ported `code/qcommon/cm_load.c` into `crates/qcommon/src/cm_load.rs`:
+IBSP v46 header/lump validation, shaders, planes/signbits, nodes, leafs,
+leaf surfaces/brushes, submodels, brushes (`CM_BoundBrush` bounds + side
+resolution and content flags resolved from shader contentFlags), visibility
+lump parsing with the C fallback (`num_clusters=1`, all-visible `0xff`), and
+collision queries `leaf_cluster`, `cluster_pvs`, `point_leaf`,
+`point_contents`, `model_bounds`, `inline_model_count`. Patch collision
+tessellation (`cm_patch.c`) remains a documented follow-up. Asset-backed
+`q3dm1` test validates 94 shaders, 987 brushes, 6443 brush sides and confirms
+the deathmatch spawn is non-solid while solid/clip volumes report expected
+contents.
+
+Added `crates/qcommon/src/cm_bounds.rs` with `bounds_intersect`,
+`bounds_intersect_point`, `project_point_onto_vector`,
+`distance_from_line_squared`, `vector_distance_squared` and the
+`SquareRootFloat` bit-trick approximation.
+
+Extended `crates/qcommon/src/pak.rs` (`archive_count`, `archive_names`,
+`contains_file`, `file_list`) and added `files::FileSystem` with search paths
+(priority order), loose files overriding pk3s inside a search path, later
+pk3s overriding earlier ones, `read_file`/`write_file`/`append_file`,
+case-insensitive lookups/listings and traversal/symlink containment checks.
+Asset tests read `scripts/arenas.txt`/`*.arena`/`*.shader` and synthetic
+temp-dir tests cover precedence, listings and write/append round trips.
+
+Verified: 171 workspace tests debug+release, clippy/fmt clean.
+
+### HW15 — cubemap skybox rendering
+
+`platform.rs` resolves the map's sky shader `skyparms` outer box via
+`ShaderInfo`, loads six face textures (`_ft/_bk/_lf/_rt/_up/_dn`) through the
+existing texture loader and draws a camera-centered sky cube before the world
+pass (depth test/blend off, unit 0 modulate, restoring lightmap/client-array
+state afterwards). Sky surfaces are skipped when the six faces are loaded;
+maps without a valid outer environment (e.g. `blacksky`) keep the normal
+shader path. Added `env/space1` and `env/xnight2` fallbacks when a declared
+outer box is unavailable. Real-asset screenshot `skybox_dm8_view.png` shows
+the asteroid skybox behind the arena geometry.

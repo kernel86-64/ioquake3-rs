@@ -114,8 +114,10 @@ Ported so far (phase 2/3 start):
    md3-normal + item-map/lightmap/SDL/collision regression tests, full
    multi-stage shader parser/renderer (blend/tcMod/animMap/sky layers) and
    first-person plasma weapon viewmodel with bob/fire kick, weapon slot
-   switching (1..9 / `--weapon`) and BSP PVS/leaf visibility culling; 157
-   workspace tests total).
+   switching (1..9 / `--weapon`), BSP PVS/leaf visibility culling, cubemap
+   skybox rendering from `skyparms`, `cm_load.c` collision BSP loader,
+   `cm_bounds` vector math and `files::FileSystem` VFS; 171 workspace tests
+   total).
 
 Deferred to the next slices with the same seam: `MSG_Copy` convenience,
 `files.c` full search-path/pak VFS and writer functions, `net_ip` socket and
