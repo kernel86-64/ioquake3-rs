@@ -116,9 +116,10 @@ pub fn sort_file_list(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
 #[must_use]
 pub fn is_demo_ext(filename: &[u8], namelen: usize, protocol: i32, legacy_protocol: i32) -> bool {
     let f = cs(filename);
-    // SAFETY: f is a valid NUL-terminated string; protocol setters have no pointers.
+    // SAFETY: protocol setters only write two static cvar integer fields.
+    unsafe { ref_files_set_protocols(protocol, legacy_protocol) };
+    // SAFETY: f is a valid NUL-terminated string for the duration of the call.
     unsafe {
-        ref_files_set_protocols(protocol, legacy_protocol);
         ref_files_is_demo_ext(f.as_ptr(), c_int::try_from(namelen).unwrap_or(c_int::MAX)) != 0
     }
 }

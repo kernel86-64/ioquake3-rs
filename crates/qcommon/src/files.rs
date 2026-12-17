@@ -172,11 +172,11 @@ fn c_atoi(s: &[u8]) -> i32 {
         i += 1;
     }
     let mut neg = false;
-    if let Some(&sign) = s.get(i) {
-        if sign == b'-' || sign == b'+' {
-            neg = sign == b'-';
-            i += 1;
-        }
+    if let Some(&sign) = s.get(i)
+        && (sign == b'-' || sign == b'+')
+    {
+        neg = sign == b'-';
+        i += 1;
     }
     let mut value = 0_i32;
     while let Some(&digit) = s.get(i) {
