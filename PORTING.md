@@ -232,6 +232,7 @@ increments the counter. Smoke `--frames 20 --map q3dm1` exit 0.
 - Shader `surfaceparm fog` is skipped like `nodraw` (no checker fog volumes
   in q3dm7/q3ctf1 until volumetric fog exists). Multi-map smoke q3dm1/6/7/11/17,
   q3tourney2/4, q3ctf1 all exit 0; release build succeeds.
+- Added `--screenshot PATH` client option (glReadPixels + PNG via `image`).
 - Added bottom-left 2D pickup category bars (weapon/ammo/armor/health/misc)
   and yellow crosshair flash for four frames on fire.
 - Added `F` / left-mouse aim-pickup (ray/dot against nearest uncollected item marker within 4000u) and `--pos X Y Z` / `--yaw DEG` CLI options to start from an arbitrary pose.

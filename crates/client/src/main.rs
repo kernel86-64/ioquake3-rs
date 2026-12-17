@@ -16,6 +16,7 @@ struct Options {
     map: String,
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
+    screenshot: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -27,6 +28,7 @@ fn parse_args() -> Result<Options, String> {
         map: "q3dm1".to_string(),
         pos: None,
         yaw: None,
+        screenshot: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -60,6 +62,9 @@ fn parse_args() -> Result<Options, String> {
             "--map" => {
                 options.map = value("--map")?;
             }
+            "--screenshot" => {
+                options.screenshot = Some(PathBuf::from(value("--screenshot")?));
+            }
             "--yaw" => {
                 let v = value("--yaw")?;
                 options.yaw = Some(
@@ -79,7 +84,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -111,6 +116,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         &paks,
         options.pos,
         options.yaw,
+        options.screenshot.as_deref(),
     )?;
     Ok(())
 }

@@ -52,6 +52,7 @@ const GL_SOURCE0_RGB: u32 = 0x8580;
 const GL_SOURCE1_RGB: u32 = 0x8581;
 const GL_OPERAND0_RGB: u32 = 0x8590;
 const GL_OPERAND1_RGB: u32 = 0x8591;
+const GL_PACK_ALIGNMENT: u32 = 0x0d05;
 const GL_TEXTURE_SOURCE: u32 = 0x1702;
 const GL_PREVIOUS: u32 = 0x8578;
 const GL_MODULATE: u32 = 0x2100;
@@ -149,6 +150,16 @@ unsafe extern "C" {
     fn glDrawArrays(mode: u32, first: c_int, count: c_int);
     fn glColor3f(red: f32, green: f32, blue: f32);
     fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64);
+    fn glPixelStorei(pname: u32, param: c_int);
+    fn glReadPixels(
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        format: u32,
+        kind: u32,
+        pixels: *mut c_void,
+    );
     fn glLineWidth(width: f32);
     fn glBegin(mode: u32);
     fn glEnd();
@@ -158,7 +169,6 @@ unsafe extern "C" {
     fn glGenTextures(count: c_int, textures: *mut u32);
     fn glBindTexture(target: u32, texture: u32);
     fn glTexParameteri(target: u32, pname: u32, param: c_int);
-    fn glPixelStorei(pname: u32, param: c_int);
     fn glTexImage2D(
         target: u32,
         level: c_int,
@@ -443,6 +453,50 @@ fn move_player_axis(collider: &Collider, pos: &mut [f32; 3], delta: f32, axis: u
 }
 
 #[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "one glPixelStorei + glReadPixels back-buffer read for screenshots"
+)]
+fn capture_screenshot(
+    width: u32,
+    height: u32,
+    path: &std::path::Path,
+) -> Result<(), PlatformError> {
+    let w = i32::try_from(width).map_err(|e| PlatformError(e.to_string()))?;
+    let h = i32::try_from(height).map_err(|e| PlatformError(e.to_string()))?;
+    let wu = usize::try_from(width).map_err(|e| PlatformError(e.to_string()))?;
+    let hu = usize::try_from(height).map_err(|e| PlatformError(e.to_string()))?;
+    let mut pixels = vec![0_u8; wu.saturating_mul(hu).saturating_mul(4)];
+    // SAFETY: context is current; pixels has width*height*4 writable bytes.
+    unsafe {
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(
+            0,
+            0,
+            w,
+            h,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pixels.as_mut_ptr().cast(),
+        );
+    }
+    let stride = wu * 4;
+    let mut flipped = vec![0_u8; pixels.len()];
+    for row in 0..hu {
+        let src = &pixels[(hu - 1 - row) * stride..(hu - row) * stride];
+        flipped[row * stride..(row + 1) * stride].copy_from_slice(src);
+    }
+    image::save_buffer_with_format(
+        path,
+        &flipped,
+        width,
+        height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| PlatformError(format!("screenshot {}: {e}", path.display())))
+}
+
+#[expect(
     clippy::fn_params_excessive_bools,
     clippy::multiple_unsafe_ops_per_block,
     reason = "immediate-mode GL overlay: crosshair, pickup bars and state restore in one pass"
@@ -645,6 +699,7 @@ fn build_marker_mesh(map: &BspMap) -> MarkerMesh {
 /// Returns [`PlatformError`] when SDL cannot initialize, create the window or
 /// context, or make the context current.
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single thin-client render loop kept together while the real renderer is being ported"
 )]
@@ -656,6 +711,7 @@ pub(crate) fn run_window(
     paks: &PakSet,
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
+    screenshot: Option<&std::path::Path>,
 ) -> Result<(), PlatformError> {
     let width_i32 = c_int::try_from(width).unwrap_or(1280);
     let height_i32 = c_int::try_from(height).unwrap_or(720);
@@ -1162,6 +1218,11 @@ pub(crate) fn run_window(
             ],
             fire_flash > 0,
         );
+        if let Some(path) = screenshot
+            && frame + 1 == frames.unwrap_or(1)
+        {
+            capture_screenshot(width, height, path)?;
+        }
         // SAFETY: window_ptr is live and owns the current GL context.
         unsafe { SDL_GL_SwapWindow(window_ptr) };
 
