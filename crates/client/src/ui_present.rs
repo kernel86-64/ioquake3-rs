@@ -71,7 +71,7 @@ mod tests {
         ShaderInfo {
             editor_image: editor.map(str::to_string),
             map_image: map.map(str::to_string),
-            nodraw: false,
+            ..ShaderInfo::default()
         }
     }
 

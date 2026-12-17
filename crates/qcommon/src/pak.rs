@@ -43,10 +43,18 @@ fn usize_at(data: &[u8], off: usize) -> Option<usize> {
 
 /// Minimal shader-script info needed by the thin renderer.
 #[derive(Clone, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent shader script surface flags and blend mode"
+)]
 pub struct ShaderInfo {
     pub editor_image: Option<String>,
     pub map_image: Option<String>,
+    pub map_image2: Option<String>,
     pub nodraw: bool,
+    pub sky: bool,
+    pub transparent: bool,
+    pub blend_add: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +309,10 @@ impl PakSet {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear shader script parser kept together for parity review"
+)]
 fn parse_shader_scripts(bytes: &[u8], out: &mut HashMap<String, ShaderInfo>) {
     let text = String::from_utf8_lossy(bytes);
     let mut current = String::new();
@@ -337,15 +349,66 @@ fn parse_shader_scripts(bytes: &[u8], out: &mut HashMap<String, ShaderInfo>) {
                 Some("surfaceparm") if depth == 1 => {
                     // Fog volumes are not rendered as opaque geometry until the
                     // volumetric fog pass exists; skipping avoids checker walls.
-                    info.nodraw |= matches!(parts.next(), Some("nodraw" | "fog"));
+                    match parts.next() {
+                        Some("nodraw" | "fog") => info.nodraw = true,
+                        Some("sky") => info.sky = true,
+                        Some("trans") => info.transparent = true,
+                        _ => {}
+                    }
                 }
                 Some("map") => {
-                    if info.map_image.is_none()
-                        && let Some(path) = parts.next()
-                        && !path.starts_with('$')
+                    if let Some(target) = parts.next()
+                        && !target.starts_with('$')
+                        && !target.starts_with('*')
                     {
-                        info.map_image = Some(path.trim_matches('"').to_string());
+                        let target = target.trim_matches('"').to_string();
+                        if info.map_image.is_none() {
+                            info.map_image = Some(target);
+                        } else if info.map_image2.is_none()
+                            && info.map_image.as_deref() != Some(target.as_str())
+                        {
+                            info.map_image2 = Some(target);
+                        }
                     }
+                }
+                Some("animMap") => {
+                    let _freq = parts.next();
+                    if let Some(target) = parts.next()
+                        && !target.starts_with('$')
+                        && !target.starts_with('*')
+                    {
+                        let target = target.trim_matches('"').to_string();
+                        if info.map_image.is_none() {
+                            info.map_image = Some(target);
+                        } else if info.map_image2.is_none()
+                            && info.map_image.as_deref() != Some(target.as_str())
+                        {
+                            info.map_image2 = Some(target);
+                        }
+                    }
+                }
+                Some("blendfunc") => {
+                    let rest: Vec<&str> = parts.collect();
+                    let joined = rest.join(" ").to_ascii_lowercase();
+                    let ones = rest
+                        .iter()
+                        .filter(|token| {
+                            token.eq_ignore_ascii_case("gl_one")
+                                || token.eq_ignore_ascii_case("one")
+                        })
+                        .count();
+                    if joined.contains("add") || ones >= 2 {
+                        info.blend_add = true;
+                        info.transparent = true;
+                    } else if joined.contains("blend")
+                        || joined.contains("src_alpha")
+                        || joined.contains("one_minus_src_alpha")
+                    {
+                        info.transparent = true;
+                    }
+                }
+                Some("alphafunc") => {
+                    info.transparent = true;
                 }
                 _ => {}
             }
@@ -358,5 +421,58 @@ fn parse_shader_scripts(bytes: &[u8], out: &mut HashMap<String, ShaderInfo>) {
             current.clear();
             info = ShaderInfo::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod shader_parse_tests {
+    use super::*;
+
+    #[test]
+    fn shader_script_parses_sky_trans_blend_and_anim_maps() {
+        let script = br"
+textures/skies/test
+{
+	surfaceparm sky
+	qer_editorimage textures/skies/stars.tga
+	{
+		map textures/skies/layer1.tga
+		tcMod scroll 0.05 0.1
+	}
+	{
+		map textures/skies/layer2.jpg
+		blendfunc GL_ONE GL_ONE
+	}
+}
+textures/test/glass
+{
+	surfaceparm trans
+	{
+		map textures/test/glass.tga
+		blendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA
+	}
+}
+textures/test/flame
+{
+	{
+		animMap 8 textures/test/f1.tga textures/test/f2.tga
+		blendfunc add
+	}
+}
+";
+        let mut out = HashMap::new();
+        parse_shader_scripts(script, &mut out);
+        let sky = out.get("textures/skies/test").expect("sky shader");
+        assert!(sky.sky);
+        assert!(sky.blend_add);
+        assert!(sky.transparent);
+        assert_eq!(sky.map_image.as_deref(), Some("textures/skies/layer1.tga"));
+        assert_eq!(sky.map_image2.as_deref(), Some("textures/skies/layer2.jpg"));
+        let glass = out.get("textures/test/glass").expect("glass shader");
+        assert!(glass.transparent);
+        assert!(!glass.blend_add);
+        let flame = out.get("textures/test/flame").expect("flame shader");
+        assert_eq!(flame.map_image.as_deref(), Some("textures/test/f1.tga"));
+        assert!(flame.blend_add);
     }
 }
