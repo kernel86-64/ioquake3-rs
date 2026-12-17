@@ -448,6 +448,25 @@ impl CmdSystem {
         }
     }
 
+    /// `Cmd_RemoveCommandSafe`: remove only completion-only commands
+    /// (`function == None`). Returns true when removed; commands with a
+    /// handler would make C `Com_Error` and are left untouched here.
+    pub fn remove_command_safe(&mut self, cmd_name: &[u8]) -> bool {
+        let name = c_str(cmd_name);
+        let Some(function) = self
+            .functions
+            .iter()
+            .find(|function| q_stricmp(Some(&function.name), Some(name)) == 0)
+        else {
+            return false;
+        };
+        if function.function.is_some() {
+            return false;
+        }
+        self.remove_command(cmd_name);
+        true
+    }
+
     /// `Cmd_CommandCompletion` names in list order.
     #[must_use]
     pub fn command_names(&self) -> Vec<Vec<u8>> {

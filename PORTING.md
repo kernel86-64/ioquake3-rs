@@ -117,7 +117,7 @@ after the window is proven on real assets.
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
   | `q_math`: RNG/scalars, all angle helpers, vector/matrix/geometry/plane/bounds, `AngleVectors`, collision plane, `Q_rsqrt`/`Q_fabs`/`Q_isnan`/`Q_acos`, `ColorBytes` | 29,563 bit-exact comparisons | 0 |
   | `q_shared`: paths/extensions, byte-order swaps, char/string funcs, info strings, `COM_Compress`, parser tokens/lines/comments, skip braced/rest line, 1D/2D/3D matrices, hex | 413 comparisons | 0 |
-  | `cmd` core: tokenizer quotes/comments/high bytes, args/argsFrom/argvBuffer/argsBuffer/sanitize, cbuf add/insert/execute/wait, command registry + execute dispatch | 911 comparisons | 0 |
+  | `cmd` core: tokenizer quotes/comments/high bytes, args/argsFrom/argvBuffer/argsBuffer/sanitize, cbuf add/insert/execute/wait, command registry + execute dispatch, safe remove | 920 comparisons | 0 |
   | `cvar` core: init/cheats, Get/Set/Set2/SetValue, ROM/INIT/LATCH/CHEAT, range validation, user/VM/server flags, unset/restart, info strings, descriptions | 409 comparisons | 0 |
   | `netchan`: tx/fragments client/server compat both, rx fragment assembly, out-of-order/duplicate/bad-checksum, msg state & stats | 2,914 comparisons | 0 |
   | `md5_file`: files 0..5000 bytes, length limits, prefixes (incl NUL) | 140 comparisons | 0 |
@@ -198,7 +198,7 @@ after the window is proven on real assets.
 
 - `cargo build --offline --all-targets --all-features` — OK.
 - `cargo test --offline --all-targets --all-features -- --nocapture` — 17
-  tests passed; counts above (77,987 field comparisons, 0 differences on
+  tests passed; counts above (77,996 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).

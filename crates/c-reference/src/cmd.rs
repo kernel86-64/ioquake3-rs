@@ -10,6 +10,8 @@ unsafe extern "C" {
     fn ref_cmd_reset();
     fn ref_cmd_register_test(name: *const c_char);
     fn ref_cmd_remove(name: *const c_char);
+    fn ref_cmd_add_null(name: *const c_char);
+    fn ref_cmd_remove_safe(name: *const c_char);
     fn ref_cmd_find(name: *const c_char) -> c_int;
     fn ref_cmd_add_text(text: *const c_char);
     fn ref_cmd_insert_text(text: *const c_char);
@@ -151,4 +153,18 @@ pub fn args_buffer(dest: &mut [u8]) {
     let cap = c_int::try_from(dest.len()).unwrap_or(0);
     // SAFETY: dest is writable for cap bytes and C NUL-terminates it.
     unsafe { ref_cmd_args_buffer(dest.as_mut_ptr().cast::<c_char>(), cap) };
+}
+
+/// Wrapper around C `Cmd_AddCommand(name, NULL)`.
+pub fn add_null(name: &[u8]) {
+    let c = cs(name);
+    // SAFETY: c is a valid NUL-terminated string.
+    unsafe { ref_cmd_add_null(c.as_ptr()) };
+}
+
+/// Wrapper around C `Cmd_RemoveCommandSafe` (only call for NULL-handler commands).
+pub fn remove_safe(name: &[u8]) {
+    let c = cs(name);
+    // SAFETY: c is a valid NUL-terminated string.
+    unsafe { ref_cmd_remove_safe(c.as_ptr()) };
 }

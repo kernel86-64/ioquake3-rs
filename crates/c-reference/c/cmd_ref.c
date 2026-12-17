@@ -105,3 +105,6 @@ void ref_cmd_wait_f(void) { Cmd_Wait_f(); }
 
 void ref_cmd_argv_buffer(int arg, char *out, int cap) { Cmd_ArgvBuffer(arg, out, cap); }
 void ref_cmd_args_buffer(char *out, int cap) { Cmd_ArgsBuffer(out, cap); }
+
+void ref_cmd_add_null(const char *name) { Cmd_AddCommand(name, NULL); }
+void ref_cmd_remove_safe(const char *name) { Cmd_RemoveCommandSafe(name); }
