@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn ref_files_check_dir_traversal(s: *const c_char) -> c_int;
     fn ref_files_invalid_game_dir(s: *const c_char) -> c_int;
     fn ref_files_set_protocols(p: c_int, legacy: c_int);
+    fn ref_files_id_pak(pak: *const c_char, base: *const c_char, num_paks: c_int) -> c_int;
     fn ref_files_is_demo_ext(filename: *const c_char, namelen: c_int) -> c_int;
     fn ref_files_sort_list(
         items: *const *const c_char,
@@ -122,4 +123,13 @@ pub fn is_demo_ext(filename: &[u8], namelen: usize, protocol: i32, legacy_protoc
     unsafe {
         ref_files_is_demo_ext(f.as_ptr(), c_int::try_from(namelen).unwrap_or(c_int::MAX)) != 0
     }
+}
+
+/// Wrapper around C `FS_idPak`.
+#[must_use]
+pub fn id_pak(pak: &[u8], base: &[u8], num_paks: i32) -> bool {
+    let p = cs(pak);
+    let b = cs(base);
+    // SAFETY: both pointers are valid NUL-terminated strings for the call.
+    unsafe { ref_files_id_pak(p.as_ptr(), b.as_ptr(), num_paks) != 0 }
 }

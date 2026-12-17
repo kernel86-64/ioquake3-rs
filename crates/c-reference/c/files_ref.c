@@ -6,6 +6,7 @@ qboolean FS_IsExt(const char *filename, const char *ext, int namelen);
 qboolean FS_IsDemoExt(const char *filename, int namelen);
 void FS_ConvertPath(char *s);
 void FS_SortFileList(char **filelist, int numfiles);
+qboolean FS_idPak(char *pak, char *base, int numPaks);
 
 int ref_files_filename_compare(const char *s1, const char *s2) {
     return FS_FilenameCompare(s1, s2) ? 1 : 0;
@@ -58,4 +59,8 @@ void ref_files_set_protocols(int p, int legacy) {
 }
 int ref_files_is_demo_ext(const char *filename, int namelen) {
     return FS_IsDemoExt(filename, namelen) ? 1 : 0;
+}
+
+int ref_files_id_pak(const char *pak, const char *base, int num_paks) {
+    return FS_idPak((char *)pak, (char *)base, num_paks) ? 1 : 0;
 }

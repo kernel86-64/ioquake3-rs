@@ -190,3 +190,22 @@ fn c_atoi(s: &[u8]) -> i32 {
     }
     if neg { value.saturating_neg() } else { value }
 }
+
+/// `NUM_ID_PAKS`.
+pub const NUM_ID_PAKS: i32 = 9;
+
+/// `FS_idPak`: whether `pak` names `base/pak0`..`base/pak8` below `num_paks`.
+#[must_use]
+pub fn is_id_pak(pak: &[u8], base: &[u8], num_paks: i32) -> bool {
+    let base = c_bytes(base);
+    for i in 0..NUM_ID_PAKS {
+        let mut candidate = base.to_vec();
+        candidate.extend_from_slice(b"/pak");
+        candidate.extend_from_slice(i.to_string().as_bytes());
+        if !filename_compare(pak, &candidate) {
+            return i < num_paks;
+        }
+    }
+    // C loop leaves i == NUM_ID_PAKS when nothing matched and still compares it.
+    NUM_ID_PAKS < num_paks
+}

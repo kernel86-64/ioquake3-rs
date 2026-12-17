@@ -136,6 +136,33 @@ fn files_pure_helpers_match_c() {
             }
         }
     }
+    let pak_names: &[&[u8]] = &[
+        b"baseq3/pak0",
+        b"baseq3/pak1",
+        b"baseq3/pak8",
+        b"baseq3/pak9",
+        b"baseq3/pak10",
+        b"baseq3\\pak0",
+        b"baseq3:pak0",
+        b"BASEQ3/PAK0",
+        b"baseq3/pak",
+        b"x/pak0",
+        b"",
+        b"baseq3/pak0.pk3",
+    ];
+    for &pak in pak_names {
+        for &base in &[&b"baseq3"[..], b"BASEQ3", b"baseq3/", b"", b"x"] {
+            for num_paks in [-1_i32, 0, 1, 9, 10] {
+                cases += 1;
+                let r = is_id_pak(pak, base, num_paks);
+                let cv = c::id_pak(pak, base, num_paks);
+                if r != cv {
+                    diffs += 1;
+                    eprintln!("DIFF is_id_pak {pak:?} {base:?} {num_paks}: rust={r} c={cv}");
+                }
+            }
+        }
+    }
     let sort_cases: &[Vec<Vec<u8>>] = &[
         vec![
             b"b.txt".to_vec(),
