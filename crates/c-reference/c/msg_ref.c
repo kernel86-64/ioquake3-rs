@@ -180,3 +180,22 @@ void ref_msg_read_delta_usercmd_key(ref_msg_t *r, int key, const usercmd_t *from
     usercmd_t f = *from;
     MSG_ReadDeltaUsercmdKey(&r->m, key, &f, to);
 }
+
+void ref_msg_write_delta_entity(ref_msg_t *r, const int *from_words, const int *to_words, int force) {
+    entityState_t from, to;
+    memcpy(&from, from_words, sizeof(from));
+    if (to_words != NULL) {
+        memcpy(&to, to_words, sizeof(to));
+        MSG_WriteDeltaEntity(&r->m, &from, &to, force ? qtrue : qfalse);
+    } else {
+        MSG_WriteDeltaEntity(&r->m, &from, NULL, force ? qtrue : qfalse);
+    }
+}
+
+void ref_msg_read_delta_entity(ref_msg_t *r, const int *from_words, int *to_words, int number) {
+    entityState_t from, to;
+    memcpy(&from, from_words, sizeof(from));
+    memset(&to, 0, sizeof(to));
+    MSG_ReadDeltaEntity(&r->m, &from, &to, number);
+    memcpy(to_words, &to, sizeof(to));
+}

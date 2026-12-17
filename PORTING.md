@@ -91,6 +91,7 @@ after the window is proven on real assets.
 | `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory.c`/`l_precomp`/`l_script`/`l_struct` next |
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
+| `code/qcommon/msg.c` entity delta (`MSG_WriteDeltaEntity`, `MSG_ReadDeltaEntity`, `entityStateFields`) | `crates/qcommon/src/entity_state.rs` `EntityState`, `Msg::{write_delta_entity, read_delta_entity}` | ported (remove/unchanged/force/delta, float int-bias/full encoding, 52-word C layout mirror); playerstate delta still next |
 | `code/qcommon/cmd.c` core (Cbuf, tokenizer, args, command registry, wait, execute dispatch) | `crates/qcommon/src/cmd.rs` `CmdSystem` | core ported; builtins `exec`/`vstr`/`echo`/`cmdlist`/completion deferred with files/cvar/console |
 | `code/qcommon/q_shared.c` (path helpers, byte-order swaps, char classes, string/info helpers, compress + parser/matrices/hex) | `crates/qcommon/src/q_shared.rs`: byte-oriented `q_str*`/`q_is*`/`com_*`/`info_*`, `QInt64`, `Parser` with `parse_ext`/`match_token`/`skip_*`/matrix parsers | ported (variadic `Com_sprintf`/`va`/`COM_ParseError` printing omitted: Rust formatting/errors replace them) |
 
@@ -107,6 +108,7 @@ after the window is proven on real assets.
   | MD4 digest + `Com_BlockChecksum` | 156 inputs → 312 comparisons (fixed vectors, lengths 0..140, boundary lengths up to 8192) | 0 |
   | MD5 whole + streamed chunks | 156 inputs → 312 comparisons | 0 |
   | Adaptive Huffman compress/decompress | 530 input cases → 320 compared (210 skipped: C UB truncation/uninitialized byte), 1912 field comparisons over offsets 0/4/12 and 22 length classes | 0 on compared cases |
+  | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
   | `q_math`: RNG/scalars, all angle helpers, vector/matrix/geometry/plane/bounds, `AngleVectors`, collision plane, `Q_rsqrt`/`Q_fabs`/`Q_isnan`/`Q_acos`, `ColorBytes` | 29,563 bit-exact comparisons | 0 |
   | `q_shared`: paths/extensions, byte-order swaps, char/string funcs, info strings, `COM_Compress`, parser tokens/lines/comments, skip braced/rest line, 1D/2D/3D matrices, hex | 413 comparisons | 0 |
@@ -190,7 +192,7 @@ after the window is proven on real assets.
 
 - `cargo build --offline --all-targets --all-features` — OK.
 - `cargo test --offline --all-targets --all-features -- --nocapture` — 17
-  tests passed; counts above (72,696 field comparisons, 0 differences on
+  tests passed; counts above (72,844 field comparisons, 0 differences on
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB).
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.

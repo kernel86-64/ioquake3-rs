@@ -3,6 +3,7 @@
 pub mod cm_polylib;
 pub mod cmd;
 pub mod cvar;
+pub mod entity_state;
 pub mod files;
 pub mod huffman;
 pub mod md4;
