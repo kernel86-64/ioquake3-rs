@@ -224,6 +224,8 @@ position / smoothed FPS / picked-up item count, and proximity item pickup:
 walking near a weapon/ammo/armor/health/holdable/item marker removes it and
 increments the counter. Smoke `--frames 20 --map q3dm1` exit 0.
 
+- PK3 archive lookups are now ASCII case-insensitive (matching Quake FS),
+  fixing `q3tourney4` `models/mapobjects/Skull/ribcage.tga` lookup.
 - Shader `surfaceparm fog` is skipped like `nodraw` (no checker fog volumes
   in q3dm7/q3ctf1 until volumetric fog exists). Multi-map smoke q3dm1/6/7/11/17,
   q3tourney2/4, q3ctf1 all exit 0; release build succeeds.

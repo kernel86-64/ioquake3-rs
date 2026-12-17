@@ -62,6 +62,7 @@ struct PakArchive {
     name: String,
     data: Vec<u8>,
     entries: HashMap<String, ZipEntry>,
+    entries_lower: HashMap<String, String>,
 }
 
 impl PakArchive {
@@ -88,6 +89,7 @@ impl PakArchive {
         let cd_offset = usize_at(&data, eocd + 16)
             .ok_or_else(|| AssetError(format!("{name}: bad central directory offset")))?;
         let mut entries = HashMap::new();
+        let mut entries_lower = HashMap::new();
         let mut off = cd_offset;
         for _ in 0..count {
             if u32_at(&data, off) != Some(0x0201_4b50) {
@@ -108,6 +110,7 @@ impl PakArchive {
                 .get(name_start..name_end)
                 .ok_or_else(|| AssetError(format!("{name}: truncated central directory")))?;
             let entry_name = String::from_utf8_lossy(raw_name).into_owned();
+            entries_lower.insert(entry_name.to_ascii_lowercase(), entry_name.clone());
             entries.insert(
                 entry_name,
                 ZipEntry {
@@ -126,10 +129,15 @@ impl PakArchive {
             name,
             data,
             entries,
+            entries_lower,
         })
     }
 
     fn read(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let Some(actual) = self.entries_lower.get(&entry_name.to_ascii_lowercase()) else {
+            return Ok(None);
+        };
+        let entry_name = actual.as_str();
         let Some(entry) = self.entries.get(entry_name) else {
             return Ok(None);
         };
@@ -257,7 +265,7 @@ impl PakSet {
             let script_names: Vec<String> = archive
                 .entries
                 .keys()
-                .filter(|name| name.ends_with(".shader"))
+                .filter(|name| name.to_ascii_lowercase().ends_with(".shader"))
                 .cloned()
                 .collect();
             for name in script_names {
