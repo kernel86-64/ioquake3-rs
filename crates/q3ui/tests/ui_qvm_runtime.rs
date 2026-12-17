@@ -14,7 +14,7 @@ fn runs_real_ui_qvm_main_menu() {
         .read_file("vm/ui.qvm")
         .expect("read ui.qvm")
         .expect("ui.qvm missing");
-    let mut runtime = UiVmRuntime::new(&qvm, paks).expect("load ui.qvm");
+    let mut runtime = UiVmRuntime::new(&qvm, &paks).expect("load ui.qvm");
     assert_eq!(runtime.api_version(), Ok(4));
     assert_eq!(runtime.init(0), Ok(0));
     assert!(
@@ -30,18 +30,49 @@ fn runs_real_ui_qvm_main_menu() {
     assert!(runtime.host.sounds.iter().any(|s| s.contains("menu1.wav")));
     assert_eq!(runtime.set_active_menu(1), Ok(0));
     assert_eq!(runtime.host.catcher & 0x2, 0x2);
+    assert_eq!(runtime.is_fullscreen(), Ok(1));
+    assert!(
+        runtime
+            .host
+            .models
+            .iter()
+            .any(|m| m.contains("banner5.md3")),
+        "models: {:?}",
+        runtime.host.models
+    );
     assert_eq!(runtime.refresh(0), Ok(0));
+    assert!(runtime.host.render_scenes >= 1);
+    assert!(
+        runtime.host.draws.len() > 100,
+        "draws={}",
+        runtime.host.draws.len()
+    );
+    assert!(
+        runtime
+            .host
+            .shaders
+            .iter()
+            .any(|s| s == "menuback" || s == "menubacknologo"),
+        "shaders: {:?}",
+        runtime.host.shaders
+    );
+    assert!(
+        runtime.host.draws.iter().any(|d| d
+            .color
+            .iter()
+            .zip([1.0_f32; 4])
+            .any(|(channel, white)| (channel - white).abs() > 1e-6)),
+        "expected colored UI draws"
+    );
     eprintln!(
-        "draws={} scenes={} fonts={} prints={:?} shaders={} sounds={} unhandled={:?}",
+        "draws={} scenes={} prints={:?} shaders={} sounds={} unhandled={:?}",
         runtime.host.draws.len(),
         runtime.host.render_scenes,
-        runtime.host.fonts.len(),
         runtime.host.prints,
         runtime.host.shaders.len(),
         runtime.host.sounds.len(),
         runtime.host.unhandled
     );
-    assert_ne!(runtime.host.draws.len(), 0);
     assert!(
         runtime.host.unhandled.is_empty(),
         "unhandled={:?}",
@@ -50,4 +81,7 @@ fn runs_real_ui_qvm_main_menu() {
     // Basic navigation key (down arrow) should be accepted without errors.
     assert_eq!(runtime.key_event(133, 1), Ok(0));
     assert_eq!(runtime.refresh(16), Ok(0));
+    assert!(runtime.host.draws.len() > 100);
+    assert_eq!(runtime.key_event(133, 0), Ok(0));
+    assert!(runtime.host.keys_down.is_empty());
 }

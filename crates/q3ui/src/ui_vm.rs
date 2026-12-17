@@ -5,7 +5,7 @@
 //! This allows running the genuine `q3_ui` bytecode side-by-side with the
 //! native Rust `q3_ui` port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::vm::{Vm, VmError};
@@ -22,6 +22,7 @@ pub struct DrawCall {
     pub s1: f32,
     pub t1: f32,
     pub shader: i32,
+    pub color: [f32; 4],
 }
 
 /// Cvar value mirrored into the UI VM.
@@ -52,6 +53,7 @@ pub struct UiVmHost {
     pub vid_height: i32,
     pub argv: Vec<Vec<u8>>,
     pub unhandled: Vec<i32>,
+    pub keys_down: HashSet<i32>,
     cvar_handles: HashMap<i32, String>,
     next_cvar_handle: i32,
     files: HashMap<i32, (Vec<u8>, usize)>,
@@ -60,6 +62,7 @@ pub struct UiVmHost {
     next_sound: i32,
     next_model: i32,
     color: Option<[f32; 4]>,
+    cdkey: String,
 }
 
 fn bits_f32(v: i32) -> f32 {
@@ -113,6 +116,86 @@ fn write_str(image: &mut [u8], ptr: i32, mask: u32, cap: i32, text: &str) {
     write_bytes(image, ptr, mask, &bytes);
 }
 
+fn key_to_string(key: i32) -> String {
+    match key {
+        9 => "TAB".to_string(),
+        13 => "ENTER".to_string(),
+        27 => "ESCAPE".to_string(),
+        32 => "SPACE".to_string(),
+        127 => "BACKSPACE".to_string(),
+        128 => "COMMAND".to_string(),
+        129 => "CAPSLOCK".to_string(),
+        130 => "POWER".to_string(),
+        131 => "PAUSE".to_string(),
+        132 => "UPARROW".to_string(),
+        133 => "DOWNARROW".to_string(),
+        134 => "LEFTARROW".to_string(),
+        135 => "RIGHTARROW".to_string(),
+        136 => "ALT".to_string(),
+        137 => "CTRL".to_string(),
+        138 => "SHIFT".to_string(),
+        139 => "INS".to_string(),
+        140 => "DEL".to_string(),
+        141 => "PGDN".to_string(),
+        142 => "PGUP".to_string(),
+        143 => "HOME".to_string(),
+        144 => "END".to_string(),
+        145..=159 => format!("F{}", key - 144),
+        178 => "MOUSE1".to_string(),
+        179 => "MOUSE2".to_string(),
+        180 => "MOUSE3".to_string(),
+        181 => "MOUSE4".to_string(),
+        182 => "MOUSE5".to_string(),
+        183 => "MWHEELDOWN".to_string(),
+        184 => "MWHEELUP".to_string(),
+        33..=126 => {
+            let ch = u8::try_from(key).map_or('?', char::from);
+            ch.to_ascii_uppercase().to_string()
+        }
+        _ => format!("KEY{key}"),
+    }
+}
+
+fn valid_cdkey(key: &str, checksum: Option<&str>) -> bool {
+    if key.len() != 16 {
+        return false;
+    }
+    if checksum.is_some_and(|value| value.len() != 2) {
+        return false;
+    }
+    let mut sum = 0_u8;
+    for ch in key.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if !matches!(
+            lower,
+            '2' | '3'
+                | '7'
+                | 'a'
+                | 'b'
+                | 'c'
+                | 'd'
+                | 'g'
+                | 'h'
+                | 'j'
+                | 'l'
+                | 'p'
+                | 'r'
+                | 's'
+                | 't'
+                | 'w'
+        ) {
+            return false;
+        }
+        let byte = u8::try_from(ch).unwrap_or(0);
+        sum = sum.wrapping_add(byte);
+    }
+    let computed = format!("{sum:02x}");
+    match checksum {
+        Some(value) => computed.eq_ignore_ascii_case(value),
+        None => true,
+    }
+}
+
 impl UiVmHost {
     /// Create a fresh host with default 640x480 GL config and zeroed state.
     #[must_use]
@@ -126,8 +209,16 @@ impl UiVmHost {
             next_shader: 1,
             next_sound: 1,
             next_model: 1,
+            cdkey: "2222222222222222".to_string(),
             ..Self::default()
         }
+    }
+
+    /// Return the registered shader name for a VM shader handle.
+    #[must_use]
+    pub fn shader_name(&self, handle: i32) -> Option<&str> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        self.shaders.get(index).map(String::as_str)
     }
 
     fn set_cvar(&mut self, name: String, value: String) {
@@ -159,6 +250,7 @@ impl UiVmHost {
     }
 
     #[expect(
+        clippy::match_same_arms,
         clippy::too_many_lines,
         reason = "central UI trap dispatcher mirrors CL_UISystemCalls"
     )]
@@ -176,7 +268,22 @@ impl UiVmHost {
                 0
             }
             2 => self.time_ms,
-            17 | 21..=24 | 28 | 33..=36 | 39 | 45 | 53 | 54 | 56 | 62..=64 | 81 => 0,
+            17 | 21..=24 | 28 | 35 | 45 | 56 | 62..=64 | 87 | 88 => 0,
+            33 => {
+                let key = parms[1];
+                let text = key_to_string(key);
+                write_str(image, parms[2], mask, parms[3], &text);
+                0
+            }
+            34 => {
+                write_str(image, parms[2], mask, parms[3], "");
+                0
+            }
+            36 => i32::from(self.keys_down.contains(&parms[1])),
+            39 => {
+                self.keys_down.clear();
+                0
+            }
             3 => {
                 let name = read_cstr(image, parms[1], mask);
                 let value = read_cstr(image, parms[2], mask);
@@ -317,6 +424,7 @@ impl UiVmHost {
                     s1: bits_f32(parms[7]),
                     t1: bits_f32(parms[8]),
                     shader: parms[9],
+                    color: self.color.unwrap_or([1.0; 4]),
                 });
                 0
             }
@@ -402,10 +510,24 @@ impl UiVmHost {
                 0
             }
             52 => 1024 * 1024,
+            53 => {
+                let key = self.cdkey.clone();
+                write_str(image, parms[1], mask, parms[2], &key);
+                0
+            }
+            54 => {
+                self.cdkey = read_cstr(image, parms[1], mask);
+                0
+            }
             55 => {
                 let name = read_cstr(image, parms[1], mask);
                 self.fonts.push(name);
                 0
+            }
+            81 => {
+                let key = read_cstr(image, parms[1], mask);
+                let checksum = (parms[2] != 0).then(|| read_cstr(image, parms[2], mask));
+                i32::from(valid_cdkey(&key, checksum.as_deref()))
             }
             86 => {
                 let handle = parms[1];
@@ -478,25 +600,31 @@ impl UiVmHost {
 
 /// Owns the UI QVM interpreter plus syscall host state.
 #[derive(Debug)]
-pub struct UiVmRuntime {
+pub struct UiVmRuntime<'a> {
     pub vm: Vm,
     pub host: UiVmHost,
-    paks: PakSet,
+    paks: &'a PakSet,
 }
 
-impl UiVmRuntime {
+impl<'a> UiVmRuntime<'a> {
     /// Load and prepare a UI QVM (`vm/ui.qvm`) with its asset archive set.
     ///
     /// # Errors
     ///
     /// Returns [`VmError`] if the QVM header/bytecode is invalid.
-    pub fn new(qvm: &[u8], paks: PakSet) -> Result<Self, VmError> {
+    pub fn new(qvm: &[u8], paks: &'a PakSet) -> Result<Self, VmError> {
         let vm = Vm::from_qvm(qvm)?;
         Ok(Self {
             vm,
             host: UiVmHost::new(),
             paks,
         })
+    }
+
+    /// Borrow the asset archive set used by the UI host.
+    #[must_use]
+    pub fn paks(&self) -> &'a PakSet {
+        self.paks
     }
 
     /// Call `vmMain(command, args...)` with 12 argument words.
@@ -538,9 +666,30 @@ impl UiVmRuntime {
     ///
     /// Returns [`VmError`] from QVM execution.
     pub fn refresh(&mut self, realtime: i32) -> Result<i32, VmError> {
+        self.host.draws.clear();
         let mut args = [0_i32; 12];
         args[0] = realtime;
         self.call(5, &args)
+    }
+
+    /// Update the millisecond clock returned by `UI_MILLISECONDS`.
+    pub fn set_time_ms(&mut self, time_ms: i32) {
+        self.host.time_ms = time_ms;
+    }
+
+    /// Update the GL config dimensions used by `UI_GetGlconfig`.
+    pub fn set_vid_size(&mut self, width: i32, height: i32) {
+        self.host.vid_width = width;
+        self.host.vid_height = height;
+    }
+
+    /// `UI_IS_FULLSCREEN` (nonzero when the active menu is fullscreen).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn is_fullscreen(&mut self) -> Result<i32, VmError> {
+        self.call(6, &[0; 12])
     }
 
     /// `UI_SET_ACTIVE_MENU`.
@@ -560,6 +709,11 @@ impl UiVmRuntime {
     ///
     /// Returns [`VmError`] from QVM execution.
     pub fn key_event(&mut self, key: i32, down: i32) -> Result<i32, VmError> {
+        if down != 0 {
+            self.host.keys_down.insert(key);
+        } else {
+            self.host.keys_down.remove(&key);
+        }
         let mut args = [0_i32; 12];
         args[0] = key;
         args[1] = down;
@@ -576,5 +730,42 @@ impl UiVmRuntime {
         args[0] = dx;
         args[1] = dy;
         self.call(4, &args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdkey_validation_matches_q3_rules() {
+        assert!(valid_cdkey("2222222222222222", None));
+        assert!(valid_cdkey("abcdghjlprst2222", None));
+        assert!(!valid_cdkey("short", None));
+        assert!(!valid_cdkey("zzzzzzzzzzzzzzzz", None));
+        assert!(valid_cdkey("2222222222222222", Some("20")));
+        assert!(!valid_cdkey("2222222222222222", Some("00")));
+        assert!(!valid_cdkey("2222222222222222", Some("2")));
+    }
+
+    #[test]
+    fn key_names_cover_letters_and_named_keys() {
+        assert_eq!(key_to_string(27), "ESCAPE");
+        assert_eq!(key_to_string(133), "DOWNARROW");
+        assert_eq!(key_to_string(145), "F1");
+        assert_eq!(key_to_string(178), "MOUSE1");
+        assert_eq!(key_to_string(i32::from(b'a')), "A");
+    }
+
+    #[test]
+    fn host_registers_shader_and_maps_handles() {
+        let host = UiVmHost {
+            shaders: vec!["white".to_string(), "menuback".to_string()],
+            ..UiVmHost::default()
+        };
+        assert_eq!(host.shader_name(1), Some("white"));
+        assert_eq!(host.shader_name(2), Some("menuback"));
+        assert_eq!(host.shader_name(0), None);
+        assert_eq!(host.shader_name(3), None);
     }
 }
