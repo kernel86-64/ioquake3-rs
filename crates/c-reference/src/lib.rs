@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn ref_msg_overflowed(r: *mut RawRefMsg) -> c_int;
     fn ref_msg_oob(r: *mut RawRefMsg) -> c_int;
     fn ref_msg_clear(r: *mut RawRefMsg);
+    fn ref_msg_copy(dst: *mut RawRefMsg, src: *mut RawRefMsg);
     fn ref_msg_bitstream(r: *mut RawRefMsg);
     fn ref_msg_begin_reading(r: *mut RawRefMsg);
     fn ref_msg_begin_reading_oob(r: *mut RawRefMsg);
@@ -317,6 +318,13 @@ impl RefMsg {
         // SAFETY: ref_msg_data returns the buffer allocated with maxsize
         // bytes, owned by self until Drop.
         unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    /// Copy `src` into this preallocated message (`MSG_Copy`).
+    pub fn copy_from_msg(&mut self, src: &Self) {
+        // SAFETY: both pointers are live allocations from ref_msg_new; dst
+        // capacity is checked by C against src cursize.
+        unsafe { ref_msg_copy(self.ptr, src.ptr) };
     }
 
     /// Clear the message for writing.

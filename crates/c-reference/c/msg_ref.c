@@ -230,3 +230,7 @@ float ref_msg_read_delta_key_float(ref_msg_t *r, int key, float oldV) {
 void ref_msg_write_angle(ref_msg_t *r, float f) {
     MSG_WriteAngle(&r->m, f);
 }
+
+void ref_msg_copy(ref_msg_t *dst, ref_msg_t *src) {
+    MSG_Copy(&dst->m, dst->buf, dst->m.maxsize, &src->m);
+}

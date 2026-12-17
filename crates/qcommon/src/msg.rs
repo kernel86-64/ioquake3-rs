@@ -51,6 +51,8 @@ pub enum MsgError {
     BadBits(i32),
     /// Out-of-band messages only support 8, 16, or 32-bit values.
     UnsupportedOobBits(i32),
+    /// `MSG_Copy` target buffer is smaller than the source `cursize`.
+    CopyTooSmall { length: usize, cursize: usize },
 }
 
 impl fmt::Display for MsgError {
@@ -58,6 +60,9 @@ impl fmt::Display for MsgError {
         match self {
             Self::BadBits(bits) => write!(f, "MSG_WriteBits: bad bits {bits}"),
             Self::UnsupportedOobBits(bits) => write!(f, "can't access {bits} bits in OOB message"),
+            Self::CopyTooSmall { length, cursize } => {
+                write!(f, "MSG_Copy: length {length} < cursize {cursize}")
+            }
         }
     }
 }
@@ -230,6 +235,21 @@ impl Msg {
         self.readcount = 0;
         self.bit = 0;
         self.oob = true;
+    }
+
+    /// `MSG_Copy`: copy message state and used bytes into a new buffer of
+    /// `length` bytes (C errors when `length < src->cursize`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MsgError::CopyTooSmall`] when `length` is shorter than the
+    /// source `cursize`.
+    pub fn copy_from(src: &Self, length: usize) -> Result<Self, MsgError> {
+        let cursize = usize::try_from(src.cursize).unwrap_or(0);
+        if length < cursize {
+            return Err(MsgError::CopyTooSmall { length, cursize });
+        }
+        Ok(src.clone())
     }
 
     /// Write bits (`MSG_WriteBits`) with validation.
