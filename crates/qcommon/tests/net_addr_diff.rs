@@ -34,6 +34,10 @@ fn mk(kind: NetAdrType, ip: [u8; 4], ip6: [u8; 16], port: u16) -> NetAdr {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "differential matrix over address types, bytes, masks, ports and string formatting"
+)]
 fn net_compare_addr_matches_c() {
     let types = [
         NetAdrType::Bad,
