@@ -255,12 +255,15 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
     if ilen % 4 != 0 {
         return err("drawIndexes lump size is not a multiple of 4");
     }
-    let index_count = ilen / 4;
-    let mut indices = Vec::with_capacity(index_count);
-    for i in 0..index_count {
+    let raw_index_count = ilen / 4;
+    // IBSP v46 draw indexes are local to each surface's vertex range, so keep the
+    // raw lump separate and remap it into `indices` while walking surfaces.
+    let mut raw_indices = Vec::with_capacity(raw_index_count);
+    for i in 0..raw_index_count {
         let idx = read_u32(data, ioff + i * 4).ok_or_else(|| BspError("bad index".to_string()))?;
-        indices.push(idx);
+        raw_indices.push(idx);
     }
+    let mut indices: Vec<u32> = Vec::with_capacity(raw_index_count);
 
     let (lm_offset, lm_len) = lumps[LUMP_LIGHTMAPS];
     let lm_data = data
@@ -308,7 +311,16 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
             let Ok(nv) = usize::try_from(num_verts) else {
                 continue;
             };
-            if pw < 3 || ph < 3 || pw % 2 == 0 || ph % 2 == 0 || pw * ph > nv {
+            let Some(vert_end) = fv.checked_add(nv) else {
+                continue;
+            };
+            if pw < 3
+                || ph < 3
+                || pw % 2 == 0
+                || ph % 2 == 0
+                || pw * ph > nv
+                || vert_end > vertex_count
+            {
                 continue;
             }
             let mut control = Vec::with_capacity(pw * ph);
@@ -349,25 +361,49 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
             };
             result
         } else {
+            let Ok(fv) = usize::try_from(first_vert) else {
+                continue;
+            };
+            let Ok(nv) = usize::try_from(num_verts) else {
+                continue;
+            };
+            let Some(vert_end) = fv.checked_add(nv) else {
+                continue;
+            };
             let first_index_raw = read_i32(data, base + 20).unwrap_or(0);
-            let Ok(first_index) = usize::try_from(first_index_raw) else {
+            let Ok(first_raw_index) = usize::try_from(first_index_raw) else {
                 continue;
             };
             let Ok(num_indexes) = usize::try_from(read_i32(data, base + 24).unwrap_or(0)) else {
                 continue;
             };
-            if num_indexes == 0
-                || first_index
-                    .checked_add(num_indexes)
-                    .is_none_or(|end| end > indices.len())
+            let Some(raw_index_end) = first_raw_index.checked_add(num_indexes) else {
+                continue;
+            };
+            if nv == 0
+                || vert_end > vertex_count
+                || num_indexes == 0
+                || num_indexes % 3 != 0
+                || raw_index_end > raw_indices.len()
             {
                 continue;
             }
-            if indices[first_index..first_index + num_indexes]
-                .iter()
-                .any(|&idx| usize::try_from(idx).map_or(true, |v| v >= vertex_count))
-            {
-                return err("surface index out of vertex range");
+            let first_index = indices.len();
+            for &local in &raw_indices[first_raw_index..raw_index_end] {
+                let Ok(local) = usize::try_from(local) else {
+                    return err("surface index out of vertex range");
+                };
+                if local >= nv {
+                    return err("surface index out of vertex range");
+                }
+                let global = fv + local;
+                if global >= positions.len() / 3 {
+                    return err("surface index out of vertex range");
+                }
+                let Ok(global) = u32::try_from(global) else {
+                    return err("surface index out of vertex range");
+                };
+                indices.push(global);
             }
             (first_index, num_indexes)
         };
@@ -377,6 +413,14 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
             shader: shader_index,
             lightmap,
         });
+    }
+
+    let final_vertex_count = positions.len() / 3;
+    if indices
+        .iter()
+        .any(|&index| usize::try_from(index).map_or(true, |index| index >= final_vertex_count))
+    {
+        return err("final index out of vertex range");
     }
 
     let center = [

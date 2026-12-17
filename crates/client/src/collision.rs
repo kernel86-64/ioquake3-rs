@@ -116,3 +116,67 @@ fn ray_triangle(
     let t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det;
     (t >= 0.0_f32).then_some(t)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+
+    use super::Collider;
+    use crate::bsp;
+
+    #[test]
+    fn q3dm1_spawns_have_floor_and_remapped_indices() {
+        if !Path::new(DEFAULT_BASEDIR).exists() {
+            eprintln!("skipping q3dm1 collision test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open pak set");
+        let bytes = paks.load_bsp("q3dm1").expect("load q3dm1");
+        let map = bsp::parse(&bytes).expect("parse q3dm1");
+        let collider = Collider::from_map(&map);
+
+        let vertex_count = map.positions.len() / 3;
+        assert!(
+            map.indices
+                .iter()
+                .all(|&index| { usize::try_from(index).is_ok_and(|index| index < vertex_count) }),
+            "every draw index must address a parsed vertex"
+        );
+        assert!(
+            collider.triangle_count() > 8000,
+            "q3dm1 should produce more than 8000 collision triangles, got {}",
+            collider.triangle_count()
+        );
+
+        let mut spawns: Vec<[f32; 3]> = map
+            .entities
+            .iter()
+            .filter(|entity| entity.classname == "info_player_deathmatch")
+            .map(|entity| entity.origin)
+            .collect();
+        assert!(
+            !spawns.is_empty(),
+            "q3dm1 should contain info_player_deathmatch entities"
+        );
+        if let Some(spawn) = map.spawn {
+            spawns.push(spawn.origin);
+        }
+
+        for origin in spawns {
+            let feet = origin[2] - 24.0;
+            let Some(floor) = collider.floor_height(origin[0], origin[1], feet + 18.0, 6000.0)
+            else {
+                panic!(
+                    "no floor under q3dm1 spawn at ({:.1}, {:.1}, {:.1})",
+                    origin[0], origin[1], origin[2]
+                );
+            };
+            assert!(
+                (floor - feet).abs() <= 0.5,
+                "q3dm1 spawn at {origin:?} has floor {floor:.3}, expected {feet:.3}"
+            );
+        }
+    }
+}
