@@ -24,6 +24,7 @@ struct Options {
     map: String,
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
+    pitch: Option<f32>,
     fov: f32,
     sensitivity: f32,
     noclip: bool,
@@ -47,6 +48,7 @@ fn parse_args() -> Result<Options, String> {
         map: "q3dm1".to_string(),
         pos: None,
         yaw: None,
+        pitch: None,
         fov: 60.0,
         sensitivity: 1.0,
         noclip: false,
@@ -132,6 +134,13 @@ fn parse_args() -> Result<Options, String> {
                         .map_err(|e| format!("invalid --yaw {v:?}: {e}"))?,
                 );
             }
+            "--pitch" => {
+                let v = value("--pitch")?;
+                let pitch = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --pitch {v:?}: {e}"))?;
+                options.pitch = Some(pitch.clamp(-89.0, 89.0));
+            }
             "--pos" => {
                 let mut coords = [0.0_f32; 3];
                 for (axis, slot) in ["x", "y", "z"].iter().zip(coords.iter_mut()) {
@@ -144,7 +153,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -170,6 +179,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let paks = ioq3_qcommon::pak::PakSet::open(&options.basedir)?;
     let bytes = paks.load_bsp(&options.map)?;
     let map = bsp::parse(&bytes)?;
+    let collision = ioq3_qcommon::cm_load::ClipMap::load(&bytes)?;
     eprintln!(
         "ioquake3: loaded {} ({} vertices, {} renderable surfaces, {} entities, radius {:.0})",
         options.map,
@@ -183,9 +193,11 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.height,
         options.frames,
         &map,
+        collision,
         &paks,
         options.pos,
         options.yaw,
+        options.pitch,
         options.fov,
         options.sensitivity,
         options.noclip,

@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use crate::bsp::{BspMap, Surface};
-use crate::collision::Collider;
+use crate::collision::{Collider, PLAYER_MASK, PLAYER_MAXS, PLAYER_MINS};
 use crate::console::ConsoleState;
 use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
@@ -97,7 +97,6 @@ const SDL_SCANCODE_W: usize = 26;
 const SDL_SCANCODE_SPACE: usize = 44;
 const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
-const PLAYER_RADIUS: f32 = 15.0;
 const PLAYER_EYE_HEIGHT: f32 = 50.0;
 const CROUCH_EYE_HEIGHT: f32 = 26.0;
 const CROUCH_SPEED: f32 = 170.0;
@@ -543,21 +542,14 @@ fn move_player_axis(collider: &Collider, pos: &mut [f32; 3], delta: f32, axis: u
     if delta.abs() < 1.0e-6_f32 {
         return;
     }
-    let distance = delta.abs();
-    let sign = if delta > 0.0_f32 { 1.0_f32 } else { -1.0_f32 };
-    let mut dir = [0.0_f32; 3];
-    dir[axis] = sign;
-    let mut allowed = distance;
-    for height in [10.0_f32, 28.0_f32, 44.0_f32] {
-        let origin = [pos[0], pos[1], pos[2] + height];
-        if let Some(t) = collider.ray_cast(&origin, &dir, distance + PLAYER_RADIUS) {
-            let limit = (t - PLAYER_RADIUS).max(0.0_f32);
-            if limit < allowed {
-                allowed = limit;
-            }
-        }
+    let center = [pos[0], pos[1], pos[2] + 24.0_f32];
+    let mut end = center;
+    end[axis] += delta;
+    let trace = collider.trace_box(center, end, PLAYER_MINS, PLAYER_MAXS, PLAYER_MASK);
+    if trace.startsolid {
+        return;
     }
-    pos[axis] += sign * allowed;
+    pos[axis] += delta * trace.fraction;
 }
 
 #[expect(
@@ -2596,9 +2588,11 @@ pub(crate) fn run_window(
     height: u32,
     frames: Option<u32>,
     map: &BspMap,
+    collision: ioq3_qcommon::cm_load::ClipMap,
     paks: &PakSet,
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
+    start_pitch: Option<f32>,
     fov: f32,
     sensitivity: f32,
     noclip: bool,
@@ -2894,11 +2888,8 @@ pub(crate) fn run_window(
     let aspect = f64::from(width.max(1)) / f64::from(height.max(1));
     let tan_half_fov = f64::from((fov.to_radians() * 0.5_f32).tan());
     let map_radius = f64::from(map.radius);
-    let collider = Collider::from_map(map);
-    eprintln!(
-        "ioquake3: collision mesh {} triangles",
-        collider.triangle_count()
-    );
+    let collider = Collider::new(collision);
+    eprintln!("ioquake3: collision BSP {} brushes", collider.brush_count());
 
     let spawn_feet = map.spawn.map_or(
         [
@@ -2913,7 +2904,7 @@ pub(crate) fn run_window(
     let mut vel_z = 0.0_f32;
     let mut on_ground = false;
     let mut yaw = start_yaw.unwrap_or_else(|| map.spawn.map_or(0.0_f32, |spawn| spawn.yaw));
-    let mut pitch = 0.0_f32;
+    let mut pitch = start_pitch.unwrap_or(0.0_f32);
     let mut mouse = MouseGuard { enabled: false };
     if frames.is_none() {
         // SAFETY: SDL relative mouse mode toggle, valid before event loop.

@@ -1,133 +1,89 @@
-//! Thin-client triangle-mesh collision for the window walk slice.
+//! BSP brush collision adapter for the thin client.
 //!
-//! The full `qcommon/cm_*` BSP brush collision port will replace this later;
-//! this keeps the first playable walking camera moving against map geometry.
+//! Uses the ported `qcommon` collision map (`ClipMap`), brush/BSP trace
+//! (`cm_trace`) and leaf queries (`cm_test`) instead of the earlier temporary
+//! triangle-mesh collider.
 
-use crate::bsp::BspMap;
+use ioq3_qcommon::cm_load::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, ClipMap};
+use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 
-/// Triangle mesh collider built from the parsed/renderable BSP geometry.
+/// Player collision box minimum (`MINS_Z`/`PLAYER_WIDTH` from `bg_public.h`).
+pub(crate) const PLAYER_MINS: [f32; 3] = [-15.0, -15.0, -24.0];
+/// Player collision box maximum (`DEFAULT_HEIGHT` from `bg_public.h`).
+pub(crate) const PLAYER_MAXS: [f32; 3] = [15.0, 15.0, 32.0];
+/// Player movement contents mask (`MASK_PLAYERSOLID` without body entities).
+pub(crate) const PLAYER_MASK: i32 = CONTENTS_SOLID | CONTENTS_PLAYERCLIP;
+
+/// Collision world wrapping the loaded BSP collision map.
 #[derive(Debug)]
 pub(crate) struct Collider {
-    triangles: Vec<[[f32; 3]; 3]>,
+    map: ClipMap,
 }
 
 impl Collider {
-    pub(crate) fn from_map(map: &BspMap) -> Self {
-        let vertex_count = map.positions.len() / 3;
-        let mut triangles = Vec::new();
-        let (triples, _remainder) = map.indices.as_chunks::<3>();
-        for tri in triples {
-            let Ok(i0) = usize::try_from(tri[0]) else {
-                continue;
-            };
-            let Ok(i1) = usize::try_from(tri[1]) else {
-                continue;
-            };
-            let Ok(i2) = usize::try_from(tri[2]) else {
-                continue;
-            };
-            if i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count {
-                continue;
-            }
-            let Some(p0) = vertex_at(&map.positions, i0) else {
-                continue;
-            };
-            let Some(p1) = vertex_at(&map.positions, i1) else {
-                continue;
-            };
-            let Some(p2) = vertex_at(&map.positions, i2) else {
-                continue;
-            };
-            triangles.push([p0, p1, p2]);
+    pub(crate) fn new(map: ClipMap) -> Self {
+        Self { map }
+    }
+
+    pub(crate) fn brush_count(&self) -> usize {
+        self.map.brushes.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map(&self) -> &ClipMap {
+        &self.map
+    }
+
+    pub(crate) fn trace_box(
+        &self,
+        start: [f32; 3],
+        end: [f32; 3],
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        mask: i32,
+    ) -> TraceResult {
+        box_trace(&self.map, start, end, mins, maxs, 0, mask, false)
+    }
+
+    /// Highest floor at or below `start_feet_z` under `(x, y)` for the player
+    /// box, returning the resulting feet height.
+    pub(crate) fn floor_height(
+        &self,
+        x: f32,
+        y: f32,
+        start_feet_z: f32,
+        max_drop: f32,
+    ) -> Option<f32> {
+        let center_z = start_feet_z + 24.0_f32;
+        let trace = self.trace_box(
+            [x, y, center_z],
+            [x, y, center_z - max_drop],
+            PLAYER_MINS,
+            PLAYER_MAXS,
+            PLAYER_MASK,
+        );
+        if trace.fraction >= 1.0 {
+            return None;
         }
-        Self { triangles }
-    }
-
-    pub(crate) fn triangle_count(&self) -> usize {
-        self.triangles.len()
-    }
-
-    /// Cast a ray; returns the nearest hit distance in `[0, max_dist]`.
-    pub(crate) fn ray_cast(&self, origin: &[f32; 3], dir: &[f32; 3], max_dist: f32) -> Option<f32> {
-        let mut best = max_dist;
-        let mut hit = false;
-        for tri in &self.triangles {
-            if let Some(t) = ray_triangle(origin, dir, &tri[0], &tri[1], &tri[2])
-                && t >= 0.0_f32
-                && t < best
-            {
-                best = t;
-                hit = true;
-            }
+        if trace.startsolid && trace.allsolid {
+            return None;
         }
-        hit.then_some(best)
+        Some(trace.endpos[2] - 24.0_f32)
     }
-
-    /// Highest floor at or below `start_z` under `(x, y)`.
-    pub(crate) fn floor_height(&self, x: f32, y: f32, start_z: f32, max_drop: f32) -> Option<f32> {
-        let origin = [x, y, start_z];
-        let dir = [0.0_f32, 0.0_f32, -1.0_f32];
-        self.ray_cast(&origin, &dir, max_drop).map(|t| start_z - t)
-    }
-}
-
-fn vertex_at(positions: &[f32], index: usize) -> Option<[f32; 3]> {
-    let slice = positions.get(index * 3..index * 3 + 3)?;
-    Some([slice[0], slice[1], slice[2]])
-}
-
-#[expect(
-    clippy::many_single_char_names,
-    reason = "Moller-Trumbore ray/triangle math notation (u, v, t, e1, e2, a, b, c)"
-)]
-fn ray_triangle(
-    origin: &[f32; 3],
-    dir: &[f32; 3],
-    a: &[f32; 3],
-    b: &[f32; 3],
-    c: &[f32; 3],
-) -> Option<f32> {
-    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let pvec = [
-        dir[1] * e2[2] - dir[2] * e2[1],
-        dir[2] * e2[0] - dir[0] * e2[2],
-        dir[0] * e2[1] - dir[1] * e2[0],
-    ];
-    let det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
-    if det.abs() < 1.0e-8_f32 {
-        return None;
-    }
-    let inv_det = 1.0_f32 / det;
-    let tvec = [origin[0] - a[0], origin[1] - a[1], origin[2] - a[2]];
-    let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
-    if !(0.0_f32..=1.0_f32).contains(&u) {
-        return None;
-    }
-    let qvec = [
-        tvec[1] * e1[2] - tvec[2] * e1[1],
-        tvec[2] * e1[0] - tvec[0] * e1[2],
-        tvec[0] * e1[1] - tvec[1] * e1[0],
-    ];
-    let v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
-    if v < 0.0_f32 || u + v > 1.0_f32 {
-        return None;
-    }
-    let t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det;
-    (t >= 0.0_f32).then_some(t)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
+    use ioq3_qcommon::cm_load::ClipMap;
     use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
 
     use super::Collider;
     use crate::bsp;
 
     #[test]
-    fn q3dm1_spawns_have_floor_and_remapped_indices() {
+    fn q3dm1_spawns_have_real_bsp_floor() {
         if !Path::new(DEFAULT_BASEDIR).exists() {
             eprintln!("skipping q3dm1 collision test: assets directory missing");
             return;
@@ -135,7 +91,8 @@ mod tests {
         let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open pak set");
         let bytes = paks.load_bsp("q3dm1").expect("load q3dm1");
         let map = bsp::parse(&bytes).expect("parse q3dm1");
-        let collider = Collider::from_map(&map);
+        let clip = ClipMap::load(&bytes).expect("load q3dm1 collision map");
+        let collider = Collider::new(clip);
 
         let vertex_count = map.positions.len() / 3;
         assert!(
@@ -145,9 +102,9 @@ mod tests {
             "every draw index must address a parsed vertex"
         );
         assert!(
-            collider.triangle_count() > 8000,
-            "q3dm1 should produce more than 8000 collision triangles, got {}",
-            collider.triangle_count()
+            collider.brush_count() > 500,
+            "q3dm1 should load hundreds of collision brushes, got {}",
+            collider.brush_count()
         );
 
         let mut spawns: Vec<[f32; 3]> = map
@@ -166,6 +123,11 @@ mod tests {
 
         for origin in spawns {
             let feet = origin[2] - 24.0;
+            assert_eq!(
+                collider.map().point_contents(origin, 0) & super::CONTENTS_SOLID,
+                0,
+                "spawn center should not be inside solid"
+            );
             let Some(floor) = collider.floor_height(origin[0], origin[1], feet + 18.0, 6000.0)
             else {
                 panic!(
