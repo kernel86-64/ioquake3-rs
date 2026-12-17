@@ -113,8 +113,9 @@ Ported so far (phase 2/3 start):
    3D main-menu `banner5.md3` logo (16 console + 4 font/color + 7 md3 + 2
    md3-normal + item-map/lightmap/SDL/collision regression tests, full
    multi-stage shader parser/renderer (blend/tcMod/animMap/sky layers) and
-   first-person plasma weapon viewmodel with bob/fire kick; 152 workspace
-   tests total).
+   first-person plasma weapon viewmodel with bob/fire kick, weapon slot
+   switching (1..9 / `--weapon`) and BSP PVS/leaf visibility culling; 157
+   workspace tests total).
 
 Deferred to the next slices with the same seam: `MSG_Copy` convenience,
 `files.c` full search-path/pak VFS and writer functions, `net_ip` socket and

@@ -1273,7 +1273,6 @@ fn draw_prepared_model_surfaces(surfaces: &[ModelSurfaceDraw]) {
 
 const VIEWMODEL_FOV_DEG: f32 = 40.0;
 const VIEWMODEL_TRANSLATE: [f32; 3] = [46.0, -10.0, -8.5];
-const WEAPON_MODEL_PATH: &str = "models/weapons2/plasma/plasma.md3";
 
 fn prepare_model_path(
     path: &str,
@@ -1357,6 +1356,20 @@ fn viewmodel_viewport(width: i32, height: i32) -> (i32, i32, i32, i32) {
     let vw = width - vx;
     let vh = height.saturating_mul(70) / 100;
     (vx, 0, vw, vh)
+}
+
+fn viewmodel_for_selection(
+    viewmodels: &[Option<PreparedModel>],
+    selected: usize,
+) -> Option<&PreparedModel> {
+    viewmodels
+        .get(selected)
+        .and_then(Option::as_ref)
+        .or_else(|| {
+            viewmodels
+                .get(crate::weapon_select::DEFAULT_WEAPON_SLOT)
+                .and_then(Option::as_ref)
+        })
 }
 
 fn draw_viewmodel(
@@ -2439,6 +2452,7 @@ pub(crate) fn run_window(
     console_open: bool,
     console_cmd: Option<&str>,
     ui_enabled: bool,
+    initial_weapon: usize,
 ) -> Result<(), PlatformError> {
     let width_i32 = c_int::try_from(width).unwrap_or(1280);
     let height_i32 = c_int::try_from(height).unwrap_or(720);
@@ -2559,13 +2573,17 @@ pub(crate) fn run_window(
     } else {
         None
     };
-    let viewmodel_model = prepare_model_path(
-        WEAPON_MODEL_PATH,
-        paks,
-        &shader_info,
-        white_texture,
-        fallback_id,
-    );
+    let viewmodels: Vec<Option<PreparedModel>> = (0..crate::weapon_select::WEAPON_SLOT_COUNT)
+        .map(|slot| {
+            prepare_model_path(
+                crate::weapon_select::model_for_slot(slot),
+                paks,
+                &shader_info,
+                white_texture,
+                fallback_id,
+            )
+        })
+        .collect();
     let mut console = ConsoleState::new();
     let console_texture =
         load_ui_shader_texture("console", paks, &shader_info, white_texture, fallback_id);
@@ -2621,6 +2639,7 @@ pub(crate) fn run_window(
     let mut fire_flash = 0_u32;
     let mut was_firing = false;
     let mut fire_age_s = 1.0_f32;
+    let mut selected_weapon = initial_weapon.min(crate::weapon_select::WEAPON_SLOT_COUNT - 1);
     let mut score = 0_u32;
     let mut weapon_count = 0_u32;
     let mut ammo_count = 0_u32;
@@ -2783,6 +2802,17 @@ pub(crate) fn run_window(
                         if down && let Some(key) = console_key_from_sym(sym) {
                             console.handle_key(key, ctrl, shift);
                         }
+                        continue;
+                    }
+                    if down
+                        && let Some(slot) = crate::weapon_select::slot_for_sym(sym)
+                        && !ui_fullscreen
+                        && ui_runtime
+                            .as_ref()
+                            .is_none_or(|runtime| runtime.host.catcher & KEYCATCH_UI == 0)
+                    {
+                        selected_weapon = slot;
+                        fire_age_s = 1.0_f32;
                         continue;
                     }
                     let Some(runtime) = ui_runtime.as_mut() else {
@@ -3151,6 +3181,10 @@ pub(crate) fn run_window(
         // SAFETY: view is a valid column-major 4x4 matrix.
         unsafe { glLoadMatrixf(view.as_ptr()) };
 
+        let pvs_visible = map
+            .visibility
+            .as_ref()
+            .and_then(|visibility| visibility.visible_surfaces_from_point(eye));
         if !ui_fullscreen {
             // SAFETY: context is current; world stages use texture unit 0 only.
             unsafe { glActiveTexture(GL_TEXTURE1) };
@@ -3184,7 +3218,13 @@ pub(crate) fn run_window(
             unsafe { glBlendFunc(GL_ONE, GL_ZERO) };
             // SAFETY: context is current; plain white color modulation.
             unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
-            for surface in &map.surfaces {
+            for (surface_index, surface) in map.surfaces.iter().enumerate() {
+                if pvs_visible
+                    .as_ref()
+                    .is_some_and(|mask| !mask.get(surface_index).copied().unwrap_or(true))
+                {
+                    continue;
+                }
                 if texture_ids.get(surface.shader).copied().flatten().is_none() {
                     continue;
                 }
@@ -3206,7 +3246,13 @@ pub(crate) fn run_window(
             }
             // SAFETY: context is current; transparent surfaces must not write depth.
             unsafe { glDepthMask(0) };
-            for surface in &map.surfaces {
+            for (surface_index, surface) in map.surfaces.iter().enumerate() {
+                if pvs_visible
+                    .as_ref()
+                    .is_some_and(|mask| !mask.get(surface_index).copied().unwrap_or(true))
+                {
+                    continue;
+                }
                 if texture_ids.get(surface.shader).copied().flatten().is_none() {
                     continue;
                 }
@@ -3300,7 +3346,9 @@ pub(crate) fn run_window(
             // SAFETY: restore map texcoords.
             unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>()) };
         }
-        if !ui_fullscreen && let Some(viewmodel) = viewmodel_model.as_ref() {
+        if !ui_fullscreen
+            && let Some(viewmodel) = viewmodel_for_selection(&viewmodels, selected_weapon)
+        {
             let speed_frac = (vector_length(&wish) / MOVE_SPEED).clamp(0.0_f32, 1.0_f32);
             draw_viewmodel(
                 viewmodel, map, width_i32, height_i32, now, speed_frac, fire_kick,
@@ -3484,6 +3532,38 @@ mod tests {
     fn viewmodel_viewport_covers_bottom_right_region() {
         assert_eq!(viewmodel_viewport(1280, 720), (576, 0, 704, 504));
         assert_eq!(viewmodel_viewport(640, 480), (288, 0, 352, 336));
+    }
+
+    #[test]
+    fn viewmodel_selection_falls_back_to_default_slot() {
+        let mut models: Vec<Option<PreparedModel>> = (0..crate::weapon_select::WEAPON_SLOT_COUNT)
+            .map(|_| {
+                Some(PreparedModel {
+                    surfaces: Vec::new(),
+                })
+            })
+            .collect();
+        models[2] = None;
+        let default = crate::weapon_select::DEFAULT_WEAPON_SLOT;
+
+        let fallback = viewmodel_for_selection(&models, 2).expect("falls back to default");
+        assert!(std::ptr::eq(
+            fallback,
+            models[default].as_ref().expect("default model present")
+        ));
+
+        let selected = viewmodel_for_selection(&models, 3).expect("selected slot present");
+        assert!(std::ptr::eq(
+            selected,
+            models[3].as_ref().expect("slot 3 present")
+        ));
+
+        assert!(viewmodel_for_selection(&models, usize::MAX).is_some());
+        for slot in &mut models {
+            *slot = None;
+        }
+        assert!(viewmodel_for_selection(&models, 2).is_none());
+        assert!(viewmodel_for_selection(&models, usize::MAX).is_none());
     }
 
     #[test]

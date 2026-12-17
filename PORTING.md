@@ -134,6 +134,7 @@ after the window is proven on real assets.
   | Client console: scrollback/wrap/colors, line editor, history, completion, builtins/cvars, notify/scrollback, SDL layout/mappings, console rendering | 22 client unit tests (16 console state + 4 font/color helpers + 2 platform mappings) + window screenshots (`--console`, `--console-cmd`) | 0 |
   | World/3D rendering: BSP surface-index remap + spawn-floor collision, MD3 parser + packed normal decoder, item pickup models, shader flags + lightmap overbright, model normal shading/blending | 14 new tests across client/qcommon (144 workspace tests debug+release) + real-asset q3dm1/q3dm7/menu screenshots | 0 |
   | Multi-stage shader parser + stage renderer, sky/trans blend modes, tcMod scroll/rotate/scale/turb, animMap cycling, first-person plasma viewmodel with bob/fire-kick | 8 new tests (4 pak shader parser, 3 view_bob, 1 viewmodel viewport/anim; 152 workspace tests debug+release) + real-asset screenshots | 0 |
+  | Weapon slot switching (1..9) + `--weapon` and BSP PVS/leaf visibility culling | 5 new tests (2 weapon-select mapping, 3 BSP visibility synthetic/q3dm1; 157 workspace tests debug+release) + real-asset screenshots (`pvs_dm1`, `pvs_dm7`, rocket viewmodel) | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -224,7 +225,7 @@ after the window is proven on real assets.
   compared cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens`
   past-NUL cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as
   C UB).
-- `cargo test --offline --release --all-targets --all-features` — 152 passed.
+- `cargo test --offline --release --all-targets --all-features` — 157 passed.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -409,3 +410,28 @@ surfaces, movement bob/roll (`view_bob.rs`: `weapon_bob`, `fire_kick`), and
 fire recoil; hidden while a fullscreen menu is active. The main menu continues
 to show the 3D banner5.md3 logo. Added parser/shader/viewmodel/anim unit tests
 (152 workspace tests debug+release), clippy/fmt clean.
+
+### HW13 — weapon slot switching + PVS world culling
+
+Added weapon loadout slots (`crates/client/src/weapon_select.rs`):
+Q3 digit keys `1..9` map to gauntlet/machinegun/shotgun/grenade/rocket/rail/
+lightning/plasma/bfg MD3 model paths (default plasma). `platform.rs` preloads
+all nine viewmodels through `prepare_model_path`, switches `selected_weapon`
+on digit key-down when gameplay input is active (UI/console inactive), resets
+fire kick, and falls back to plasma if a slot fails to load. CLI `--weapon
+1..9` selects the initial slot for automation/screenshots; real-asset
+screenshot verified the rocket launcher viewmodel switching.
+
+Extended `crates/client/src/bsp.rs` to parse IBSP v46 planes/nodes/leafs/
+leafsurfaces/visibility lumps, track raw BSP surface -> rendered surface
+mapping, and expose `BspVisibility::{cluster_visible, point_leaf,
+visible_surfaces_from_point}`. `platform.rs` computes the PVS surface mask
+from the camera eye each frame and skips culled surfaces in both opaque and
+transparent world passes; malformed/missing visibility falls back to drawing
+all surfaces. Real-asset q3dm1/q3dm7 screenshots confirmed culling preserves
+the rendered world while reducing submitted geometry.
+
+Verified: 157 workspace tests debug+release, clippy/fmt zero warnings, real
+screenshots (`pvs_dm1.png`, `pvs_dm7.png`, `pvs_rocket.png`). Subagent work
+split: DeepSeek Flash PVS/leaf parser, DeepSeek Free weapon-switching
+integration (completed before its free usage limit), Qwen weapon slot mapping.

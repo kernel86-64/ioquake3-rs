@@ -8,11 +8,19 @@ use ioq3_qcommon::q_shared::Parser;
 const HEADER_LUMPS: usize = 17;
 const LUMP_ENTITIES: usize = 0;
 const LUMP_SHADERS: usize = 1;
+const LUMP_PLANES: usize = 2;
+const LUMP_NODES: usize = 3;
+const LUMP_LEAFS: usize = 4;
+const LUMP_LEAFSURFACES: usize = 5;
 const LUMP_DRAW_VERTS: usize = 10;
 const LUMP_DRAW_INDEXES: usize = 11;
 const LUMP_SURFACES: usize = 13;
 const LUMP_LIGHTMAPS: usize = 14;
+const LUMP_VISIBILITY: usize = 16;
 const BSP_VERSION: u32 = 46;
+const PLANE_SIZE: usize = 16;
+const NODE_SIZE: usize = 36;
+const LEAF_SIZE: usize = 48;
 const DRAW_VERT_SIZE: usize = 44;
 const SURFACE_SIZE: usize = 104;
 const SHADER_SIZE: usize = 72;
@@ -73,6 +81,34 @@ pub(crate) struct SpawnPoint {
     pub yaw: f32,
 }
 
+/// PVS visibility rows plus the BSP planes/nodes/leaves needed for point queries.
+#[derive(Clone, Debug)]
+pub(crate) struct BspVisibility {
+    pub num_clusters: usize,
+    pub cluster_bytes: usize,
+    pub rows: Vec<u8>,
+    pub planes: Vec<[f32; 4]>,
+    pub nodes: Vec<BspNode>,
+    pub leaves: Vec<BspLeaf>,
+    pub leaf_surfaces: Vec<usize>,
+    pub raw_surface_to_render: Vec<Option<usize>>,
+}
+
+/// BSP decision node: splitting plane index and front/back children.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BspNode {
+    pub plane: usize,
+    pub children: [i32; 2],
+}
+
+/// BSP leaf: optional cluster index and range in `leaf_surfaces`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BspLeaf {
+    pub cluster: Option<usize>,
+    pub first_surface: usize,
+    pub num_surfaces: usize,
+}
+
 /// Parsed BSP geometry ready for upload/draw.
 #[derive(Debug)]
 pub(crate) struct BspMap {
@@ -88,6 +124,7 @@ pub(crate) struct BspMap {
     pub vertex_count: usize,
     pub spawn: Option<SpawnPoint>,
     pub entities: Vec<Entity>,
+    pub visibility: Option<BspVisibility>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -277,7 +314,8 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
     }
     let surface_count = surface_len / SURFACE_SIZE;
     let mut surfaces = Vec::new();
-    for i in 0..surface_count {
+    let mut raw_surface_to_render = vec![None; surface_count];
+    for (i, raw_surface_slot) in raw_surface_to_render.iter_mut().enumerate() {
         let base = surface_offset + i * SURFACE_SIZE;
         let shader_num = read_i32(data, base).unwrap_or(0);
         let shader_index = usize::try_from(shader_num).unwrap_or(0);
@@ -407,6 +445,7 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
             }
             (first_index, num_indexes)
         };
+        *raw_surface_slot = Some(surfaces.len());
         surfaces.push(Surface {
             first_index,
             num_indexes,
@@ -434,6 +473,7 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
         maxs[2] - center[2],
     ])
     .max(256.0_f32);
+    let visibility = parse_visibility(data, &lumps, &raw_surface_to_render);
     Ok(BspMap {
         positions,
         texcoords,
@@ -447,7 +487,197 @@ pub(crate) fn parse(data: &[u8]) -> Result<BspMap, BspError> {
         vertex_count,
         spawn,
         entities,
+        visibility,
     })
+}
+
+fn parse_visibility(
+    data: &[u8],
+    lumps: &[(usize, usize); HEADER_LUMPS],
+    raw_surface_to_render: &[Option<usize>],
+) -> Option<BspVisibility> {
+    let (plane_offset, plane_len) = lumps[LUMP_PLANES];
+    if plane_len == 0 || plane_len % PLANE_SIZE != 0 {
+        return None;
+    }
+    let plane_count = plane_len / PLANE_SIZE;
+    let mut planes = Vec::with_capacity(plane_count);
+    for i in 0..plane_count {
+        let base = plane_offset + i * PLANE_SIZE;
+        planes.push([
+            read_f32(data, base)?,
+            read_f32(data, base + 4)?,
+            read_f32(data, base + 8)?,
+            read_f32(data, base + 12)?,
+        ]);
+    }
+
+    let (node_offset, node_len) = lumps[LUMP_NODES];
+    if node_len == 0 || node_len % NODE_SIZE != 0 {
+        return None;
+    }
+    let node_count = node_len / NODE_SIZE;
+    let mut nodes = Vec::with_capacity(node_count);
+    for i in 0..node_count {
+        let base = node_offset + i * NODE_SIZE;
+        let plane_num = read_i32(data, base)?;
+        let plane = usize::try_from(plane_num).ok()?;
+        if plane >= planes.len() {
+            return None;
+        }
+        nodes.push(BspNode {
+            plane,
+            children: [read_i32(data, base + 4)?, read_i32(data, base + 8)?],
+        });
+    }
+
+    let (leaf_surface_offset, leaf_surface_len) = lumps[LUMP_LEAFSURFACES];
+    if leaf_surface_len == 0 || leaf_surface_len % 4 != 0 {
+        return None;
+    }
+    let leaf_surface_count = leaf_surface_len / 4;
+    let mut leaf_surfaces = Vec::with_capacity(leaf_surface_count);
+    for i in 0..leaf_surface_count {
+        let raw = read_u32(data, leaf_surface_offset + i * 4)?;
+        leaf_surfaces.push(usize::try_from(raw).ok()?);
+    }
+
+    let (vis_offset, vis_len) = lumps[LUMP_VISIBILITY];
+    if vis_len < 8 {
+        return None;
+    }
+    let num_clusters = usize::try_from(read_i32(data, vis_offset)?).ok()?;
+    let cluster_bytes = usize::try_from(read_i32(data, vis_offset + 4)?).ok()?;
+    if num_clusters == 0 || cluster_bytes == 0 {
+        return None;
+    }
+    let row_count = num_clusters.checked_mul(cluster_bytes)?;
+    let available = vis_len.checked_sub(8)?;
+    if row_count > available {
+        return None;
+    }
+    let rows_start = vis_offset.checked_add(8)?;
+    let rows_end = rows_start.checked_add(row_count)?;
+    let rows = data.get(rows_start..rows_end)?.to_vec();
+
+    let (leaf_offset, leaf_len) = lumps[LUMP_LEAFS];
+    if leaf_len == 0 || leaf_len % LEAF_SIZE != 0 {
+        return None;
+    }
+    let leaf_count = leaf_len / LEAF_SIZE;
+    let mut leaves = Vec::with_capacity(leaf_count);
+    for i in 0..leaf_count {
+        let base = leaf_offset + i * LEAF_SIZE;
+        let raw_cluster = read_i32(data, base)?;
+        let cluster = usize::try_from(raw_cluster)
+            .ok()
+            .filter(|&cluster| cluster < num_clusters);
+        let first_surface = usize::try_from(read_i32(data, base + 32)?).ok()?;
+        let num_surfaces = usize::try_from(read_i32(data, base + 36)?).ok()?;
+        let surface_end = first_surface.checked_add(num_surfaces)?;
+        if surface_end > leaf_surfaces.len() {
+            return None;
+        }
+        leaves.push(BspLeaf {
+            cluster,
+            first_surface,
+            num_surfaces,
+        });
+    }
+
+    Some(BspVisibility {
+        num_clusters,
+        cluster_bytes,
+        rows,
+        planes,
+        nodes,
+        leaves,
+        leaf_surfaces,
+        raw_surface_to_render: raw_surface_to_render.to_vec(),
+    })
+}
+
+impl BspVisibility {
+    fn pvs_row(&self, cluster: usize) -> Option<&[u8]> {
+        if cluster >= self.num_clusters || self.cluster_bytes == 0 {
+            return None;
+        }
+        let start = cluster.checked_mul(self.cluster_bytes)?;
+        let end = start.checked_add(self.cluster_bytes)?;
+        self.rows.get(start..end)
+    }
+    pub(crate) fn cluster_visible(&self, from_cluster: usize, to_cluster: usize) -> bool {
+        if to_cluster >= self.num_clusters {
+            return false;
+        }
+        let Some(row) = self.pvs_row(from_cluster) else {
+            return false;
+        };
+        let Some(byte) = row.get(to_cluster / 8) else {
+            return false;
+        };
+        (byte & (1_u8 << (to_cluster % 8))) != 0
+    }
+    pub(crate) fn point_leaf(&self, point: [f32; 3]) -> Option<usize> {
+        let mut node_index = 0_usize;
+        let max_steps = self.nodes.len().saturating_add(2);
+        for _ in 0..=max_steps {
+            let node = self.nodes.get(node_index)?;
+            let plane = self.planes.get(node.plane)?;
+            let distance =
+                plane[0] * point[0] + plane[1] * point[1] + plane[2] * point[2] - plane[3];
+            let child = if distance >= 0.0 {
+                node.children[0]
+            } else {
+                node.children[1]
+            };
+            if child >= 0 {
+                node_index = usize::try_from(child).ok()?;
+            } else {
+                let leaf = usize::try_from(-1_i64 - i64::from(child)).ok()?;
+                return (leaf < self.leaves.len()).then_some(leaf);
+            }
+        }
+        None
+    }
+    pub(crate) fn visible_surfaces_from_point(&self, point: [f32; 3]) -> Option<Vec<bool>> {
+        if self.num_clusters == 0 || self.cluster_bytes == 0 || self.rows.is_empty() {
+            return None;
+        }
+        let leaf_index = self.point_leaf(point)?;
+        let from_cluster = self.leaves.get(leaf_index)?.cluster?;
+        if from_cluster >= self.num_clusters {
+            return None;
+        }
+        let rendered_count = self.raw_surface_to_render.iter().flatten().count();
+        let mut visible = vec![false; rendered_count];
+        for leaf in &self.leaves {
+            let leaf_visible = match leaf.cluster {
+                Some(cluster) if cluster == from_cluster => true,
+                Some(cluster) if cluster < self.num_clusters => {
+                    self.cluster_visible(from_cluster, cluster)
+                }
+                _ => false,
+            };
+            if !leaf_visible {
+                continue;
+            }
+            let Some(surface_end) = leaf.first_surface.checked_add(leaf.num_surfaces) else {
+                continue;
+            };
+            let Some(raw_indices) = self.leaf_surfaces.get(leaf.first_surface..surface_end) else {
+                continue;
+            };
+            for &raw in raw_indices {
+                if let Some(Some(render_index)) = self.raw_surface_to_render.get(raw)
+                    && let Some(flag) = visible.get_mut(*render_index)
+                {
+                    *flag = true;
+                }
+            }
+        }
+        Some(visible)
+    }
 }
 
 fn parse_entities(data: &[u8]) -> (Option<SpawnPoint>, Vec<Entity>) {
@@ -527,4 +757,96 @@ fn parse_entities(data: &[u8]) -> (Option<SpawnPoint>, Vec<Entity>) {
         }
     }
     (best, entities)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+
+    use super::{BspLeaf, BspNode, BspVisibility, parse};
+
+    #[test]
+    fn synthetic_visibility_bits_and_traversal() {
+        let vis = BspVisibility {
+            num_clusters: 2,
+            cluster_bytes: 1,
+            rows: vec![0b0000_0001, 0b0000_0011],
+            planes: vec![[1.0, 0.0, 0.0, 0.0]],
+            nodes: vec![BspNode {
+                plane: 0,
+                children: [-1, -2],
+            }],
+            leaves: vec![
+                BspLeaf {
+                    cluster: Some(0),
+                    first_surface: 0,
+                    num_surfaces: 2,
+                },
+                BspLeaf {
+                    cluster: Some(1),
+                    first_surface: 2,
+                    num_surfaces: 1,
+                },
+            ],
+            leaf_surfaces: vec![0, 2, 1],
+            raw_surface_to_render: vec![Some(0), Some(1), None],
+        };
+
+        assert!(vis.cluster_visible(0, 0), "cluster sees itself");
+        assert!(!vis.cluster_visible(0, 1), "cluster 0 should not see 1");
+        assert!(vis.cluster_visible(1, 0), "cluster 1 sees cluster 0");
+        assert!(!vis.cluster_visible(2, 0), "out-of-range source is false");
+        assert!(!vis.cluster_visible(0, 2), "out-of-range target is false");
+
+        assert_eq!(vis.point_leaf([1.0, 0.0, 0.0]), Some(0));
+        assert_eq!(vis.point_leaf([-1.0, 0.0, 0.0]), Some(1));
+        assert!(
+            vis.point_leaf([f32::NAN, 0.0, 0.0]).is_some(),
+            "NaN falls back deterministically to one child"
+        );
+
+        let front_mask = vis.visible_surfaces_from_point([1.0, 0.0, 0.0]);
+        assert_eq!(front_mask, Some(vec![true, false]));
+        let back_mask = vis.visible_surfaces_from_point([-1.0, 0.0, 0.0]);
+        assert_eq!(back_mask, Some(vec![true, true]));
+    }
+
+    #[test]
+    fn asset_map_visibility_masks_spawn() {
+        if !Path::new(DEFAULT_BASEDIR).exists() {
+            eprintln!("skipping q3dm1 visibility test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open pak set");
+        let bytes = paks.load_bsp("q3dm1").expect("load q3dm1");
+        let map = parse(&bytes).expect("parse q3dm1");
+        let Some(vis) = map.visibility.as_ref() else {
+            panic!("q3dm1 should have visibility data");
+        };
+        assert!(vis.num_clusters > 0, "expected nonempty cluster grid");
+        assert!(vis.cluster_bytes > 0, "expected nonempty PVS rows");
+        let spawn = map.spawn.expect("q3dm1 should have a spawn point");
+        let leaf = vis.point_leaf(spawn.origin).expect("spawn maps to a leaf");
+        let cluster = vis.leaves[leaf]
+            .cluster
+            .expect("spawn leaf should have a cluster");
+        assert!(
+            vis.cluster_visible(cluster, cluster),
+            "spawn cluster {cluster} should see itself"
+        );
+        let mask = vis
+            .visible_surfaces_from_point(spawn.origin)
+            .expect("spawn visibility mask");
+        assert_eq!(mask.len(), map.surfaces.len());
+        let visible_count = mask.iter().filter(|&&v| v).count();
+        assert!(visible_count > 0, "spawn should see some surfaces");
+        assert!(
+            visible_count < mask.len(),
+            "PVS should cull at least one surface at spawn"
+        );
+        let _ = vis.visible_surfaces_from_point([1.0e30, -1.0e30, 1.0e30]);
+        let _ = vis.point_leaf([1.0e30, -1.0e30, 1.0e30]);
+    }
 }

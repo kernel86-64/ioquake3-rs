@@ -10,6 +10,7 @@ mod md3_normal;
 mod platform;
 mod ui_present;
 mod view_bob;
+mod weapon_select;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +31,7 @@ struct Options {
     console_open: bool,
     console_cmd: Option<String>,
     no_ui: bool,
+    weapon_slot: usize,
 }
 
 #[expect(
@@ -52,6 +54,7 @@ fn parse_args() -> Result<Options, String> {
         console_open: false,
         console_cmd: None,
         no_ui: false,
+        weapon_slot: crate::weapon_select::DEFAULT_WEAPON_SLOT,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -112,6 +115,16 @@ fn parse_args() -> Result<Options, String> {
             "--no-ui" => {
                 options.no_ui = true;
             }
+            "--weapon" => {
+                let v = value("--weapon")?;
+                let key = v
+                    .parse::<u8>()
+                    .map_err(|e| format!("invalid --weapon {v:?}: {e}"))?;
+                if !(1..=9).contains(&key) {
+                    return Err(format!("weapon {key} out of range 1..9"));
+                }
+                options.weapon_slot = usize::from(key - 1);
+            }
             "--yaw" => {
                 let v = value("--yaw")?;
                 options.yaw = Some(
@@ -131,7 +144,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -180,6 +193,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.console_open,
         options.console_cmd.as_deref(),
         !options.no_ui,
+        options.weapon_slot,
     )?;
     Ok(())
 }
