@@ -443,10 +443,11 @@ fn move_player_axis(collider: &Collider, pos: &mut [f32; 3], delta: f32, axis: u
 }
 
 #[expect(
+    clippy::fn_params_excessive_bools,
     clippy::multiple_unsafe_ops_per_block,
-    reason = "one immediate-mode glBegin/glVertex3f/glEnd crosshair draw sequence"
+    reason = "immediate-mode GL overlay: crosshair, pickup bars and state restore in one pass"
 )]
-fn draw_crosshair(map: &BspMap) {
+fn draw_crosshair(map: &BspMap, counts: [u32; 5], fire_flash: bool) {
     // SAFETY: context is current; toggle fixed-function state for a 2D overlay.
     unsafe { glDisable(GL_DEPTH_TEST) };
     // SAFETY: context is current; disable texture unit 1.
@@ -478,7 +479,13 @@ fn draw_crosshair(map: &BspMap) {
     // SAFETY: modelview reset on current context.
     unsafe { glLoadIdentity() };
     // SAFETY: plain color/line state calls.
-    unsafe { glColor3f(1.0_f32, 1.0_f32, 1.0_f32) };
+    let (cr, cg, cb) = if fire_flash {
+        (1.0_f32, 0.85_f32, 0.2_f32)
+    } else {
+        (1.0_f32, 1.0_f32, 1.0_f32)
+    };
+    // SAFETY: plain color call.
+    unsafe { glColor3f(cr, cg, cb) };
     // SAFETY: plain line width call.
     unsafe { glLineWidth(2.0_f32) };
     // SAFETY: immediate-mode crosshair geometry.
@@ -493,6 +500,40 @@ fn draw_crosshair(map: &BspMap) {
         glVertex3f(0.0_f32, 0.018_f32, 0.0_f32);
         glVertex3f(0.0_f32, 0.055_f32, 0.0_f32);
         glEnd();
+    }
+    // Bottom-left pickup category bars: weapon, ammo, armor, health, misc.
+    let colors = [
+        [0.95_f32, 0.25_f32, 0.20_f32],
+        [0.95_f32, 0.85_f32, 0.20_f32],
+        [0.25_f32, 0.55_f32, 0.95_f32],
+        [0.25_f32, 0.90_f32, 0.35_f32],
+        [0.75_f32, 0.35_f32, 0.95_f32],
+    ];
+    for (idx, &count) in counts.iter().enumerate() {
+        let width = 0.03_f32 + 0.03_f32 * f32::from(u8::try_from(count.min(20)).unwrap_or(0));
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_precision_loss,
+            reason = "HUD row index 0..5 maps to a fixed f32 y position"
+        )]
+        let y = -0.90_f32 + idx as f32 * 0.055_f32;
+        // SAFETY: plain color call.
+        unsafe { glColor3f(colors[idx][0], colors[idx][1], colors[idx][2]) };
+        // SAFETY: immediate-mode filled bar (two triangles).
+        unsafe {
+            glBegin(GL_TRIANGLES);
+            for (tx, ty) in [
+                (-0.95_f32, y),
+                (-0.95_f32 + width, y),
+                (-0.95_f32 + width, y + 0.025_f32),
+                (-0.95_f32, y),
+                (-0.95_f32 + width, y + 0.025_f32),
+                (-0.95_f32, y + 0.025_f32),
+            ] {
+                glVertex3f(tx, ty, 0.0_f32);
+            }
+            glEnd();
+        }
     }
     // Restore map rendering state for the next frame.
     // SAFETY: context is current.
@@ -715,6 +756,7 @@ pub(crate) fn run_window(
     let white_texture = upload_texture(1, 1, GL_RGBA, &white_pixel);
     let (marker_positions, marker_texcoords, marker_draws, marker_origins) = build_marker_mesh(map);
     let mut collected = vec![false; marker_origins.len()];
+    let mut fire_flash = 0_u32;
     let mut score = 0_u32;
     let mut weapon_count = 0_u32;
     let mut ammo_count = 0_u32;
@@ -920,7 +962,8 @@ pub(crate) fn run_window(
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
         let mouse_buttons = unsafe { SDL_GetMouseState(&raw mut mouse_x, &raw mut mouse_y) };
-        if key_down(keys, SDL_SCANCODE_F) || mouse_buttons & 1 != 0 {
+        let firing = key_down(keys, SDL_SCANCODE_F) || mouse_buttons & 1 != 0;
+        if firing {
             let (aim, _, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
             let eye = [player[0], player[1], player[2] + 26.0_f32];
             let mut best: Option<(usize, f32)> = None;
@@ -951,6 +994,11 @@ pub(crate) fn run_window(
                     _ => item_count = item_count.saturating_add(1),
                 }
             }
+        }
+        if firing {
+            fire_flash = 4;
+        } else {
+            fire_flash = fire_flash.saturating_sub(1);
         }
         if key_down(keys, SDL_SCANCODE_W) {
             wish = vector_add(&wish, &forward_h);
@@ -1103,7 +1151,17 @@ pub(crate) fn run_window(
             // SAFETY: restore map texcoords.
             unsafe { glTexCoordPointer(2, GL_FLOAT, 0, map.texcoords.as_ptr().cast::<c_void>()) };
         }
-        draw_crosshair(map);
+        draw_crosshair(
+            map,
+            [
+                weapon_count,
+                ammo_count,
+                armor_count,
+                health_count,
+                item_count,
+            ],
+            fire_flash > 0,
+        );
         // SAFETY: window_ptr is live and owns the current GL context.
         unsafe { SDL_GL_SwapWindow(window_ptr) };
 
