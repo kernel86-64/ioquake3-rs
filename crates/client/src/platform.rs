@@ -59,15 +59,20 @@ const GL_MODULATE: u32 = 0x2100;
 const GL_SRC_COLOR: u32 = 0x0300;
 const FRAME_DELAY_MS: u32 = 16;
 const SDL_SCANCODE_A: usize = 4;
+const SDL_SCANCODE_C: usize = 6;
 const SDL_SCANCODE_D: usize = 7;
 const SDL_SCANCODE_F: usize = 9;
 const SDL_SCANCODE_S: usize = 22;
 const SDL_SCANCODE_W: usize = 26;
 const SDL_SCANCODE_ESCAPE: usize = 41;
 const SDL_SCANCODE_SPACE: usize = 44;
+const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
 const PLAYER_RADIUS: f32 = 15.0;
 const PLAYER_EYE_HEIGHT: f32 = 50.0;
+const CROUCH_EYE_HEIGHT: f32 = 26.0;
+const CROUCH_SPEED: f32 = 170.0;
+const CROUCH_EYE_SPEED: f32 = 240.0;
 const STEP_HEIGHT: f32 = 18.0;
 const MOVE_SPEED: f32 = 320.0;
 const SPRINT_SPEED: f32 = 550.0;
@@ -927,6 +932,7 @@ pub(crate) fn run_window(
         |spawn| [spawn.origin[0], spawn.origin[1], spawn.origin[2] - 24.0_f32],
     );
     let mut player = start_pos.unwrap_or(spawn_feet);
+    let mut eye_height = PLAYER_EYE_HEIGHT;
     let mut vel_z = 0.0_f32;
     let mut on_ground = false;
     let mut yaw = start_yaw.unwrap_or_else(|| map.spawn.map_or(0.0_f32, |spawn| spawn.yaw));
@@ -1068,9 +1074,19 @@ pub(crate) fn run_window(
         if key_down(keys, SDL_SCANCODE_A) {
             wish = vector_subtract(&wish, &right_h);
         }
+        let crouching = key_down(keys, SDL_SCANCODE_LCTRL) || key_down(keys, SDL_SCANCODE_C);
+        let target_eye = if crouching {
+            CROUCH_EYE_HEIGHT
+        } else {
+            PLAYER_EYE_HEIGHT
+        };
+        let eye_step = CROUCH_EYE_SPEED * dt;
+        eye_height += (target_eye - eye_height).clamp(-eye_step, eye_step);
         if vector_length(&wish) > 0.0_f32 {
             let _ = vector_normalize(&mut wish);
-            let speed = if key_down(keys, SDL_SCANCODE_LSHIFT) {
+            let speed = if crouching {
+                CROUCH_SPEED
+            } else if key_down(keys, SDL_SCANCODE_LSHIFT) {
                 SPRINT_SPEED
             } else {
                 MOVE_SPEED
@@ -1119,7 +1135,7 @@ pub(crate) fn run_window(
             on_ground = false;
         }
 
-        let eye = [player[0], player[1], player[2] + PLAYER_EYE_HEIGHT];
+        let eye = [player[0], player[1], player[2] + eye_height];
         let (forward, _right, _up) = angle_vectors(&[pitch, yaw, 0.0_f32]);
 
         let clear = base_color();
