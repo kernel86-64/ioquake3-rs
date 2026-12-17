@@ -70,6 +70,16 @@ fn c_char(byte: u8) -> i32 {
     i32::from(i8::from_ne_bytes([byte]))
 }
 
+fn copy_c_str(src: &[u8], dest: &mut [u8]) {
+    if dest.is_empty() {
+        return;
+    }
+    let max = dest.len() - 1;
+    let n = src.len().min(max);
+    dest[..n].copy_from_slice(&src[..n]);
+    dest[n] = 0;
+}
+
 fn c_str(s: &[u8]) -> &[u8] {
     let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
     &s[..end]
@@ -335,6 +345,16 @@ impl CmdSystem {
             .ok()
             .and_then(|index| self.argv.get(index))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// `Cmd_ArgvBuffer`: copy one argument into `dest` (NUL-terminated, truncated).
+    pub fn argv_buffer(&self, arg: i32, dest: &mut [u8]) {
+        copy_c_str(self.argv(arg), dest);
+    }
+
+    /// `Cmd_ArgsBuffer`: copy `Cmd_Args()` into `dest` (NUL-terminated, truncated).
+    pub fn args_buffer(&self, dest: &mut [u8]) {
+        copy_c_str(&self.args(), dest);
     }
 
     /// `Cmd_Args`.

@@ -25,6 +25,8 @@ unsafe extern "C" {
     fn ref_cmd_argv(arg: c_int, out: *mut c_char, cap: c_int);
     fn ref_cmd_args(out: *mut c_char, cap: c_int);
     fn ref_cmd_args_from(arg: c_int, out: *mut c_char, cap: c_int);
+    fn ref_cmd_argv_buffer(arg: c_int, out: *mut c_char, cap: c_int);
+    fn ref_cmd_args_buffer(out: *mut c_char, cap: c_int);
     fn ref_cmd_cmd(out: *mut c_char, cap: c_int);
     fn ref_cmd_args_sanitize();
     fn ref_cmd_log(out: *mut c_char, cap: c_int);
@@ -135,4 +137,18 @@ pub fn log_clear() {
 }
 pub fn wait_f() {
     unsafe { ref_cmd_wait_f() };
+}
+
+/// Wrapper around C `Cmd_ArgvBuffer`.
+pub fn argv_buffer(arg: i32, dest: &mut [u8]) {
+    let cap = c_int::try_from(dest.len()).unwrap_or(0);
+    // SAFETY: dest is writable for cap bytes and C NUL-terminates it.
+    unsafe { ref_cmd_argv_buffer(arg, dest.as_mut_ptr().cast::<c_char>(), cap) };
+}
+
+/// Wrapper around C `Cmd_ArgsBuffer`.
+pub fn args_buffer(dest: &mut [u8]) {
+    let cap = c_int::try_from(dest.len()).unwrap_or(0);
+    // SAFETY: dest is writable for cap bytes and C NUL-terminates it.
+    unsafe { ref_cmd_args_buffer(dest.as_mut_ptr().cast::<c_char>(), cap) };
 }

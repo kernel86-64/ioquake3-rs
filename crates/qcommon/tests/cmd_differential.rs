@@ -124,6 +124,30 @@ fn cmd_tokenization_and_cbuf_match_c() {
                 );
             }
             rep.eq(&format!("args {idx} {ignore}"), r.args(), c::args());
+            for cap in [1_usize, 2, 3, 7, 64] {
+                let mut rb = vec![0xAA_u8; cap];
+                let mut cb = vec![0xAA_u8; cap];
+                r.argv_buffer(1, &mut rb);
+                c::argv_buffer(1, &mut cb);
+                let rn = rb.iter().position(|&b| b == 0).unwrap_or(cap);
+                let cn = cb.iter().position(|&b| b == 0).unwrap_or(cap);
+                rep.eq(
+                    &format!("argvBuffer {idx} {ignore} cap{cap}"),
+                    rb[..=rn.min(cap - 1)].to_vec(),
+                    cb[..=cn.min(cap - 1)].to_vec(),
+                );
+                let mut rb = vec![0xAA_u8; cap];
+                let mut cb = vec![0xAA_u8; cap];
+                r.args_buffer(&mut rb);
+                c::args_buffer(&mut cb);
+                let rn = rb.iter().position(|&b| b == 0).unwrap_or(cap);
+                let cn = cb.iter().position(|&b| b == 0).unwrap_or(cap);
+                rep.eq(
+                    &format!("argsBuffer {idx} {ignore} cap{cap}"),
+                    rb[..=rn.min(cap - 1)].to_vec(),
+                    cb[..=cn.min(cap - 1)].to_vec(),
+                );
+            }
             for arg in [-2, 0, 1, 2, 5] {
                 rep.eq(
                     &format!("args_from {idx} {ignore} {arg}"),
