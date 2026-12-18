@@ -40,7 +40,8 @@ use crate::console_font::{
 use crate::crossplay::{default_localhost_lan_targets, scan_lan_servers};
 use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
 use crate::hud::{
-    HudAssets, HudSnapshot, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, WEAPON_COUNT, draw_hud,
+    CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudSnapshot, PICKUP_ICON_ARMOR,
+    PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
 };
 use crate::item_models::model_for_classname;
 use crate::keybinds::ClientKeyBinds;
@@ -336,6 +337,7 @@ struct GameplaySession {
     yaw: f32,
     pitch: f32,
     selected_weapon: usize,
+    weapon_select_time_ms: i32,
     weapons: WeaponSystem,
     bots: BotArena,
     god_mode: bool,
@@ -351,7 +353,6 @@ struct GameplaySession {
     hit_confirm_alpha: f32,
     center_print: Option<String>,
     center_print_until_ms: i32,
-    crosshair_index: usize,
 }
 
 struct ClientSubsystems {
@@ -752,6 +753,18 @@ fn build_hud_weapon_ammo(weapons: &WeaponSystem) -> [i32; WEAPON_COUNT] {
     std::array::from_fn(|slot| weapons.ammo_for_slot(slot))
 }
 
+fn compute_match_scores(player_score: i32, bots: &BotArena) -> (i32, i32) {
+    let mut scores = Vec::with_capacity(1 + bots.bots().len());
+    scores.push(player_score);
+    for bot in bots.bots() {
+        scores.push(bot.frags);
+    }
+    scores.sort_unstable_by(|a, b| b.cmp(a));
+    let s1 = scores.first().copied().unwrap_or(SCORE_NOT_PRESENT);
+    let s2 = scores.get(1).copied().unwrap_or(SCORE_NOT_PRESENT);
+    (s1, s2)
+}
+
 fn cycle_owned_weapon(weapons: &WeaponSystem, current: usize, dir: WeaponScrollDir) -> usize {
     for step in 1..=WEAPON_COUNT {
         let candidate = match dir {
@@ -813,6 +826,7 @@ fn create_gameplay_session(
         yaw,
         pitch,
         selected_weapon: initial_weapon.min(WEAPON_COUNT - 1),
+        weapon_select_time_ms: 0,
         weapons,
         bots,
         god_mode: false,
@@ -828,7 +842,6 @@ fn create_gameplay_session(
         hit_confirm_alpha: 0.0_f32,
         center_print: None,
         center_print_until_ms: 0,
-        crosshair_index: 0,
     }
 }
 
@@ -2173,6 +2186,7 @@ pub(crate) fn run_window(
     let mut swallow_text_input = false;
 
     loop {
+        let mut weapon_select_triggered = false;
         // SAFETY: event is a valid writable SDL_Event-sized buffer.
         while unsafe { SDL_PollEvent(&raw mut event) } != 0 {
             if event.kind == SDL_QUIT {
@@ -2241,6 +2255,7 @@ pub(crate) fn run_window(
                     {
                         session.selected_weapon = slot;
                         session.fire_age_s = 1.0_f32;
+                        weapon_select_triggered = true;
                         continue;
                     }
                     let Some(runtime) = ui_runtime.as_mut() else {
@@ -2317,12 +2332,14 @@ pub(crate) fn run_window(
                                 session.selected_weapon,
                                 WeaponScrollDir::Next,
                             );
+                            weapon_select_triggered = true;
                         } else if scroll_y < 0 {
                             session.selected_weapon = cycle_owned_weapon(
                                 &session.weapons,
                                 session.selected_weapon,
                                 WeaponScrollDir::Prev,
                             );
+                            weapon_select_triggered = true;
                         }
                     }
                 }
@@ -2345,6 +2362,10 @@ pub(crate) fn run_window(
             console.set_columns(columns);
         }
         let now_i32 = i32::try_from(now & 0x7fff_ffff).unwrap_or(0);
+        if weapon_select_triggered {
+            session.weapon_select_time_ms = now_i32.max(1);
+            session.pickup_time_ms = 0;
+        }
 
         let mut pending_ui_cmds: Vec<String> = Vec::new();
         let mut refresh_error = None;
@@ -2518,7 +2539,7 @@ pub(crate) fn run_window(
                 sync_pickup_into_weapons(picked, &session.pm.ps, &mut session.weapons);
                 session.pickup_name = Some(picked.pickup_name.to_owned());
                 session.pickup_icon_slot = hud_icon_slot_for_pickup(picked);
-                session.pickup_time_ms = now_i32;
+                session.pickup_time_ms = now_i32.max(1);
                 if picked.pickup_sound.is_empty() {
                     audio.play_pickup(picked.classname);
                 } else {
@@ -2871,7 +2892,25 @@ pub(crate) fn run_window(
             };
             renderer.render_scene(&refdef);
 
-            // 6. Authentic Quake III Arena 2D HUD (`gfx/2d/numbers/*`, weapon bar, crosshair, pickups).
+            // 6. Authentic Quake III Arena HUD (`CG_DrawStatusBar`, 3D Sarge head/armor/ammo,
+            //    `CG_DrawScores`, `CG_DrawWeaponSelect`, `CG_DrawPickupItem`, `CG_DrawUpperRight`).
+            let (score1, score2) = compute_match_scores(session.score, &session.bots);
+            let draw_crosshair_cvar = console.cvar_int("cg_drawCrosshair");
+            let crosshair_size_cvar = console.cvar_float("cg_crosshairSize");
+            let crosshair_mode = if draw_crosshair_cvar == 0 {
+                CrosshairMode::Hidden
+            } else if console.cvar_int("cg_crosshairHealth") != 0 {
+                CrosshairMode::HealthColored
+            } else {
+                CrosshairMode::Static
+            };
+            let icon_mode = if console.cvar_int("cg_drawIcons") == 0 {
+                HudIconMode::Hidden
+            } else if console.cvar_int("cg_draw3dIcons") != 0 {
+                HudIconMode::Models3D
+            } else {
+                HudIconMode::Icons2D
+            };
             let hud_snap = HudSnapshot {
                 health: session.pm.ps.stats[STAT_HEALTH],
                 armor: session.pm.ps.stats[STAT_ARMOR],
@@ -2879,7 +2918,11 @@ pub(crate) fn run_window(
                 selected_weapon: session.selected_weapon,
                 owned_weapons_mask: build_hud_owned_mask(&session.weapons),
                 weapon_ammo: build_hud_weapon_ammo(&session.weapons),
+                weapon_select_time_ms: session.weapon_select_time_ms,
                 score: session.score,
+                score1,
+                score2,
+                fraglimit: console.cvar_int("fraglimit").max(0),
                 match_time_ms: now_i32.saturating_sub(session.match_start_ms),
                 fps,
                 pickup_name: session.pickup_name.clone(),
@@ -2888,7 +2931,18 @@ pub(crate) fn run_window(
                 damage_flash_alpha: session.damage_flash_alpha,
                 hit_confirm_alpha: session.hit_confirm_alpha,
                 center_print: session.center_print.clone(),
-                crosshair_index: session.crosshair_index,
+                crosshair_index: usize::try_from(draw_crosshair_cvar.max(0)).unwrap_or(0)
+                    % CROSSHAIR_COUNT,
+                crosshair_size: if crosshair_size_cvar.is_finite() && crosshair_size_cvar > 0.0 {
+                    crosshair_size_cvar
+                } else {
+                    24.0
+                },
+                crosshair_mode,
+                icon_mode,
+                draw_status: console.cvar_int("cg_drawStatus") != 0,
+                draw_fps: console.cvar_int("cg_drawFPS") != 0,
+                draw_timer: console.cvar_int("cg_drawTimer") != 0,
             };
             draw_hud(
                 &mut renderer,
