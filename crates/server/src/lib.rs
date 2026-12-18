@@ -1,5 +1,6 @@
 //! Dedicated/local server world collision and snapshot engine (`code/server`).
 
+pub mod sv_bot;
 pub mod sv_ccmds;
 pub mod sv_client;
 pub mod sv_game;
