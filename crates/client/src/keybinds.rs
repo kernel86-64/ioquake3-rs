@@ -27,12 +27,78 @@ use ioq3_game::bg_pmove::{BUTTON_ATTACK, BUTTON_USE_HOLDABLE, BUTTON_WALKING};
 use ioq3_qcommon::config_io::{ConfigIoError, ConfigSnapshot, KeyBindEntry};
 use ioq3_qcommon::cvar::CvarSystem;
 
-/// Authentic Quake III Arena movement axis magnitude when running (`cl_run 1`).
+/// Authentic Quake III Arena movement axis magnitude when running (`in_speed.active ^ cl_run`).
 const RUN_MOVE_SPEED: i8 = 127;
-/// Authentic Quake III Arena movement axis magnitude when walking (`+speed`).
+/// Authentic Quake III Arena movement axis magnitude when walking (`!(in_speed.active ^ cl_run)`).
 const WALK_MOVE_SPEED: i8 = 64;
 /// Maximum simultaneous keys tracked per held `+action` (mirrors `kbutton_t::down[2]`).
 const MAX_KEYS_PER_ACTION: usize = 2;
+
+/// State of the `cl_run` always-run cvar (`code/client/cl_input.c`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum RunMode {
+    /// `cl_run 0` — walk by default; holding `+speed` (Shift) runs.
+    WalkDefault,
+    /// `cl_run 1` — run by default (authentic Q3A default); holding `+speed` (Shift) walks.
+    AlwaysRun,
+}
+
+impl RunMode {
+    /// Derive [`RunMode`] from the `cl_run` cvar integer value (`0` = walk, non-zero = run).
+    #[must_use]
+    pub(crate) const fn from_cvar_int(value: i32) -> Self {
+        if value == 0 {
+            Self::WalkDefault
+        } else {
+            Self::AlwaysRun
+        }
+    }
+}
+
+/// State of the `+speed` modifier key (`in_speed.active` in `code/client/cl_input.c`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum SpeedModifier {
+    /// `+speed` key is not held.
+    Released,
+    /// `+speed` key (default `SHIFT`) is held.
+    Held,
+}
+
+/// Resolved Quake III Arena movement gait produced by `in_speed.active ^ cl_run`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum MovementGait {
+    /// Running (`127` axis speed, `BUTTON_WALKING` cleared).
+    Run,
+    /// Walking (`64` axis speed, `BUTTON_WALKING` set).
+    Walk,
+}
+
+impl MovementGait {
+    /// Resolve authentic Q3A movement gait (`if (in_speed.active ^ cl_run->integer)`).
+    #[must_use]
+    pub(crate) const fn resolve(speed: SpeedModifier, run_mode: RunMode) -> Self {
+        let running = matches!(speed, SpeedModifier::Held) ^ matches!(run_mode, RunMode::AlwaysRun);
+        if running { Self::Run } else { Self::Walk }
+    }
+
+    /// Return the signed `UserCmd` axis magnitude (`127` for run, `64` for walk).
+    #[must_use]
+    pub(crate) const fn axis_speed(self) -> i8 {
+        match self {
+            Self::Run => RUN_MOVE_SPEED,
+            Self::Walk => WALK_MOVE_SPEED,
+        }
+    }
+
+    /// Return `BUTTON_WALKING` when walking, or `0` when running.
+    #[must_use]
+    pub(crate) const fn button_bits(self) -> i32 {
+        match self {
+            Self::Run => 0,
+            Self::Walk => BUTTON_WALKING,
+        }
+    }
+}
 
 /// SDL2 scancode mask bit (`SDLK_SCANCODE_MASK = 1 << 30`).
 const SDLK_SCANCODE_MASK: i32 = 0x4000_0000;
@@ -284,33 +350,33 @@ impl HeldActions {
     }
 
     /// Synthesize Quake III Arena `UserCmd` movement axes and button bitmask
-    /// `(forward_move, right_move, up_move, buttons)` from the active held actions.
+    /// `(forward_move, right_move, up_move, buttons)` from the active held actions
+    /// and `cl_run` cvar mode.
     ///
-    /// Matches `CL_KeyMove` + `CL_CmdButtons` with default `cl_run = 1`:
-    /// holding `+speed` switches movement magnitude from `127` to `64` and sets
-    /// `BUTTON_WALKING`; `+attack` sets `BUTTON_ATTACK`; `+button2` sets
-    /// `BUTTON_USE_HOLDABLE`.
-    pub(crate) fn to_usercmd_axes(&self) -> (i8, i8, i8, i32) {
-        let walking = self.is_active(HeldAction::Speed);
-        let speed = if walking {
-            WALK_MOVE_SPEED
+    /// Matches `CL_KeyMove` + `CL_CmdButtons` in `code/client/cl_input.c`:
+    /// `running = in_speed.active ^ cl_run`. When running, movement magnitude is
+    /// `127` and `BUTTON_WALKING` is cleared; when walking, movement magnitude is
+    /// `64` and `BUTTON_WALKING` is set. `+attack` sets `BUTTON_ATTACK`;
+    /// `+button2` sets `BUTTON_USE_HOLDABLE`.
+    pub(crate) fn to_usercmd_axes(&self, run_mode: RunMode) -> (i8, i8, i8, i32) {
+        let speed_mod = if self.is_active(HeldAction::Speed) {
+            SpeedModifier::Held
         } else {
-            RUN_MOVE_SPEED
+            SpeedModifier::Released
         };
+        let gait = MovementGait::resolve(speed_mod, run_mode);
+        let speed = gait.axis_speed();
 
         let forward = self.axis_pair(HeldAction::Forward, HeldAction::Back, speed);
         let right = self.axis_pair(HeldAction::MoveRight, HeldAction::MoveLeft, speed);
         let up = self.axis_pair(HeldAction::MoveUp, HeldAction::MoveDown, speed);
 
-        let mut buttons = 0_i32;
+        let mut buttons = gait.button_bits();
         if self.is_active(HeldAction::Attack) {
             buttons |= BUTTON_ATTACK;
         }
         if self.is_active(HeldAction::UseHoldable) {
             buttons |= BUTTON_USE_HOLDABLE;
-        }
-        if walking {
-            buttons |= BUTTON_WALKING;
         }
 
         (forward, right, up, buttons)
@@ -863,28 +929,31 @@ mod tests {
     #[test]
     fn wasd_attack_jump_and_speed_synthesize_usercmd_axes() {
         let mut binds = ClientKeyBinds::with_q3_defaults();
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (0, 0, 0, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (0, 0, 0, 0)
+        );
 
         let _ = binds.handle_key_edge(i32::from(b'w'), KeyEdge::Pressed);
         let _ = binds.handle_key_edge(i32::from(b'd'), KeyEdge::Pressed);
         let _ = binds.handle_key_edge(K_SPACE, KeyEdge::Pressed);
         let _ = binds.handle_key_edge(K_MOUSE1, KeyEdge::Pressed);
         assert_eq!(
-            binds.held_actions().to_usercmd_axes(),
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
             (127, 127, 127, BUTTON_ATTACK)
         );
 
-        // Holding SHIFT (+speed) switches to walk speed (64) and sets BUTTON_WALKING.
+        // Holding SHIFT (+speed) with cl_run = 1 switches to walk speed (64) and sets BUTTON_WALKING.
         let _ = binds.handle_key_edge(K_SHIFT, KeyEdge::Pressed);
         assert_eq!(
-            binds.held_actions().to_usercmd_axes(),
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
             (64, 64, 64, BUTTON_ATTACK | BUTTON_WALKING)
         );
 
         // Opposing W + S cancels forward axis to 0 while right/up stay active.
         let _ = binds.handle_key_edge(i32::from(b's'), KeyEdge::Pressed);
         assert_eq!(
-            binds.held_actions().to_usercmd_axes(),
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
             (0, 64, 64, BUTTON_ATTACK | BUTTON_WALKING)
         );
 
@@ -892,7 +961,75 @@ mod tests {
         let _ = binds.handle_key_edge(i32::from(b'w'), KeyEdge::Released);
         let _ = binds.handle_key_edge(K_SHIFT, KeyEdge::Released);
         let _ = binds.handle_key_edge(K_MOUSE1, KeyEdge::Released);
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (-127, 127, 127, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (-127, 127, 127, 0)
+        );
+    }
+
+    #[test]
+    fn cl_run_and_shift_speed_xor_matrix_matches_cl_keymove() {
+        let mut binds = ClientKeyBinds::with_q3_defaults();
+        let _ = binds.handle_key_edge(i32::from(b'w'), KeyEdge::Pressed);
+        let _ = binds.handle_key_edge(i32::from(b'a'), KeyEdge::Pressed);
+
+        assert_eq!(RunMode::from_cvar_int(1), RunMode::AlwaysRun);
+        assert_eq!(RunMode::from_cvar_int(0), RunMode::WalkDefault);
+
+        // 1. cl_run = 1, Shift NOT held -> running (127, !BUTTON_WALKING)
+        let gait_run_default = MovementGait::resolve(SpeedModifier::Released, RunMode::AlwaysRun);
+        assert_eq!(gait_run_default, MovementGait::Run);
+        assert_eq!(gait_run_default.axis_speed(), 127);
+        assert_eq!(gait_run_default.button_bits(), 0);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (127, -127, 0, 0)
+        );
+
+        // 2. cl_run = 0, Shift NOT held -> walking (64, BUTTON_WALKING)
+        let gait_walk_default =
+            MovementGait::resolve(SpeedModifier::Released, RunMode::WalkDefault);
+        assert_eq!(gait_walk_default, MovementGait::Walk);
+        assert_eq!(gait_walk_default.axis_speed(), 64);
+        assert_eq!(gait_walk_default.button_bits(), BUTTON_WALKING);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::WalkDefault),
+            (64, -64, 0, BUTTON_WALKING)
+        );
+
+        // Press Shift (+speed)
+        let _ = binds.handle_key_edge(K_SHIFT, KeyEdge::Pressed);
+
+        // 3. cl_run = 1, Shift HELD -> walking (64, BUTTON_WALKING)
+        let gait_walk_shift = MovementGait::resolve(SpeedModifier::Held, RunMode::AlwaysRun);
+        assert_eq!(gait_walk_shift, MovementGait::Walk);
+        assert_eq!(gait_walk_shift.axis_speed(), 64);
+        assert_eq!(gait_walk_shift.button_bits(), BUTTON_WALKING);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (64, -64, 0, BUTTON_WALKING)
+        );
+
+        // 4. cl_run = 0, Shift HELD -> running (127, !BUTTON_WALKING)
+        let gait_run_shift = MovementGait::resolve(SpeedModifier::Held, RunMode::WalkDefault);
+        assert_eq!(gait_run_shift, MovementGait::Run);
+        assert_eq!(gait_run_shift.axis_speed(), 127);
+        assert_eq!(gait_run_shift.button_bits(), 0);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::WalkDefault),
+            (127, -127, 0, 0)
+        );
+
+        // Release Shift -> back to unshifted states
+        let _ = binds.handle_key_edge(K_SHIFT, KeyEdge::Released);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (127, -127, 0, 0)
+        );
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::WalkDefault),
+            (64, -64, 0, BUTTON_WALKING)
+        );
     }
 
     #[test]
@@ -903,7 +1040,10 @@ mod tests {
         let _ = binds.handle_key_edge(i32::from(b'c'), KeyEdge::Pressed);
         let _ = binds.handle_key_edge(i32::from(b'c'), KeyEdge::Pressed);
         let _ = binds.handle_key_edge(K_CTRL, KeyEdge::Pressed);
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (0, 0, -127, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (0, 0, -127, 0)
+        );
 
         // Releasing 'c' keeps +movedown active because CTRL is still held.
         let _ = binds.handle_key_edge(i32::from(b'c'), KeyEdge::Released);
@@ -911,7 +1051,10 @@ mod tests {
             binds.held_actions().is_active(HeldAction::MoveDown),
             "CTRL should keep +movedown active after releasing c"
         );
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (0, 0, -127, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (0, 0, -127, 0)
+        );
 
         // Releasing CTRL clears +movedown cleanly.
         let _ = binds.handle_key_edge(K_CTRL, KeyEdge::Released);
@@ -919,7 +1062,10 @@ mod tests {
             !binds.held_actions().is_active(HeldAction::MoveDown),
             "+movedown should release once both c and CTRL are released"
         );
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (0, 0, 0, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -938,7 +1084,10 @@ mod tests {
             binds.held_actions().is_active(HeldAction::Attack),
             "+attack should be active while f is held"
         );
-        assert_eq!(binds.held_actions().to_usercmd_axes().3, BUTTON_ATTACK);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun).3,
+            BUTTON_ATTACK
+        );
 
         let release_outcome = binds.handle_key_edge(i32::from(b'f'), KeyEdge::Released);
         assert_eq!(release_outcome.weapon_select, None);
@@ -946,7 +1095,10 @@ mod tests {
             !binds.held_actions().is_active(HeldAction::Attack),
             "-attack on release should clear held Attack state"
         );
-        assert_eq!(binds.held_actions().to_usercmd_axes().3, 0);
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun).3,
+            0
+        );
     }
 
     #[test]
@@ -1102,7 +1254,10 @@ mod tests {
         );
 
         binds.release_all_actions();
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (0, 0, 0, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (0, 0, 0, 0)
+        );
         assert!(
             !binds.held_actions().is_active(HeldAction::Zoom),
             "+zoom must be cleared on release_all_actions"
@@ -1239,7 +1394,7 @@ mod tests {
         let _ = binds.handle_key_edge(K_LEFTARROW, KeyEdge::Pressed);
         let _ = binds.handle_key_edge(K_PGUP, KeyEdge::Pressed);
         assert_eq!(
-            binds.held_actions().to_usercmd_axes().3,
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun).3,
             BUTTON_USE_HOLDABLE
         );
         assert_eq!(binds.held_actions().turn_axis(), 1);
@@ -1354,13 +1509,19 @@ mod tests {
         binds
             .held_actions_mut()
             .set_action(HeldAction::Forward, None, KeyEdge::Pressed);
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (127, 0, 0, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (127, 0, 0, 0)
+        );
 
         // Console release (`key: None`) unsticks both key-held and console-latched holds.
         let _ = binds.handle_key_edge(i32::from(b'w'), KeyEdge::Pressed);
         binds
             .held_actions_mut()
             .set_action(HeldAction::Forward, None, KeyEdge::Released);
-        assert_eq!(binds.held_actions().to_usercmd_axes(), (0, 0, 0, 0));
+        assert_eq!(
+            binds.held_actions().to_usercmd_axes(RunMode::AlwaysRun),
+            (0, 0, 0, 0)
+        );
     }
 }

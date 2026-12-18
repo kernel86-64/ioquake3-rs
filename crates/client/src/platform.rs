@@ -11,6 +11,7 @@ use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::CgRuntimeConfig;
 use ioq3_cgame::cg_view::{CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
+use ioq3_cgame::cl_keys::K_SHIFT;
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
@@ -46,7 +47,7 @@ use crate::hud::{
     PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
 };
 use crate::item_models::{barrel_model_for_classname, model_for_classname};
-use crate::keybinds::ClientKeyBinds;
+use crate::keybinds::{ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier};
 use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::view_bob::{
@@ -84,6 +85,9 @@ const SDL_SCANCODE_W: usize = 26;
 const SDL_SCANCODE_SPACE: usize = 44;
 const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
+const SDL_SCANCODE_RCTRL: usize = 228;
+const SDL_SCANCODE_RSHIFT: usize = 229;
+const PLAYER_BASE_SPEED: i32 = 320;
 const PLAYER_EYE_HEIGHT: f32 = 50.0;
 const CROUCH_EYE_SPEED: f32 = 240.0;
 const Q3_KEY_ESCAPE: i32 = 27;
@@ -820,7 +824,7 @@ fn create_gameplay_session(
         ps: PlayerState {
             origin: [player[0], player[1], player[2] + 24.0_f32],
             gravity: 800,
-            speed: 320,
+            speed: PLAYER_BASE_SPEED,
             client_num: 0,
             viewheight: 26,
             command_time: now_i32,
@@ -2267,15 +2271,25 @@ pub(crate) fn run_window(
                         }
                         continue;
                     }
-                    let Some(runtime) = ui_runtime.as_mut() else {
-                        continue;
-                    };
-                    let ui_catcher = runtime.host.catcher & KEYCATCH_UI != 0;
-                    if ui_catcher
-                        && let Some(key) = q3_key_from_sym(sym)
-                        && let Err(error) = runtime.key_event(key, i32::from(down))
+                    let ui_catcher = ui_runtime
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
+                    if ui_catcher {
+                        if let Some(runtime) = ui_runtime.as_mut()
+                            && let Some(key) = q3_key_from_sym(sym)
+                            && let Err(error) = runtime.key_event(key, i32::from(down))
+                        {
+                            eprintln!("ioquake3: UI key event: {error}");
+                        }
+                    } else if conn_state == ClientConnState::Active
+                        && let Some(q3_key) = ClientKeyBinds::sdl_sym_to_q3_key(sym)
                     {
-                        eprintln!("ioquake3: UI key event: {error}");
+                        let edge = if down {
+                            KeyEdge::Pressed
+                        } else {
+                            KeyEdge::Released
+                        };
+                        let _ = sub.keybinds.handle_key_edge(q3_key, edge);
                     }
                 }
                 SDL_TEXTINPUT => {
@@ -2477,6 +2491,9 @@ pub(crate) fn run_window(
             .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
         let input_captured =
             console_open || ui_captures_input || conn_state != ClientConnState::Active;
+        if input_captured {
+            sub.keybinds.release_all_actions();
+        }
         let game_key = |scancode: usize| !input_captured && key_down(keys, scancode);
 
         if mouse.enabled && !input_captured {
@@ -2497,33 +2514,22 @@ pub(crate) fn run_window(
             || (!input_captured && mouse_buttons & 1 != 0);
 
         if conn_state == ClientConnState::Active {
-            let command = UserCmd {
+            let command = build_movement_usercmd(&MovementInput {
                 server_time: now_i32,
-                angles: [
-                    session.pitch.clamp(-87.8_f32, 87.8_f32),
-                    session.yaw,
-                    0.0_f32,
-                ]
-                .map(angle_to_short),
-                buttons: if firing { BUTTON_ATTACK } else { 0 },
-                forward_move: i8::from(game_key(SDL_SCANCODE_W)) * 127
-                    - i8::from(game_key(SDL_SCANCODE_S)) * 127,
-                right_move: i8::from(game_key(SDL_SCANCODE_D)) * 127
-                    - i8::from(game_key(SDL_SCANCODE_A)) * 127,
-                up_move: i8::from(game_key(SDL_SCANCODE_SPACE)) * 127
-                    - i8::from(game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C)) * 127,
-                ..UserCmd::default()
-            };
+                pitch: session.pitch,
+                yaw: session.yaw,
+                firing,
+                input_captured,
+                run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
+                keys,
+                keybinds: &sub.keybinds,
+            });
             session.pm.ps.pm_type = if session.noclip.is_enabled() {
                 PM_NOCLIP
             } else {
                 PM_NORMAL
             };
-            session.pm.ps.speed = if game_key(SDL_SCANCODE_LSHIFT) {
-                550
-            } else {
-                320
-            };
+            session.pm.ps.speed = PLAYER_BASE_SPEED;
             session.pm.cmd = command;
             pmove(
                 &mut session.pm,
@@ -3057,6 +3063,57 @@ pub(crate) fn run_window(
     }
 }
 
+struct MovementInput<'a> {
+    server_time: i32,
+    pitch: f32,
+    yaw: f32,
+    firing: bool,
+    input_captured: bool,
+    run_mode: RunMode,
+    keys: &'a [u8],
+    keybinds: &'a ClientKeyBinds,
+}
+
+fn build_movement_usercmd(input: &MovementInput<'_>) -> UserCmd {
+    let game_key = |scancode: usize| !input.input_captured && key_down(input.keys, scancode);
+    let shift_bound_to_speed = input
+        .keybinds
+        .keys()
+        .get_binding(K_SHIFT)
+        .is_some_and(|cmd| cmd.eq_ignore_ascii_case("+speed"));
+    let speed_mod = if !input.input_captured
+        && (input.keybinds.held_actions().is_active(HeldAction::Speed)
+            || (shift_bound_to_speed
+                && (game_key(SDL_SCANCODE_LSHIFT) || game_key(SDL_SCANCODE_RSHIFT))))
+    {
+        SpeedModifier::Held
+    } else {
+        SpeedModifier::Released
+    };
+    let gait = MovementGait::resolve(speed_mod, input.run_mode);
+    let move_speed = gait.axis_speed();
+    let mut buttons = gait.button_bits();
+    if input.firing {
+        buttons |= BUTTON_ATTACK;
+    }
+    UserCmd {
+        server_time: input.server_time,
+        angles: [input.pitch.clamp(-87.8_f32, 87.8_f32), input.yaw, 0.0_f32].map(angle_to_short),
+        buttons,
+        forward_move: i8::from(game_key(SDL_SCANCODE_W)) * move_speed
+            - i8::from(game_key(SDL_SCANCODE_S)) * move_speed,
+        right_move: i8::from(game_key(SDL_SCANCODE_D)) * move_speed
+            - i8::from(game_key(SDL_SCANCODE_A)) * move_speed,
+        up_move: i8::from(game_key(SDL_SCANCODE_SPACE)) * move_speed
+            - i8::from(
+                game_key(SDL_SCANCODE_LCTRL)
+                    || game_key(SDL_SCANCODE_RCTRL)
+                    || game_key(SDL_SCANCODE_C),
+            ) * move_speed,
+        ..UserCmd::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3163,5 +3220,217 @@ mod tests {
         assert_eq!(cycle_owned_weapon(&weapons, 0, WeaponScrollDir::Next), 1);
         assert_eq!(cycle_owned_weapon(&weapons, 1, WeaponScrollDir::Next), 0);
         assert_eq!(cycle_owned_weapon(&weapons, 0, WeaponScrollDir::Prev), 1);
+    }
+
+    #[test]
+    fn live_movement_usercmd_matches_q3_cl_run_and_shift_walk_behavior() {
+        use ioq3_game::bg_pmove::BUTTON_WALKING;
+
+        let keybinds = ClientKeyBinds::with_q3_defaults();
+        let mut keys = vec![0_u8; 300];
+        keys[SDL_SCANCODE_W] = 1;
+        keys[SDL_SCANCODE_D] = 1;
+
+        // Default cl_run = 1, Shift NOT held -> running (127, !BUTTON_WALKING)
+        let cmd_run_default = build_movement_usercmd(&MovementInput {
+            server_time: 100,
+            pitch: 0.0,
+            yaw: 0.0,
+            firing: false,
+            input_captured: false,
+            run_mode: RunMode::AlwaysRun,
+            keys: &keys,
+            keybinds: &keybinds,
+        });
+        assert_eq!(cmd_run_default.forward_move, 127);
+        assert_eq!(cmd_run_default.right_move, 127);
+        assert_eq!(cmd_run_default.buttons & BUTTON_WALKING, 0);
+
+        // Default cl_run = 1, Left Shift HELD -> walking (64, BUTTON_WALKING)
+        keys[SDL_SCANCODE_LSHIFT] = 1;
+        let cmd_walk_left = build_movement_usercmd(&MovementInput {
+            server_time: 116,
+            pitch: 0.0,
+            yaw: 0.0,
+            firing: false,
+            input_captured: false,
+            run_mode: RunMode::AlwaysRun,
+            keys: &keys,
+            keybinds: &keybinds,
+        });
+        assert_eq!(cmd_walk_left.forward_move, 64);
+        assert_eq!(cmd_walk_left.right_move, 64);
+        assert_ne!(cmd_walk_left.buttons & BUTTON_WALKING, 0);
+
+        // cl_run = 0, Left Shift HELD -> running (127, !BUTTON_WALKING)
+        let cmd_run_when_cl_run_zero = build_movement_usercmd(&MovementInput {
+            server_time: 132,
+            pitch: 0.0,
+            yaw: 0.0,
+            firing: false,
+            input_captured: false,
+            run_mode: RunMode::WalkDefault,
+            keys: &keys,
+            keybinds: &keybinds,
+        });
+        assert_eq!(cmd_run_when_cl_run_zero.forward_move, 127);
+        assert_eq!(cmd_run_when_cl_run_zero.right_move, 127);
+        assert_eq!(cmd_run_when_cl_run_zero.buttons & BUTTON_WALKING, 0);
+
+        // cl_run = 0, Shift NOT held -> walking (64, BUTTON_WALKING)
+        keys[SDL_SCANCODE_LSHIFT] = 0;
+        let cmd_walk_when_cl_run_zero = build_movement_usercmd(&MovementInput {
+            server_time: 148,
+            pitch: 0.0,
+            yaw: 0.0,
+            firing: false,
+            input_captured: false,
+            run_mode: RunMode::WalkDefault,
+            keys: &keys,
+            keybinds: &keybinds,
+        });
+        assert_eq!(cmd_walk_when_cl_run_zero.forward_move, 64);
+        assert_eq!(cmd_walk_when_cl_run_zero.right_move, 64);
+        assert_ne!(cmd_walk_when_cl_run_zero.buttons & BUTTON_WALKING, 0);
+
+        // Right Shift also triggers walking when cl_run = 1
+        keys[SDL_SCANCODE_RSHIFT] = 1;
+        let cmd_walk_right = build_movement_usercmd(&MovementInput {
+            server_time: 164,
+            pitch: 0.0,
+            yaw: 0.0,
+            firing: false,
+            input_captured: false,
+            run_mode: RunMode::AlwaysRun,
+            keys: &keys,
+            keybinds: &keybinds,
+        });
+        assert_eq!(cmd_walk_right.forward_move, 64);
+        assert_ne!(cmd_walk_right.buttons & BUTTON_WALKING, 0);
+    }
+
+    struct FlatFloorPmoveHost;
+
+    impl PmoveHost for FlatFloorPmoveHost {
+        fn trace(
+            &mut self,
+            start: [f32; 3],
+            end: [f32; 3],
+            mins: [f32; 3],
+            _maxs: [f32; 3],
+            _pass: i32,
+            _mask: i32,
+        ) -> (TraceResult, i32) {
+            let floor_z = -mins[2];
+            if end[2] < floor_z && start[2] >= floor_z - 0.5 {
+                let denom = start[2] - end[2];
+                let fraction = if denom.abs() > 1e-6 {
+                    ((start[2] - floor_z) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut trace = TraceResult {
+                    fraction,
+                    endpos: [
+                        start[0] + (end[0] - start[0]) * fraction,
+                        start[1] + (end[1] - start[1]) * fraction,
+                        floor_z,
+                    ],
+                    ..TraceResult::default()
+                };
+                trace.plane.normal = [0.0, 0.0, 1.0];
+                (trace, ENTITYNUM_WORLD)
+            } else {
+                (
+                    TraceResult {
+                        fraction: 1.0,
+                        endpos: end,
+                        ..TraceResult::default()
+                    },
+                    ENTITYNUM_NONE,
+                )
+            }
+        }
+
+        fn point_contents(&mut self, _point: [f32; 3], _pass: i32) -> i32 {
+            0
+        }
+    }
+
+    fn simulate_ground_movement(speed_mod: SpeedModifier) -> (f32, usize) {
+        use ioq3_game::bg_public::{EV_FOOTSTEP, EV_FOOTSTEP_METAL};
+
+        let keybinds = ClientKeyBinds::with_q3_defaults();
+        let mut keys = vec![0_u8; 300];
+        keys[SDL_SCANCODE_W] = 1;
+        if speed_mod == SpeedModifier::Held {
+            keys[SDL_SCANCODE_LSHIFT] = 1;
+        }
+        let mut pm = Pmove {
+            ps: PlayerState {
+                origin: [0.0, 0.0, 24.0],
+                gravity: 800,
+                speed: PLAYER_BASE_SPEED,
+                viewheight: 26,
+                ..PlayerState::default()
+            },
+            tracemask: PLAYER_MASK,
+            ..Pmove::default()
+        };
+        pm.ps.stats[STAT_HEALTH] = 100;
+        pm.ps.pm_type = PM_NORMAL;
+
+        let mut footsteps = 0_usize;
+        let mut seen_seq = pm.ps.event_sequence;
+        for step in 1_i32..=60 {
+            pm.cmd = build_movement_usercmd(&MovementInput {
+                server_time: step * 16,
+                pitch: 0.0,
+                yaw: 0.0,
+                firing: false,
+                input_captured: false,
+                run_mode: RunMode::AlwaysRun,
+                keys: &keys,
+                keybinds: &keybinds,
+            });
+            pmove(&mut pm, &mut FlatFloorPmoveHost);
+            while seen_seq < pm.ps.event_sequence {
+                let slot = usize::try_from(seen_seq & 1).unwrap_or(0);
+                let ev = pm.ps.events[slot] & !0x300;
+                if ev == EV_FOOTSTEP || ev == EV_FOOTSTEP_METAL {
+                    footsteps += 1;
+                }
+                seen_seq += 1;
+            }
+        }
+        let speed = pm.ps.velocity[0].hypot(pm.ps.velocity[1]);
+        (speed, footsteps)
+    }
+
+    #[test]
+    fn pmove_walks_slower_and_silences_footsteps_when_shift_held() {
+        let (run_speed, run_footsteps) = simulate_ground_movement(SpeedModifier::Released);
+        let (walk_speed, walk_footsteps) = simulate_ground_movement(SpeedModifier::Held);
+
+        assert!(
+            (run_speed - 320.0).abs() < 5.0,
+            "running speed should reach ~320 u/s, got {run_speed}"
+        );
+        assert!(
+            (walk_speed - 161.3).abs() < 5.0,
+            "walking speed with Shift held should be ~161.3 u/s (320 * 64 / 127), got {walk_speed}"
+        );
+        assert!(
+            walk_speed < run_speed * 0.6,
+            "holding Shift must slow movement down (walk={walk_speed}, run={run_speed})"
+        );
+        assert!(
+            run_footsteps > 0,
+            "running must produce footstep events, got {run_footsteps}"
+        );
+        assert_eq!(
+            walk_footsteps, 0,
+            "walking with Shift held (BUTTON_WALKING) must suppress footstep events"
+        );
     }
 }

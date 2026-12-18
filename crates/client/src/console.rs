@@ -106,6 +106,7 @@ const DEFAULT_CVARS: &[(&str, &str)] = &[
     ("cg_gunY", "0"),
     ("cg_gunZ", "0"),
     ("sensitivity", "1"),
+    ("cl_run", "1"),
     ("r_picmip", "0"),
     ("r_overBrightBits", "0"),
     ("r_mapOverBrightBits", "2"),
@@ -1409,5 +1410,25 @@ mod tests {
                 "exec autoexec.cfg",
             ]
         );
+    }
+
+    #[test]
+    fn cl_run_defaults_to_one_archived_and_toggles_in_console() {
+        let mut console = ConsoleState::new();
+        assert_eq!(console.cvar_int("cl_run"), 1);
+        assert_eq!(console.cvar_string("cl_run"), "1");
+        assert!(console.cvar_names().iter().any(|name| name == "cl_run"));
+
+        let snap = ioq3_qcommon::config_io::ConfigSnapshot::from_state(console.cvars(), &[]);
+        assert!(
+            snap.archived_cvars
+                .contains(&("cl_run".to_owned(), "1".to_owned())),
+            "cl_run must be registered with CVAR_ARCHIVE for q3config.cfg persistence"
+        );
+
+        console.execute_line("/cl_run 0");
+        assert_eq!(console.cvar_int("cl_run"), 0);
+        console.execute_line("/cl_run 1");
+        assert_eq!(console.cvar_int("cl_run"), 1);
     }
 }
