@@ -14,6 +14,7 @@ pub mod cvar;
 pub mod entity_state;
 pub mod files;
 pub mod filters;
+pub mod http_dl;
 pub mod huffman;
 pub mod hunk;
 pub mod loopback;
