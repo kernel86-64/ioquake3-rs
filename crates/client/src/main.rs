@@ -5,6 +5,7 @@ mod bots;
 mod collision;
 mod console;
 mod console_font;
+mod crossplay;
 mod hud;
 mod item_models;
 mod keybinds;
