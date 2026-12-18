@@ -33,7 +33,7 @@ use ioq3_renderer::{
     RefExport, SkyRenderMode, StereoFrame,
 };
 
-use crate::audio::ClientAudio;
+use crate::audio::{ClientAudio, WeaponLoopActivity};
 use crate::bots::{BotArena, BotHitResult, BotModelAssets};
 use crate::collision::{Collider, PLAYER_MASK};
 use crate::console::ConsoleState;
@@ -92,7 +92,7 @@ const PLAYER_EYE_HEIGHT: f32 = 50.0;
 const CROUCH_EYE_SPEED: f32 = 240.0;
 const Q3_KEY_ESCAPE: i32 = 27;
 const Q3_MOUSE1: i32 = 178;
-const GRENADE_BOUNCE_SOUND_PATH: &str = "sound/weapons/grenade/hgrenb1a.wav";
+const PROJECTILE_LOOP_ENTITY_BASE: i32 = 256;
 const HIT_BEEP_SOUND_PATH: &str = "sound/feedback/hit.wav";
 const PLAYER_PAIN_SOUND_PATH: &str = "sound/player/sarge/pain50_1.wav";
 
@@ -2513,6 +2513,8 @@ pub(crate) fn run_window(
             || game_key(SDL_SCANCODE_F)
             || (!input_captured && mouse_buttons & 1 != 0);
 
+        // Clear per-frame transient looping sounds (`CG_DrawActiveFrame` -> `S_ClearLoopingSounds`).
+        audio.clear_looping_sounds();
         if conn_state == ClientConnState::Active {
             let command = build_movement_usercmd(&MovementInput {
                 server_time: now_i32,
@@ -2595,6 +2597,25 @@ pub(crate) fn run_window(
                 .view_state
                 .transition_player_state(now_i32, &session.pm.ps, &step_view_axis);
 
+            // Authentic Q3A continuous weapon loops (`CG_AddPlayerWeapon`):
+            // Gauntlet (`fstrun.wav` while firing), Lightning Gun (`lg_hum.wav` while firing /
+            // `fsthum.wav` while ready), Railgun (`rg_hum.wav`), BFG (`bfg_hum.wav`).
+            let selected_has_ammo =
+                WeaponSlot::from_index(session.selected_weapon).is_some_and(|slot| {
+                    slot.has_infinite_ammo() || session.weapons.ammo_for_slot(slot.index()) > 0
+                });
+            let weapon_loop_activity =
+                if firing && selected_has_ammo && session.pm.ps.stats[STAT_HEALTH] > 0 {
+                    WeaponLoopActivity::Firing
+                } else {
+                    WeaponLoopActivity::Ready
+                };
+            if session.pm.ps.stats[STAT_HEALTH] > 0 {
+                audio.update_weapon_loop(session.selected_weapon, weapon_loop_activity, eye);
+            } else {
+                audio.reset_weapon_trigger_state();
+            }
+
             // Real 9-weapon firing (hitscan beams/pellets + ballistic projectiles + wall decals).
             if firing
                 && let Some(fire_ev) = session.weapons.try_fire(
@@ -2609,17 +2630,23 @@ pub(crate) fn run_window(
                 )
             {
                 session.weapon_anim.record_fire(fire_ev.slot, now_i32);
-                audio.play_weapon_fire(fire_ev.slot.index());
+                // Gauntlet `fstatck.wav` plays ONLY on actual melee hit (never stacked on air swings);
+                // all other weapons play their authentic `flashSound` here (LG only on initial press).
+                if fire_ev.slot != WeaponSlot::Gauntlet {
+                    audio.play_weapon_fire(fire_ev.slot.index());
+                }
                 sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
                 if !fire_ev.hit_positions.is_empty() {
                     session.hit_confirm_alpha = 0.75_f32;
                 }
+                let mut hit_any_bot = false;
                 if let Some((dmg, range)) = hitscan_damage_and_range(fire_ev.slot) {
                     if fire_ev.hit_positions.is_empty() {
                         let ray_end = vector_ma(&eye, range, &forward);
                         if let Some(hit) =
                             session.bots.apply_hitscan_ray(eye, ray_end, dmg, now_i32)
                         {
+                            hit_any_bot = true;
                             record_bot_hit(
                                 &hit,
                                 &mut session,
@@ -2634,6 +2661,7 @@ pub(crate) fn run_window(
                             if let Some(hit) =
                                 session.bots.apply_hitscan_ray(eye, hit_end, dmg, now_i32)
                             {
+                                hit_any_bot = true;
                                 record_bot_hit(
                                     &hit,
                                     &mut session,
@@ -2646,6 +2674,9 @@ pub(crate) fn run_window(
                         }
                     }
                 }
+                if fire_ev.slot == WeaponSlot::Gauntlet && hit_any_bot {
+                    audio.play_weapon_fire(WeaponSlot::Gauntlet.index());
+                }
             }
 
             let (player_mins, player_maxs) = current_player_bounds(&session.pm.ps);
@@ -2657,8 +2688,17 @@ pub(crate) fn run_window(
                 map_world.collider.map(),
                 &renderer,
             );
+            for (idx, proj) in session.weapons.active_projectiles().iter().enumerate() {
+                if let Ok(ent_offset) = i32::try_from(idx) {
+                    audio.add_projectile_loop(
+                        PROJECTILE_LOOP_ENTITY_BASE.saturating_add(ent_offset),
+                        proj.slot.index(),
+                        proj.entity.current_origin,
+                    );
+                }
+            }
             for exp in &weapon_step.explosions {
-                audio.play_explosion(exp.origin);
+                audio.play_explosion_for_weapon(exp.slot.index(), exp.origin);
                 if let Some((radius, max_dmg)) = splash_params_for_slot(exp.slot) {
                     let bot_hits = session.bots.apply_splash_damage(
                         exp.origin,
@@ -2673,7 +2713,7 @@ pub(crate) fn run_window(
                 }
             }
             for &bounce_pos in &weapon_step.bounce_positions {
-                audio.play_sound_path_at(paks, bounce_pos, GRENADE_BOUNCE_SOUND_PATH);
+                audio.play_grenade_bounce(bounce_pos);
             }
             if vector_length(&weapon_step.knockback_velocity) > 0.01_f32 {
                 session.pm.ps.velocity[0] += weapon_step.knockback_velocity[0];
@@ -2697,7 +2737,12 @@ pub(crate) fn run_window(
                 map_world.collider.map(),
             );
             for shot in &bot_step.bot_fire_events {
-                audio.play_sound_path_at(paks, shot.muzzle, shot.sound_path);
+                if let Some(slot) = WeaponSlot::from_wp_id(shot.weapon_id) {
+                    let bot_ent = i32::try_from(shot.bot_id.saturating_add(1)).unwrap_or(1);
+                    audio.play_weapon_fire_at(slot.index(), bot_ent, shot.muzzle);
+                } else {
+                    audio.play_sound_path_at(paks, shot.muzzle, shot.sound_path);
+                }
             }
             if vector_length(&bot_step.player_knockback) > 0.01_f32 {
                 session.pm.ps.velocity[0] += bot_step.player_knockback[0];
@@ -2725,6 +2770,8 @@ pub(crate) fn run_window(
             if session.center_print.is_some() && now_i32 >= session.center_print_until_ms {
                 session.center_print = None;
             }
+        } else {
+            audio.reset_weapon_trigger_state();
         }
 
         let listener_eye = [

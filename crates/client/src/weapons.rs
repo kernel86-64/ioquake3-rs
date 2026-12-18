@@ -654,7 +654,6 @@ impl WeaponSystem {
     }
 
     /// Slice of currently active flying/bouncing projectiles.
-    #[cfg(test)]
     pub(crate) fn active_projectiles(&self) -> &[ActiveProjectile] {
         &self.projectiles
     }
@@ -704,7 +703,15 @@ impl WeaponSystem {
             let idx = weapon.index();
             self.ammo[idx] = self.ammo[idx].saturating_sub(1);
         }
-        self.next_fire_ms = now_ms.saturating_add(weapon.fire_interval_ms());
+        let interval = weapon.fire_interval_ms();
+        self.next_fire_ms = if self.last_fired_slot == Some(weapon)
+            && self.next_fire_ms > 0
+            && now_ms.saturating_sub(self.next_fire_ms) < interval
+        {
+            self.next_fire_ms.saturating_add(interval)
+        } else {
+            now_ms.saturating_add(interval)
+        };
         self.muzzle_flash_until_ms = now_ms.saturating_add(weapon.muzzle_flash_duration_ms());
         self.last_fired_slot = Some(weapon);
 
@@ -3132,5 +3139,64 @@ mod tests {
             !mg_ev.hit_positions.is_empty(),
             "machinegun traces against q3dm1 wall"
         );
+    }
+
+    #[test]
+    fn all_9_weapons_match_authentic_bg_pmove_fire_intervals() {
+        assert_eq!(WeaponSlot::Gauntlet.fire_interval_ms(), 400);
+        assert_eq!(WeaponSlot::Machinegun.fire_interval_ms(), 100);
+        assert_eq!(WeaponSlot::Shotgun.fire_interval_ms(), 1000);
+        assert_eq!(WeaponSlot::GrenadeLauncher.fire_interval_ms(), 800);
+        assert_eq!(WeaponSlot::RocketLauncher.fire_interval_ms(), 800);
+        assert_eq!(WeaponSlot::Railgun.fire_interval_ms(), 1500);
+        assert_eq!(WeaponSlot::LightningGun.fire_interval_ms(), 50);
+        assert_eq!(WeaponSlot::PlasmaGun.fire_interval_ms(), 100);
+        assert_eq!(WeaponSlot::Bfg10k.fire_interval_ms(), 200);
+    }
+
+    #[test]
+    fn machinegun_cadence_stays_locked_to_100ms_without_frame_drift() {
+        let clip = ClipMap::default();
+        let renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        let (fwd, right, up) = angle_vectors(&[0.0, 0.0, 0.0]);
+        let eye = [0.0, 0.0, 50.0];
+
+        let mut ws = WeaponSystem::new();
+        let mut shot_times = Vec::new();
+        // Simulate 1 second of 16 ms frames (62.5 FPS) while holding fire.
+        for frame in 0..=63_i32 {
+            let now_ms = 1000 + frame * 16;
+            if ws
+                .try_fire(
+                    WeaponSlot::Machinegun.index(),
+                    eye,
+                    fwd,
+                    right,
+                    up,
+                    now_ms,
+                    &clip,
+                    &renderer,
+                )
+                .is_some()
+            {
+                shot_times.push(now_ms);
+            }
+        }
+
+        // At 100 ms interval across [1000, 2008], authentic `bg_pmove.c` cadence fires 11 shots
+        // (at ~1000, 1112, 1208, 1304, 1400, 1512, 1608, 1704, 1800, 1912, 2008), never drifting
+        // down to 9 shots (112 ms/shot) as naive `now_ms + interval` would.
+        assert_eq!(
+            shot_times.len(),
+            11,
+            "MG must maintain 10 shots/sec without 16ms frame-remainder drift: {shot_times:?}"
+        );
+        for window in shot_times.windows(2) {
+            let gap = window[1] - window[0];
+            assert!(
+                (96..=112).contains(&gap),
+                "unexpected MG inter-shot gap {gap} ms in {shot_times:?}"
+            );
+        }
     }
 }

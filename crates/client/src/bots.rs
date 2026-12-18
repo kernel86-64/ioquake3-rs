@@ -1166,7 +1166,7 @@ const fn weapon_combat_spec(weapon_id: usize) -> WeaponCombatSpec {
             cooldown_ms: 400,
             damage: GAUNTLET_DAMAGE,
             knockback: 40,
-            sound_path: "sound/weapons/melee/fstrun.wav",
+            sound_path: "sound/weapons/melee/fstatck.wav",
         },
         WP_SHOTGUN => WeaponCombatSpec {
             cooldown_ms: 1_000,
@@ -1190,7 +1190,7 @@ const fn weapon_combat_spec(weapon_id: usize) -> WeaponCombatSpec {
             cooldown_ms: 50,
             damage: LIGHTNING_DAMAGE,
             knockback: 10,
-            sound_path: "sound/weapons/lightning/lg_hum.wav",
+            sound_path: "sound/weapons/lightning/lg_fire.wav",
         },
         WP_RAILGUN => WeaponCombatSpec {
             cooldown_ms: 1_500,

@@ -11,8 +11,8 @@ use std::num::NonZeroU32;
 
 use ioq3_qcommon::pak::PakSet;
 use ioq3_sound::dma::{
-    DEFAULT_SAMPLE_RATE, DEFAULT_SFX_HANDLE, ENTITYNUM_WORLD, SfxHandle, SoundChannelKind,
-    SoundSystem, WaterState,
+    DEFAULT_SAMPLE_RATE, DEFAULT_SFX_HANDLE, ENTITYNUM_WORLD, LoopClearMode, SfxHandle,
+    SoundChannelKind, SoundSystem, WaterState,
 };
 
 /// SDL2 audio subsystem init flag (`SDL_INIT_AUDIO` in `SDL.h`).
@@ -60,21 +60,91 @@ const LISTENER_ENTITY_NUM: i32 = 0;
 /// Number of Quake III Arena weapon fire sound slots (`0..9`).
 pub(crate) const WEAPON_SOUND_COUNT: usize = 9;
 
-/// Pre-registered Q3A weapon fire `.wav` asset paths indexed by weapon slot `0..9`.
+/// Weapon slot index for Machine Gun (`WP_MACHINEGUN`).
+const MACHINEGUN_WEAPON_SLOT: usize = 1;
+/// Weapon slot index for Lightning Gun (`WP_LIGHTNING`).
+const LIGHTNING_WEAPON_SLOT: usize = 6;
+/// Weapon slot index for Plasma Gun (`WP_PLASMAGUN`).
+const PLASMA_WEAPON_SLOT: usize = 7;
+
+/// Authentic 4-variant Machine Gun fire sounds (`CG_RegisterWeapon` / `CG_FireWeapon`).
+pub(crate) const MACHINEGUN_FIRE_SOUND_PATHS: [&str; 4] = [
+    "sound/weapons/machinegun/machgf1b.wav",
+    "sound/weapons/machinegun/machgf2b.wav",
+    "sound/weapons/machinegun/machgf3b.wav",
+    "sound/weapons/machinegun/machgf4b.wav",
+];
+
+/// Pre-registered Q3A weapon `flashSound[0]` `.wav` asset paths indexed by weapon slot `0..9`.
+///
+/// Matches `CG_RegisterWeapon` in `code/cgame/cg_weapons.c`:
+/// - Slot 0 (`WP_GAUNTLET`): `fstatck.wav` (melee hit one-shot only; spinning hum is a loop)
+/// - Slot 1 (`WP_MACHINEGUN`): rotates across all four `machgf1b..4b.wav` variants
+/// - Slot 6 (`WP_LIGHTNING`): `lg_fire.wav` (initial trigger press one-shot only; beam hum is a loop)
 pub(crate) const WEAPON_FIRE_SOUND_PATHS: [&str; WEAPON_SOUND_COUNT] = [
-    "sound/weapons/melee/fstrun.wav",
+    "sound/weapons/melee/fstatck.wav",
     "sound/weapons/machinegun/machgf1b.wav",
     "sound/weapons/shotgun/sshotf1b.wav",
     "sound/weapons/grenade/grenlf1a.wav",
     "sound/weapons/rocket/rocklf1a.wav",
     "sound/weapons/railgun/railgf1a.wav",
-    "sound/weapons/lightning/lg_hum.wav",
+    "sound/weapons/lightning/lg_fire.wav",
     "sound/weapons/plasma/hyprbf1a.wav",
     "sound/weapons/bfg/bfg_fire.wav",
 ];
 
-/// Explosion `.wav` asset path.
+/// Pre-registered Q3A weapon `firingSound` looping `.wav` paths (`CG_RegisterWeapon` / `CG_AddPlayerWeapon`).
+///
+/// Played as a seamless per-entity looping sound while the attack button is held down.
+pub(crate) const WEAPON_FIRING_LOOP_SOUND_PATHS: [Option<&str>; WEAPON_SOUND_COUNT] = [
+    Some("sound/weapons/melee/fstrun.wav"),
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("sound/weapons/lightning/lg_hum.wav"),
+    None,
+    None,
+];
+
+/// Pre-registered Q3A weapon `readySound` looping `.wav` paths (`CG_RegisterWeapon` / `CG_AddPlayerWeapon`).
+///
+/// Played as a seamless per-entity looping sound while the weapon is equipped and not overridden by `firingSound`.
+pub(crate) const WEAPON_READY_LOOP_SOUND_PATHS: [Option<&str>; WEAPON_SOUND_COUNT] = [
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("sound/weapons/railgun/rg_hum.wav"),
+    Some("sound/weapons/melee/fsthum.wav"),
+    None,
+    Some("sound/weapons/bfg/bfg_hum.wav"),
+];
+
+/// Pre-registered Q3A weapon `missileSound` looping `.wav` paths (`CG_RegisterWeapon`).
+pub(crate) const WEAPON_MISSILE_LOOP_SOUND_PATHS: [Option<&str>; WEAPON_SOUND_COUNT] = [
+    None,
+    None,
+    None,
+    None,
+    Some("sound/weapons/rocket/rockfly.wav"),
+    None,
+    None,
+    Some("sound/weapons/plasma/lasfly.wav"),
+    Some("sound/weapons/rocket/rockfly.wav"),
+];
+
+/// Rocket / grenade / BFG explosion `.wav` asset path (`sfx_rockexp`).
 pub(crate) const EXPLOSION_SOUND_PATH: &str = "sound/weapons/rocket/rocklx1a.wav";
+/// Plasma / railgun impact explosion `.wav` asset path (`sfx_plasmaexp`).
+pub(crate) const PLASMA_EXPLOSION_SOUND_PATH: &str = "sound/weapons/plasma/plasmx1a.wav";
+/// Grenade bounce `.wav` asset paths (`hgrenb1a.wav` / `hgrenb2a.wav`).
+pub(crate) const GRENADE_BOUNCE_SOUND_PATHS: [&str; 2] = [
+    "sound/weapons/grenade/hgrenb1a.wav",
+    "sound/weapons/grenade/hgrenb2a.wav",
+];
 /// Jump pad launch `.wav` asset path.
 pub(crate) const JUMPPAD_SOUND_PATH: &str = "sound/world/jumppad.wav";
 /// Teleporter arrival `.wav` asset path.
@@ -243,7 +313,13 @@ impl Drop for SdlAudioDevice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SoundEffects {
     pub(crate) weapon_fire: [SfxHandle; WEAPON_SOUND_COUNT],
+    pub(crate) machinegun_fire: [SfxHandle; 4],
+    pub(crate) weapon_firing_loop: [Option<SfxHandle>; WEAPON_SOUND_COUNT],
+    pub(crate) weapon_ready_loop: [Option<SfxHandle>; WEAPON_SOUND_COUNT],
+    pub(crate) weapon_missile_loop: [Option<SfxHandle>; WEAPON_SOUND_COUNT],
     pub(crate) explosion: SfxHandle,
+    pub(crate) plasma_explosion: SfxHandle,
+    pub(crate) grenade_bounce: [SfxHandle; 2],
     pub(crate) jumppad: SfxHandle,
     pub(crate) teleport: SfxHandle,
     pub(crate) pickup_health: SfxHandle,
@@ -259,7 +335,13 @@ impl Default for SoundEffects {
     fn default() -> Self {
         Self {
             weapon_fire: [DEFAULT_SFX_HANDLE; WEAPON_SOUND_COUNT],
+            machinegun_fire: [DEFAULT_SFX_HANDLE; 4],
+            weapon_firing_loop: [None; WEAPON_SOUND_COUNT],
+            weapon_ready_loop: [None; WEAPON_SOUND_COUNT],
+            weapon_missile_loop: [None; WEAPON_SOUND_COUNT],
             explosion: DEFAULT_SFX_HANDLE,
+            plasma_explosion: DEFAULT_SFX_HANDLE,
+            grenade_bounce: [DEFAULT_SFX_HANDLE; 2],
             jumppad: DEFAULT_SFX_HANDLE,
             teleport: DEFAULT_SFX_HANDLE,
             pickup_health: DEFAULT_SFX_HANDLE,
@@ -280,9 +362,28 @@ impl SoundEffects {
             *slot = register_from_pak(sound, paks, path);
         }
 
+        let mut machinegun_fire = [DEFAULT_SFX_HANDLE; 4];
+        for (slot, path) in machinegun_fire.iter_mut().zip(MACHINEGUN_FIRE_SOUND_PATHS) {
+            *slot = register_from_pak(sound, paks, path);
+        }
+
+        let weapon_firing_loop = WEAPON_FIRING_LOOP_SOUND_PATHS
+            .map(|opt| opt.map(|p| register_from_pak(sound, paks, p)));
+        let weapon_ready_loop =
+            WEAPON_READY_LOOP_SOUND_PATHS.map(|opt| opt.map(|p| register_from_pak(sound, paks, p)));
+        let weapon_missile_loop = WEAPON_MISSILE_LOOP_SOUND_PATHS
+            .map(|opt| opt.map(|p| register_from_pak(sound, paks, p)));
+        let grenade_bounce = GRENADE_BOUNCE_SOUND_PATHS.map(|p| register_from_pak(sound, paks, p));
+
         Self {
             weapon_fire,
+            machinegun_fire,
+            weapon_firing_loop,
+            weapon_ready_loop,
+            weapon_missile_loop,
             explosion: register_from_pak(sound, paks, EXPLOSION_SOUND_PATH),
+            plasma_explosion: register_from_pak(sound, paks, PLASMA_EXPLOSION_SOUND_PATH),
+            grenade_bounce,
             jumppad: register_from_pak(sound, paks, JUMPPAD_SOUND_PATH),
             teleport: register_from_pak(sound, paks, TELEPORT_SOUND_PATH),
             pickup_health: register_from_pak(sound, paks, PICKUP_HEALTH_SOUND_PATH),
@@ -296,6 +397,63 @@ impl SoundEffects {
     }
 }
 
+/// Shuffled 4-variant rotator for Machine Gun fire sounds (`machgf1b..4b.wav`).
+///
+/// Ensures authentic randomized variety without ever repeating the immediately
+/// preceding variant or allowing any single variant to exceed the mixer's
+/// per-sound concurrency cap (`inplay > allowed`), preventing silent fire gaps.
+#[derive(Debug, Clone, Copy)]
+struct MachinegunSoundRotator {
+    bag: [usize; 4],
+    cursor: usize,
+    rng_state: u32,
+    last_idx: Option<usize>,
+}
+
+impl Default for MachinegunSoundRotator {
+    fn default() -> Self {
+        Self {
+            bag: [0, 1, 2, 3],
+            cursor: 0,
+            rng_state: 0x51a7_c0de,
+            last_idx: None,
+        }
+    }
+}
+
+impl MachinegunSoundRotator {
+    fn next_index(&mut self) -> usize {
+        if self.cursor == 0 {
+            // Fisher-Yates shuffle over the 4 variants.
+            for i in (1..self.bag.len()).rev() {
+                self.rng_state = self
+                    .rng_state
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                let bound = u64::try_from(i + 1).unwrap_or(1);
+                let j = usize::try_from(u64::from(self.rng_state >> 16) % bound).unwrap_or(0);
+                self.bag.swap(i, j);
+            }
+            if self.last_idx == Some(self.bag[0]) {
+                self.bag.swap(0, 1);
+            }
+        }
+        let idx = self.bag[self.cursor];
+        self.cursor = (self.cursor + 1) % self.bag.len();
+        self.last_idx = Some(idx);
+        idx
+    }
+}
+
+/// Activity state of the player's equipped weapon for per-frame looping audio (`CG_AddPlayerWeapon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WeaponLoopActivity {
+    /// Weapon is held idle (plays `readySound` if present, e.g., LG `fsthum.wav`, Rail `rg_hum.wav`, BFG `bfg_hum.wav`).
+    Ready,
+    /// Weapon fire button is actively held (plays `firingSound` if present, e.g., Gauntlet `fstrun.wav`, LG `lg_hum.wav`).
+    Firing,
+}
+
 /// Client audio host owning the software 3D mixer, pre-registered Q3A sound
 /// handles, and an optional SDL2 playback device.
 #[derive(Debug)]
@@ -303,6 +461,9 @@ pub(crate) struct ClientAudio {
     sound: SoundSystem,
     effects: SoundEffects,
     device: Option<SdlAudioDevice>,
+    mg_rotator: MachinegunSoundRotator,
+    grenade_bounce_toggle: usize,
+    lightning_firing: bool,
     last_mixed: Vec<i16>,
     pcm_bytes: Vec<u8>,
 }
@@ -324,6 +485,9 @@ impl ClientAudio {
             sound,
             effects,
             device,
+            mg_rotator: MachinegunSoundRotator::default(),
+            grenade_bounce_toggle: 0,
+            lightning_firing: false,
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
         }
@@ -343,6 +507,9 @@ impl ClientAudio {
             sound,
             effects,
             device: None,
+            mg_rotator: MachinegunSoundRotator::default(),
+            grenade_bounce_toggle: 0,
+            lightning_firing: false,
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
         }
@@ -384,16 +551,137 @@ impl ClientAudio {
             .start_sound(Some(origin), ENTITYNUM_WORLD, SoundChannelKind::Auto, sfx);
     }
 
-    /// Play the first-person weapon fire sound for weapon slot `0..9`.
+    /// Clear all per-frame transient looping sounds (`trap_S_ClearLoopingSounds(qfalse)`).
+    pub(crate) fn clear_looping_sounds(&mut self) {
+        self.sound
+            .clear_looping_sounds(LoopClearMode::TransientOnly);
+    }
+
+    /// Reset transient weapon trigger state (e.g., when leaving active gameplay into menu).
+    pub(crate) fn reset_weapon_trigger_state(&mut self) {
+        self.lightning_firing = false;
+    }
+
+    /// Add a per-frame transient 3D looping sound on `entity_num` (`trap_S_AddLoopingSound`).
+    pub(crate) fn add_loop_sound(
+        &mut self,
+        entity_num: i32,
+        origin: [f32; 3],
+        velocity: [f32; 3],
+        sfx: SfxHandle,
+    ) {
+        self.sound
+            .add_looping_sound(entity_num, origin, velocity, sfx);
+    }
+
+    /// Update the first-person player weapon's continuous looping sound (`CG_AddPlayerWeapon`).
+    ///
+    /// Mirrors authentic ioquake3:
+    /// - Under [`WeaponLoopActivity::Firing`], if the weapon has a `firingSound` (Gauntlet `fstrun.wav`,
+    ///   Lightning Gun `lg_hum.wav`), loops that sound on the listener entity with zero stacking.
+    /// - Otherwise, if the weapon has a `readySound` (Lightning Gun `fsthum.wav`,
+    ///   Railgun `rg_hum.wav`, BFG `bfg_hum.wav`), loops that sound seamlessly.
+    /// - Otherwise, stops any weapon loop on the listener entity.
+    pub(crate) fn update_weapon_loop(
+        &mut self,
+        slot: usize,
+        activity: WeaponLoopActivity,
+        origin: [f32; 3],
+    ) {
+        let is_firing = activity == WeaponLoopActivity::Firing;
+        if slot != LIGHTNING_WEAPON_SLOT || !is_firing {
+            self.lightning_firing = false;
+        }
+        let firing_sfx = self.effects.weapon_firing_loop.get(slot).copied().flatten();
+        let ready_sfx = self.effects.weapon_ready_loop.get(slot).copied().flatten();
+
+        if is_firing && let Some(sfx) = firing_sfx {
+            self.add_loop_sound(LISTENER_ENTITY_NUM, origin, [0.0; 3], sfx);
+        } else if let Some(sfx) = ready_sfx {
+            self.add_loop_sound(LISTENER_ENTITY_NUM, origin, [0.0; 3], sfx);
+        } else {
+            self.sound.stop_looping_sound(LISTENER_ENTITY_NUM);
+        }
+    }
+
+    /// Add an in-flight projectile's continuous 3D looping sound (`rockfly.wav` / `lasfly.wav`).
+    pub(crate) fn add_projectile_loop(&mut self, entity_num: i32, slot: usize, origin: [f32; 3]) {
+        if let Some(sfx) = self
+            .effects
+            .weapon_missile_loop
+            .get(slot)
+            .copied()
+            .flatten()
+        {
+            self.add_loop_sound(entity_num, origin, [0.0; 3], sfx);
+        }
+    }
+
+    /// Play the first-person weapon fire one-shot sound for weapon slot `0..9` (`CG_FireWeapon`).
+    ///
+    /// - Machine Gun rotates across all 4 authentic `machgf1b..4b.wav` variants so sustained
+    ///   100 ms fire never trips `inplay > allowed` and never drops shots.
+    /// - Lightning Gun plays `lg_fire.wav` only on the initial trigger press; subsequent
+    ///   50 ms ticks while held rely on the continuous `lg_hum.wav` loop.
     pub(crate) fn play_weapon_fire(&mut self, slot: usize) {
+        if slot == LIGHTNING_WEAPON_SLOT {
+            if self.lightning_firing {
+                return;
+            }
+            self.lightning_firing = true;
+            self.sound
+                .start_local_sound(self.effects.weapon_fire[slot], SoundChannelKind::Weapon);
+            return;
+        }
+
+        if slot == MACHINEGUN_WEAPON_SLOT {
+            let idx = self.mg_rotator.next_index();
+            let sfx = self.effects.machinegun_fire[idx];
+            self.sound.start_local_sound(sfx, SoundChannelKind::Weapon);
+            return;
+        }
+
         if let Some(&sfx) = self.effects.weapon_fire.get(slot) {
             self.sound.start_local_sound(sfx, SoundChannelKind::Weapon);
         }
     }
 
+    /// Play a 3D spatialized weapon fire sound for an arena bot / world entity at `origin`.
+    pub(crate) fn play_weapon_fire_at(&mut self, slot: usize, entity_num: i32, origin: [f32; 3]) {
+        let sfx = if slot == MACHINEGUN_WEAPON_SLOT {
+            let idx = self.mg_rotator.next_index();
+            self.effects.machinegun_fire[idx]
+        } else {
+            let Some(&handle) = self.effects.weapon_fire.get(slot) else {
+                return;
+            };
+            handle
+        };
+        self.sound
+            .start_sound(Some(origin), entity_num, SoundChannelKind::Weapon, sfx);
+    }
+
     /// Play a 3D spatialized rocket/grenade explosion at `origin`.
+    #[cfg(test)]
     pub(crate) fn play_explosion(&mut self, origin: [f32; 3]) {
         self.play_at(origin, self.effects.explosion);
+    }
+
+    /// Play the authentic 3D spatialized explosion sound for weapon `slot` at `origin`.
+    pub(crate) fn play_explosion_for_weapon(&mut self, slot: usize, origin: [f32; 3]) {
+        let sfx = if slot == PLASMA_WEAPON_SLOT {
+            self.effects.plasma_explosion
+        } else {
+            self.effects.explosion
+        };
+        self.play_at(origin, sfx);
+    }
+
+    /// Play an authentic alternating grenade bounce sound (`hgrenb1a.wav` / `hgrenb2a.wav`).
+    pub(crate) fn play_grenade_bounce(&mut self, origin: [f32; 3]) {
+        let sfx = self.effects.grenade_bounce[self.grenade_bounce_toggle & 1];
+        self.grenade_bounce_toggle = self.grenade_bounce_toggle.wrapping_add(1);
+        self.play_at(origin, sfx);
     }
 
     /// Play a 3D spatialized jump-pad launch sound at `origin`.
@@ -438,6 +726,7 @@ impl ClientAudio {
 
     /// Stop all playing sounds and clear any audio queued in SDL2.
     pub(crate) fn stop_all(&mut self) {
+        self.lightning_firing = false;
         self.sound.stop_all_sounds();
         if let Some(dev) = self.device.as_ref() {
             dev.clear_queued();
@@ -741,6 +1030,17 @@ mod tests {
         );
     }
 
+    fn assert_loaded_sfx(audio: &ClientAudio, handle: SfxHandle, label: &str) {
+        assert!(
+            !audio.sound().is_default_sound(handle),
+            "{label} sound failed to load from PakSet"
+        );
+        assert!(
+            audio.sound().sound_frame_count(handle).unwrap_or(0) > 0,
+            "{label} sound has zero frames"
+        );
+    }
+
     #[test]
     fn headless_real_paks_load_and_mix_weapons_and_events() {
         let Some(paks) = open_real_paks() else {
@@ -750,19 +1050,29 @@ mod tests {
         assert!(!audio.has_device(), "open_headless must not attach SDL2");
 
         let fx = *audio.effects();
-        for (slot, handle) in fx.weapon_fire.iter().enumerate() {
-            assert!(
-                !audio.sound().is_default_sound(*handle),
-                "weapon slot {slot} fire sound failed to load from PakSet"
-            );
-            assert!(
-                audio.sound().sound_frame_count(*handle).unwrap_or(0) > 0,
-                "weapon slot {slot} fire sound has zero frames"
-            );
+        for (slot, &handle) in fx.weapon_fire.iter().enumerate() {
+            assert_loaded_sfx(&audio, handle, &format!("weapon slot {slot} fire"));
+        }
+        for (variant, &handle) in fx.machinegun_fire.iter().enumerate() {
+            assert_loaded_sfx(&audio, handle, &format!("machinegun variant {variant}"));
+        }
+        for (slot, &opt_handle) in fx
+            .weapon_firing_loop
+            .iter()
+            .chain(fx.weapon_ready_loop.iter())
+            .chain(fx.weapon_missile_loop.iter())
+            .enumerate()
+        {
+            if let Some(handle) = opt_handle {
+                assert_loaded_sfx(&audio, handle, &format!("weapon loop {slot}"));
+            }
         }
 
         for (label, handle) in [
             ("explosion", fx.explosion),
+            ("plasma_explosion", fx.plasma_explosion),
+            ("grenade_bounce_0", fx.grenade_bounce[0]),
+            ("grenade_bounce_1", fx.grenade_bounce[1]),
             ("jumppad", fx.jumppad),
             ("teleport", fx.teleport),
             ("pickup_health", fx.pickup_health),
@@ -773,14 +1083,7 @@ mod tests {
             ("menu2", fx.menu2),
             ("menu3", fx.menu3),
         ] {
-            assert!(
-                !audio.sound().is_default_sound(handle),
-                "{label} sound failed to load from PakSet"
-            );
-            assert!(
-                audio.sound().sound_frame_count(handle).unwrap_or(0) > 0,
-                "{label} sound has zero frames"
-            );
+            assert_loaded_sfx(&audio, handle, label);
         }
 
         for slot in 0..WEAPON_SOUND_COUNT {
@@ -896,5 +1199,369 @@ mod tests {
         assert!((audio.sound().volume() - 0.25).abs() < 1e-6);
         audio.set_volume(0.0);
         assert!(audio.sound().volume().abs() < 1e-6);
+    }
+
+    fn make_synthetic_weapon_audio() -> ClientAudio {
+        let mut audio = ClientAudio::open_headless(None);
+        // Register 4 distinct 1.5s Machine Gun sounds (33,075 frames at 22,050 Hz,
+        // matching real `machgf1b..4b.wav` durations) so per-handle concurrency limits
+        // are exercised identically to baseq3 assets.
+        let mg_len = 33_075_usize;
+        for (idx, path) in MACHINEGUN_FIRE_SOUND_PATHS.iter().enumerate() {
+            let amp = i16::try_from(4_000 + idx * 1_000).unwrap_or(4_000);
+            let pcm: Vec<i16> = (0..mg_len)
+                .map(|i| if (i / (8 + idx)) % 2 == 0 { amp } else { -amp })
+                .collect();
+            let handle = audio
+                .sound
+                .register_sound_pcm(path, &pcm, OUTPUT_SAMPLE_RATE, 1);
+            audio.effects.machinegun_fire[idx] = handle;
+            if idx == 0 {
+                audio.effects.weapon_fire[MACHINEGUN_WEAPON_SLOT] = handle;
+            }
+        }
+        // Register synthetic Gauntlet, Lightning, Railgun, BFG sounds.
+        let loop_pcm: Vec<i16> = (0..4_410_usize)
+            .map(|i| if (i / 11) % 2 == 0 { 6_000 } else { -6_000 })
+            .collect();
+        let hit_pcm = vec![10_000_i16; 16_000];
+        let lg_fire_pcm = vec![8_000_i16; 60_000];
+
+        audio.effects.weapon_fire[0] = audio.sound.register_sound_pcm(
+            "sound/weapons/melee/fstatck.wav",
+            &hit_pcm,
+            OUTPUT_SAMPLE_RATE,
+            1,
+        );
+        audio.effects.weapon_firing_loop[0] = Some(audio.sound.register_sound_pcm(
+            "sound/weapons/melee/fstrun.wav",
+            &loop_pcm,
+            OUTPUT_SAMPLE_RATE,
+            1,
+        ));
+        audio.effects.weapon_fire[LIGHTNING_WEAPON_SLOT] = audio.sound.register_sound_pcm(
+            "sound/weapons/lightning/lg_fire.wav",
+            &lg_fire_pcm,
+            OUTPUT_SAMPLE_RATE,
+            1,
+        );
+        audio.effects.weapon_firing_loop[LIGHTNING_WEAPON_SLOT] =
+            Some(audio.sound.register_sound_pcm(
+                "sound/weapons/lightning/lg_hum.wav",
+                &loop_pcm,
+                OUTPUT_SAMPLE_RATE,
+                1,
+            ));
+        audio.effects.weapon_ready_loop[LIGHTNING_WEAPON_SLOT] =
+            Some(audio.sound.register_sound_pcm(
+                "sound/weapons/melee/fsthum.wav",
+                &loop_pcm,
+                OUTPUT_SAMPLE_RATE,
+                1,
+            ));
+        audio.effects.weapon_ready_loop[5] = Some(audio.sound.register_sound_pcm(
+            "sound/weapons/railgun/rg_hum.wav",
+            &loop_pcm,
+            OUTPUT_SAMPLE_RATE,
+            1,
+        ));
+        audio.effects.weapon_ready_loop[8] = Some(audio.sound.register_sound_pcm(
+            "sound/weapons/bfg/bfg_hum.wav",
+            &loop_pcm,
+            OUTPUT_SAMPLE_RATE,
+            1,
+        ));
+        audio
+    }
+
+    #[test]
+    fn machinegun_rotates_4_sounds_without_channel_gaps_across_sustained_fire() {
+        let mut audio = make_synthetic_weapon_audio();
+        let mg_handles = audio.effects().machinegun_fire;
+        let mut seen = [false; 4];
+        let mut prev_sfx: Option<SfxHandle> = None;
+
+        // Fire 30 consecutive shots at 100 ms intervals (3 full seconds, well past
+        // the 1.5 s WAV duration where a single sound hits `inplay > 8` and creates
+        // a 600 ms silent gap).
+        for shot in 0..30_usize {
+            audio.play_weapon_fire(MACHINEGUN_WEAPON_SLOT);
+
+            // Exactly one channel must have just started at `sample_pos == 0` for this shot.
+            let freshly_started: Vec<SfxHandle> = audio
+                .sound()
+                .channels()
+                .iter()
+                .filter(|ch| ch.sample_pos == 0)
+                .filter_map(|ch| ch.sfx)
+                .collect();
+            assert_eq!(
+                freshly_started.len(),
+                1,
+                "shot {shot} was dropped (channel gap!) or double-started"
+            );
+            let sfx = freshly_started[0];
+            let variant_idx = mg_handles
+                .iter()
+                .position(|&h| h == sfx)
+                .expect("fresh channel must be one of machgf1b..4b");
+            seen[variant_idx] = true;
+            assert_ne!(
+                prev_sfx,
+                Some(sfx),
+                "shot {shot} repeated identical MG variant back-to-back"
+            );
+            prev_sfx = Some(sfx);
+
+            // Per-variant concurrency stays <= 5 (at most 4 already playing before each shot,
+            // so neither the listener `allowed = 8` nor bots `allowed = 4` ever drop a shot).
+            for &variant in &mg_handles {
+                let inplay = audio
+                    .sound()
+                    .channels()
+                    .iter()
+                    .filter(|ch| ch.sfx == Some(variant))
+                    .count();
+                assert!(
+                    inplay <= 5,
+                    "shot {shot} accumulated {inplay} concurrent instances of one MG variant"
+                );
+            }
+
+            audio.update([0.0; 3], IDENTITY_AXIS, 0.1);
+            assert_nonzero_stereo(&audio, &format!("MG shot {shot}"));
+        }
+
+        assert!(
+            seen.iter().all(|&used| used),
+            "sustained MG fire must cycle through all 4 authentic machgf1b..4b variants"
+        );
+    }
+
+    #[test]
+    fn gauntlet_and_lightning_loops_never_double_stack_and_fire_on_authentic_events() {
+        let mut audio = make_synthetic_weapon_audio();
+
+        // 1. Holding Gauntlet fire for 2.5 seconds loops `fstrun.wav` on a single loop channel
+        //    with ZERO stacked one-shot channels.
+        let expected_fstrun = audio.effects().weapon_firing_loop[0].expect("gauntlet firing loop");
+        for tick in 0..25_usize {
+            audio.clear_looping_sounds();
+            audio.update_weapon_loop(0, WeaponLoopActivity::Firing, [0.0; 3]);
+            audio.update([0.0; 3], IDENTITY_AXIS, 0.1);
+            assert_eq!(
+                audio.sound().active_loop_sound_count(),
+                1,
+                "tick {tick}: gauntlet must maintain exactly 1 active loop sound"
+            );
+            assert_eq!(
+                audio.sound().loop_channels().len(),
+                1,
+                "tick {tick}: gauntlet must mix on exactly 1 loop channel"
+            );
+            assert_eq!(
+                audio.sound().loop_channels()[0].sfx,
+                expected_fstrun,
+                "tick {tick}: gauntlet loop must play fstrun.wav"
+            );
+            assert_eq!(
+                audio.sound().active_channel_count(),
+                0,
+                "tick {tick}: gauntlet air-swing must not stack one-shot channels"
+            );
+            assert_nonzero_stereo(&audio, &format!("gauntlet loop tick {tick}"));
+        }
+
+        // Releasing Gauntlet fire silences the loop immediately.
+        audio.clear_looping_sounds();
+        audio.update_weapon_loop(0, WeaponLoopActivity::Ready, [0.0; 3]);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_eq!(
+            audio.sound().active_loop_sound_count(),
+            0,
+            "releasing gauntlet must stop fstrun.wav loop"
+        );
+        assert_eq!(
+            channel_energy(audio.last_mixed_pcm()),
+            (0, 0),
+            "released gauntlet must produce silence"
+        );
+
+        // Actual Gauntlet hit triggers a single `fstatck.wav` one-shot.
+        let expected_fstatck = audio.effects().weapon_fire[0];
+        audio.play_weapon_fire(0);
+        assert_eq!(audio.sound().active_channel_count(), 1);
+        assert!(
+            audio
+                .sound()
+                .channels()
+                .iter()
+                .any(|ch| ch.sfx == Some(expected_fstatck)),
+            "gauntlet hit must play fstatck.wav"
+        );
+        audio.stop_all();
+
+        // 2. Lightning Gun idle -> readySound (`fsthum.wav`); initial fire -> `lg_hum.wav` loop
+        //    + single `lg_fire.wav` one-shot; subsequent 50 ms ticks do NOT stack `lg_fire.wav`.
+        let expected_fsthum =
+            audio.effects().weapon_ready_loop[LIGHTNING_WEAPON_SLOT].expect("lg ready loop");
+        let expected_lghum =
+            audio.effects().weapon_firing_loop[LIGHTNING_WEAPON_SLOT].expect("lg firing loop");
+        let expected_lgfire = audio.effects().weapon_fire[LIGHTNING_WEAPON_SLOT];
+
+        audio.clear_looping_sounds();
+        audio.update_weapon_loop(LIGHTNING_WEAPON_SLOT, WeaponLoopActivity::Ready, [0.0; 3]);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_eq!(audio.sound().loop_channels().len(), 1);
+        assert_eq!(audio.sound().loop_channels()[0].sfx, expected_fsthum);
+
+        for tick in 0..10_usize {
+            audio.clear_looping_sounds();
+            audio.update_weapon_loop(LIGHTNING_WEAPON_SLOT, WeaponLoopActivity::Firing, [0.0; 3]);
+            audio.play_weapon_fire(LIGHTNING_WEAPON_SLOT);
+            audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+            assert_eq!(audio.sound().loop_channels().len(), 1);
+            assert_eq!(audio.sound().loop_channels()[0].sfx, expected_lghum);
+            let lg_fire_count = audio
+                .sound()
+                .channels()
+                .iter()
+                .filter(|ch| ch.sfx == Some(expected_lgfire))
+                .count();
+            assert_eq!(
+                lg_fire_count, 1,
+                "tick {tick}: lg_fire.wav must only play once on initial trigger press"
+            );
+        }
+
+        // Releasing LG resets trigger state so next press plays `lg_fire.wav` again.
+        audio.stop_all();
+        audio.clear_looping_sounds();
+        audio.update_weapon_loop(LIGHTNING_WEAPON_SLOT, WeaponLoopActivity::Ready, [0.0; 3]);
+        audio.update_weapon_loop(LIGHTNING_WEAPON_SLOT, WeaponLoopActivity::Firing, [0.0; 3]);
+        audio.play_weapon_fire(LIGHTNING_WEAPON_SLOT);
+        assert_eq!(
+            audio
+                .sound()
+                .channels()
+                .iter()
+                .filter(|ch| ch.sfx == Some(expected_lgfire))
+                .count(),
+            1,
+            "new LG trigger press after release must play lg_fire.wav"
+        );
+    }
+
+    #[test]
+    fn wav_resampling_and_loop_wraparound_preserve_sample_continuity() {
+        use ioq3_sound::wav::resample_sfx;
+
+        // Verify 22,050 Hz -> 44,100 Hz and 48,000 Hz resampling preserves continuity with no silent gaps.
+        let src_frames = 2205_usize; // 100 ms at 22,050 Hz
+        let src: Vec<i16> = (0..src_frames)
+            .map(|i| {
+                let phase = f64::from(u32::try_from(i).unwrap_or(0)) * 0.12_f64;
+                let s = (phase.sin() * 12_000.0_f64).round();
+                let mag = i16::try_from(f64_to_usize_trunc(s.abs())).unwrap_or(0);
+                if s < 0.0 { -mag } else { mag }
+            })
+            .collect();
+
+        for target_rate in [22_050_u32, 44_100_u32, 48_000_u32] {
+            let resampled = resample_sfx(&src, 22_050, 1, target_rate);
+            let src_frames_u64 = u64::try_from(src_frames).unwrap_or(0);
+            let expected_frames =
+                usize::try_from((src_frames_u64 * u64::from(target_rate)) / 22_050).unwrap_or(0);
+            assert_eq!(
+                resampled.len(),
+                expected_frames,
+                "resampled frame count mismatch for 22050->{target_rate}"
+            );
+            // Verify no trailing silence gap at the end of the resampled buffer.
+            let tail_energy: u64 = resampled[resampled.len().saturating_sub(64)..]
+                .iter()
+                .map(|&s| u64::from(s.unsigned_abs()))
+                .sum();
+            assert!(
+                tail_energy > 0,
+                "22050->{target_rate} resampling produced silent tail gap"
+            );
+        }
+
+        // Verify looping wraparound is bit-identical whether mixed continuously in one call
+        // or incrementally across frame boundaries with `clear_looping_sounds` + `add_loop_sound`.
+        let loop_len = 777_usize; // non-power-of-two period to force repeated wraparounds
+        let loop_wave: Vec<i16> = (0..loop_len)
+            .map(|i| i16::try_from((i * 19) % 10_000).unwrap_or(0) - 5_000)
+            .collect();
+
+        let mut single_shot = SoundSystem::with_sample_rate(OUTPUT_SAMPLE_RATE);
+        let h1 = single_shot.register_sound_pcm("loop_test", &loop_wave, OUTPUT_SAMPLE_RATE, 1);
+        single_shot.respatialize(
+            LISTENER_ENTITY_NUM,
+            [0.0; 3],
+            IDENTITY_AXIS,
+            WaterState::Dry,
+        );
+        single_shot.add_looping_sound(LISTENER_ENTITY_NUM, [0.0; 3], [0.0; 3], h1);
+        let continuous = single_shot.update(2_500);
+
+        let mut chunked = SoundSystem::with_sample_rate(OUTPUT_SAMPLE_RATE);
+        let h2 = chunked.register_sound_pcm("loop_test", &loop_wave, OUTPUT_SAMPLE_RATE, 1);
+        let mut assembled = Vec::with_capacity(continuous.len());
+        let chunk_sizes = [368_usize, 512, 137, 512, 409, 562];
+        assert_eq!(chunk_sizes.iter().sum::<usize>(), 2_500);
+        for &chunk in &chunk_sizes {
+            chunked.clear_looping_sounds(LoopClearMode::TransientOnly);
+            chunked.add_looping_sound(LISTENER_ENTITY_NUM, [0.0; 3], [0.0; 3], h2);
+            chunked.respatialize(
+                LISTENER_ENTITY_NUM,
+                [0.0; 3],
+                IDENTITY_AXIS,
+                WaterState::Dry,
+            );
+            assembled.extend_from_slice(&chunked.update(chunk));
+        }
+
+        assert_eq!(
+            assembled, continuous,
+            "chunked per-frame looping sound must be sample-accurate across wraparound boundaries"
+        );
+    }
+
+    #[test]
+    fn headless_real_paks_machinegun_burst_has_no_gaps_and_gauntlet_loops_cleanly() {
+        let Some(paks) = open_real_paks() else {
+            return;
+        };
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        // 25 MG shots at 100 ms (2.5 s) using real baseq3 `machgf1b..4b.wav`.
+        for shot in 0..25_usize {
+            audio.play_weapon_fire(MACHINEGUN_WEAPON_SLOT);
+            let started = audio
+                .sound()
+                .channels()
+                .iter()
+                .filter(|ch| ch.sfx.is_some() && ch.sample_pos == 0)
+                .count();
+            assert_eq!(
+                started, 1,
+                "real pak MG shot {shot} must not be dropped by channel limit"
+            );
+            audio.update([0.0; 3], IDENTITY_AXIS, 0.1);
+            assert_nonzero_stereo(&audio, &format!("real pak MG shot {shot}"));
+        }
+
+        // Gauntlet loop over 2.5 s (exceeding 1.986 s `fstrun.wav` length) with 0 stacked channels.
+        audio.stop_all();
+        for tick in 0..25_usize {
+            audio.clear_looping_sounds();
+            audio.update_weapon_loop(0, WeaponLoopActivity::Firing, [0.0; 3]);
+            audio.update([0.0; 3], IDENTITY_AXIS, 0.1);
+            assert_eq!(audio.sound().active_loop_sound_count(), 1);
+            assert_eq!(audio.sound().active_channel_count(), 0);
+            assert_nonzero_stereo(&audio, &format!("real pak gauntlet loop tick {tick}"));
+        }
     }
 }
