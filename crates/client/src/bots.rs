@@ -29,7 +29,7 @@ use ioq3_game::g_combat::{
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_vector};
 use ioq3_game::g_weapon::{
     ClipMapHost, DEFAULT_SHOTGUN_DAMAGE, GAUNTLET_DAMAGE, LIGHTNING_DAMAGE, MACHINEGUN_DAMAGE,
-    MUZZLE_FORWARD_OFFSET,
+    MUZZLE_FORWARD_OFFSET, SURF_NOIMPACT,
 };
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::box_trace;
@@ -219,6 +219,7 @@ pub(crate) struct BotShotVisual {
     pub(crate) bot_id: usize,
     pub(crate) muzzle: [f32; 3],
     pub(crate) target: [f32; 3],
+    pub(crate) hit_wall_normal: Option<[f32; 3]>,
     pub(crate) weapon_id: usize,
     pub(crate) sound_path: &'static str,
 }
@@ -1058,7 +1059,7 @@ fn resolve_bot_shot(
     let hit_chance = (bot.skill_profile.aim_accuracy * dist_factor).clamp(0.10_f32, 0.95_f32);
     let roll = q_random(&mut bot.rng_seed);
 
-    let visual_target = if roll < hit_chance {
+    let (visual_target, hit_wall_normal) = if roll < hit_chance {
         let dir = vector_subtract(&target_origin, &bot.ps.origin);
         match shot_target {
             ShotTarget::HumanPlayer => {
@@ -1086,7 +1087,7 @@ fn resolve_bot_shot(
                 });
             }
         }
-        aim_point
+        (aim_point, None)
     } else {
         // Missed shot: deflect laterally/vertically proportional to inaccuracy and trace to world.
         let inaccuracy = (1.0_f32 - bot.skill_profile.aim_accuracy).clamp(0.05_f32, 1.0_f32);
@@ -1114,13 +1115,17 @@ fn resolve_bot_shot(
             CONTENTS_SOLID,
             false,
         );
-        tr.endpos
+        let wall_normal =
+            (tr.fraction < 1.0 && !tr.startsolid && (tr.surface_flags & SURF_NOIMPACT) == 0)
+                .then_some(tr.plane.normal);
+        (tr.endpos, wall_normal)
     };
 
     outcome.bot_fire_events.push(BotShotVisual {
         bot_id: bot.id,
         muzzle,
         target: visual_target,
+        hit_wall_normal,
         weapon_id,
         sound_path: spec.sound_path,
     });

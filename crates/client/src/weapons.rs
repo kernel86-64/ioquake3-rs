@@ -53,6 +53,22 @@ pub(crate) const MARK_TOTAL_TIME_MS: i32 = 10_000;
 pub(crate) const MARK_FADE_TIME_MS: i32 = 1_000;
 /// Hard cap on simultaneously stored wall decal fragments.
 pub(crate) const MAX_WALL_MARKS: usize = 128;
+/// Default probability that a bullet spawns a visible tracer (`cg_tracerChance` in `cg_main.c`).
+pub(crate) const DEFAULT_TRACER_CHANCE: f32 = 0.4;
+/// Default half-width of a bullet tracer ribbon in world units (`cg_tracerWidth` in `cg_main.c`).
+pub(crate) const DEFAULT_TRACER_WIDTH: f32 = 1.0;
+/// Default length of a bullet tracer streak in world units (`cg_tracerLength` in `cg_main.c`).
+pub(crate) const DEFAULT_TRACER_LENGTH: f32 = 100.0;
+/// Minimum distance past the muzzle before a tracer ribbon starts (`CG_Tracer` `begin >= 50`).
+pub(crate) const TRACER_MUZZLE_CLEARANCE: f32 = 50.0;
+/// Travel speed of an active bullet tracer along the shot ray in world units/sec.
+pub(crate) const TRACER_SPEED: f32 = 4_000.0;
+/// Maximum lifetime for a single active tracer streak in milliseconds.
+pub(crate) const TRACER_MAX_LIFETIME_MS: i32 = 180;
+/// Hard cap on simultaneously active bullet tracers.
+pub(crate) const MAX_ACTIVE_TRACERS: usize = 64;
+
+const TRACER_MIN_VISIBLE_LEN: f32 = 8.0;
 
 const MAX_MARK_FRAGMENTS_PER_IMPACT: usize = 32;
 const MAX_MARK_POINTS_PER_IMPACT: usize = 256;
@@ -251,7 +267,9 @@ pub(crate) struct WeaponAssets {
     pub(crate) grenade_model: QHandle,
     pub(crate) bfg_model: QHandle,
     pub(crate) lightning_impact_model: QHandle,
+    pub(crate) bullet_flash_model: QHandle,
     pub(crate) flash_models: [QHandle; WEAPON_SLOT_COUNT],
+    pub(crate) tracer_shader: QHandle,
     pub(crate) rail_core_shader: QHandle,
     pub(crate) rail_rings_shader: QHandle,
     pub(crate) lightning_shader: QHandle,
@@ -282,7 +300,9 @@ impl WeaponAssets {
             grenade_model: renderer.register_model("models/ammo/grenade1.md3"),
             bfg_model: renderer.register_model("models/weaphits/bfg.md3"),
             lightning_impact_model: renderer.register_model("models/weaphits/crackle.md3"),
+            bullet_flash_model: renderer.register_model("models/weaphits/bullet.md3"),
             flash_models,
+            tracer_shader: renderer.register_shader("gfx/misc/tracer"),
             rail_core_shader: renderer.register_shader("railCore"),
             rail_rings_shader: renderer.register_shader("railDisc"),
             lightning_shader: renderer.register_shader("lightningBoltNew"),
@@ -345,6 +365,82 @@ impl ActiveProjectile {
     /// Current world origin of the projectile.
     pub(crate) const fn current_origin(&self) -> [f32; 3] {
         self.entity.current_origin
+    }
+}
+
+/// Runtime bullet tracer parameters mirrored from `cg_tracerChance`, `cg_tracerWidth`,
+/// and `cg_tracerLength` (`code/cgame/cg_main.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TracerConfig {
+    pub(crate) chance: f32,
+    pub(crate) width: f32,
+    pub(crate) length: f32,
+}
+
+impl Default for TracerConfig {
+    fn default() -> Self {
+        Self {
+            chance: DEFAULT_TRACER_CHANCE,
+            width: DEFAULT_TRACER_WIDTH,
+            length: DEFAULT_TRACER_LENGTH,
+        }
+    }
+}
+
+impl TracerConfig {
+    fn sanitized(self) -> Self {
+        Self {
+            chance: if self.chance.is_finite() {
+                self.chance.clamp(0.0, 1.0)
+            } else {
+                DEFAULT_TRACER_CHANCE
+            },
+            width: if self.width.is_finite() {
+                self.width.clamp(0.0, 32.0)
+            } else {
+                DEFAULT_TRACER_WIDTH
+            },
+            length: if self.length.is_finite() {
+                self.length.clamp(0.0, 2_048.0)
+            } else {
+                DEFAULT_TRACER_LENGTH
+            },
+        }
+    }
+}
+
+/// Active advancing camera-facing bullet tracer streak (`CG_Tracer` in `cg_weapons.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ActiveTracer {
+    pub(crate) source: [f32; 3],
+    pub(crate) dir: [f32; 3],
+    pub(crate) total_len: f32,
+    pub(crate) initial_begin: f32,
+    pub(crate) width: f32,
+    pub(crate) length: f32,
+    pub(crate) start_time_ms: i32,
+    pub(crate) expires_at_ms: i32,
+}
+
+impl ActiveTracer {
+    /// Computes the active world-space `(start, finish)` endpoints of this tracer at `now_ms`,
+    /// advancing along `dir` at [`TRACER_SPEED`] and clamping `finish` to `total_len`.
+    pub(crate) fn segment_at(&self, now_ms: i32) -> Option<([f32; 3], [f32; 3])> {
+        if now_ms < self.start_time_ms || now_ms >= self.expires_at_ms {
+            return None;
+        }
+        let elapsed_s = i32_to_f32(now_ms.saturating_sub(self.start_time_ms)) * 0.001;
+        let begin = self.initial_begin + elapsed_s * TRACER_SPEED;
+        if begin >= self.total_len {
+            return None;
+        }
+        let end = (begin + self.length).min(self.total_len);
+        if end <= begin + 1.0e-3 {
+            return None;
+        }
+        let start = vector_ma(&self.source, begin, &self.dir);
+        let finish = vector_ma(&self.source, end, &self.dir);
+        Some((start, finish))
     }
 }
 
@@ -518,7 +614,9 @@ pub(crate) struct WeaponSystem {
     muzzle_flash_until_ms: i32,
     last_fired_slot: Option<WeaponSlot>,
     rng_seed: i32,
+    tracer_config: TracerConfig,
     projectiles: Vec<ActiveProjectile>,
+    tracers: Vec<ActiveTracer>,
     rail_trails: Vec<RailTrail>,
     active_lightning: Option<LightningBolt>,
     explosions: Vec<ImpactExplosion>,
@@ -546,7 +644,9 @@ impl WeaponSystem {
             muzzle_flash_until_ms: 0,
             last_fired_slot: None,
             rng_seed: 0x1337_cafe,
+            tracer_config: TracerConfig::default(),
             projectiles: Vec::new(),
+            tracers: Vec::new(),
             rail_trails: Vec::new(),
             active_lightning: None,
             explosions: Vec::new(),
@@ -568,7 +668,9 @@ impl WeaponSystem {
             muzzle_flash_until_ms: 0,
             last_fired_slot: None,
             rng_seed: 0x1337_cafe,
+            tracer_config: TracerConfig::default(),
             projectiles: Vec::new(),
+            tracers: Vec::new(),
             rail_trails: Vec::new(),
             active_lightning: None,
             explosions: Vec::new(),
@@ -691,6 +793,98 @@ impl WeaponSystem {
     #[cfg(test)]
     pub(crate) fn rail_trails(&self) -> &[RailTrail] {
         &self.rail_trails
+    }
+
+    /// Update live bullet tracer settings (`cg_tracerChance`, `cg_tracerWidth`, `cg_tracerLength`).
+    pub(crate) fn set_tracer_config(&mut self, config: TracerConfig) {
+        self.tracer_config = config.sanitized();
+    }
+
+    /// Current live bullet tracer configuration.
+    #[cfg(test)]
+    pub(crate) const fn tracer_config(&self) -> TracerConfig {
+        self.tracer_config
+    }
+
+    /// Slice of currently active bullet tracers.
+    #[cfg(test)]
+    pub(crate) fn active_tracers(&self) -> &[ActiveTracer] {
+        &self.tracers
+    }
+
+    /// Probabilistically spawns a bullet tracer streak from `source` toward `dest` matching
+    /// `CG_Bullet` + `CG_Tracer` (`cg_weapons.c`), respecting `cg_tracerChance`, `cg_tracerWidth`,
+    /// and `cg_tracerLength`. Returns `true` if a tracer was spawned.
+    pub(crate) fn maybe_spawn_tracer(
+        &mut self,
+        source: [f32; 3],
+        dest: [f32; 3],
+        now_ms: i32,
+    ) -> bool {
+        let cfg = self.tracer_config;
+        if cfg.chance <= 0.0 || cfg.width <= 0.0 || cfg.length <= 0.0 {
+            return false;
+        }
+        let delta = vector_subtract(&dest, &source);
+        let (total_len, dir) = vector_normalize2(&delta);
+        if !total_len.is_finite() || total_len < TRACER_MUZZLE_CLEARANCE + TRACER_MIN_VISIBLE_LEN {
+            return false;
+        }
+        if cfg.chance < 1.0 && q_random(&mut self.rng_seed) >= cfg.chance {
+            return false;
+        }
+
+        let extra_runway = total_len - (TRACER_MUZZLE_CLEARANCE + cfg.length + 40.0);
+        let jitter = if extra_runway > 0.0 {
+            q_random(&mut self.rng_seed) * extra_runway.min(32.0)
+        } else {
+            0.0
+        };
+        let initial_begin = TRACER_MUZZLE_CLEARANCE + jitter;
+        let travel_dist = (total_len - initial_begin).max(0.0);
+        let travel_ms = f32_to_i32_trunc((travel_dist / TRACER_SPEED * 1000.0).ceil())
+            .clamp(1, TRACER_MAX_LIFETIME_MS);
+
+        self.tracers.push(ActiveTracer {
+            source,
+            dir,
+            total_len,
+            initial_begin,
+            width: cfg.width,
+            length: cfg.length,
+            start_time_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(travel_ms),
+        });
+        if self.tracers.len() > MAX_ACTIVE_TRACERS {
+            let excess = self.tracers.len() - MAX_ACTIVE_TRACERS;
+            self.tracers.drain(..excess);
+        }
+        true
+    }
+
+    /// Spawns a bullet impact flash (`models/weaphits/bullet.md3` + `bulletExplosion`) and
+    /// bullet-hole decal (`gfx/damage/bullet_mrk`) on a wall hit (matching `CG_Bullet`).
+    pub(crate) fn spawn_bullet_impact(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        now_ms: i32,
+        renderer: &dyn RefExport,
+    ) {
+        self.spawn_bullet_spark(pos, normal, now_ms, 6.0, 16.0, LightContribution::Enabled);
+        self.project_wall_mark(
+            renderer,
+            pos,
+            normal,
+            now_ms,
+            MarkSpec {
+                kind: MarkKind::Bullet,
+                fade_mode: MarkFadeMode::Color,
+                radius: 8.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                fallback: MarkFallback::SurfaceQuad,
+            },
+        );
     }
 
     /// Slice of currently expanding impact explosions.
@@ -942,6 +1136,7 @@ impl WeaponSystem {
         }
 
         // Expire transient visual effects and enforce the wall mark cap.
+        self.tracers.retain(|tracer| now_ms < tracer.expires_at_ms);
         self.explosions.retain(|exp| now_ms < exp.expires_at_ms);
         self.rail_trails
             .retain(|trail| now_ms < trail.expires_at_ms);
@@ -957,18 +1152,24 @@ impl WeaponSystem {
         outcome
     }
 
-    /// Submit active projectiles, railgun trails, lightning bolt, explosions, wall decals,
-    /// and `tag_flash` muzzle flash + dynamic light to `renderer`.
+    /// Submit active projectiles, bullet tracers, railgun trails, lightning bolt, explosions,
+    /// wall decals, and `tag_flash` muzzle flash + dynamic light to `renderer`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scene submission threads renderer, assets, clock, camera eye for tracer orientation, and viewmodel pose"
+    )]
     pub(crate) fn submit_to_renderer<R: RefExport>(
         &self,
         renderer: &mut R,
         assets: &WeaponAssets,
         now_ms: i32,
+        view_origin: [f32; 3],
         viewmodel_handle: QHandle,
         vm_origin: [f32; 3],
         vm_axis: [[f32; 3]; 3],
     ) {
         self.submit_projectiles(renderer, assets, now_ms);
+        self.submit_tracers(renderer, assets, now_ms, view_origin);
         self.submit_rail_trails(renderer, assets, now_ms);
         self.submit_lightning(
             renderer,
@@ -1059,30 +1260,17 @@ impl WeaponSystem {
 
         let mut host = ClipMapHost::new(clip);
         let (tr, _) = host.trace(eye, end, [0.0; 3], [0.0; 3], 0, MASK_SHOT);
+        let tracer_dest = if tr.fraction < 1.0 && !tr.startsolid {
+            tr.endpos
+        } else {
+            end
+        };
+        let _ = self.maybe_spawn_tracer(event.muzzle, tracer_dest, now_ms);
+
         if tr.fraction < 1.0 && !tr.startsolid && (tr.surface_flags & SURF_NOIMPACT) == 0 {
             event.hit_positions.push(tr.endpos);
             event.explosion_positions.push(tr.endpos);
-            self.spawn_bullet_spark(
-                tr.endpos,
-                tr.plane.normal,
-                now_ms,
-                6.0,
-                16.0,
-                LightContribution::Enabled,
-            );
-            self.project_wall_mark(
-                renderer,
-                tr.endpos,
-                tr.plane.normal,
-                now_ms,
-                MarkSpec {
-                    kind: MarkKind::Bullet,
-                    fade_mode: MarkFadeMode::Color,
-                    radius: 8.0,
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    fallback: MarkFallback::SurfaceQuad,
-                },
-            );
+            self.spawn_bullet_impact(tr.endpos, tr.plane.normal, now_ms, renderer);
         }
     }
 
@@ -1255,10 +1443,10 @@ impl WeaponSystem {
         };
         self.explosions.push(ImpactExplosion {
             kind: ExplosionKind::Bullet,
-            origin: vector_ma(&pos, 3.0, &normal),
+            origin: vector_ma(&pos, 1.0, &normal),
             normal,
             start_time_ms: now_ms,
-            expires_at_ms: now_ms.saturating_add(220),
+            expires_at_ms: now_ms.saturating_add(250),
             start_radius,
             end_radius,
             rotation,
@@ -1594,6 +1782,29 @@ impl WeaponSystem {
         }
     }
 
+    fn submit_tracers<R: RefExport>(
+        &self,
+        renderer: &mut R,
+        assets: &WeaponAssets,
+        now_ms: i32,
+        view_origin: [f32; 3],
+    ) {
+        if !assets.tracer_shader.is_valid() {
+            return;
+        }
+        for tracer in &self.tracers {
+            let Some((start, finish)) = tracer.segment_at(now_ms) else {
+                continue;
+            };
+            let Some(quad) =
+                build_tracer_quad(start, finish, tracer.dir, tracer.width, view_origin)
+            else {
+                continue;
+            };
+            renderer.add_poly_to_scene(assets.tracer_shader, &quad);
+        }
+    }
+
     fn submit_rail_trails<R: RefExport>(
         &self,
         renderer: &mut R,
@@ -1724,17 +1935,38 @@ impl WeaponSystem {
             ];
             let shader = assets.explosion_shader(exp.kind);
 
-            renderer.add_ref_entity_to_scene(&RefEntity {
-                re_type: RefEntityType::Sprite,
-                origin: exp.origin,
-                oldorigin: exp.origin,
-                radius,
-                rotation: exp.rotation,
-                custom_shader: shader,
-                shader_rgba: rgba,
-                shader_time: i32_to_f32(exp.start_time_ms) * 0.001,
-                ..RefEntity::default()
-            });
+            if exp.kind == ExplosionKind::Bullet && assets.bullet_flash_model.is_valid() {
+                let mut axis = axis_clear();
+                let (norm_len, unit_normal) = vector_normalize2(&exp.normal);
+                if norm_len > 0.0 {
+                    axis[0] = unit_normal;
+                    rotate_around_direction(&mut axis, exp.rotation);
+                }
+                renderer.add_ref_entity_to_scene(&RefEntity {
+                    re_type: RefEntityType::Model,
+                    h_model: assets.bullet_flash_model,
+                    origin: exp.origin,
+                    oldorigin: exp.origin,
+                    axis,
+                    custom_shader: shader,
+                    shader_rgba: rgba,
+                    shader_time: i32_to_f32(exp.start_time_ms) * 0.001,
+                    renderfx: RF_NOSHADOW,
+                    ..RefEntity::default()
+                });
+            } else {
+                renderer.add_ref_entity_to_scene(&RefEntity {
+                    re_type: RefEntityType::Sprite,
+                    origin: exp.origin,
+                    oldorigin: exp.origin,
+                    radius,
+                    rotation: exp.rotation,
+                    custom_shader: shader,
+                    shader_rgba: rgba,
+                    shader_time: i32_to_f32(exp.start_time_ms) * 0.001,
+                    ..RefEntity::default()
+                });
+            }
 
             if exp.light_intensity > 0.0 {
                 let intensity = exp.light_intensity * fade;
@@ -1947,6 +2179,59 @@ fn apply_splash_to_player(
         .saturating_add(dmg.health_delta.saturating_neg());
 }
 
+/// Builds the camera-facing 4-vertex ribbon quad matching `CG_Tracer` (`cg_weapons.c`).
+///
+/// The ribbon lateral axis is `right = normalize(cross(view_origin - start, dir))` (falling back
+/// to an arbitrary perpendicular to `dir` when the camera lies directly on the shot ray), so the
+/// quad normal faces `view_origin`.
+pub(crate) fn build_tracer_quad(
+    start: [f32; 3],
+    finish: [f32; 3],
+    dir: [f32; 3],
+    width: f32,
+    view_origin: [f32; 3],
+) -> Option<[PolyVert; 4]> {
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let (dir_len, unit_dir) = vector_normalize2(&dir);
+    if dir_len <= 0.0 {
+        return None;
+    }
+    let to_camera = vector_subtract(&view_origin, &start);
+    let raw_right = cross_product(&to_camera, &unit_dir);
+    let (right_len, unit_right) = vector_normalize2(&raw_right);
+    let right = if right_len > 1.0e-5 {
+        unit_right
+    } else {
+        perpendicular_vector(&unit_dir)
+    };
+
+    let modulate = [255, 255, 255, 255];
+    Some([
+        PolyVert {
+            xyz: vector_ma(&start, width, &right),
+            st: [0.0, 0.0],
+            modulate,
+        },
+        PolyVert {
+            xyz: vector_ma(&start, -width, &right),
+            st: [1.0, 0.0],
+            modulate,
+        },
+        PolyVert {
+            xyz: vector_ma(&finish, -width, &right),
+            st: [1.0, 1.0],
+            modulate,
+        },
+        PolyVert {
+            xyz: vector_ma(&finish, width, &right),
+            st: [0.0, 1.0],
+            modulate,
+        },
+    ])
+}
+
 /// Builds the 4-corner planar decal quad matching `CG_ImpactMark`.
 fn build_decal_quad(origin: [f32; 3], axis1: [f32; 3], axis2: [f32; 3], r: f32) -> [[f32; 3]; 4] {
     [
@@ -2047,7 +2332,10 @@ mod tests {
     use ioq3_game::g_weapon::ClipMapHost;
     use ioq3_qcommon::cm_load::ClipMap;
     use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
-    use ioq3_qcommon::q_math::{angle_vectors, axis_clear, vector_length, vector_subtract};
+    use ioq3_qcommon::q_math::{
+        angle_vectors, axis_clear, cross_product, dot_product, vector_length, vector_normalize2,
+        vector_subtract,
+    };
     use ioq3_renderer::gl_state::MockGl;
     use ioq3_renderer::{
         EntityLight, GlConfig, MarkFragment, Orientation, PolyVert, Q3Renderer, QHandle, RefDef,
@@ -2055,8 +2343,10 @@ mod tests {
     };
 
     use super::{
-        ExplosionKind, INFINITE_AMMO, MARK_TOTAL_TIME_MS, MAX_AMMO, MAX_WALL_MARKS, MarkFadeMode,
-        MarkKind, RAIL_TRAIL_DURATION_MS, WallMark, WeaponAssets, WeaponSlot, WeaponSystem,
+        DEFAULT_TRACER_CHANCE, DEFAULT_TRACER_LENGTH, DEFAULT_TRACER_WIDTH, ExplosionKind,
+        INFINITE_AMMO, MARK_TOTAL_TIME_MS, MAX_AMMO, MAX_WALL_MARKS, MarkFadeMode, MarkKind,
+        RAIL_TRAIL_DURATION_MS, TRACER_MAX_LIFETIME_MS, TRACER_MUZZLE_CLEARANCE, TracerConfig,
+        WallMark, WeaponAssets, WeaponSlot, WeaponSystem, build_tracer_quad,
         evaluate_projectile_origin, position_on_tag, splash_knockback_scale,
     };
     use crate::weapon_select::{WEAPON_SLOT_COUNT, model_for_slot};
@@ -2621,12 +2911,20 @@ mod tests {
             fx.assets.lightning_impact_model.is_valid(),
             "crackle.md3 must load from baseq3"
         );
+        assert!(
+            fx.assets.bullet_flash_model.is_valid(),
+            "models/weaphits/bullet.md3 must load from baseq3"
+        );
         for (idx, &handle) in fx.assets.flash_models.iter().enumerate() {
             assert!(
                 handle.is_valid(),
                 "flash model for slot {idx} must load from baseq3"
             );
         }
+        assert!(
+            fx.assets.tracer_shader.is_valid(),
+            "gfx/misc/tracer shader valid"
+        );
         assert!(
             fx.assets.rail_core_shader.is_valid(),
             "railCore shader valid"
@@ -2705,6 +3003,24 @@ mod tests {
         })
     }
 
+    fn submit_fixture_scene(
+        ws: &WeaponSystem,
+        fx: &mut Q3Dm1Fixture,
+        now_ms: i32,
+        vm_handle: QHandle,
+    ) {
+        fx.renderer.clear_scene();
+        ws.submit_to_renderer(
+            &mut fx.renderer,
+            &fx.assets,
+            now_ms,
+            fx.eye,
+            vm_handle,
+            fx.eye,
+            axis_clear(),
+        );
+    }
+
     #[test]
     fn q3dm1_rocket_flight_wall_impact_and_explosion() {
         let Some(mut fx) = load_q3dm1_fixture() else {
@@ -2752,15 +3068,7 @@ mod tests {
             "rocket advances along forward trajectory"
         );
 
-        fx.renderer.clear_scene();
-        ws.submit_to_renderer(
-            &mut fx.renderer,
-            &fx.assets,
-            1016,
-            rl_vm,
-            fx.eye,
-            axis_clear(),
-        );
+        submit_fixture_scene(&ws, &mut fx, 1016, rl_vm);
         assert!(
             fx.renderer
                 .entities
@@ -2792,15 +3100,7 @@ mod tests {
             "rocket impact leaves burn mark"
         );
 
-        fx.renderer.clear_scene();
-        ws.submit_to_renderer(
-            &mut fx.renderer,
-            &fx.assets,
-            impact_time + 16,
-            rl_vm,
-            fx.eye,
-            axis_clear(),
-        );
+        submit_fixture_scene(&ws, &mut fx, impact_time + 16, rl_vm);
         assert!(
             fx.renderer.entities.iter().any(|e| {
                 e.re_type == RefEntityType::Sprite
@@ -2957,6 +3257,7 @@ mod tests {
             &mut fx.renderer,
             &fx.assets,
             2100,
+            fx.eye,
             QHandle::INVALID,
             fx.eye,
             axis_clear(),
@@ -3067,6 +3368,7 @@ mod tests {
                 &mut fx.renderer,
                 &fx.assets,
                 now_ms + 16,
+                fx.eye,
                 vm_handle,
                 fx.eye,
                 view_axis,
@@ -3273,6 +3575,324 @@ mod tests {
         assert!(
             !ws.wall_marks().is_empty(),
             "cg_marks 1 must spawn wall marks normally"
+        );
+    }
+
+    #[test]
+    fn tracer_quad_geometry_camera_facing_width_and_degenerate_fallback() {
+        let start = [50.0, 0.0, 0.0];
+        let finish = [150.0, 0.0, 0.0];
+        let dir = [1.0, 0.0, 0.0];
+        let view_origin = [0.0, 12.0, 24.0];
+        let half_width = 2.5_f32;
+
+        let quad = build_tracer_quad(start, finish, dir, half_width, view_origin)
+            .expect("valid tracer quad");
+
+        // Width across start and finish edges equals 2 * cg_tracerWidth.
+        let start_span = vector_subtract(&quad[0].xyz, &quad[1].xyz);
+        let finish_span = vector_subtract(&quad[3].xyz, &quad[2].xyz);
+        assert!(
+            (vector_length(&start_span) - 2.0 * half_width).abs() < 1e-4,
+            "start edge width must be 2 * cg_tracerWidth"
+        );
+        assert!(
+            (vector_length(&finish_span) - 2.0 * half_width).abs() < 1e-4,
+            "finish edge width must be 2 * cg_tracerWidth"
+        );
+
+        // Length along ray equals distance(start, finish) = 100.
+        let along = vector_subtract(&quad[3].xyz, &quad[0].xyz);
+        assert!(
+            (vector_length(&along) - 100.0).abs() < 1e-4,
+            "quad length must equal finish - start"
+        );
+
+        // Lateral axis `right` is perpendicular to both `dir` and `view_origin - start`.
+        let (_, right_axis) = vector_normalize2(&start_span);
+        let to_cam = vector_subtract(&view_origin, &start);
+        assert!(
+            dot_product(&right_axis, &dir).abs() < 1e-4,
+            "tracer right axis must be perpendicular to shot dir"
+        );
+        assert!(
+            dot_product(&right_axis, &to_cam).abs() < 1e-4,
+            "tracer right axis must be perpendicular to view vector"
+        );
+
+        // Geometric front-face normal faces `view_origin`.
+        let e1 = vector_subtract(&quad[1].xyz, &quad[0].xyz);
+        let e2 = vector_subtract(&quad[2].xyz, &quad[0].xyz);
+        let (_, normal) = vector_normalize2(&cross_product(&e1, &e2));
+        assert!(
+            dot_product(&normal, &to_cam) > 0.0,
+            "tracer quad normal {normal:?} must face camera {to_cam:?}"
+        );
+        assert!(
+            dot_product(&normal, &dir).abs() < 1e-4,
+            "tracer quad normal must stay perpendicular to shot dir"
+        );
+
+        // Degenerate collinear camera (on the exact shot line) falls back cleanly with no NaNs.
+        let collinear_quad = build_tracer_quad(start, finish, dir, DEFAULT_TRACER_WIDTH, [0.0; 3])
+            .expect("collinear camera fallback must produce valid quad");
+        for v in &collinear_quad {
+            assert!(
+                v.xyz.iter().all(|c| c.is_finite()),
+                "collinear fallback must remain finite"
+            );
+        }
+        let col_span = vector_subtract(&collinear_quad[0].xyz, &collinear_quad[1].xyz);
+        assert!(
+            (vector_length(&col_span) - 2.0 * DEFAULT_TRACER_WIDTH).abs() < 1e-4,
+            "collinear fallback must preserve 2 * width"
+        );
+
+        assert!(
+            build_tracer_quad(start, finish, dir, 0.0, view_origin).is_none(),
+            "zero width returns None"
+        );
+    }
+
+    #[test]
+    fn tracer_length_clamping_muzzle_clearance_and_lifetime_expiry() {
+        let clip = ClipMap::default();
+        let renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        let mut ws = WeaponSystem::new();
+        ws.set_tracer_config(TracerConfig {
+            chance: 1.0,
+            width: DEFAULT_TRACER_WIDTH,
+            length: DEFAULT_TRACER_LENGTH,
+        });
+
+        // Shot shorter than muzzle clearance does not spawn (never clips into camera eye).
+        assert!(
+            !ws.maybe_spawn_tracer([0.0, 0.0, 0.0], [40.0, 0.0, 0.0], 1000),
+            "shots within muzzle clearance must not spawn tracers"
+        );
+        assert_eq!(ws.active_tracers(), [], "no tracers should be active");
+
+        // Short shot (90u total): starts at 50u past muzzle, finish clamped cleanly to 90u (length 40 <= 100).
+        assert!(
+            ws.maybe_spawn_tracer([0.0, 0.0, 0.0], [90.0, 0.0, 0.0], 1000),
+            "90u shot spawns clamped tracer"
+        );
+        let short_tracer = ws.active_tracers()[0];
+        let (s0, f0) = short_tracer
+            .segment_at(1000)
+            .expect("short tracer active at spawn");
+        assert!(
+            s0[0] >= TRACER_MUZZLE_CLEARANCE - 1e-3,
+            "tracer must start at least {TRACER_MUZZLE_CLEARANCE}u past muzzle, got {}",
+            s0[0]
+        );
+        assert!(
+            (f0[0] - 90.0).abs() < 1e-3,
+            "tracer finish must clamp to hit distance 90u, got {}",
+            f0[0]
+        );
+        assert!(
+            vector_length(&vector_subtract(&f0, &s0)) <= DEFAULT_TRACER_LENGTH + 1e-3,
+            "clamped tracer length must never exceed cg_tracerLength"
+        );
+
+        // Long shot (1200u): starts with full 100u length, advances along dir, and expires via step().
+        assert!(
+            ws.maybe_spawn_tracer([0.0, 0.0, 0.0], [1200.0, 0.0, 0.0], 2000),
+            "1200u shot spawns full-length tracer"
+        );
+        let long_tracer = *ws.active_tracers().last().expect("long tracer present");
+        let (ls0, lf0) = long_tracer
+            .segment_at(2000)
+            .expect("long tracer active at t=2000");
+        let (ls1, lf1) = long_tracer
+            .segment_at(2025)
+            .expect("long tracer still active at t=2025");
+        assert!(
+            (vector_length(&vector_subtract(&lf0, &ls0)) - DEFAULT_TRACER_LENGTH).abs() < 1e-2,
+            "long shot initial length matches cg_tracerLength=100"
+        );
+        assert!(
+            ls1[0] > ls0[0] + 50.0 && lf1[0] > lf0[0] + 50.0,
+            "tracer must advance rapidly along shot ray over 25ms"
+        );
+        assert!(
+            long_tracer
+                .segment_at(2000 + TRACER_MAX_LIFETIME_MS)
+                .is_none(),
+            "tracer must report None once lifetime expires"
+        );
+
+        let _ = ws.step(
+            2000 + TRACER_MAX_LIFETIME_MS + 10,
+            [0.0; 3],
+            PLAYER_MINS,
+            PLAYER_MAXS,
+            &clip,
+            &renderer,
+        );
+        assert!(
+            ws.active_tracers().is_empty(),
+            "step() must prune all expired tracers"
+        );
+    }
+
+    #[test]
+    fn tracer_chance_zero_vs_one_and_default_rate() {
+        let clip = ClipMap::default();
+        let renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        let (fwd, right, up) = angle_vectors(&[0.0, 0.0, 0.0]);
+        let eye = [0.0, 0.0, 50.0];
+
+        // cg_tracerChance = 0 -> never spawns tracers on MG fire.
+        let mut ws_zero = WeaponSystem::new();
+        ws_zero.set_tracer_config(TracerConfig {
+            chance: 0.0,
+            ..TracerConfig::default()
+        });
+        assert!((ws_zero.tracer_config().chance - 0.0).abs() < 1e-6);
+        for i in 0..20 {
+            let t = 1000 + i * 200;
+            let _ = ws_zero
+                .try_fire(
+                    WeaponSlot::Machinegun.index(),
+                    eye,
+                    fwd,
+                    right,
+                    up,
+                    t,
+                    &clip,
+                    &renderer,
+                )
+                .expect("mg fires");
+        }
+        assert!(
+            ws_zero.active_tracers().is_empty(),
+            "cg_tracerChance=0 must produce zero tracers"
+        );
+
+        // cg_tracerChance = 1 -> spawns a tracer on every single MG shot.
+        let mut ws_one = WeaponSystem::new();
+        ws_one.set_tracer_config(TracerConfig {
+            chance: 1.0,
+            ..TracerConfig::default()
+        });
+        for i in 0..10 {
+            let t = 1000 + i * 200;
+            let _ = ws_one
+                .try_fire(
+                    WeaponSlot::Machinegun.index(),
+                    eye,
+                    fwd,
+                    right,
+                    up,
+                    t,
+                    &clip,
+                    &renderer,
+                )
+                .expect("mg fires");
+        }
+        assert_eq!(
+            ws_one.active_tracers().len(),
+            10,
+            "cg_tracerChance=1 must spawn a tracer on every MG shot"
+        );
+
+        // Default cg_tracerChance = 0.4 -> spawns partial fraction across 50 MG shots.
+        let mut ws_default = WeaponSystem::new();
+        assert!((ws_default.tracer_config().chance - DEFAULT_TRACER_CHANCE).abs() < 1e-6);
+        for i in 0..50 {
+            let t = 1000 + i * 200;
+            let _ = ws_default
+                .try_fire(
+                    WeaponSlot::Machinegun.index(),
+                    eye,
+                    fwd,
+                    right,
+                    up,
+                    t,
+                    &clip,
+                    &renderer,
+                )
+                .expect("mg fires");
+        }
+        let spawned = ws_default.active_tracers().len();
+        assert!(
+            spawned > 5 && spawned < 45,
+            "default cg_tracerChance=0.4 should spawn ~40% of 50 shots, got {spawned}"
+        );
+    }
+
+    #[test]
+    fn q3dm1_machinegun_submits_tracer_poly_and_bullet_flash_model() {
+        let Some(mut fx) = load_q3dm1_fixture() else {
+            return;
+        };
+        assert!(
+            fx.assets.tracer_shader.is_valid(),
+            "real pak0.pk3 must register gfx/misc/tracer"
+        );
+        assert!(
+            fx.assets.bullet_flash_model.is_valid(),
+            "real pak0.pk3 must register models/weaphits/bullet.md3"
+        );
+
+        let mut ws = WeaponSystem::new();
+        ws.set_tracer_config(TracerConfig {
+            chance: 1.0,
+            width: DEFAULT_TRACER_WIDTH,
+            length: DEFAULT_TRACER_LENGTH,
+        });
+        let (wall_yaw, _) = find_wall_aim(&fx.clip, fx.eye, 140.0, 900.0);
+        let (fwd, right, up) = angle_vectors(&[0.0, wall_yaw, 0.0]);
+
+        let ev = ws
+            .try_fire(
+                WeaponSlot::Machinegun.index(),
+                fx.eye,
+                fwd,
+                right,
+                up,
+                1000,
+                &fx.clip,
+                &fx.renderer,
+            )
+            .expect("machinegun fires at q3dm1 wall");
+        assert!(!ev.hit_positions.is_empty(), "MG hits q3dm1 wall");
+        assert_eq!(ws.active_tracers().len(), 1, "MG spawned active tracer");
+
+        fx.renderer.clear_scene();
+        ws.submit_to_renderer(
+            &mut fx.renderer,
+            &fx.assets,
+            1000,
+            fx.eye,
+            QHandle::INVALID,
+            fx.eye,
+            axis_clear(),
+        );
+
+        assert!(
+            fx.renderer
+                .polys
+                .iter()
+                .any(|(shader, verts)| *shader == fx.assets.tracer_shader && verts.len() == 4),
+            "submit_to_renderer must submit 4-vert gfx/misc/tracer poly"
+        );
+        assert!(
+            fx.renderer.entities.iter().any(|e| {
+                e.re_type == RefEntityType::Model
+                    && e.h_model == fx.assets.bullet_flash_model
+                    && e.custom_shader == fx.assets.bullet_explosion_shader
+            }),
+            "bullet wall impact must submit models/weaphits/bullet.md3 with bulletExplosion shader"
+        );
+        assert!(
+            fx.renderer
+                .polys
+                .iter()
+                .any(|(shader, _)| *shader == fx.assets.bullet_mark_shader),
+            "bullet wall impact must submit gfx/damage/bullet_mrk decal"
         );
     }
 }

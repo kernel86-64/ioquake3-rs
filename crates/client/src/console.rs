@@ -2936,4 +2936,20 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn tracer_cvars_default_and_update_in_console() {
+        let mut console = ConsoleState::new();
+        assert!((console.cvar_float("cg_tracerChance") - 0.4).abs() < 1e-6);
+        assert!((console.cvar_float("cg_tracerchance") - 0.4).abs() < 1e-6);
+        assert!((console.cvar_float("cg_tracerWidth") - 1.0).abs() < 1e-6);
+        assert!((console.cvar_float("cg_tracerLength") - 100.0).abs() < 1e-6);
+
+        console.execute_line("/cg_tracerChance 1");
+        console.execute_line("/cg_tracerWidth 2.5");
+        console.execute_line("/cg_tracerLength 160");
+        assert!((console.cvar_float("cg_tracerChance") - 1.0).abs() < 1e-6);
+        assert!((console.cvar_float("cg_tracerWidth") - 2.5).abs() < 1e-6);
+        assert!((console.cvar_float("cg_tracerLength") - 160.0).abs() < 1e-6);
+    }
 }

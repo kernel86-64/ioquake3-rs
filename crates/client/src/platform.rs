@@ -59,7 +59,10 @@ use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
     bob_metrics_from_ps, calc_fov_in_world, submit_view_weapon,
 };
-use crate::weapons::{WallMarksMode, WeaponAssets, WeaponSlot, WeaponSystem};
+use crate::weapons::{
+    DEFAULT_TRACER_CHANCE, DEFAULT_TRACER_LENGTH, DEFAULT_TRACER_WIDTH, TracerConfig,
+    WallMarksMode, WeaponAssets, WeaponSlot, WeaponSystem,
+};
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
     ItemCategory, KEYCATCH_UI, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
@@ -660,6 +663,7 @@ struct LiveCvarState {
     in_mouse: bool,
     autoswitch: AutoswitchMode,
     gamma: f32,
+    tracer_config: TracerConfig,
 }
 
 /// Apply authentic Quake III mouse look (`CL_MouseMove` in `code/client/cl_input.c`).
@@ -769,6 +773,24 @@ fn sync_live_cvars(
     if music_vol.is_finite() {
         audio.set_music_volume(music_vol.clamp(0.0, 1.0));
     }
+    let tracer_chance_raw = console.cvar_float("cg_tracerChance");
+    let tracer_chance = if tracer_chance_raw.is_finite() {
+        tracer_chance_raw.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_TRACER_CHANCE
+    };
+    let tracer_width_raw = console.cvar_float("cg_tracerWidth");
+    let tracer_width = if tracer_width_raw.is_finite() {
+        tracer_width_raw.clamp(0.0, 32.0)
+    } else {
+        DEFAULT_TRACER_WIDTH
+    };
+    let tracer_length_raw = console.cvar_float("cg_tracerLength");
+    let tracer_length = if tracer_length_raw.is_finite() {
+        tracer_length_raw.clamp(0.0, 2_048.0)
+    } else {
+        DEFAULT_TRACER_LENGTH
+    };
     LiveCvarState {
         cg_fov,
         draw_gun,
@@ -780,6 +802,11 @@ fn sync_live_cvars(
         in_mouse,
         autoswitch,
         gamma,
+        tracer_config: TracerConfig {
+            chance: tracer_chance,
+            width: tracer_width,
+            length: tracer_length,
+        },
     }
 }
 
@@ -3964,6 +3991,7 @@ pub(crate) fn run_window(
         session
             .weapons
             .set_marks_mode(WallMarksMode::from_cvar(console.cvar_int("cg_marks")));
+        session.weapons.set_tracer_config(live_cvars.tracer_config);
 
         // Enforce real ioq3 `cl_scrn.c` invariant: while CA_DISCONNECTED, never drop into a map
         // if ESC popped `UIMENU_MAIN`; immediately re-open `UIMENU_MAIN`.
@@ -4270,6 +4298,20 @@ pub(crate) fn run_window(
                 if let Some(slot) = WeaponSlot::from_wp_id(shot.weapon_id) {
                     let bot_ent = i32::try_from(shot.bot_id.saturating_add(1)).unwrap_or(1);
                     audio.play_weapon_fire_at(slot.index(), bot_ent, shot.muzzle);
+                    if slot == WeaponSlot::Machinegun {
+                        let _ =
+                            session
+                                .weapons
+                                .maybe_spawn_tracer(shot.muzzle, shot.target, now_i32);
+                        if let Some(normal) = shot.hit_wall_normal {
+                            session.weapons.spawn_bullet_impact(
+                                shot.target,
+                                normal,
+                                now_i32,
+                                &renderer,
+                            );
+                        }
+                    }
                 } else {
                     audio.play_sound_path_at(paks, shot.muzzle, shot.sound_path);
                 }
@@ -4508,6 +4550,7 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &weapon_assets,
                 now_i32,
+                listener_eye,
                 vm_handle,
                 vm_org,
                 vm_axis,
