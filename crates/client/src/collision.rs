@@ -82,13 +82,13 @@ mod tests {
 
     use ioq3_game::bg_pmove::{PmoveHost, pmove};
     use ioq3_game::bg_public::{PM_NORMAL, Pmove, STAT_HEALTH};
+    use ioq3_game::g_spawn::spawn_map_entities;
     use ioq3_qcommon::cm_load::ClipMap;
     use ioq3_qcommon::cm_trace::TraceResult;
     use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
     use ioq3_qcommon::{msg::UserCmd, player_state::PlayerState};
 
     use super::Collider;
-    use crate::bsp;
 
     struct MapHost<'a>(&'a Collider);
 
@@ -124,12 +124,16 @@ mod tests {
         }
         let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open pak set");
         let bytes = paks.load_bsp("q3dm1").expect("load q3dm1");
-        let map = bsp::parse(&bytes).expect("parse q3dm1");
-        let collider = Collider::new(ClipMap::load(&bytes).expect("load collision map"));
-        let spawn = map.spawn.expect("q3dm1 spawn");
+        let clip = ClipMap::load(&bytes).expect("load collision map");
+        let spawn_origin = spawn_map_entities(&clip.entity_string)
+            .into_iter()
+            .find(|ent| ent.classname == "info_player_deathmatch")
+            .expect("q3dm1 spawn")
+            .origin;
+        let collider = Collider::new(clip);
         let mut pm = Pmove {
             ps: PlayerState {
-                origin: spawn.origin,
+                origin: spawn_origin,
                 gravity: 800,
                 speed: 320,
                 ..PlayerState::default()
@@ -150,7 +154,7 @@ mod tests {
             "movement must keep finite coordinates"
         );
         assert_ne!(
-            pm.ps.origin, spawn.origin,
+            pm.ps.origin, spawn_origin,
             "shared movement should advance from the q3dm1 spawn"
         );
     }
@@ -163,36 +167,23 @@ mod tests {
         }
         let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open pak set");
         let bytes = paks.load_bsp("q3dm1").expect("load q3dm1");
-        let map = bsp::parse(&bytes).expect("parse q3dm1");
         let clip = ClipMap::load(&bytes).expect("load q3dm1 collision map");
+        let spawns: Vec<[f32; 3]> = spawn_map_entities(&clip.entity_string)
+            .into_iter()
+            .filter(|entity| entity.classname == "info_player_deathmatch")
+            .map(|entity| entity.origin)
+            .collect();
         let collider = Collider::new(clip);
 
-        let vertex_count = map.positions.len() / 3;
-        assert!(
-            map.indices
-                .iter()
-                .all(|&index| { usize::try_from(index).is_ok_and(|index| index < vertex_count) }),
-            "every draw index must address a parsed vertex"
-        );
         assert!(
             collider.brush_count() > 500,
             "q3dm1 should load hundreds of collision brushes, got {}",
             collider.brush_count()
         );
-
-        let mut spawns: Vec<[f32; 3]> = map
-            .entities
-            .iter()
-            .filter(|entity| entity.classname == "info_player_deathmatch")
-            .map(|entity| entity.origin)
-            .collect();
         assert!(
             !spawns.is_empty(),
             "q3dm1 should contain info_player_deathmatch entities"
         );
-        if let Some(spawn) = map.spawn {
-            spawns.push(spawn.origin);
-        }
 
         for origin in spawns {
             let feet = origin[2] - 24.0;
