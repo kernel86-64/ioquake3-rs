@@ -14,6 +14,7 @@ pub mod g_mem;
 pub mod g_missile;
 pub mod g_mover;
 pub mod g_spawn;
+pub mod g_svcmds;
 pub mod g_target;
 pub mod g_team;
 pub mod g_trigger;
