@@ -12,6 +12,7 @@ pub mod cg_vm;
 pub mod cg_weapons;
 pub mod cin;
 pub mod cl_avi;
+pub mod cl_demo_rec;
 pub mod cl_input;
 pub mod cl_keys;
 pub mod cl_main;
