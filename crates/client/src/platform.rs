@@ -37,7 +37,7 @@ use ioq3_renderer::{
 };
 use ioq3_sound::dma::SoundChannelKind;
 
-use crate::audio::{ClientAudio, WeaponLoopActivity};
+use crate::audio::{ClientAudio, MapSpeakerAudio, WeaponLoopActivity};
 use crate::bots::{
     AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
 };
@@ -68,7 +68,7 @@ use crate::weapons::{
 };
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
-    ItemCategory, KEYCATCH_UI, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
+    ItemCategory, KEYCATCH_UI, MapSpeaker, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
     UIMENU_NONE, UiCatcherState, UiFullscreenState, UiStartupMode, WorldTriggerSim,
     parse_ui_or_console_command,
 };
@@ -547,6 +547,7 @@ struct GameplaySession {
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     demo_player: Option<ClientDemoPlayer>,
+    map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
     last_usercmd: UserCmd,
     server_browser: ServerBrowserNet,
@@ -561,6 +562,7 @@ impl ClientSubsystems {
         Self {
             mp_client: None,
             demo_player: None,
+            map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
             last_usercmd: UserCmd::default(),
             server_browser: ServerBrowserNet::new(),
@@ -856,6 +858,20 @@ fn start_music_track(
     }
 }
 
+fn apply_music_configstring(
+    raw: &str,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+) {
+    let (intro, loop_track) = parse_music_tokens(raw);
+    if intro.is_empty() {
+        audio.stop_background_track();
+    } else {
+        start_music_track(&intro, &loop_track, paks, audio, console);
+    }
+}
+
 fn start_map_music(
     entity_string: &str,
     paks: &PakSet,
@@ -868,6 +884,22 @@ fn start_map_music(
         }
         None => audio.stop_background_track(),
     }
+}
+
+/// Atomically transition audio onto a newly loaded map: stop previous map audio/loops
+/// first, then start the new map's `worldspawn` music track and register its
+/// `target_speaker` ambient sounds so `stop_all()` never silences the new map's music.
+fn transition_map_audio(
+    entity_string: &str,
+    speakers: &[MapSpeaker],
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+    now_ms: i32,
+) -> MapSpeakerAudio {
+    audio.stop_all();
+    start_map_music(entity_string, paks, audio, console);
+    MapSpeakerAudio::from_speakers(speakers, paks, audio, now_ms)
 }
 
 fn drain_ui_music_commands(
@@ -2409,6 +2441,7 @@ fn apply_demo_or_browser_command(
     ui_runtime: &mut Option<UiVmRuntime<'_>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
+    audio: &mut ClientAudio,
     width_i32: i32,
     height_i32: i32,
     now_i32: i32,
@@ -2433,11 +2466,16 @@ fn apply_demo_or_browser_command(
                 ..CgRuntimeConfig::default()
             };
             match ClientDemoPlayer::open_from_paks_or_disk(rest, mode, paks, cfg, renderer) {
-                Ok(player) => {
+                Ok(mut player) => {
                     let map = player.map_name().to_owned();
                     let path = player.resolved_path().to_owned();
+                    let initial_music = player.take_music_change();
                     sub.demo_player = Some(player);
                     *conn_state = ClientConnState::Active;
+                    audio.stop_all();
+                    if let Some(music) = initial_music {
+                        apply_music_configstring(&music, paks, audio, console);
+                    }
                     console.close();
                     if let Some(runtime) = ui_runtime.as_mut() {
                         let _ = runtime.set_active_menu(UIMENU_NONE);
@@ -2452,6 +2490,7 @@ fn apply_demo_or_browser_command(
         }
         "stopdemo" => {
             if sub.demo_player.take().is_some() {
+                audio.stop_background_track();
                 console.print("Stopped demo playback.\n");
             } else {
                 console.print("No demo currently playing.\n");
@@ -2896,6 +2935,7 @@ fn apply_connect_command(
     ui_runtime: &mut Option<UiVmRuntime<'_>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
+    audio: &mut ClientAudio,
     width_i32: i32,
     height_i32: i32,
     now_i32: i32,
@@ -2918,6 +2958,7 @@ fn apply_connect_command(
             };
             sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
             *conn_state = ClientConnState::Active;
+            audio.stop_all();
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
@@ -3148,6 +3189,7 @@ fn apply_extended_host_command<'a>(
         ui_runtime,
         ui_fullscreen,
         console,
+        audio,
         video.width,
         video.height,
         now_i32,
@@ -3170,6 +3212,7 @@ fn apply_extended_host_command<'a>(
             ui_runtime,
             ui_fullscreen,
             console,
+            audio,
             video.width,
             video.height,
             now_i32,
@@ -3184,6 +3227,7 @@ fn apply_extended_host_command<'a>(
                     ui_runtime,
                     ui_fullscreen,
                     console,
+                    audio,
                     video.width,
                     video.height,
                     now_i32,
@@ -3209,8 +3253,14 @@ fn apply_extended_host_command<'a>(
                 noclip,
                 now_i32,
             );
-            audio.stop_all();
-            start_map_music(&map_world.entity_string, paks, audio, console);
+            sub.map_speakers = transition_map_audio(
+                &map_world.entity_string,
+                map_world.world_sim.speakers(),
+                paks,
+                audio,
+                console,
+                now_i32,
+            );
             console.print(&format!("Map restarted: {}\n", map_world.map_name));
         }
         "vid_restart" => {
@@ -3260,6 +3310,8 @@ fn apply_extended_host_command<'a>(
 fn handle_mp_events(
     events: &[MpFrameEvent],
     session: &mut GameplaySession,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
     console: &mut ConsoleState,
     now_i32: i32,
 ) -> bool {
@@ -3271,6 +3323,9 @@ fn handle_mp_events(
                 session.center_print = Some(msg.clone());
                 session.center_print_until_ms = now_i32.saturating_add(2500);
                 console.print(&format!("^2{msg}\n"));
+            }
+            MpFrameEvent::MusicChanged(raw_music) => {
+                apply_music_configstring(raw_music, paks, audio, console);
             }
             MpFrameEvent::ServerPrint(text) => console.print(&format!("server: {text}\n")),
             MpFrameEvent::CenterPrint(text) => {
@@ -3351,8 +3406,14 @@ fn apply_start_map_command(
                     }
                 }
             }
-            audio.stop_all();
-            start_map_music(&map_world.entity_string, paks, audio, console);
+            sub.map_speakers = transition_map_audio(
+                &map_world.entity_string,
+                map_world.world_sim.speakers(),
+                paks,
+                audio,
+                console,
+                now_i32,
+            );
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
@@ -3656,6 +3717,12 @@ pub(crate) fn run_window(
 
     // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
     let initial_now_i32 = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
+    sub.map_speakers = MapSpeakerAudio::from_speakers(
+        map_world.world_sim.speakers(),
+        paks,
+        &mut audio,
+        initial_now_i32,
+    );
     let mut session = create_gameplay_session(
         &map_world,
         Arc::clone(&bot_roster),
@@ -3848,6 +3915,9 @@ pub(crate) fn run_window(
                     if console.is_open() {
                         if down && let Some(key) = console_key_from_sym(sym) {
                             console.handle_key(key, ctrl, shift);
+                            if let Some(runtime) = ui_runtime.as_mut() {
+                                sync_console_cvars_to_host(&console, &mut runtime.host);
+                            }
                         }
                         continue;
                     }
@@ -4088,7 +4158,10 @@ pub(crate) fn run_window(
             eprintln!("ioquake3: UI refresh: {error}");
             ui_runtime = None;
             ui_fullscreen = false;
-            conn_state = ClientConnState::Active;
+            if conn_state != ClientConnState::Active {
+                conn_state = ClientConnState::Active;
+                start_map_music(&map_world.entity_string, paks, &mut audio, &mut console);
+            }
         }
 
         for cmd in console.drain_host_commands() {
@@ -4328,6 +4401,12 @@ pub(crate) fn run_window(
                 audio.reset_weapon_trigger_state();
             }
 
+            // Authentic Q3A BSP `target_speaker` ambient audio (`CG_EntityEffects` + `CG_Speaker`):
+            // submit active `LOOPED_ON` 3D/global looping speakers and trigger periodic speakers.
+            if sub.mp_client.is_none() && sub.demo_player.is_none() {
+                sub.map_speakers.submit_frame(&mut audio, eye, now_i32);
+            }
+
             // Real 9-weapon firing (hitscan beams/pellets + ballistic projectiles + wall decals).
             if firing
                 && let Some(fire_ev) = session.weapons.try_fire(
@@ -4540,10 +4619,14 @@ pub(crate) fn run_window(
                 let dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
                 match demo.step_and_render(dt_ms, &mut renderer) {
                     DemoStepOutcome::Playing { .. } => {
+                        if let Some(music) = demo.take_music_change() {
+                            apply_music_configstring(&music, paks, &mut audio, &mut console);
+                        }
                         external_world_rendered = true;
                     }
                     DemoStepOutcome::Finished { summary, .. } => {
                         console.print(&format!("Demo finished: {summary}\n"));
+                        audio.stop_background_track();
                         sub.demo_player = None;
                     }
                 }
@@ -4568,12 +4651,19 @@ pub(crate) fn run_window(
                     &mut predictor,
                     &mut renderer,
                 );
-                let disconnected =
-                    handle_mp_events(&summary.events, &mut session, &mut console, now_i32);
+                let disconnected = handle_mp_events(
+                    &summary.events,
+                    &mut session,
+                    paks,
+                    &mut audio,
+                    &mut console,
+                    now_i32,
+                );
                 if mp.state() == NetSessionState::Active && summary.snapshots_received > 0 {
                     external_world_rendered = true;
                 }
                 if disconnected {
+                    audio.stop_background_track();
                     sub.mp_client = None;
                 }
             }
@@ -5691,5 +5781,122 @@ mod tests {
             next_screenshot_path("custom/view.jpg", "jpg", &mut counter),
             PathBuf::from("custom/view.jpg")
         );
+    }
+
+    fn build_test_stereo_wav(frames: &[[i16; 2]], rate: u32) -> Vec<u8> {
+        let data_len = u32::try_from(frames.len() * 4).expect("data len fits u32");
+        let byte_rate = rate * 4;
+        let mut body = Vec::with_capacity(36 + frames.len() * 4);
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&16_u32.to_le_bytes());
+        body.extend_from_slice(&1_u16.to_le_bytes());
+        body.extend_from_slice(&2_u16.to_le_bytes());
+        body.extend_from_slice(&rate.to_le_bytes());
+        body.extend_from_slice(&byte_rate.to_le_bytes());
+        body.extend_from_slice(&4_u16.to_le_bytes());
+        body.extend_from_slice(&16_u16.to_le_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&data_len.to_le_bytes());
+        for &[l, r] in frames {
+            body.extend_from_slice(&l.to_le_bytes());
+            body.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"RIFF");
+        let riff_len = u32::try_from(body.len()).expect("riff len fits u32");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn map_transition_starts_music_after_stop_all_and_handles_mp_music_events() {
+        use ioq3_sound::music::MusicPhase;
+
+        use crate::world_sim::parse_target_speakers;
+
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let basedir = std::env::temp_dir().join(format!(
+            "ioq3_platform_music_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(basedir.join("music")).expect("create music dir");
+        std::fs::create_dir_all(basedir.join("sound").join("world")).expect("create sound dir");
+        std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+
+        let theme_wav = build_test_stereo_wav(&[[10_000, -10_000]; 1024], 22_050);
+        let ambient_wav = build_test_stereo_wav(&[[8_000, 8_000]; 512], 22_050);
+        std::fs::write(basedir.join("music").join("sonic5.wav"), &theme_wav)
+            .expect("write sonic5.wav");
+        std::fs::write(
+            basedir.join("sound").join("world").join("fire1.wav"),
+            &ambient_wav,
+        )
+        .expect("write fire1.wav");
+
+        let paks = PakSet::open(&basedir).expect("open temp pakset");
+        let mut audio = ClientAudio::open_headless(None);
+        let mut console = ConsoleState::new();
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        // Simulate stale SFX channel from a previous map before transition.
+        let prev_sfx = audio.register_sound(&paks, "sound/world/fire1.wav");
+        audio.play_local(prev_sfx);
+        assert_eq!(audio.sound().active_channel_count(), 1);
+
+        let entity_lump = r#"
+        { "classname" "worldspawn" "music" "music\sonic5.wav" }
+        { "classname" "target_speaker" "origin" "10 0 0" "spawnflags" "1" "noise" "sound/world/fire1.wav" }
+        "#;
+        let speakers = parse_target_speakers(entity_lump);
+        let mut map_speakers =
+            transition_map_audio(entity_lump, &speakers, &paks, &mut audio, &mut console, 500);
+
+        // Previous transient SFX was cleared by stop_all(), while the new map's music survived!
+        assert_eq!(
+            audio.sound().active_channel_count(),
+            0,
+            "stop_all must clear stale channels from the previous map"
+        );
+        assert_ne!(
+            audio.music_phase(),
+            MusicPhase::Stopped,
+            "start_map_music must NOT be silenced by stop_all during map transition"
+        );
+        assert_eq!(map_speakers.looped_count(), 1);
+
+        // Submit ambient speaker loop + mix audio; both music and ambient produce PCM.
+        audio.clear_looping_sounds();
+        map_speakers.submit_frame(&mut audio, [0.0; 3], 516);
+        audio.update([0.0; 3], axis, 0.04);
+        assert!(
+            audio.last_mixed_pcm().iter().any(|&s| s != 0),
+            "map music + ambient speakers must mix audible PCM after transition"
+        );
+
+        // Multiplayer CS_MUSIC events start and stop background tracks cleanly.
+        audio.stop_all();
+        assert_eq!(audio.music_phase(), MusicPhase::Stopped);
+        apply_music_configstring("music/sonic5.wav", &paks, &mut audio, &mut console);
+        assert_ne!(
+            audio.music_phase(),
+            MusicPhase::Stopped,
+            "CS_MUSIC configstring must start background track"
+        );
+        apply_music_configstring("", &paks, &mut audio, &mut console);
+        assert_eq!(
+            audio.music_phase(),
+            MusicPhase::Stopped,
+            "empty CS_MUSIC configstring must stop background track"
+        );
+
+        let _ = std::fs::remove_dir_all(&basedir);
     }
 }

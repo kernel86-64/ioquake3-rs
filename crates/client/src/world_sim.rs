@@ -676,9 +676,122 @@ impl WorldItem {
     }
 }
 
+/// `target_speaker` spawnflag: prestarted continuous looping sound (`SP_target_speaker`).
+pub(crate) const SPEAKER_LOOPED_ON: i32 = 1;
+/// `target_speaker` spawnflag: looping sound starting off until triggered (`SP_target_speaker`).
+pub(crate) const SPEAKER_LOOPED_OFF: i32 = 2;
+/// `target_speaker` spawnflag: global/broadcast sound audible across the whole map (`SP_target_speaker`).
+pub(crate) const SPEAKER_GLOBAL: i32 = 4;
+/// `target_speaker` spawnflag: plays only on the activating entity (`SP_target_speaker`).
+pub(crate) const SPEAKER_ACTIVATOR: i32 = 8;
+
+/// Parsed BSP `target_speaker` ambient sound entity (`SP_target_speaker` in `code/game/g_target.c`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MapSpeaker {
+    /// World-space speaker origin (`origin` key).
+    pub(crate) origin: [f32; 3],
+    /// Normalized `.wav` asset path (`noise` key, `/` separators, `.wav` suffix ensured).
+    pub(crate) noise: String,
+    /// Raw `spawnflags` bitmask (`LOOPED_ON = 1`, `LOOPED_OFF = 2`, `GLOBAL = 4`, `ACTIVATOR = 8`).
+    pub(crate) spawnflags: i32,
+    /// Base interval in seconds for periodic non-looping speakers (`wait` key).
+    pub(crate) wait: f32,
+    /// Random jitter (+/- seconds) applied to `wait` (`random` key).
+    pub(crate) random: f32,
+}
+
+impl MapSpeaker {
+    /// Returns `true` if this speaker starts continuously looping on map load (`spawnflags & 1`).
+    pub(crate) const fn is_looped_on(&self) -> bool {
+        (self.spawnflags & SPEAKER_LOOPED_ON) != 0
+    }
+
+    /// Returns `true` if this speaker starts off until triggered (`spawnflags & 2`).
+    pub(crate) const fn is_looped_off(&self) -> bool {
+        (self.spawnflags & SPEAKER_LOOPED_OFF) != 0
+    }
+
+    /// Returns `true` if this speaker broadcasts globally (`spawnflags & 4`).
+    pub(crate) const fn is_global(&self) -> bool {
+        (self.spawnflags & SPEAKER_GLOBAL) != 0
+    }
+
+    /// Returns `true` if this speaker only plays when triggered by an activator (`spawnflags & 8`).
+    pub(crate) const fn is_activator(&self) -> bool {
+        (self.spawnflags & SPEAKER_ACTIVATOR) != 0
+    }
+
+    /// Returns `true` if this non-looping speaker automatically triggers every `wait ± random` seconds.
+    pub(crate) fn is_periodic(&self) -> bool {
+        !self.is_looped_on()
+            && !self.is_looped_off()
+            && !self.is_activator()
+            && self.wait.is_finite()
+            && self.wait > 0.0
+    }
+}
+
+fn parse_target_speaker_vars(vars: &SpawnVars) -> Option<MapSpeaker> {
+    let (raw_noise, has_noise) = spawn_string(vars, "noise", "NOSOUND");
+    let trimmed = raw_noise.trim();
+    if !has_noise
+        || trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NOSOUND")
+        || trimmed.starts_with('*')
+    {
+        return None;
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_start_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+    let noise = if stripped.to_ascii_lowercase().contains(".wav") {
+        stripped.to_owned()
+    } else {
+        format!("{stripped}.wav")
+    };
+
+    let (origin, _) = spawn_vector(vars, "origin", "0 0 0");
+    let (spawnflags, _) = spawn_int(vars, "spawnflags", "0");
+    let (wait, _) = spawn_float(vars, "wait", "0");
+    let (random, _) = spawn_float(vars, "random", "0");
+
+    Some(MapSpeaker {
+        origin,
+        noise,
+        spawnflags,
+        wait: if wait.is_finite() && wait > 0.0 {
+            wait
+        } else {
+            0.0
+        },
+        random: if random.is_finite() && random > 0.0 {
+            random
+        } else {
+            0.0
+        },
+    })
+}
+
+/// Parse all playable `target_speaker` entities from a BSP entity lump
+/// (`SP_target_speaker` in `code/game/g_target.c`).
+#[cfg(test)]
+pub(crate) fn parse_target_speakers(entity_string: &str) -> Vec<MapSpeaker> {
+    parse_entity_lump(entity_string)
+        .iter()
+        .filter(|vars| {
+            let (classname, present) = spawn_string(vars, "classname", "");
+            present && classname.eq_ignore_ascii_case("target_speaker")
+        })
+        .filter_map(parse_target_speaker_vars)
+        .collect()
+}
+
 /// Client-side simulation of map brush triggers (`trigger_push`,
-/// `trigger_teleport`, `trigger_hurt`) and pickup items with authentic
-/// `ioq3_game` physics and respawn timers.
+/// `trigger_teleport`, `trigger_hurt`), pickup items with authentic
+/// `ioq3_game` physics and respawn timers, and `target_speaker` ambient emitters.
 #[derive(Clone, Debug)]
 pub(crate) struct WorldTriggerSim {
     world_entities: Vec<GEntity>,
@@ -686,6 +799,7 @@ pub(crate) struct WorldTriggerSim {
     teleporters: Vec<TeleporterTrigger>,
     hurt_triggers: Vec<HurtTrigger>,
     items: Vec<WorldItem>,
+    speakers: Vec<MapSpeaker>,
     item_rules: ItemRules,
     prng_seed: i32,
 }
@@ -873,6 +987,7 @@ impl WorldTriggerSim {
         let mut pending_teleport: Vec<usize> = Vec::new();
         let mut hurt_triggers: Vec<HurtTrigger> = Vec::new();
         let mut items: Vec<WorldItem> = Vec::new();
+        let mut speakers: Vec<MapSpeaker> = Vec::new();
         let mut prng_seed = DEFAULT_PRNG_SEED;
         let mut next_entity_num = MAX_CLIENTS;
 
@@ -949,6 +1064,13 @@ impl WorldTriggerSim {
                 continue;
             }
 
+            if classname.eq_ignore_ascii_case("target_speaker") {
+                if let Some(speaker) = parse_target_speaker_vars(vars) {
+                    speakers.push(speaker);
+                }
+                continue;
+            }
+
             // Retain target entities (`target_position`, `misc_teleporter_dest`,
             // `info_notnull`, or any named origin) so `aim_at_target` and
             // `trigger_teleport_touch` resolve targets via `pick_target`.
@@ -969,6 +1091,7 @@ impl WorldTriggerSim {
             teleporters,
             hurt_triggers,
             items,
+            speakers,
             item_rules: ItemRules::default(),
             prng_seed,
         }
@@ -1006,6 +1129,11 @@ impl WorldTriggerSim {
     /// stable index order.
     pub(crate) fn items(&self) -> &[WorldItem] {
         &self.items
+    }
+
+    /// Returns all parsed BSP `target_speaker` ambient sound emitters on the map.
+    pub(crate) fn speakers(&self) -> &[MapSpeaker] {
+        &self.speakers
     }
 
     /// Iterates over `(world_item_index, &WorldItem)` for all currently active

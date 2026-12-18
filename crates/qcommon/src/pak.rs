@@ -496,9 +496,70 @@ fn file_list_from_archives(archives: &[PakArchive], dir: &str, ext: &str) -> Vec
     names
 }
 
+/// Resolve a relative Quake asset path under `basedir`, matching path separators
+/// (`\`, `:`, `/`) and falling back to case-insensitive segment lookup on
+/// case-sensitive filesystems. Rejects path traversal (`..`), empty segments, and
+/// absolute paths.
+fn resolve_loose_path(basedir: &Path, entry_name: &str) -> Option<PathBuf> {
+    let trimmed = entry_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '\\' | ':' => '/',
+            _ => c,
+        })
+        .collect();
+    let rel = normalized.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+
+    // Fast path: exact case match.
+    let mut exact = basedir.to_path_buf();
+    for seg in &segments {
+        exact.push(seg);
+    }
+    if exact.is_file() {
+        return Some(exact);
+    }
+
+    // Case-insensitive segment walk for Linux/Unix filesystems when a user drops
+    // e.g. `music/SONIC5.WAV` vs `music/sonic5.wav`.
+    let mut current = basedir.to_path_buf();
+    for seg in &segments {
+        let direct = current.join(seg);
+        if direct.exists() {
+            current = direct;
+            continue;
+        }
+        let entries = fs::read_dir(&current).ok()?;
+        let mut matched = None;
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(seg)) {
+                matched = Some(entry.path());
+                break;
+            }
+        }
+        current = matched?;
+    }
+    current.is_file().then_some(current)
+}
+
 /// Collection of `.pk3` archives in a base directory.
 #[derive(Debug)]
 pub struct PakSet {
+    basedir: Option<PathBuf>,
     archives: Vec<PakArchive>,
 }
 
@@ -513,13 +574,22 @@ impl PakSet {
         if archives.is_empty() {
             return err(format!("no .pk3 files found in {}", basedir.display()));
         }
-        Ok(Self { archives })
+        Ok(Self {
+            basedir: Some(basedir.to_path_buf()),
+            archives,
+        })
     }
 
     pub(crate) fn empty() -> Self {
         Self {
+            basedir: None,
             archives: Vec::new(),
         }
+    }
+
+    /// Base directory from which this archive set was opened, if any.
+    pub fn basedir(&self) -> Option<&Path> {
+        self.basedir.as_deref()
     }
 
     /// Append the archives from `basedir` (in filename order) and return their
@@ -544,6 +614,38 @@ impl PakSet {
             .iter()
             .map(|archive| archive.name.clone())
             .collect()
+    }
+
+    /// Read a loose file from [`Self::basedir`], if present (case- and
+    /// separator-insensitive, rejecting path traversal).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the loose file exists but cannot be read.
+    pub fn read_loose_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let Some(basedir) = self.basedir.as_deref() else {
+            return Ok(None);
+        };
+        let Some(path) = resolve_loose_path(basedir, entry_name) else {
+            return Ok(None);
+        };
+        let bytes =
+            fs::read(&path).map_err(|e| AssetError(format!("read {}: {e}", path.display())))?;
+        Ok(Some(bytes))
+    }
+
+    /// Read one file from the base directory (loose file) first, falling back to
+    /// the highest-priority `.pk3` archive, matching authentic ioquake3
+    /// `FS_FOpenFileRead` precedence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on loose-file I/O or archive decompression errors.
+    pub fn read_file_with_loose(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        if let Some(bytes) = self.read_loose_file(entry_name)? {
+            return Ok(Some(bytes));
+        }
+        self.read_file(entry_name)
     }
 
     /// Read one file from the highest-priority (latest) archive containing it.

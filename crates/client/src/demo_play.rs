@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ioq3_cgame::cg_runtime::{CgFrameReport, CgRuntime, CgRuntimeConfig};
+use ioq3_cgame::cg_snapshot::CS_MUSIC;
 use ioq3_cgame::cg_view::PmovePredictor;
 use ioq3_cgame::cl_demo_rec::{
     DEFAULT_DEMO_PROTOCOL, DEMO_EXTENSION, DemoPlaybackError, DemoRecordError, DemoRecorder,
@@ -173,6 +174,8 @@ pub(crate) struct ClientDemoPlayer {
     mode: DemoMode,
     state: PlaybackState,
     map_name: String,
+    last_music: Option<String>,
+    pending_music: Option<String>,
     packets_read: usize,
     frames_rendered: u32,
     server_time: i32,
@@ -219,6 +222,8 @@ impl ClientDemoPlayer {
             mode,
             state: PlaybackState::WaitingForGamestate,
             map_name: String::new(),
+            last_music: None,
+            pending_music: None,
             packets_read: 0,
             frames_rendered: 0,
             server_time: 0,
@@ -299,6 +304,7 @@ impl ClientDemoPlayer {
             &mut predictor,
             renderer,
         );
+        self.refresh_music_from_configstrings();
 
         let frame_duration_ms = if step_dt_ms > 0 {
             f64::from(step_dt_ms)
@@ -319,6 +325,11 @@ impl ClientDemoPlayer {
     #[must_use]
     pub(crate) fn map_name(&self) -> &str {
         &self.map_name
+    }
+
+    /// Take the latest pending `CS_MUSIC` configstring change emitted by the demo, if any.
+    pub(crate) fn take_music_change(&mut self) -> Option<String> {
+        self.pending_music.take()
     }
 
     /// Total `.dm_68`/`.dm_71` packets read and parsed so far (including gamestate packets).
@@ -420,6 +431,7 @@ impl ClientDemoPlayer {
             self.state = PlaybackState::Primed;
             self.first_snapshot_time = None;
             self.latest_snapshot_time = None;
+            self.refresh_music_from_configstrings();
         }
 
         if let Some(ref snap) = outcome.snapshot {
@@ -433,6 +445,23 @@ impl ClientDemoPlayer {
                 self.server_time = snap.server_time;
             }
         }
+    }
+
+    fn refresh_music_from_configstrings(&mut self) {
+        let current = self
+            .runtime
+            .configstrings
+            .get(CS_MUSIC)
+            .unwrap_or_default()
+            .trim();
+        if self.last_music.as_deref() == Some(current) {
+            return;
+        }
+        if self.last_music.is_none() && current.is_empty() {
+            return;
+        }
+        self.last_music = Some(current.to_owned());
+        self.pending_music = Some(current.to_owned());
     }
 
     fn advance_timedemo_packet(&mut self) -> PacketAdvance {

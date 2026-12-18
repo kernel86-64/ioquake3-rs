@@ -21,6 +21,8 @@ use ioq3_sound::music::{DEFAULT_MUSIC_VOLUME, MusicPhase};
 #[cfg(test)]
 use ioq3_sound::wav::SoundError;
 
+use crate::world_sim::MapSpeaker;
+
 /// SDL2 audio subsystem init flag (`SDL_INIT_AUDIO` in `SDL.h`).
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 
@@ -756,9 +758,15 @@ impl ClientAudio {
         self.play_at(origin, sfx);
     }
 
-    /// Lazily register and cache `path` from `paks`, returning its [`SfxHandle`].
+    /// Lazily register and cache `path` from `paks` (checking loose files in `basedir`
+    /// before `.pk3` archives), returning its [`SfxHandle`].
     pub(crate) fn register_sound(&mut self, paks: &PakSet, path: &str) -> SfxHandle {
         register_from_pak(&mut self.sound, paks, path)
+    }
+
+    /// Return `true` when `sfx` resolved to the fallback default sound (missing/invalid WAV).
+    pub(crate) fn is_default_sound(&self, sfx: SfxHandle) -> bool {
+        self.sound.is_default_sound(sfx)
     }
 
     /// Set the master output volume multiplier (`s_volume`, clamped to `0.0..=4.0`).
@@ -920,11 +928,174 @@ impl ClientAudio {
     }
 }
 
+/// First entity slot reserved for BSP `target_speaker` ambient loops (`512..1024`),
+/// disjoint from listener (`0`), arena bots (`1..64`), and projectiles (`256..512`).
+const SPEAKER_LOOP_ENTITY_BASE: i32 = 512;
+/// Maximum number of concurrent `target_speaker` loop slots (`1024 - 512 = 512`).
+const MAX_SPEAKER_LOOP_ENTITIES: usize = 512;
+/// Minimum periodic `target_speaker` repeat interval in milliseconds (`0.1` s).
+const MIN_PERIODIC_SPEAKER_DELAY_MS: i32 = 100;
+
+#[derive(Debug, Clone, Copy)]
+struct LoopedSpeaker {
+    origin: [f32; 3],
+    global: bool,
+    sfx: SfxHandle,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeriodicSpeaker {
+    origin: [f32; 3],
+    global: bool,
+    sfx: SfxHandle,
+    wait_seconds: f32,
+    random_seconds: f32,
+    next_trigger_ms: i32,
+}
+
+/// Registered BSP `target_speaker` ambient audio controller (`SP_target_speaker` +
+/// `CG_EntityEffects` + `CG_Speaker` in authentic ioquake3).
+#[derive(Debug, Default)]
+pub(crate) struct MapSpeakerAudio {
+    looped: Vec<LoopedSpeaker>,
+    periodic: Vec<PeriodicSpeaker>,
+    rng_state: u32,
+}
+
+impl MapSpeakerAudio {
+    /// Register all playable `LOOPED_ON` and periodic (`wait > 0`) BSP `target_speaker`
+    /// entities against `audio`, safely skipping missing or unreadable sound files.
+    pub(crate) fn from_speakers(
+        speakers: &[MapSpeaker],
+        paks: &PakSet,
+        audio: &mut ClientAudio,
+        initial_now_ms: i32,
+    ) -> Self {
+        let mut controller = Self {
+            looped: Vec::new(),
+            periodic: Vec::new(),
+            rng_state: 0x50ea_7e51,
+        };
+
+        for speaker in speakers {
+            if !speaker.is_looped_on() && !speaker.is_periodic() {
+                continue;
+            }
+            let sfx = audio.register_sound(paks, &speaker.noise);
+            if audio.is_default_sound(sfx) {
+                continue;
+            }
+            if speaker.is_looped_on() {
+                if controller.looped.len() < MAX_SPEAKER_LOOP_ENTITIES {
+                    controller.looped.push(LoopedSpeaker {
+                        origin: speaker.origin,
+                        global: speaker.is_global(),
+                        sfx,
+                    });
+                }
+            } else if speaker.is_periodic() {
+                let delay_ms = controller.next_delay_ms(speaker.wait, speaker.random);
+                controller.periodic.push(PeriodicSpeaker {
+                    origin: speaker.origin,
+                    global: speaker.is_global(),
+                    sfx,
+                    wait_seconds: speaker.wait,
+                    random_seconds: speaker.random,
+                    next_trigger_ms: initial_now_ms.saturating_add(delay_ms),
+                });
+            }
+        }
+
+        controller
+    }
+
+    /// Submit active `LOOPED_ON` speaker loops and trigger due periodic speakers for this frame.
+    pub(crate) fn submit_frame(
+        &mut self,
+        audio: &mut ClientAudio,
+        listener_origin: [f32; 3],
+        now_ms: i32,
+    ) {
+        for (idx, speaker) in self.looped.iter().enumerate() {
+            if let Ok(offset) = i32::try_from(idx) {
+                let origin = if speaker.global {
+                    listener_origin
+                } else {
+                    speaker.origin
+                };
+                audio.add_loop_sound(
+                    SPEAKER_LOOP_ENTITY_BASE.saturating_add(offset),
+                    origin,
+                    [0.0; 3],
+                    speaker.sfx,
+                );
+            }
+        }
+
+        for idx in 0..self.periodic.len() {
+            if now_ms < self.periodic[idx].next_trigger_ms {
+                continue;
+            }
+            let speaker = self.periodic[idx];
+            if speaker.global {
+                audio.play_local(speaker.sfx);
+            } else {
+                audio.play_at(speaker.origin, speaker.sfx);
+            }
+            let delay_ms = self.next_delay_ms(speaker.wait_seconds, speaker.random_seconds);
+            self.periodic[idx].next_trigger_ms = now_ms.saturating_add(delay_ms);
+        }
+    }
+
+    /// Number of registered continuous `LOOPED_ON` speakers.
+    #[cfg(test)]
+    pub(crate) fn looped_count(&self) -> usize {
+        self.looped.len()
+    }
+
+    /// Number of registered periodic (`wait > 0`) speakers.
+    #[cfg(test)]
+    pub(crate) fn periodic_count(&self) -> usize {
+        self.periodic.len()
+    }
+
+    /// Scheduled trigger timestamp (ms) of the `idx`-th periodic speaker.
+    #[cfg(test)]
+    pub(crate) fn periodic_next_trigger_ms(&self, idx: usize) -> Option<i32> {
+        self.periodic.get(idx).map(|s| s.next_trigger_ms)
+    }
+
+    /// Pseudo-random value in `[-1.0, 1.0]`, mirroring Q3A `crandom()`.
+    fn next_crandom(&mut self) -> f32 {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        let bits = (self.rng_state >> 16) & 0x7fff;
+        let unit = f32::from(u16::try_from(bits).unwrap_or(0)) / 32767.0_f32;
+        unit * 2.0_f32 - 1.0_f32
+    }
+
+    /// Compute the next periodic repeat delay in milliseconds (`wait + random * crandom()`).
+    fn next_delay_ms(&mut self, wait_seconds: f32, random_seconds: f32) -> i32 {
+        let jitter = if random_seconds > 0.0 {
+            random_seconds * self.next_crandom()
+        } else {
+            0.0
+        };
+        let seconds = (wait_seconds + jitter).max(0.1_f32);
+        let ms = f64_to_usize_trunc((f64::from(seconds) * 1000.0).round());
+        i32::try_from(ms)
+            .unwrap_or(i32::MAX)
+            .max(MIN_PERIODIC_SPEAKER_DELAY_MS)
+    }
+}
+
 fn register_from_pak(sound: &mut SoundSystem, paks: &PakSet, path: &str) -> SfxHandle {
     if let Some(existing) = sound.lookup_sound(path) {
         return existing;
     }
-    let wav_bytes = paks.read_file(path).ok().flatten();
+    let wav_bytes = paks.read_file_with_loose(path).ok().flatten();
     sound.register_sound_wav_or_default(path, wav_bytes.as_deref())
 }
 
@@ -941,7 +1112,7 @@ fn same_music_path(a: &str, b: &str) -> bool {
 fn read_music_wav_from_paks(paks: &PakSet, path: &str) -> Option<Vec<u8>> {
     let normalized = normalize_music_path(path);
     for candidate in resolve_codec_candidates(&normalized, &["wav"]) {
-        if let Ok(Some(bytes)) = paks.read_file(&candidate) {
+        if let Ok(Some(bytes)) = paks.read_file_with_loose(&candidate) {
             return Some(bytes);
         }
     }
@@ -1976,5 +2147,319 @@ mod tests {
             .start_background_track(&paks, "", "")
             .expect("empty intro stops music without error");
         assert_eq!(audio.music_phase(), MusicPhase::Stopped);
+    }
+
+    /// Minimal 22-byte valid empty ZIP archive (`pak0.pk3`) so `PakSet::open`
+    /// succeeds on a synthetic test `basedir`.
+    const EMPTY_ZIP_EOCD: [u8; 22] = [
+        0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    fn make_temp_basedir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ioq3_audio_test_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp basedir");
+        std::fs::write(dir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write empty pak0.pk3");
+        dir
+    }
+
+    #[test]
+    fn loose_basedir_music_wav_loads_and_plays_via_start_background_track() {
+        let basedir = make_temp_basedir("loose_music");
+        let music_dir = basedir.join("music");
+        let sound_dir = basedir.join("sound").join("world");
+        std::fs::create_dir_all(&music_dir).expect("create music dir");
+        std::fs::create_dir_all(&sound_dir).expect("create sound/world dir");
+
+        let intro_wav = build_stereo_wav(&[[6_000, -6_000]; 220], 11_025);
+        let loop_wav = build_stereo_wav(&[[14_000, -14_000]; 441], 22_050);
+        let ambient_wav = build_stereo_wav(&[[9_000, 9_000]; 512], OUTPUT_SAMPLE_RATE);
+
+        std::fs::write(music_dir.join("test.wav"), &intro_wav).expect("write loose test.wav");
+        // Test case-insensitive loose file matching on Linux (`LOOP_TRACK.WAV` vs `loop_track`).
+        std::fs::write(music_dir.join("LOOP_TRACK.WAV"), &loop_wav)
+            .expect("write loose LOOP_TRACK.WAV");
+        std::fs::write(sound_dir.join("custom_drone.wav"), &ambient_wav)
+            .expect("write loose custom_drone.wav");
+
+        let paks = PakSet::open(&basedir).expect("open synthetic basedir pakset");
+        assert_eq!(paks.basedir(), Some(basedir.as_path()));
+        // Path traversal must be rejected safely.
+        assert_eq!(
+            paks.read_loose_file("../etc/passwd")
+                .expect("traversal returns None"),
+            None
+        );
+
+        let mut audio = ClientAudio::open_headless(None);
+        audio.set_music_volume(1.0);
+        audio
+            .start_background_track(&paks, "music\\test", "music/loop_track")
+            .expect("loose basedir music WAV pair must load and start");
+        assert_eq!(audio.music_phase(), MusicPhase::Intro);
+
+        // Mix intro frames.
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.005);
+        assert_nonzero_stereo(&audio, "loose basedir music intro");
+
+        // Cross into the loose loop track.
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_eq!(
+            audio.music_phase(),
+            MusicPhase::Looping,
+            "loose intro must transition into loose case-insensitive loop track"
+        );
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.02);
+        assert_nonzero_stereo(&audio, "loose basedir music loop");
+
+        // Loose sound/world/*.wav also registers via `register_sound` without falling back to default.
+        let sfx = audio.register_sound(&paks, "sound/world/custom_drone.wav");
+        assert!(
+            !audio.is_default_sound(sfx),
+            "loose basedir sound WAV must register as a real sound"
+        );
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn target_speaker_bsp_parsing_looped_global_and_periodic() {
+        use crate::world_sim::{
+            SPEAKER_ACTIVATOR, SPEAKER_GLOBAL, SPEAKER_LOOPED_OFF, SPEAKER_LOOPED_ON,
+            parse_target_speakers,
+        };
+
+        let entity_lump = r#"
+        {
+            "classname" "worldspawn"
+            "music" "music\sonic5.wav"
+        }
+        {
+            "classname" "target_speaker"
+            "origin" "100 200 50"
+            "spawnflags" "1"
+            "noise" "sound\world\fire1"
+        }
+        {
+            "classname" "target_speaker"
+            "origin" "-1024 64 384"
+            "spawnflags" "5"
+            "noise" "/sound/world/drone6.wav"
+        }
+        {
+            "classname" "target_speaker"
+            "origin" "1280 64 -112"
+            "noise" "sound/world/growl3.wav"
+            "wait" "20"
+            "random" "15"
+        }
+        {
+            "classname" "target_speaker"
+            "origin" "0 0 0"
+            "spawnflags" "2"
+            "noise" "sound/world/klaxon1.wav"
+        }
+        {
+            "classname" "target_speaker"
+            "origin" "0 0 0"
+            "spawnflags" "8"
+            "noise" "*falling1.wav"
+        }
+        {
+            "classname" "target_speaker"
+            "origin" "0 0 0"
+            "noise" "NOSOUND"
+        }
+        "#;
+
+        let speakers = parse_target_speakers(entity_lump);
+        assert_eq!(
+            speakers.len(),
+            4,
+            "client-relative '*' and NOSOUND speakers must be skipped, keeping 4 valid speakers"
+        );
+
+        // 1: LOOPED_ON with backslash + missing .wav normalized.
+        assert_eq!(speakers[0].origin, [100.0, 200.0, 50.0]);
+        assert_eq!(speakers[0].noise, "sound/world/fire1.wav");
+        assert_eq!(speakers[0].spawnflags, SPEAKER_LOOPED_ON);
+        assert!(speakers[0].is_looped_on());
+        assert!(!speakers[0].is_global());
+        assert!(!speakers[0].is_periodic());
+
+        // 2: LOOPED_ON | GLOBAL (5) with leading slash stripped.
+        assert_eq!(speakers[1].noise, "sound/world/drone6.wav");
+        assert_eq!(speakers[1].spawnflags, SPEAKER_LOOPED_ON | SPEAKER_GLOBAL);
+        assert!(speakers[1].is_looped_on());
+        assert!(speakers[1].is_global());
+        assert!(!speakers[1].is_periodic());
+
+        // 3: Periodic (wait=20, random=15).
+        assert_eq!(speakers[2].noise, "sound/world/growl3.wav");
+        assert!(speakers[2].is_periodic());
+        assert!((speakers[2].wait - 20.0).abs() < 1e-6);
+        assert!((speakers[2].random - 15.0).abs() < 1e-6);
+
+        // 4: LOOPED_OFF (2) — neither looped_on nor periodic.
+        assert_eq!(speakers[3].spawnflags, SPEAKER_LOOPED_OFF);
+        assert!(speakers[3].is_looped_off());
+        assert!(!speakers[3].is_looped_on());
+        assert!(!speakers[3].is_periodic());
+        assert_ne!(
+            speakers[3].spawnflags & SPEAKER_ACTIVATOR,
+            SPEAKER_ACTIVATOR
+        );
+    }
+
+    #[test]
+    fn target_speaker_periodic_triggers_at_authentic_wait_random_intervals() {
+        use crate::world_sim::parse_target_speakers;
+
+        let basedir = make_temp_basedir("periodic_speaker");
+        let sound_dir = basedir.join("sound").join("world");
+        std::fs::create_dir_all(&sound_dir).expect("create sound/world");
+        let wav = build_stereo_wav(&[[12_000, 12_000]; 1024], OUTPUT_SAMPLE_RATE);
+        std::fs::write(sound_dir.join("growl3.wav"), &wav).expect("write growl3.wav");
+
+        let paks = PakSet::open(&basedir).expect("open synthetic pakset");
+        let mut audio = ClientAudio::open_headless(None);
+
+        let speakers = parse_target_speakers(
+            r#"
+            {
+                "classname" "target_speaker"
+                "origin" "64 0 0"
+                "noise" "sound/world/growl3.wav"
+                "wait" "5"
+                "random" "2"
+            }
+            "#,
+        );
+        let start_ms = 1_000;
+        let mut map_speakers =
+            MapSpeakerAudio::from_speakers(&speakers, &paks, &mut audio, start_ms);
+        assert_eq!(map_speakers.looped_count(), 0);
+        assert_eq!(map_speakers.periodic_count(), 1);
+
+        let first_due = map_speakers
+            .periodic_next_trigger_ms(0)
+            .expect("periodic speaker scheduled");
+        // Interval must be within wait ± random = [3000, 7000] ms after start_ms.
+        let first_delta = first_due - start_ms;
+        assert!(
+            (3_000..=7_000).contains(&first_delta),
+            "first trigger delta {first_delta} ms must lie within wait ± random (3000..=7000)"
+        );
+
+        // Before `first_due`, no channel should fire.
+        map_speakers.submit_frame(&mut audio, [0.0; 3], first_due - 1);
+        assert_eq!(
+            audio.sound().active_channel_count(),
+            0,
+            "periodic speaker must not fire before scheduled trigger time"
+        );
+
+        // At `first_due`, the speaker fires and reschedules within wait ± random.
+        map_speakers.submit_frame(&mut audio, [0.0; 3], first_due);
+        assert_eq!(
+            audio.sound().active_channel_count(),
+            1,
+            "periodic speaker must start a 3D sound channel at due timestamp"
+        );
+        let second_due = map_speakers
+            .periodic_next_trigger_ms(0)
+            .expect("second trigger scheduled");
+        let second_delta = second_due - first_due;
+        assert!(
+            (3_000..=7_000).contains(&second_delta),
+            "second trigger delta {second_delta} ms must lie within wait ± random (3000..=7000)"
+        );
+
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&audio, "periodic target_speaker playback");
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn real_q3a_map_speakers_register_and_mix_3d_looping_audio() {
+        use ioq3_qcommon::cm_load::ClipMap;
+
+        use crate::world_sim::parse_target_speakers;
+
+        let Some(paks) = open_real_paks() else {
+            return;
+        };
+
+        // 1. q3dm1 ("Arena Gate"): LOOPED_ON fire1.wav torches near the arena.
+        let arena_gate_bsp = paks.load_bsp("q3dm1").expect("load q3dm1.bsp");
+        let arena_gate_clip = ClipMap::load(&arena_gate_bsp).expect("parse q3dm1 ClipMap");
+        let arena_gate_speakers = parse_target_speakers(&arena_gate_clip.entity_string);
+        let first_torch = arena_gate_speakers
+            .iter()
+            .find(|s| s.is_looped_on())
+            .expect("q3dm1 must have LOOPED_ON target_speaker entities");
+
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+        let mut arena_gate_audio =
+            MapSpeakerAudio::from_speakers(&arena_gate_speakers, &paks, &mut audio, 0);
+        assert!(
+            arena_gate_audio.looped_count() >= 8,
+            "q3dm1 should register >= 8 looped fire speakers, got {}",
+            arena_gate_audio.looped_count()
+        );
+
+        // Place listener 100 units from the first torch and verify 3D looping PCM output.
+        let near_torch = [
+            first_torch.origin[0] + 100.0,
+            first_torch.origin[1],
+            first_torch.origin[2],
+        ];
+        audio.clear_looping_sounds();
+        arena_gate_audio.submit_frame(&mut audio, near_torch, 100);
+        audio.update(near_torch, IDENTITY_AXIS, 0.05);
+        assert_nonzero_stereo(&audio, "q3dm1 target_speaker 3D looping torch audio");
+
+        // 2. q3dm7 ("Temple of Retribution"): multiple looped fire speakers register cleanly.
+        let temple_bsp = paks.load_bsp("q3dm7").expect("load q3dm7.bsp");
+        let temple_clip = ClipMap::load(&temple_bsp).expect("parse q3dm7 ClipMap");
+        let temple_speakers = parse_target_speakers(&temple_clip.entity_string);
+        audio.stop_all();
+        let temple_audio = MapSpeakerAudio::from_speakers(&temple_speakers, &paks, &mut audio, 0);
+        assert!(
+            temple_audio.looped_count() >= 10,
+            "q3dm7 should register >= 10 looped ambient speakers, got {}",
+            temple_audio.looped_count()
+        );
+
+        // 3. q3dm17 ("The Longest Yard"): has GLOBAL (spawnflags=5) drone6/evil + periodic growls.
+        let yard_bsp = paks.load_bsp("q3dm17").expect("load q3dm17.bsp");
+        let yard_clip = ClipMap::load(&yard_bsp).expect("parse q3dm17 ClipMap");
+        let yard_speakers = parse_target_speakers(&yard_clip.entity_string);
+        assert!(
+            yard_speakers
+                .iter()
+                .any(|s| s.is_looped_on() && s.is_global()),
+            "q3dm17 must have GLOBAL LOOPED_ON speakers (drone6/evil)"
+        );
+        audio.stop_all();
+        let mut yard_audio = MapSpeakerAudio::from_speakers(&yard_speakers, &paks, &mut audio, 0);
+        assert!(
+            yard_audio.periodic_count() >= 4,
+            "q3dm17 should register >= 4 periodic growl speakers, got {}",
+            yard_audio.periodic_count()
+        );
+
+        // Even 20,000 units away from the map, GLOBAL (spawnflags & 4) loops stay centered & audible.
+        let far_away = [20_000.0, 20_000.0, 20_000.0];
+        audio.clear_looping_sounds();
+        yard_audio.submit_frame(&mut audio, far_away, 100);
+        audio.update(far_away, IDENTITY_AXIS, 0.05);
+        assert_nonzero_stereo(&audio, "q3dm17 GLOBAL target_speaker ambient audio");
     }
 }

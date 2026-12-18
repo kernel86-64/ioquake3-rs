@@ -17,7 +17,9 @@ use std::collections::VecDeque;
 
 use ioq3_cgame::cg_draw::HudToggle;
 use ioq3_cgame::cg_runtime::{CgFrameReport, CgRuntime, CgRuntimeConfig};
-use ioq3_cgame::cg_snapshot::{CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command};
+use ioq3_cgame::cg_snapshot::{
+    CS_MUSIC, CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command,
+};
 use ioq3_cgame::cg_view::{CameraMode, DEFAULT_FOV, PmovePredictor};
 use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS};
 use ioq3_qcommon::cm_load::ClipMap;
@@ -94,6 +96,8 @@ impl MpWorldConfig {
 pub(crate) enum MpFrameEvent {
     /// Server advertised a new active map name in `CS_SERVERINFO` (`mapname`).
     MapChanged(String),
+    /// Server updated `CS_MUSIC` (either via `SVC_GAMESTATE` or `cs 2` server command).
+    MusicChanged(String),
     /// Server console or notification print message (`print` reliable command or OOB `print`).
     ServerPrint(String),
     /// Center-screen announcement banner (`cp` reliable command).
@@ -157,6 +161,7 @@ pub(crate) struct MpWorldClient {
     cgame: CgRuntime,
     config: MpWorldConfig,
     current_map: Option<String>,
+    current_music: Option<String>,
     server_id: i32,
     server_time_delta: Option<i32>,
     latest_server_time: Option<i32>,
@@ -187,6 +192,7 @@ impl MpWorldClient {
             cgame,
             config,
             current_map: initial_map,
+            current_music: None,
             server_id: initial_server_id,
             server_time_delta: None,
             latest_server_time: None,
@@ -387,6 +393,13 @@ impl MpWorldClient {
             self.refresh_server_id_from_configstrings();
             let gamestate_map = self.cgame.server_info.map_name.clone();
             self.record_map_if_changed(&gamestate_map, events);
+            let gamestate_music = self
+                .cgame
+                .configstrings
+                .get(CS_MUSIC)
+                .unwrap_or_default()
+                .to_owned();
+            self.record_music_if_changed(&gamestate_music, events);
         }
 
         let mut cmd_strings = Vec::with_capacity(outcome.server_commands.len());
@@ -430,6 +443,8 @@ impl MpWorldClient {
                     if let Some(new_map) = extract_info_key(&value, b"mapname") {
                         self.record_map_if_changed(&new_map, events);
                     }
+                } else if index == CS_MUSIC {
+                    self.record_music_if_changed(&value, events);
                 } else if index == CS_SYSTEMINFO
                     && let Some(id_str) = extract_info_key(&value, b"sv_serverid")
                     && let Ok(parsed_id) = id_str.trim().parse::<i32>()
@@ -452,6 +467,18 @@ impl MpWorldClient {
             self.current_map = Some(map_name.to_owned());
             events.push(MpFrameEvent::MapChanged(map_name.to_owned()));
         }
+    }
+
+    fn record_music_if_changed(&mut self, music: &str, events: &mut Vec<MpFrameEvent>) {
+        let trimmed = music.trim();
+        if self.current_music.as_deref() == Some(trimmed) {
+            return;
+        }
+        if self.current_music.is_none() && trimmed.is_empty() {
+            return;
+        }
+        self.current_music = Some(trimmed.to_owned());
+        events.push(MpFrameEvent::MusicChanged(trimmed.to_owned()));
     }
 
     fn refresh_server_id_from_configstrings(&mut self) {
@@ -579,6 +606,7 @@ impl MpWorldClient {
 
     fn clear_session_runtime_state(&mut self) {
         self.current_map = None;
+        self.current_music = None;
         self.server_id = 0;
         self.server_time_delta = None;
         self.latest_server_time = None;
