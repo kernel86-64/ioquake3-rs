@@ -5,6 +5,7 @@ pub mod sv_ccmds;
 pub mod sv_client;
 pub mod sv_game;
 pub mod sv_init;
+pub mod sv_loopback;
 pub mod sv_main;
 pub mod sv_rotation;
 pub mod sv_snapshot;
