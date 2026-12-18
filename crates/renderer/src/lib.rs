@@ -7,6 +7,7 @@ pub mod effects;
 pub mod flares;
 pub mod font;
 pub mod frustum;
+pub mod gl2_fbo;
 pub mod gl2_math;
 pub mod gl_state;
 pub mod image_loaders;
