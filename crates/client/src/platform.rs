@@ -20,7 +20,7 @@ use ioq3_game::bg_public::{
 };
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
-use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
+use ioq3_q3ui::ui_vm::{UiBackgroundTrackEvent, UiVmHost, UiVmRuntime};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 use ioq3_qcommon::msg::UserCmd;
@@ -32,6 +32,7 @@ use ioq3_renderer::{
     Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity, RefEntityType,
     RefExport, SkyRenderMode, StereoFrame,
 };
+use ioq3_sound::dma::SoundChannelKind;
 
 use crate::audio::{ClientAudio, WeaponLoopActivity};
 use crate::bots::{BotArena, BotHitResult, BotModelAssets};
@@ -1123,6 +1124,28 @@ fn sync_console_cvars_to_host(console: &ConsoleState, host: &mut UiVmHost) {
     }
 }
 
+fn drain_ui_sounds(runtime: &mut UiVmRuntime<'_>, audio: &mut ClientAudio, paks: &PakSet) {
+    for (path, channel_raw) in runtime.host.take_pending_local_sounds() {
+        let channel = SoundChannelKind::from_raw(channel_raw);
+        let _ = audio.play_local_sound(paks, &path, channel);
+    }
+    for event in runtime.host.take_pending_background_tracks() {
+        match event {
+            UiBackgroundTrackEvent::Start { intro, loop_track } => {
+                audio.start_background_track(paks, &intro, &loop_track);
+            }
+            UiBackgroundTrackEvent::Stop => {
+                audio.stop_background_track();
+            }
+        }
+    }
+}
+
+fn discard_ui_sounds(runtime: &mut UiVmRuntime<'_>) {
+    let _ = runtime.host.take_pending_local_sounds();
+    let _ = runtime.host.take_pending_background_tracks();
+}
+
 fn ensure_ui_shaders<R: RefExport>(
     runtime: &UiVmRuntime<'_>,
     renderer: &mut R,
@@ -1698,6 +1721,7 @@ fn apply_demo_or_browser_command(
                     console.close();
                     if let Some(runtime) = ui_runtime.as_mut() {
                         let _ = runtime.set_active_menu(UIMENU_NONE);
+                        discard_ui_sounds(runtime);
                         *ui_fullscreen = false;
                     }
                     console.print(&format!("Playing demo {path} (map: {map})\n"));
@@ -1941,6 +1965,7 @@ fn apply_host_command(
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
+                drain_ui_sounds(runtime, audio, paks);
                 *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
             }
             console.print("Disconnected to main menu.\n");
@@ -1976,6 +2001,7 @@ fn apply_host_command(
                     console.close();
                     if let Some(runtime) = ui_runtime.as_mut() {
                         let _ = runtime.set_active_menu(UIMENU_NONE);
+                        discard_ui_sounds(runtime);
                         *ui_fullscreen = false;
                     }
                     console.print(&format!(
@@ -2176,6 +2202,13 @@ pub(crate) fn run_window(
     }
 
     let _ = sync_live_cvars(&console, &mut renderer, &mut audio);
+    if let Some(runtime) = ui_runtime.as_mut() {
+        if conn_state == ClientConnState::Active {
+            discard_ui_sounds(runtime);
+        } else {
+            drain_ui_sounds(runtime, &mut audio, paks);
+        }
+    }
 
     let mut mouse = MouseGuard { enabled: false };
     if config.frames.is_none() {
@@ -2225,22 +2258,25 @@ pub(crate) fn run_window(
                         match conn_state.handle_escape(con_vis, catcher) {
                             EscMenuAction::CloseConsole => console.close(),
                             EscMenuAction::PassEscapeToUi => {
-                                if let Some(runtime) = ui_runtime.as_mut()
-                                    && let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1)
-                                {
-                                    eprintln!("ioquake3: UI ESC event: {error}");
+                                if let Some(runtime) = ui_runtime.as_mut() {
+                                    if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
+                                        eprintln!("ioquake3: UI ESC event: {error}");
+                                    }
+                                    drain_ui_sounds(runtime, &mut audio, paks);
                                 }
                             }
                             EscMenuAction::OpenInGameMenu => {
-                                if let Some(runtime) = ui_runtime.as_mut()
-                                    && let Err(error) = runtime.set_active_menu(UIMENU_INGAME)
-                                {
-                                    eprintln!("ioquake3: UI in-game menu: {error}");
+                                if let Some(runtime) = ui_runtime.as_mut() {
+                                    if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
+                                        eprintln!("ioquake3: UI in-game menu: {error}");
+                                    }
+                                    drain_ui_sounds(runtime, &mut audio, paks);
                                 }
                             }
                             EscMenuAction::IgnoreStayInMainMenu => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
                                     let _ = runtime.set_active_menu(UIMENU_MAIN);
+                                    drain_ui_sounds(runtime, &mut audio, paks);
                                 }
                             }
                         }
@@ -2277,9 +2313,11 @@ pub(crate) fn run_window(
                     if ui_catcher {
                         if let Some(runtime) = ui_runtime.as_mut()
                             && let Some(key) = q3_key_from_sym(sym)
-                            && let Err(error) = runtime.key_event(key, i32::from(down))
                         {
-                            eprintln!("ioquake3: UI key event: {error}");
+                            if let Err(error) = runtime.key_event(key, i32::from(down)) {
+                                eprintln!("ioquake3: UI key event: {error}");
+                            }
+                            drain_ui_sounds(runtime, &mut audio, paks);
                         }
                     } else if conn_state == ClientConnState::Active
                         && let Some(q3_key) = ClientKeyBinds::sdl_sym_to_q3_key(sym)
@@ -2320,10 +2358,11 @@ pub(crate) fn run_window(
                     }
                     let dx = scale_mouse_delta(event.data_i32(28), 640, width_i32);
                     let dy = scale_mouse_delta(event.data_i32(32), 480, height_i32);
-                    if (dx != 0 || dy != 0)
-                        && let Err(error) = runtime.mouse_event(dx, dy)
-                    {
-                        eprintln!("ioquake3: UI mouse event: {error}");
+                    if dx != 0 || dy != 0 {
+                        if let Err(error) = runtime.mouse_event(dx, dy) {
+                            eprintln!("ioquake3: UI mouse event: {error}");
+                        }
+                        drain_ui_sounds(runtime, &mut audio, paks);
                     }
                 }
                 SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
@@ -2337,10 +2376,11 @@ pub(crate) fn run_window(
                         continue;
                     }
                     let down = event.kind == SDL_MOUSEBUTTONDOWN;
-                    if let Some(key) = q3_mouse_key(event.data_u8(16))
-                        && let Err(error) = runtime.key_event(key, i32::from(down))
-                    {
-                        eprintln!("ioquake3: UI mouse key: {error}");
+                    if let Some(key) = q3_mouse_key(event.data_u8(16)) {
+                        if let Err(error) = runtime.key_event(key, i32::from(down)) {
+                            eprintln!("ioquake3: UI mouse key: {error}");
+                        }
+                        drain_ui_sounds(runtime, &mut audio, paks);
                     }
                 }
                 SDL_MOUSEWHEEL => {
@@ -2406,6 +2446,7 @@ pub(crate) fn run_window(
             runtime.set_time_ms(now_i32);
             match runtime.refresh(now_i32) {
                 Ok(_) => {
+                    drain_ui_sounds(runtime, &mut audio, paks);
                     ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
                     sync_host_cvars_to_console(&runtime.host, &mut console);
                     for line in runtime.host.prints.drain(..) {
@@ -2466,6 +2507,7 @@ pub(crate) fn run_window(
             let _ = runtime.set_active_menu(UIMENU_MAIN);
             runtime.set_time_ms(now_i32);
             let _ = runtime.refresh(now_i32);
+            drain_ui_sounds(runtime, &mut audio, paks);
             ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
         }
 
@@ -3478,6 +3520,48 @@ mod tests {
         assert_eq!(
             walk_footsteps, 0,
             "walking with Shift held (BUTTON_WALKING) must suppress footstep events"
+        );
+    }
+
+    #[test]
+    fn drain_ui_sounds_plays_real_ui_qvm_menu_audio_into_client_mixer() {
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real UI audio integration test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 pak set");
+        let mut runtime = open_ui_runtime(&paks, 1280, 720).expect("open vm/ui.qvm runtime");
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        // Refresh emits menu_in_sound; draining plays it into ClientAudio.
+        assert_eq!(runtime.refresh(1000), Ok(0));
+        drain_ui_sounds(&mut runtime, &mut audio, &paks);
+        assert!(
+            audio.sound().active_channel_count() >= 1,
+            "entering main menu should start at least one local audio channel"
+        );
+        audio.update([0.0; 3], axis, 0.05);
+        assert!(
+            audio.last_mixed_pcm().iter().any(|&s| s != 0),
+            "main menu enter sound must mix non-silent PCM"
+        );
+
+        // Arrow navigation emits menu_move_sound; draining plays it immediately.
+        audio.stop_all();
+        assert_eq!(runtime.key_event(133, 1), Ok(0));
+        assert_eq!(runtime.key_event(133, 0), Ok(0));
+        drain_ui_sounds(&mut runtime, &mut audio, &paks);
+        assert_eq!(
+            audio.sound().active_channel_count(),
+            1,
+            "DOWNARROW should queue exactly one menu_move_sound channel"
+        );
+        audio.update([0.0; 3], axis, 0.05);
+        assert!(
+            audio.last_mixed_pcm().iter().any(|&s| s != 0),
+            "menu_move_sound must mix non-silent PCM"
         );
     }
 }

@@ -33,6 +33,15 @@ pub struct CvarValue {
     pub integer: i32,
 }
 
+/// Captured `UI_S_STARTBACKGROUNDTRACK` / `UI_S_STOPBACKGROUNDTRACK` syscall event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiBackgroundTrackEvent {
+    /// `UI_S_STARTBACKGROUNDTRACK(intro, loop_track)`.
+    Start { intro: String, loop_track: String },
+    /// `UI_S_STOPBACKGROUNDTRACK()`.
+    Stop,
+}
+
 /// Syscall host state for the UI QVM.
 #[derive(Debug, Default)]
 pub struct UiVmHost {
@@ -60,10 +69,24 @@ pub struct UiVmHost {
     files: HashMap<i32, (Vec<u8>, usize)>,
     next_file_handle: i32,
     next_shader: i32,
-    next_sound: i32,
+    sound_handles: HashMap<String, i32>,
+    pending_local_sounds: Vec<(String, i32)>,
+    pending_background_tracks: Vec<UiBackgroundTrackEvent>,
     next_model: i32,
     color: Option<[f32; 4]>,
     cdkey: String,
+}
+
+fn normalize_sound_key(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 fn bits_f32(v: i32) -> f32 {
@@ -214,7 +237,6 @@ impl UiVmHost {
             next_cvar_handle: 1,
             next_file_handle: 1,
             next_shader: 1,
-            next_sound: 1,
             next_model: 1,
             cdkey: "2222222222222222".to_string(),
             ..Self::default()
@@ -231,6 +253,46 @@ impl UiVmHost {
     pub fn shader_name(&self, handle: i32) -> Option<&str> {
         let index = usize::try_from(handle.checked_sub(1)?).ok()?;
         self.shaders.get(index).map(String::as_str)
+    }
+
+    /// Return the registered sound path for a 1-based VM `sfxHandle_t`.
+    #[must_use]
+    pub fn sound_name(&self, handle: i32) -> Option<&str> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        self.sounds.get(index).map(String::as_str)
+    }
+
+    /// Drain queued `UI_S_STARTLOCALSOUND` calls as `(sound_path, channel_num)` pairs.
+    pub fn take_pending_local_sounds(&mut self) -> Vec<(String, i32)> {
+        std::mem::take(&mut self.pending_local_sounds)
+    }
+
+    /// Drain queued `UI_S_STARTBACKGROUNDTRACK` / `UI_S_STOPBACKGROUNDTRACK` calls.
+    pub fn take_pending_background_tracks(&mut self) -> Vec<UiBackgroundTrackEvent> {
+        std::mem::take(&mut self.pending_background_tracks)
+    }
+
+    fn register_sound(&mut self, name: String) -> i32 {
+        if name.is_empty() {
+            return 0;
+        }
+        let key = normalize_sound_key(&name);
+        if let Some(&existing) = self.sound_handles.get(&key) {
+            return existing;
+        }
+        if let Some(pos) = self
+            .sounds
+            .iter()
+            .position(|existing| normalize_sound_key(existing) == key)
+        {
+            let handle = i32::try_from(pos.saturating_add(1)).unwrap_or(i32::MAX);
+            self.sound_handles.insert(key, handle);
+            return handle;
+        }
+        self.sounds.push(name);
+        let handle = i32::try_from(self.sounds.len()).unwrap_or(i32::MAX);
+        self.sound_handles.insert(key, handle);
+        handle
     }
 
     fn set_cvar(&mut self, name: String, value: String) {
@@ -274,7 +336,7 @@ impl UiVmHost {
         parms: &mut [i32; 16],
         image: &mut [u8],
         mask: u32,
-        paks: &PakSet,
+        paks: Option<&PakSet>,
     ) -> i32 {
         let num = parms[0];
         match num {
@@ -297,20 +359,7 @@ impl UiVmHost {
                 }
                 0
             }
-            17
-            | 23
-            | 24
-            | 28
-            | 35
-            | 45
-            | 47
-            | 56
-            | 62..=64
-            | 68..=74
-            | 76..=80
-            | 83..=85
-            | 87
-            | 88 => 0,
+            17 | 23 | 24 | 28 | 35 | 45 | 47 | 56 | 64 | 68..=74 | 76..=80 | 83..=85 | 87 | 88 => 0,
             46 | 65 => 0,
             48 => {
                 write_str(image, parms[2], mask, parms[3], "");
@@ -405,7 +454,7 @@ impl UiVmHost {
             }
             13 => {
                 let name = read_cstr(image, parms[1], mask);
-                let Some(data) = paks.read_file(&name).ok().flatten() else {
+                let Some(data) = paks.and_then(|set| set.read_file(&name).ok().flatten()) else {
                     write_i32(image, parms[2], mask, 0);
                     return 0;
                 };
@@ -494,14 +543,19 @@ impl UiVmHost {
                 0
             }
             31 => {
+                if parms[1] == 0 {
+                    return 0;
+                }
                 let name = read_cstr(image, parms[1], mask);
-                self.sounds.push(name);
-                let h = self.next_sound;
-                self.next_sound = self.next_sound.saturating_add(1);
-                h
+                self.register_sound(name)
             }
             32 => {
-                self.sounds_played.push((parms[1], parms[2]));
+                let sfx = parms[1];
+                let channel = parms[2];
+                self.sounds_played.push((sfx, channel));
+                if let Some(path) = self.sound_name(sfx).map(str::to_owned) {
+                    self.pending_local_sounds.push((path, channel));
+                }
                 0
             }
             37 => self.overstrike,
@@ -598,6 +652,18 @@ impl UiVmHost {
             55 => {
                 let name = read_cstr(image, parms[1], mask);
                 self.fonts.push(name);
+                0
+            }
+            62 => {
+                self.pending_background_tracks
+                    .push(UiBackgroundTrackEvent::Stop);
+                0
+            }
+            63 => {
+                let intro = read_cstr(image, parms[1], mask);
+                let loop_track = read_cstr(image, parms[2], mask);
+                self.pending_background_tracks
+                    .push(UiBackgroundTrackEvent::Start { intro, loop_track });
                 0
             }
             81 => {
@@ -712,7 +778,7 @@ impl<'a> UiVmRuntime<'a> {
         let mask = self.vm.data_mask;
         let Self { vm, host, paks } = self;
         vm.call_mem(command, args, |parms, image| {
-            host.syscall(parms, image, mask, paks)
+            host.syscall(parms, image, mask, Some(paks))
         })
     }
 
@@ -844,5 +910,179 @@ mod tests {
         assert_eq!(host.shader_name(2), Some("menuback"));
         assert_eq!(host.shader_name(0), None);
         assert_eq!(host.shader_name(3), None);
+    }
+
+    #[test]
+    fn host_sound_syscalls_deduplicate_and_queue_local_and_bg_sounds() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 256];
+        let mask = 0xff_u32;
+
+        write_str(&mut image, 16, mask, 64, "sound/misc/menu1.wav");
+        write_str(&mut image, 80, mask, 64, "SOUND\\MISC\\MENU1.WAV");
+        write_str(&mut image, 144, mask, 64, "sound/misc/menu2.wav");
+        write_str(&mut image, 200, mask, 32, "");
+
+        let mut parms = [0_i32; 16];
+        // Null and empty paths return 0 (unregistered).
+        parms[0] = 31;
+        parms[1] = 0;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        parms[1] = 200;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+
+        // Register menu1.wav -> handle 1, case/slash duplicate -> still handle 1.
+        parms[1] = 16;
+        let h1 = host.syscall(&mut parms, &mut image, mask, None);
+        assert_eq!(h1, 1);
+        parms[1] = 80;
+        let h1_dup = host.syscall(&mut parms, &mut image, mask, None);
+        assert_eq!(h1_dup, 1);
+        assert_eq!(host.sounds.len(), 1);
+
+        // Register menu2.wav -> handle 2.
+        parms[1] = 144;
+        let h2 = host.syscall(&mut parms, &mut image, mask, None);
+        assert_eq!(h2, 2);
+        assert_eq!(host.sound_name(0), None);
+        assert_eq!(host.sound_name(-1), None);
+        assert_eq!(host.sound_name(1), Some("sound/misc/menu1.wav"));
+        assert_eq!(host.sound_name(2), Some("sound/misc/menu2.wav"));
+        assert_eq!(host.sound_name(3), None);
+
+        // UI_S_STARTLOCALSOUND queues valid handles and ignores 0 / -1 / invalid.
+        parms[0] = 32;
+        parms[1] = 0;
+        parms[2] = 6;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        parms[1] = -1;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        parms[1] = 99;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        parms[1] = h1;
+        parms[2] = 6;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        parms[1] = h2;
+        parms[2] = 7;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+
+        assert_eq!(
+            host.take_pending_local_sounds(),
+            vec![
+                ("sound/misc/menu1.wav".to_string(), 6),
+                ("sound/misc/menu2.wav".to_string(), 7),
+            ]
+        );
+        assert_eq!(host.take_pending_local_sounds(), Vec::new());
+
+        // UI_S_STARTBACKGROUNDTRACK (63) and UI_S_STOPBACKGROUNDTRACK (62).
+        write_str(&mut image, 16, mask, 64, "music/sonic1.wav");
+        write_str(&mut image, 80, mask, 64, "music/sonic2.wav");
+        parms[0] = 63;
+        parms[1] = 16;
+        parms[2] = 80;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        parms[0] = 62;
+        parms[1] = 0;
+        parms[2] = 0;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(
+            host.take_pending_background_tracks(),
+            vec![
+                UiBackgroundTrackEvent::Start {
+                    intro: "music/sonic1.wav".to_string(),
+                    loop_track: "music/sonic2.wav".to_string(),
+                },
+                UiBackgroundTrackEvent::Stop,
+            ]
+        );
+        assert_eq!(host.take_pending_background_tracks(), Vec::new());
+    }
+
+    #[test]
+    fn real_ui_qvm_registers_menu_sounds_and_emits_local_sounds_on_navigation() {
+        use std::path::Path;
+
+        use ioq3_qcommon::pak::DEFAULT_BASEDIR;
+
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real ui.qvm sound test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 pak set");
+        let qvm = paks
+            .read_file("vm/ui.qvm")
+            .expect("read vm/ui.qvm")
+            .expect("vm/ui.qvm missing");
+
+        let mut runtime = UiVmRuntime::new(&qvm, &paks).expect("load vm/ui.qvm");
+        runtime.set_vid_size(1280, 720);
+        assert_eq!(runtime.init(0), Ok(0));
+
+        // Menu_Cache in ui_qmenu.c registers menu1..menu4 + weapons/change.wav.
+        for expected in [
+            "sound/misc/menu1.wav",
+            "sound/misc/menu2.wav",
+            "sound/misc/menu3.wav",
+            "sound/misc/menu4.wav",
+            "sound/weapons/change.wav",
+        ] {
+            assert!(
+                runtime
+                    .host
+                    .sounds
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(expected)),
+                "expected ui.qvm init to register {expected}, got {:?}",
+                runtime.host.sounds
+            );
+        }
+
+        // Opening main menu + first refresh emits menu_in_sound (menu1.wav, CHAN_LOCAL_SOUND=6).
+        assert_eq!(runtime.set_active_menu(1), Ok(0));
+        assert_eq!(runtime.refresh(1000), Ok(0));
+        let enter_sounds = runtime.host.take_pending_local_sounds();
+        assert!(
+            enter_sounds
+                .iter()
+                .any(|(path, ch)| path.eq_ignore_ascii_case("sound/misc/menu1.wav") && *ch == 6),
+            "opening main menu should emit menu1.wav on CHAN_LOCAL_SOUND, got {enter_sounds:?}"
+        );
+        assert_eq!(runtime.host.take_pending_local_sounds(), Vec::new());
+
+        // Down arrow moves menu cursor -> menu_move_sound (menu2.wav, CHAN_LOCAL_SOUND=6).
+        assert_eq!(runtime.key_event(133, 1), Ok(0));
+        assert_eq!(runtime.key_event(133, 0), Ok(0));
+        let move_sounds = runtime.host.take_pending_local_sounds();
+        assert!(
+            move_sounds
+                .iter()
+                .any(|(path, ch)| path.eq_ignore_ascii_case("sound/misc/menu2.wav") && *ch == 6),
+            "DOWNARROW should emit menu2.wav on CHAN_LOCAL_SOUND, got {move_sounds:?}"
+        );
+
+        // Enter activates a submenu -> refresh emits menu_in_sound (menu1.wav).
+        assert_eq!(runtime.key_event(13, 1), Ok(0));
+        assert_eq!(runtime.key_event(13, 0), Ok(0));
+        assert_eq!(runtime.refresh(1032), Ok(0));
+        let submenu_sounds = runtime.host.take_pending_local_sounds();
+        assert!(
+            submenu_sounds
+                .iter()
+                .any(|(path, ch)| path.eq_ignore_ascii_case("sound/misc/menu1.wav") && *ch == 6),
+            "entering submenu should emit menu1.wav on CHAN_LOCAL_SOUND, got {submenu_sounds:?}"
+        );
+
+        // Escape pops submenu -> emits menu_out_sound (menu3.wav, CHAN_LOCAL_SOUND=6).
+        assert_eq!(runtime.key_event(27, 1), Ok(0));
+        assert_eq!(runtime.key_event(27, 0), Ok(0));
+        let back_sounds = runtime.host.take_pending_local_sounds();
+        assert!(
+            back_sounds
+                .iter()
+                .any(|(path, ch)| path.eq_ignore_ascii_case("sound/misc/menu3.wav") && *ch == 6),
+            "ESCAPE from submenu should emit menu3.wav on CHAN_LOCAL_SOUND, got {back_sounds:?}"
+        );
     }
 }

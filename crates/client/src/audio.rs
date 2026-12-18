@@ -57,6 +57,12 @@ const MAX_STEP_SECONDS: f32 = 0.25;
 /// Listener entity index passed to [`SoundSystem::respatialize`].
 const LISTENER_ENTITY_NUM: i32 = 0;
 
+/// Minimum interval (ms) before re-starting the exact same sound on the same
+/// entity (`50` ms in `S_Base_StartSoundEx` in `code/client/snd_dma.c`), preventing
+/// double-start clipping when `UI_PopMenu` and `Menu_DefaultKey` emit `menu_out_sound`
+/// on the same `ESCAPE` press.
+const DOUBLE_START_WINDOW_MS: u64 = 50;
+
 /// Number of Quake III Arena weapon fire sound slots (`0..9`).
 pub(crate) const WEAPON_SOUND_COUNT: usize = 9;
 
@@ -157,12 +163,14 @@ pub(crate) const PICKUP_WEAPON_SOUND_PATH: &str = "sound/misc/w_pkup.wav";
 pub(crate) const PICKUP_AMMO_SOUND_PATH: &str = "sound/misc/am_pkup.wav";
 /// Armor item pickup `.wav` asset path.
 pub(crate) const PICKUP_ARMOR_SOUND_PATH: &str = "sound/misc/ar1_pkup.wav";
-/// UI menu hover/move `.wav` asset path.
+/// UI menu enter `.wav` asset path (`menu_in_sound` in `ui_qmenu.c`).
 pub(crate) const MENU1_SOUND_PATH: &str = "sound/misc/menu1.wav";
-/// UI menu select/confirm `.wav` asset path.
+/// UI menu hover/move/select `.wav` asset path (`menu_move_sound` in `ui_qmenu.c`).
 pub(crate) const MENU2_SOUND_PATH: &str = "sound/misc/menu2.wav";
-/// UI menu back/cancel `.wav` asset path.
+/// UI menu back/cancel `.wav` asset path (`menu_out_sound` in `ui_qmenu.c`).
 pub(crate) const MENU3_SOUND_PATH: &str = "sound/misc/menu3.wav";
+/// UI menu buzz/error `.wav` asset path (`menu_buzz_sound` in `ui_qmenu.c`).
+pub(crate) const MENU4_SOUND_PATH: &str = "sound/misc/menu4.wav";
 
 /// Function pointer type matching `SDL_AudioCallback` in `SDL_audio.h`.
 type SdlAudioCallback = unsafe extern "C" fn(userdata: *mut c_void, stream: *mut u8, len: c_int);
@@ -329,6 +337,7 @@ pub(crate) struct SoundEffects {
     pub(crate) menu1: SfxHandle,
     pub(crate) menu2: SfxHandle,
     pub(crate) menu3: SfxHandle,
+    pub(crate) menu4: SfxHandle,
 }
 
 impl Default for SoundEffects {
@@ -351,6 +360,7 @@ impl Default for SoundEffects {
             menu1: DEFAULT_SFX_HANDLE,
             menu2: DEFAULT_SFX_HANDLE,
             menu3: DEFAULT_SFX_HANDLE,
+            menu4: DEFAULT_SFX_HANDLE,
         }
     }
 }
@@ -393,6 +403,7 @@ impl SoundEffects {
             menu1: register_from_pak(sound, paks, MENU1_SOUND_PATH),
             menu2: register_from_pak(sound, paks, MENU2_SOUND_PATH),
             menu3: register_from_pak(sound, paks, MENU3_SOUND_PATH),
+            menu4: register_from_pak(sound, paks, MENU4_SOUND_PATH),
         }
     }
 }
@@ -479,6 +490,7 @@ impl ClientAudio {
             .as_ref()
             .map_or(OUTPUT_SAMPLE_RATE, |dev| dev.sample_rate);
         let mut sound = SoundSystem::with_sample_rate(sample_rate);
+        sound.set_double_start_window_ms(DOUBLE_START_WINDOW_MS);
         let effects = SoundEffects::load_from_paks(&mut sound, paks);
 
         Self {
@@ -498,6 +510,7 @@ impl ClientAudio {
     #[cfg(test)]
     pub(crate) fn open_headless(paks: Option<&PakSet>) -> Self {
         let mut sound = SoundSystem::with_sample_rate(OUTPUT_SAMPLE_RATE);
+        sound.set_double_start_window_ms(DOUBLE_START_WINDOW_MS);
         let effects = match paks {
             Some(pak_set) => SoundEffects::load_from_paks(&mut sound, pak_set),
             None => SoundEffects::default(),
@@ -700,6 +713,54 @@ impl ClientAudio {
     pub(crate) fn play_pickup(&mut self, kind: &str) {
         let sfx = self.pickup_sfx_for_kind(kind);
         self.sound.start_local_sound(sfx, SoundChannelKind::Item);
+    }
+
+    /// Lazily load and cache a `.wav` sound from `paks`, then play it as a centered
+    /// 2D non-attenuated local sound at `s_volume` on `channel` (`S_StartLocalSound`).
+    ///
+    /// Empty paths or missing assets (which map to the default fallback buzz) are
+    /// skipped so missing optional UI sounds stay silent rather than buzzing.
+    pub(crate) fn play_local_sound(
+        &mut self,
+        paks: &PakSet,
+        path: &str,
+        channel: SoundChannelKind,
+    ) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let sfx = self.register_sound(paks, path);
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound.start_local_sound(sfx, channel);
+        true
+    }
+
+    /// Start a background music track from `paks` (`S_StartBackgroundTrack`).
+    ///
+    /// An empty `intro` stops any active background track.
+    pub(crate) fn start_background_track(&mut self, paks: &PakSet, intro: &str, loop_track: &str) {
+        if intro.is_empty() {
+            self.sound.stop_background_track();
+            return;
+        }
+        let intro_sfx = self.register_sound(paks, intro);
+        if self.sound.is_default_sound(intro_sfx) {
+            return;
+        }
+        let loop_opt = if loop_track.is_empty() {
+            None
+        } else {
+            let loop_sfx = self.register_sound(paks, loop_track);
+            (!self.sound.is_default_sound(loop_sfx)).then_some(loop_track)
+        };
+        self.sound.start_background_track(intro, loop_opt);
+    }
+
+    /// Stop any active background music track (`S_StopBackgroundTrack`).
+    pub(crate) fn stop_background_track(&mut self) {
+        self.sound.stop_background_track();
     }
 
     /// Lazily load and cache a `.wav` sound from `paks`, then play it locally.
@@ -1082,6 +1143,7 @@ mod tests {
             ("menu1", fx.menu1),
             ("menu2", fx.menu2),
             ("menu3", fx.menu3),
+            ("menu4", fx.menu4),
         ] {
             assert_loaded_sfx(&audio, handle, label);
         }
@@ -1128,6 +1190,7 @@ mod tests {
             ("menu1", fx.menu1),
             ("menu2", fx.menu2),
             ("menu3", fx.menu3),
+            ("menu4", fx.menu4),
         ] {
             audio.stop_all();
             audio.play_local(handle);
@@ -1563,5 +1626,94 @@ mod tests {
             assert_eq!(audio.sound().active_channel_count(), 0);
             assert_nonzero_stereo(&audio, &format!("real pak gauntlet loop tick {tick}"));
         }
+    }
+
+    #[test]
+    fn play_local_sound_loads_caches_and_mixes_centered_menu_and_ui_sounds() {
+        let Some(paks) = open_real_paks() else {
+            return;
+        };
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        // All four Q3 menu sounds + weapon change + announcer sound play centered 2D PCM.
+        for (path, channel) in [
+            (MENU1_SOUND_PATH, SoundChannelKind::LocalSound),
+            (MENU2_SOUND_PATH, SoundChannelKind::LocalSound),
+            (MENU3_SOUND_PATH, SoundChannelKind::LocalSound),
+            (MENU4_SOUND_PATH, SoundChannelKind::LocalSound),
+            ("sound/weapons/change.wav", SoundChannelKind::Local),
+            ("sound/feedback/prepare.wav", SoundChannelKind::Announcer),
+        ] {
+            audio.stop_all();
+            assert!(
+                audio.play_local_sound(&paks, path, channel),
+                "expected real Q3A UI sound {path} to play"
+            );
+            // Listener far from origin: local 2D sounds must stay centered and non-attenuated.
+            audio.update([10_000.0, -5_000.0, 2_000.0], IDENTITY_AXIS, 0.05);
+            let (left, right) = channel_energy(audio.last_mixed_pcm());
+            assert!(
+                left > 0 && right > 0,
+                "UI local sound {path} produced silent stereo PCM (L={left}, R={right})"
+            );
+            assert_eq!(
+                left, right,
+                "UI local sound {path} must mix identically in left and right channels"
+            );
+            let peak = audio
+                .last_mixed_pcm()
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                peak < i16::MAX.unsigned_abs(),
+                "UI local sound {path} clipped at default s_volume (peak={peak})"
+            );
+        }
+
+        // Case- and separator-insensitive cache hit must not grow sound table.
+        let count_after_load = audio.sound().sound_count();
+        assert!(audio.play_local_sound(
+            &paks,
+            "SOUND\\MISC\\MENU2.WAV",
+            SoundChannelKind::LocalSound
+        ));
+        assert_eq!(
+            audio.sound().sound_count(),
+            count_after_load,
+            "repeated UI sound must hit PCM cache"
+        );
+
+        // 50 ms double-start deduplication prevents ESC menu_out_sound double-volume clipping.
+        audio.stop_all();
+        assert!(audio.play_local_sound(&paks, MENU3_SOUND_PATH, SoundChannelKind::LocalSound));
+        assert!(audio.play_local_sound(&paks, MENU3_SOUND_PATH, SoundChannelKind::LocalSound));
+        assert_eq!(
+            audio.sound().active_channel_count(),
+            1,
+            "duplicate menu_out_sound within 50 ms must deduplicate to 1 active channel"
+        );
+
+        // Missing or empty paths stay silent rather than playing the fallback buzz.
+        audio.stop_all();
+        assert!(!audio.play_local_sound(&paks, "", SoundChannelKind::LocalSound));
+        assert!(!audio.play_local_sound(
+            &paks,
+            "sound/misc/does_not_exist_ui.wav",
+            SoundChannelKind::LocalSound
+        ));
+        assert_eq!(audio.sound().active_channel_count(), 0);
+
+        // Volume 0.0 mutes local UI sounds cleanly.
+        audio.stop_all();
+        audio.set_volume(0.0);
+        assert!(audio.play_local_sound(&paks, MENU1_SOUND_PATH, SoundChannelKind::LocalSound));
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_eq!(
+            channel_energy(audio.last_mixed_pcm()),
+            (0, 0),
+            "s_volume=0 must silence local UI sounds"
+        );
     }
 }
