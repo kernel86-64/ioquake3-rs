@@ -5,6 +5,7 @@ pub mod codec_stream;
 pub mod dma;
 pub mod mixer;
 pub mod music;
+pub mod ogg_opus;
 pub mod openal;
 pub mod wav;
 pub mod wavelet;
