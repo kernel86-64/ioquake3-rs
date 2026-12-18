@@ -42,10 +42,10 @@ pub(crate) const VIRTUAL_HEIGHT: f32 = 480.0;
 // Authentic Quake III `cg_local.h` / `q_shared.h` character and icon sizes.
 const CHAR_WIDTH: f32 = 32.0;
 const CHAR_HEIGHT: f32 = 48.0;
-const ICON_SIZE: f32 = 48.0;
+pub(crate) const ICON_SIZE: f32 = 48.0;
 const TEXT_ICON_SPACE: f32 = 4.0;
-const BIGCHAR_WIDTH: f32 = 16.0;
-const BIGCHAR_HEIGHT: f32 = 16.0;
+pub(crate) const BIGCHAR_WIDTH: f32 = 16.0;
+pub(crate) const BIGCHAR_HEIGHT: f32 = 16.0;
 const STATUS_BAR_Y: f32 = 432.0;
 const PICKUP_Y: f32 = 373.0;
 const WEAPON_SELECT_Y: f32 = 380.0;
@@ -55,7 +55,7 @@ const ARMOR_PROTECTION: f32 = 0.66;
 // Authentic Quake III `CG_DrawStatusBar` palette (`code/cgame/cg_draw.c`).
 const COLOR_GOLD: [f32; 4] = [1.0, 0.69, 0.0, 1.0];
 const COLOR_RED: [f32; 4] = [1.0, 0.2, 0.2, 1.0];
-const COLOR_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+pub(crate) const COLOR_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
 // Authentic Quake III `CG_DrawScores` FFA box tints (`code/cgame/cg_draw.c`).
 const COLOR_SCORE_BLUE: [f32; 4] = [0.0, 0.0, 1.0, 0.33];
@@ -248,6 +248,16 @@ pub(crate) enum CrosshairMode {
     HealthColored,
 }
 
+/// Whether the TAB scoreboard is currently open over the gameplay HUD (`CG_Draw2D`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum HudScoreboardState {
+    /// Scoreboard is closed; draw weapon-select and center-print normally.
+    #[default]
+    Closed,
+    /// Scoreboard is open or fading out; suppress weapon-select and center-print.
+    Open,
+}
+
 /// Per-frame gameplay snapshot consumed by [`draw_hud`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HudSnapshot {
@@ -303,6 +313,8 @@ pub(crate) struct HudSnapshot {
     pub(crate) draw_fps: bool,
     /// Whether to draw top-right match timer (`cg_drawTimer != 0`).
     pub(crate) draw_timer: bool,
+    /// Whether the TAB scoreboard is currently visible (`CG_Draw2D` hides weapon select and center print).
+    pub(crate) scoreboard_state: HudScoreboardState,
 }
 
 impl Default for HudSnapshot {
@@ -334,6 +346,7 @@ impl Default for HudSnapshot {
             draw_status: true,
             draw_fps: false,
             draw_timer: false,
+            scoreboard_state: HudScoreboardState::Closed,
         }
     }
 }
@@ -341,17 +354,17 @@ impl Default for HudSnapshot {
 /// Aspect-preserving `CG_AdjustFrom640` coordinate mapper from virtual 640x480 space
 /// to physical viewport pixels.
 #[derive(Clone, Copy, Debug)]
-struct HudLayout {
-    screen_w: f32,
-    screen_h: f32,
-    scale: f32,
+pub(crate) struct HudLayout {
+    pub(crate) screen_w: f32,
+    pub(crate) screen_h: f32,
+    pub(crate) scale: f32,
     center_origin_x: f32,
     center_top_y: f32,
     bottom_y0: f32,
 }
 
 impl HudLayout {
-    fn from_viewport(width: i32, height: i32) -> Option<Self> {
+    pub(crate) fn from_viewport(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -382,7 +395,7 @@ impl HudLayout {
     }
 
     /// Map a 640x480 rect centered both horizontally and vertically in the 4:3 safe box.
-    fn rect_center(&self, vx: f32, vy: f32, vw: f32, vh: f32) -> [f32; 4] {
+    pub(crate) fn rect_center(&self, vx: f32, vy: f32, vw: f32, vh: f32) -> [f32; 4] {
         [
             self.center_origin_x + vx * self.scale,
             self.center_top_y + vy * self.scale,
@@ -438,17 +451,17 @@ pub(crate) fn adjust_from_640(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TextColorMode {
+pub(crate) enum TextColorMode {
     ParseCodes,
     Fixed,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TextStyle {
-    char_w: f32,
-    char_h: f32,
-    color: [f32; 4],
-    color_mode: TextColorMode,
+pub(crate) struct TextStyle {
+    pub(crate) char_w: f32,
+    pub(crate) char_h: f32,
+    pub(crate) color: [f32; 4],
+    pub(crate) color_mode: TextColorMode,
 }
 
 /// Draw the authentic Quake III Arena HUD (3D status bar models + 2D overlays) for the current frame.
@@ -472,17 +485,27 @@ pub(crate) fn draw_hud<R: RefExport>(
     draw_status_bar(renderer, assets, &layout, snap, now_ms);
 
     // Remaining authentic 2D HUD overlays (`CG_Draw2D`).
+    // Do not draw weapon-select or center-print over the scoreboard when it is open.
     draw_crosshair(renderer, assets, &layout, snap);
-    draw_weapon_select(renderer, assets, &layout, snap, now_ms);
+    if snap.scoreboard_state == HudScoreboardState::Closed {
+        draw_weapon_select(renderer, assets, &layout, snap, now_ms);
+    }
     draw_upper_right(renderer, assets, &layout, snap);
     draw_scores(renderer, assets, &layout, snap);
     draw_pickup_item(renderer, assets, &layout, snap, now_ms);
-    draw_center_print(renderer, assets, &layout, snap);
+    if snap.scoreboard_state == HudScoreboardState::Closed {
+        draw_center_print(renderer, assets, &layout, snap);
+    }
 
     renderer.set_color(None);
 }
 
-fn draw_rect<R: RefExport>(renderer: &mut R, shader: QHandle, rect: [f32; 4], color: [f32; 4]) {
+pub(crate) fn draw_rect<R: RefExport>(
+    renderer: &mut R,
+    shader: QHandle,
+    rect: [f32; 4],
+    color: [f32; 4],
+) {
     if !shader.is_valid() || rect[2] <= 0.0 || rect[3] <= 0.0 || color[3] <= 0.0 {
         return;
     }
@@ -525,7 +548,7 @@ fn draw_border_outline<R: RefExport>(
 
 /// Port of `CG_Draw3DModel` (`code/cgame/cg_draw.c`): render an MD3 model into a
 /// sub-viewport with `RDF_NOWORLDMODEL` and 30-degree FOV.
-fn draw_3d_model<R: RefExport>(
+pub(crate) fn draw_3d_model<R: RefExport>(
     renderer: &mut R,
     rect_px: [f32; 4],
     model: QHandle,
@@ -568,7 +591,7 @@ fn draw_3d_model<R: RefExport>(
 }
 
 /// Compute `CG_DrawHead` origin from model bounds (`code/cgame/cg_draw.c`).
-fn head_origin_from_bounds(bounds: Option<([f32; 3], [f32; 3])>) -> [f32; 3] {
+pub(crate) fn head_origin_from_bounds(bounds: Option<([f32; 3], [f32; 3])>) -> [f32; 3] {
     let Some((mins, maxs)) = bounds else {
         return [45.0, 0.0, 0.0];
     };
@@ -1435,11 +1458,11 @@ fn draw_center_print<R: RefExport>(
     }
 }
 
-fn visible_char_count(text: &str) -> usize {
+pub(crate) fn visible_char_count(text: &str) -> usize {
     parse_colored(text.as_bytes()).len()
 }
 
-fn draw_string<R: RefExport>(
+pub(crate) fn draw_string<R: RefExport>(
     renderer: &mut R,
     font_shader: QHandle,
     text: &str,
@@ -1580,10 +1603,11 @@ mod tests {
     use super::{
         ARMOR_MODEL_PATH, COLOR_GOLD, COLOR_RED, COLOR_SCORE_BLUE, COLOR_SCORE_GREY,
         COLOR_SCORE_RED, COLOR_WHITE, CROSSHAIR_COUNT, CrosshairMode, FADE_TIME_MS,
-        HEAD_MODEL_PATH, HEAD_SKIN_PATH, HudAssets, HudIconMode, HudSnapshot, NUMBER_SHADER_COUNT,
-        PICKUP_DISPLAY_MS, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, STAT_MINUS,
-        VIRTUAL_HEIGHT, VIRTUAL_WIDTH, WEAPON_COUNT, WEAPON_SELECT_TIME, adjust_from_640,
-        ammo_color, color_for_health, draw_hud, fade_color, format_match_time, health_color,
+        HEAD_MODEL_PATH, HEAD_SKIN_PATH, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
+        NUMBER_SHADER_COUNT, PICKUP_DISPLAY_MS, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH,
+        SCORE_NOT_PRESENT, STAT_MINUS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH, WEAPON_COUNT,
+        WEAPON_SELECT_TIME, adjust_from_640, ammo_color, color_for_health, draw_hud, fade_color,
+        format_match_time, health_color,
     };
 
     #[derive(Clone, Debug)]
@@ -1804,6 +1828,7 @@ mod tests {
             draw_status: true,
             draw_fps: true,
             draw_timer: true,
+            scoreboard_state: HudScoreboardState::Closed,
         }
     }
 
@@ -2688,5 +2713,67 @@ mod tests {
         assets.select = QHandle::INVALID;
         draw_hud(&mut spy, &assets, &snap, 640, 480, 1_000);
         assert!(!spy.pics.is_empty());
+    }
+
+    #[test]
+    fn scoreboard_open_hides_weapon_select_and_center_print() {
+        let mut spy_closed = RecordingRefExport::new();
+        let assets_closed = HudAssets::register(&mut spy_closed);
+        let snap_closed = HudSnapshot {
+            selected_weapon: 4,
+            owned_weapons_mask: 0b0001_1111,
+            weapon_select_time_ms: 900,
+            center_print: Some("FIGHT!".to_owned()),
+            scoreboard_state: HudScoreboardState::Closed,
+            ..HudSnapshot::default()
+        };
+        draw_hud(
+            &mut spy_closed,
+            &assets_closed,
+            &snap_closed,
+            640,
+            480,
+            1_000,
+        );
+        let closed_has_weapon_icon = spy_closed
+            .pics
+            .iter()
+            .any(|p| p.shader == assets_closed.weapon_icons[4]);
+        let closed_has_center_text = spy_closed
+            .pics
+            .iter()
+            .any(|p| p.shader == assets_closed.bigchars && p.y > 100.0 && p.y < 200.0);
+        assert!(
+            closed_has_weapon_icon,
+            "weapon select icon must render when scoreboard is closed"
+        );
+        assert!(
+            closed_has_center_text,
+            "center print must render when scoreboard is closed"
+        );
+
+        let mut spy_open = RecordingRefExport::new();
+        let assets_open = HudAssets::register(&mut spy_open);
+        let snap_open = HudSnapshot {
+            scoreboard_state: HudScoreboardState::Open,
+            ..snap_closed
+        };
+        draw_hud(&mut spy_open, &assets_open, &snap_open, 640, 480, 1_000);
+        let open_has_weapon_icon = spy_open
+            .pics
+            .iter()
+            .any(|p| p.shader == assets_open.weapon_icons[4]);
+        let open_has_center_text = spy_open
+            .pics
+            .iter()
+            .any(|p| p.shader == assets_open.bigchars && p.y > 100.0 && p.y < 200.0);
+        assert!(
+            !open_has_weapon_icon,
+            "weapon select bar must be suppressed while scoreboard is open"
+        );
+        assert!(
+            !open_has_center_text,
+            "center print must be suppressed while scoreboard is open"
+        );
     }
 }

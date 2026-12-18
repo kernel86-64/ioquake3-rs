@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
-use ioq3_cgame::cg_runtime::CgRuntimeConfig;
+use ioq3_cgame::cg_runtime::{CgRuntimeConfig, ScoreboardVisibility};
 use ioq3_cgame::cg_view::{CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
-use ioq3_cgame::cl_keys::K_SHIFT;
+use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
-    CROUCH_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_NOCLIP, PM_NORMAL, PMF_DUCKED, Pmove,
-    STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
+    CROUCH_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP,
+    PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
+    STAT_WEAPONS,
 };
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
@@ -48,8 +49,8 @@ use crate::console_font::{
 };
 use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
 use crate::hud::{
-    CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudSnapshot, PICKUP_ICON_ARMOR,
-    PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
+    CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
+    PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
 };
 use crate::item_models::{
     SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
@@ -57,6 +58,10 @@ use crate::item_models::{
 use crate::keybinds::{ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier};
 use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
+use crate::scoreboard::{
+    ScoreboardAssets, ScoreboardForce, ScoreboardState, ScoreboardTrigger, build_mp_snapshot,
+    build_offline_snapshot, draw_scoreboard,
+};
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
 use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
@@ -123,6 +128,7 @@ const SDL_SCANCODE_D: usize = 7;
 const SDL_SCANCODE_F: usize = 9;
 const SDL_SCANCODE_S: usize = 22;
 const SDL_SCANCODE_W: usize = 26;
+const SDL_SCANCODE_TAB: usize = 43;
 const SDL_SCANCODE_SPACE: usize = 44;
 const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
@@ -542,6 +548,7 @@ struct GameplaySession {
     hit_confirm_alpha: f32,
     center_print: Option<String>,
     center_print_until_ms: i32,
+    scoreboard: ScoreboardState,
 }
 
 struct ClientSubsystems {
@@ -1339,6 +1346,7 @@ fn create_gameplay_session(
         hit_confirm_alpha: 0.0_f32,
         center_print: None,
         center_print_until_ms: 0,
+        scoreboard: ScoreboardState::new(),
     }
 }
 
@@ -3495,6 +3503,16 @@ fn apply_extended_host_command<'a>(
             let player_name = console.cvar_string("name");
             console.print(&format!("^2{player_name}^7: {rest}\n"));
         }
+        "+scores" => {
+            sub.keybinds
+                .held_actions_mut()
+                .set_action(HeldAction::Scores, None, KeyEdge::Pressed);
+        }
+        "-scores" => {
+            sub.keybinds
+                .held_actions_mut()
+                .set_action(HeldAction::Scores, None, KeyEdge::Released);
+        }
         _ => {}
     }
 }
@@ -3758,6 +3776,7 @@ fn apply_host_command<'a>(
         }
         ConnTransition::DisconnectedToMainMenu => {
             sub.disconnect_all();
+            session.scoreboard.reset();
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
@@ -3940,6 +3959,7 @@ pub(crate) fn run_window(
     let banner_model = renderer.register_model("models/mapobjects/banner/banner5.md3");
     let viewmodel_models = ViewWeaponModels::register(&mut renderer);
     let hud_assets = HudAssets::register(&mut renderer);
+    let scoreboard_assets = ScoreboardAssets::register(&mut renderer, &hud_assets);
     let weapon_assets = WeaponAssets::register(&mut renderer);
     let bot_roster = Arc::new(BotRoster::load_from_pak_set(paks).unwrap_or_default());
     let arena_roster = ArenaRoster::load_from_pak_set(paks).unwrap_or_default();
@@ -4548,6 +4568,17 @@ pub(crate) fn run_window(
             sub.keybinds.release_all_actions();
         }
         let game_key = |scancode: usize| !input_captured && key_down(keys, scancode);
+        let input_capture = if input_captured {
+            InputCapture::Captured
+        } else {
+            InputCapture::Gameplay
+        };
+        let scores_trigger = scores_trigger_state(input_capture, keys, &sub.keybinds);
+        if session.scoreboard.update(scores_trigger, now_i32)
+            && let Some(mp) = sub.mp_client.as_mut()
+        {
+            mp.send_reliable_command("score");
+        }
 
         if mouse.enabled && live_cvars.in_mouse && !input_captured {
             let mut dx = 0_i32;
@@ -4974,6 +5005,8 @@ pub(crate) fn run_window(
                 }
             } else if let Some(mp) = sub.mp_client.as_mut() {
                 if mp.is_ready_to_render_world() {
+                    mp.cgame_mut()
+                        .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
                     let mut predictor =
                         |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
                             if let Some(cm) = clip {
@@ -4999,6 +5032,45 @@ pub(crate) fn run_window(
                 external_world_rendered = true;
             }
         }
+        let icon_mode = if console.cvar_int("cg_drawIcons") == 0 {
+            HudIconMode::Hidden
+        } else if console.cvar_int("cg_draw3dIcons") != 0 {
+            HudIconMode::Models3D
+        } else {
+            HudIconMode::Icons2D
+        };
+        let force_scoreboard = if external_world_rendered && let Some(mp) = sub.mp_client.as_ref() {
+            let cgame = mp.cgame();
+            let pm_type = cgame
+                .last_predicted_ps
+                .as_ref()
+                .or_else(|| cgame.snapshots.snap.as_ref().map(|s| &s.ps))
+                .map_or(PM_NORMAL, |ps| ps.pm_type);
+            if cgame.intermission != 0
+                || pm_type == PM_DEAD
+                || pm_type == PM_INTERMISSION
+                || pm_type == PM_SPINTERMISSION
+            {
+                ScoreboardForce::DeadOrIntermission
+            } else {
+                ScoreboardForce::Normal
+            }
+        } else if session.pm.ps.stats[STAT_HEALTH] <= 0
+            || session.pm.ps.pm_type == PM_DEAD
+            || session.pm.ps.pm_type == PM_INTERMISSION
+        {
+            ScoreboardForce::DeadOrIntermission
+        } else {
+            ScoreboardForce::Normal
+        };
+        let scoreboard_fade = session.scoreboard.fade_alpha(now_i32, force_scoreboard);
+        let scoreboard_open = session.scoreboard.is_visible(now_i32, force_scoreboard);
+        let hud_scoreboard_state = if scoreboard_open {
+            HudScoreboardState::Open
+        } else {
+            HudScoreboardState::Closed
+        };
+
         if should_render_world && !external_world_rendered {
             renderer.clear_scene();
 
@@ -5183,13 +5255,6 @@ pub(crate) fn run_window(
                 } else {
                     CrosshairMode::Static
                 };
-                let icon_mode = if console.cvar_int("cg_drawIcons") == 0 {
-                    HudIconMode::Hidden
-                } else if console.cvar_int("cg_draw3dIcons") != 0 {
-                    HudIconMode::Models3D
-                } else {
-                    HudIconMode::Icons2D
-                };
                 let hud_snap = HudSnapshot {
                     health: session.pm.ps.stats[STAT_HEALTH],
                     armor: session.pm.ps.stats[STAT_ARMOR],
@@ -5223,6 +5288,7 @@ pub(crate) fn run_window(
                     draw_status: console.cvar_int("cg_drawStatus") != 0,
                     draw_fps: console.cvar_int("cg_drawFPS") != 0,
                     draw_timer: console.cvar_int("cg_drawTimer") != 0,
+                    scoreboard_state: hud_scoreboard_state,
                 };
                 draw_hud(
                     &mut renderer,
@@ -5251,6 +5317,32 @@ pub(crate) fn run_window(
                 white_shader,
             );
             renderer.set_color(None);
+        }
+
+        if should_render_world && scoreboard_open && console.cvar_int("cg_draw2D") != 0 {
+            let sb_snap = if external_world_rendered && let Some(mp) = sub.mp_client.as_ref() {
+                build_mp_snapshot(mp.cgame(), &bot_assets, &hud_assets, icon_mode)
+            } else {
+                build_offline_snapshot(
+                    &console.cvar_string("name"),
+                    &console.cvar_string("model"),
+                    session.score,
+                    now_i32.saturating_sub(session.match_start_ms),
+                    &session.bots,
+                    &bot_assets,
+                    &hud_assets,
+                    icon_mode,
+                )
+            };
+            let _ = draw_scoreboard(
+                &mut renderer,
+                &scoreboard_assets,
+                &sb_snap,
+                scoreboard_fade,
+                video.width,
+                video.height,
+                now_i32,
+            );
         }
 
         if let Some(runtime) = ui_runtime.as_ref() {
@@ -5320,6 +5412,34 @@ pub(crate) fn run_window(
             // SAFETY: SDL_Delay accepts milliseconds.
             unsafe { SDL_Delay(delay_ms) };
         }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum InputCapture {
+    Gameplay,
+    Captured,
+}
+
+fn scores_trigger_state(
+    capture: InputCapture,
+    keys: &[u8],
+    keybinds: &ClientKeyBinds,
+) -> ScoreboardTrigger {
+    if capture == InputCapture::Captured {
+        return ScoreboardTrigger::Released;
+    }
+    if keybinds.held_actions().is_active(HeldAction::Scores) {
+        return ScoreboardTrigger::Held;
+    }
+    let tab_bound_to_scores = keybinds
+        .keys()
+        .get_binding(K_TAB)
+        .is_some_and(|cmd| cmd.eq_ignore_ascii_case("+scores"));
+    if tab_bound_to_scores && key_down(keys, SDL_SCANCODE_TAB) {
+        ScoreboardTrigger::Held
+    } else {
+        ScoreboardTrigger::Released
     }
 }
 
@@ -6278,6 +6398,55 @@ mod tests {
             stats.cmds_2d_drawn > 10,
             "connecting screen must draw black clear + panel + status text, got {}",
             stats.cmds_2d_drawn
+        );
+    }
+
+    #[test]
+    fn tab_and_custom_scores_bind_respect_capture_and_unbind() {
+        let mut keybinds = ClientKeyBinds::with_q3_defaults();
+        let mut keys = vec![0_u8; 300];
+
+        assert_eq!(
+            scores_trigger_state(InputCapture::Gameplay, &keys, &keybinds),
+            ScoreboardTrigger::Released,
+            "scores inactive when no key pressed"
+        );
+
+        // Default TAB scancode activates scoreboard during gameplay.
+        keys[SDL_SCANCODE_TAB] = 1;
+        assert_eq!(
+            scores_trigger_state(InputCapture::Gameplay, &keys, &keybinds),
+            ScoreboardTrigger::Held,
+            "holding TAB activates scoreboard with default +scores binding"
+        );
+        assert_eq!(
+            scores_trigger_state(InputCapture::Captured, &keys, &keybinds),
+            ScoreboardTrigger::Released,
+            "scoreboard suppressed when console or UI captures input"
+        );
+
+        // Unbinding TAB prevents SDL_SCANCODE_TAB from opening scoreboard.
+        let _ = keybinds.exec_bind_command("unbind TAB");
+        assert_eq!(
+            scores_trigger_state(InputCapture::Gameplay, &keys, &keybinds),
+            ScoreboardTrigger::Released,
+            "unbinding TAB disables TAB scoreboard activation"
+        );
+
+        // Custom +scores bind via KeyEdge activates scoreboard cleanly.
+        let _ = keybinds.exec_bind_command("bind g +scores");
+        keys[SDL_SCANCODE_TAB] = 0;
+        let _ = keybinds.handle_key_edge(i32::from(b'g'), KeyEdge::Pressed);
+        assert_eq!(
+            scores_trigger_state(InputCapture::Gameplay, &keys, &keybinds),
+            ScoreboardTrigger::Held,
+            "custom +scores binding activates scoreboard while held"
+        );
+        let _ = keybinds.handle_key_edge(i32::from(b'g'), KeyEdge::Released);
+        assert_eq!(
+            scores_trigger_state(InputCapture::Gameplay, &keys, &keybinds),
+            ScoreboardTrigger::Released,
+            "releasing custom +scores binding closes scoreboard"
         );
     }
 }
