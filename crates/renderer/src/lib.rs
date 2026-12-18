@@ -3,6 +3,7 @@
 pub mod curve;
 pub mod font;
 pub mod frustum;
+pub mod gl_state;
 pub mod image_proc;
 pub mod light;
 pub mod marks;
