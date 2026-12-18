@@ -852,3 +852,31 @@ Completed a massive 75-subagent parallel porting wave covering the core `baseq3`
   - `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
   - Debug `cargo test --offline --all-targets --all-features`: **1,697 passed, 0 failed, 0 ignored** (139 test suites).
   - Release `cargo test --offline --release --all-targets --all-features`: **1,697 passed, 0 failed, 0 ignored** (139 test suites).
+
+## HW29 — Final 20-Subagent Wave to Full Engine Coverage (2,024 Tests, 385k LOC, Live Multiplayer 3D, Native `ioq3ded`, GL2, Team Arena, `q3asm`/`q3cpp`)
+
+Completed the final 20-subagent parallel wave (**24 small atomic commits**, bringing total workspace Rust LOC to **385,010**: `243,099 src/` + `141,911 tests/`):
+- **Client Live Multiplayer, Demos, Keybinds & Cross-Play (`crates/client`)**:
+  - `mp_world.rs`: Live UDP snapshot-to-3D bridge (`UdpClientSession → ClientMessageParser → CgRuntime → Q3Renderer`), verified live over localhost UDP against `ioq3ded` on `q3dm1` in both **Protocol 68** and **Protocol 71** rendering real 3D + 2D HUD frames.
+  - `keybinds.rs`: Full `bind`/`unbind`/`unbindall`/`bindlist`, authentic Q3A default bindings, `HeldActions` 2-key-per-action `UserCmd` synthesis, SDL2 keycode mapping, and `q3config.cfg` save/load with bindings + archived cvars.
+  - `crossplay.rs`: Protocol 68 (Quake III 1.32b/c) & 71 (ioquake3) cross-play verification (`sv_pure 1` `cp` pak0–pak8 MD4 verification, LAN `localservers` UDP scanner, 7 OOB wire-layout checks, 2 simultaneous clients live UDP match against `ioq3ded`).
+  - `demo_play.rs`: Live `.dm_68`/`.dm_71` demo playback (`/demo four`, `/stopdemo`, `timedemo 1`) & recorder; visually verified `--release` 1280×720 screenshot playing `demos/four.dm_68` (`q3dm6`) natively in Rust without `cgame.qvm`.
+- **100%-Native Zero-QVM Dedicated Server (`crates/server`)**:
+  - `sv_native_game.rs` + `bin/ioq3ded.rs` (`--native-game`, `--bots N`): Full native Rust server game backend (`bg_pmove`, weapons, projectiles, pickups, jump pads, teleporters, bots, FFA/CTF, simultaneous Protocol 68 + 71 cross-play without `vm/qagame.qvm`).
+- **Remaining `game` + Team Arena Missionpack (`crates/game`)**:
+  - `g_session.rs` (`g_session.c`, `g_arenas.c` victory podium & `postgame`, `g_misc.c` shooters/portals/teleporter dests), `ai_dmq3.rs` (`ai_dmq3.c`/`ai_dmnet.c`/`ai_chat.c`/`ai_cmd.c`), `missionpack.rs` (`GT_1FCTF`, `GT_OBELISK`, `GT_HARVESTER`, all 4 runes, Nailgun, Proximity Mines, Chaingun, Kamikaze, Invulnerability Sphere), and `bg_lib.rs` (`Q_vsnprintf` + native `GameExport`/`GameImport` ABI).
+- **`renderergl2` Pipeline (`crates/renderer`)**:
+  - `gl2_math.rs` (IEEE-754 `f16`, packed normals/tangents, TBN, RGBM, full DDS/DXT1/DXT3/DXT5/BC4/BC5 decoder), `gl2_fbo.rs` (FBO registry, DSA cache, HDR auto-exposure, filmic tonemapping, SSAO/GodRays/Bokeh pass planner), `gl2_vbo.rs` (interleaved VAO/VBO builder & 11-family GLSL permutation synthesizer), and `gl2_shadows.rs` (4-cascade CSM sun shadows with texel snapping, `pshadow`, box-parallax cubemap probes, Cook-Torrance PBR BRDF).
+- **Team Arena `code/ui` (`crates/q3ui`)**:
+  - `ta_menu_parser.rs` (`.menu` script lexer/AST/`#include` parser) and `ta_menu_runtime.rs` (menu stack, UI script VM, feeders, input & `UiSys` painting).
+- **QVM Toolchain, HTTP Downloads, Ogg/Opus/Mumble & BotLib `be_ea`/`be_interface`**:
+  - `crates/qcommon/src/q3asm.rs`: Two-pass Q3A `.asm → .qvm` assembler (`VM_MAGIC` & `VM_MAGIC_VER2`), verified by `vm_disasm` (0 issues) and executed directly on `ioq3_qcommon::vm::Vm`.
+  - `crates/qcommon/src/q3cpp.rs`: C99 preprocessor (`#define`/`#`/`##`/blue-paint recursion guard, full `#if`/`#elif` evaluator, `#include`).
+  - `crates/qcommon/src/http_dl.rs`: HTTP/HTTPS redirect pak download state machine with MD4 pure verification + LAN discovery queries.
+  - `crates/sound/src/ogg_opus.rs`: Ogg container framing/CRC32, Vorbis & Opus headers, and Mumble 3D positional audio `LinkedMem`.
+  - `crates/botlib/src/aas_compiler.rs`: `be_ea.c` Elementary Actions + `BotInputToUserCommand` + `be_interface.c` lifecycle & AAS reachability connectivity audit.
+- **Full Workspace Verification Gate**:
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
+  - Debug `cargo test --offline --all-targets --all-features`: **2,024 passed, 0 failed, 0 ignored** (155 test suites).
+  - Release `cargo test --offline --release --all-targets --all-features`: **2,024 passed, 0 failed, 0 ignored** (155 test suites).
