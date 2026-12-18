@@ -11,4 +11,5 @@ pub mod setup_menus;
 pub mod sp_menus;
 pub mod text;
 pub mod types;
+pub mod ui_players;
 pub mod ui_vm;
