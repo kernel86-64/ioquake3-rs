@@ -16,6 +16,7 @@ pub mod filters;
 pub mod huffman;
 pub mod hunk;
 pub mod loopback;
+pub mod master;
 pub mod md4;
 pub mod md5;
 pub mod msg;
