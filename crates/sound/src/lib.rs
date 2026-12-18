@@ -3,5 +3,6 @@
 pub mod adpcm;
 pub mod dma;
 pub mod mixer;
+pub mod music;
 pub mod wav;
 pub mod wavelet;
