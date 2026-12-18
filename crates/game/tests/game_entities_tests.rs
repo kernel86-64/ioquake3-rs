@@ -1,0 +1,351 @@
+//! Unit and integration tests for `g_utils`, `g_spawn`, and `g_mover`.
+
+use std::path::Path;
+
+use ioq3_game::bg_misc::{TR_LINEAR, TR_LINEAR_STOP, TR_SINE, TR_STATIONARY};
+use ioq3_game::bg_public::{ET_ITEM, ET_MOVER, ET_PUSH_TRIGGER};
+use ioq3_game::g_mover::{
+    MoverState, init_func_bobbing, init_func_door, init_func_plat, init_func_rotating,
+    run_mover_step, set_mover_state,
+};
+use ioq3_game::g_spawn::{
+    SpawnVars, parse_entity_lump, spawn_float, spawn_int, spawn_map_entities, spawn_string,
+    spawn_vector,
+};
+use ioq3_game::g_utils::{GEntity, find_by_targetname, pick_target, set_movedir, set_origin, vtos};
+use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+
+#[test]
+fn set_movedir_handles_sentinels_and_yaw_and_clears_angles() {
+    let mut up = [0.0, -1.0, 0.0];
+    assert_eq!(set_movedir(&mut up), [0.0, 0.0, 1.0], "up sentinel");
+    assert_eq!(up, [0.0, 0.0, 0.0], "angles cleared for up");
+
+    let mut down = [0.0, -2.0, 0.0];
+    assert_eq!(set_movedir(&mut down), [0.0, 0.0, -1.0], "down sentinel");
+    assert_eq!(down, [0.0, 0.0, 0.0], "angles cleared for down");
+
+    let mut east = [0.0, 90.0, 0.0];
+    let dir = set_movedir(&mut east);
+    assert!(dir[0].abs() < 1e-5, "yaw 90 x ~ 0, got {}", dir[0]);
+    assert!((dir[1] - 1.0).abs() < 1e-5, "yaw 90 y ~ 1, got {}", dir[1]);
+    assert!(dir[2].abs() < 1e-5, "yaw 90 z ~ 0, got {}", dir[2]);
+    assert_eq!(east, [0.0, 0.0, 0.0], "angles cleared for yaw");
+}
+
+#[test]
+fn vtos_and_set_origin_match_c_behavior() {
+    assert_eq!(vtos([12.9, -45.7, 100.1]), "(12 -45 100)", "vtos truncates");
+
+    let mut ent = GEntity::default();
+    ent.s.pos.tr_type = TR_LINEAR;
+    ent.s.pos.tr_time = 500;
+    ent.s.pos.tr_duration = 1000;
+    ent.s.pos.tr_delta = [10.0, 20.0, 30.0];
+
+    set_origin(&mut ent, [64.0, -128.0, 32.0]);
+    assert_eq!(ent.s.pos.tr_type, TR_STATIONARY, "stationary trajectory");
+    assert_eq!(ent.s.pos.tr_time, 0, "tr_time cleared");
+    assert_eq!(ent.s.pos.tr_duration, 0, "tr_duration cleared");
+    assert_eq!(ent.s.pos.tr_delta, [0.0; 3], "tr_delta cleared");
+    assert_eq!(ent.s.pos.tr_base, [64.0, -128.0, 32.0], "tr_base set");
+    assert_eq!(ent.current_origin, [64.0, -128.0, 32.0], "current_origin");
+}
+
+#[test]
+fn find_and_pick_target_respect_inuse_case_and_seed() {
+    let e0 = GEntity {
+        inuse: false,
+        targetname: "door1".to_owned(),
+        ..GEntity::default()
+    };
+    let e1 = GEntity {
+        inuse: true,
+        targetname: "Door1".to_owned(),
+        ..GEntity::default()
+    };
+    let e2 = GEntity {
+        inuse: true,
+        targetname: "DOOR1".to_owned(),
+        ..GEntity::default()
+    };
+
+    let entities = [e0, e1, e2];
+    assert_eq!(
+        find_by_targetname(&entities, "door1", 0),
+        Some(1),
+        "skips inactive entity 0"
+    );
+    assert_eq!(
+        find_by_targetname(&entities, "door1", 2),
+        Some(2),
+        "respects start_index"
+    );
+    assert_eq!(
+        find_by_targetname(&entities, "missing", 0),
+        None,
+        "missing targetname"
+    );
+
+    let mut seed = 12345;
+    let picked = pick_target(&entities, "door1", &mut seed);
+    assert!(
+        picked == Some(1) || picked == Some(2),
+        "picked active target"
+    );
+    assert_eq!(pick_target(&entities, "", &mut seed), None, "empty name");
+}
+
+#[test]
+fn parse_entity_lump_and_spawn_accessors() {
+    let lump = r#"
+    // leading comment
+    {
+        "classname" "worldspawn"
+        "message" "Line1\nLine2"
+    }
+    /* block comment */
+    {
+        "classname" "func_door"
+        "origin" "10 20 30"
+        "speed" "250.5"
+        "dmg" "10"
+        "angle" "-1"
+    }
+    "#;
+
+    let parsed = parse_entity_lump(lump);
+    assert_eq!(parsed.len(), 2, "two entity blocks");
+
+    let (msg, found) = spawn_string(&parsed[0], "message", "");
+    assert!(found, "message found");
+    assert_eq!(msg, "Line1\\nLine2", "raw spawn string");
+
+    let (spd, found_spd) = spawn_float(&parsed[1], "SPEED", "100");
+    assert!(found_spd, "case-insensitive key");
+    assert!((spd - 250.5).abs() < 1e-5, "parsed float");
+
+    let (dmg, found_dmg) = spawn_int(&parsed[1], "dmg", "2");
+    assert!(found_dmg, "dmg found");
+    assert_eq!(dmg, 10, "parsed int");
+
+    let (lip, found_lip) = spawn_int(&parsed[1], "lip", "8");
+    assert!(!found_lip, "default fallback");
+    assert_eq!(lip, 8, "default value");
+
+    let (org, found_org) = spawn_vector(&parsed[1], "origin", "0 0 0");
+    assert!(found_org, "origin found");
+    assert_eq!(org, [10.0, 20.0, 30.0], "parsed vector");
+}
+
+#[test]
+fn spawn_map_entities_resolves_all_supported_classes() {
+    let lump = r#"
+    { "classname" "worldspawn" "message" "Test\nMap" }
+    { "classname" "info_player_start" "origin" "0 0 24" "nobots" "1" }
+    { "classname" "info_player_intermission" "origin" "10 20 30" }
+    { "classname" "trigger_push" "target" "t1" }
+    { "classname" "target_position" "targetname" "t1" "origin" "100 0 200" }
+    { "classname" "misc_teleporter_dest" "origin" "50 50 50" }
+    { "classname" "weapon_rocketlauncher" "origin" "0 64 16" "wait" "5" }
+    { "classname" "func_door" "origin" "0 0 0" "angle" "0" "speed" "200" "wait" "1" }
+    { "classname" "func_plat" "origin" "0 0 128" "height" "128" }
+    { "classname" "func_bobbing" "origin" "0 0 64" "height" "16" "speed" "2" }
+    { "classname" "func_rotating" "origin" "0 0 0" "speed" "90" }
+    { "classname" "unknown_custom_entity" "origin" "1 2 3" }
+    "#;
+
+    let ents = spawn_map_entities(lump);
+    assert_eq!(ents.len(), 11, "unknown entity filtered out");
+    assert_eq!(ents[0].classname, "worldspawn", "worldspawn present");
+    assert_eq!(ents[0].message, "Test\nMap", "newline decoded");
+    assert_eq!(
+        ents[1].classname, "info_player_deathmatch",
+        "info_player_start remaps"
+    );
+    assert_ne!(ents[1].flags & 0x2000, 0, "FL_NO_BOTS set");
+    assert_eq!(ents[3].s.e_type, ET_PUSH_TRIGGER, "trigger_push eType");
+    assert_eq!(ents[6].s.e_type, ET_ITEM, "item eType");
+    assert!(ents[6].item_index.is_some(), "item_index populated");
+    assert_eq!(ents[7].s.e_type, ET_MOVER, "func_door eType");
+    assert_eq!(ents[8].s.e_type, ET_MOVER, "func_plat eType");
+    assert_eq!(ents[9].s.e_type, ET_MOVER, "func_bobbing eType");
+    assert_eq!(ents[10].s.e_type, ET_MOVER, "func_rotating eType");
+}
+
+#[test]
+fn mover_door_full_cycle_and_start_open() {
+    let mut vars = SpawnVars::new();
+    vars.insert("lip".to_owned(), "8".to_owned());
+    vars.insert("dmg".to_owned(), "5".to_owned());
+
+    let mut door = GEntity {
+        inuse: true,
+        origin: [0.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+        mins: [0.0, -32.0, 0.0],
+        maxs: [64.0, 32.0, 96.0],
+        speed: 100.0,
+        wait: 1.0,
+        ..GEntity::default()
+    };
+
+    init_func_door(&mut door, &vars);
+    assert_eq!(door.mover_state, MoverState::Pos1, "starts at Pos1");
+    assert_eq!(door.pos1, [0.0, 0.0, 0.0], "pos1");
+    // size.x = 64, lip = 8 => distance = 56 along +X
+    assert!((door.pos2[0] - 56.0).abs() < 1e-4, "pos2.x = 56");
+    assert_eq!(door.s.pos.tr_duration, 560, "56 units at 100 u/s = 560ms");
+
+    // Start opening at t = 1000
+    set_mover_state(&mut door, MoverState::OneToTwo, 1000);
+    assert_eq!(door.s.pos.tr_type, TR_LINEAR_STOP, "linear stop");
+
+    // Midpoint at t = 1280
+    run_mover_step(&mut door, 1280);
+    assert_eq!(door.mover_state, MoverState::OneToTwo, "still moving");
+    assert!(
+        (door.current_origin[0] - 28.0).abs() < 1e-3,
+        "halfway at 28.0, got {}",
+        door.current_origin[0]
+    );
+
+    // Arrival at t = 1560
+    run_mover_step(&mut door, 1560);
+    assert_eq!(door.mover_state, MoverState::Pos2, "arrived at Pos2");
+    assert!((door.current_origin[0] - 56.0).abs() < 1e-3, "at pos2");
+    assert_eq!(door.nextthink, 2560, "wait = 1000ms -> return at 2560");
+
+    // Trigger return at t = 2560
+    run_mover_step(&mut door, 2560);
+    assert_eq!(door.mover_state, MoverState::TwoToOne, "returning to Pos1");
+
+    // Arrival back at Pos1 at t = 3120
+    run_mover_step(&mut door, 3120);
+    assert_eq!(door.mover_state, MoverState::Pos1, "back at Pos1");
+    assert!(door.current_origin[0].abs() < 1e-3, "at pos1");
+
+    // START_OPEN reverses pos1 and pos2
+    let mut open_door = GEntity {
+        inuse: true,
+        spawnflags: 1,
+        origin: [0.0, 0.0, 0.0],
+        mins: [0.0, 0.0, 0.0],
+        maxs: [64.0, 32.0, 96.0],
+        ..GEntity::default()
+    };
+    init_func_door(&mut open_door, &vars);
+    assert!((open_door.pos1[0] - 56.0).abs() < 1e-4, "START_OPEN pos1");
+    assert_eq!(open_door.pos2, [0.0, 0.0, 0.0], "START_OPEN pos2");
+}
+
+#[test]
+fn mover_plat_bobbing_and_rotating_trajectories() {
+    let mut plat_vars = SpawnVars::new();
+    plat_vars.insert("height".to_owned(), "100".to_owned());
+    plat_vars.insert("speed".to_owned(), "200".to_owned());
+    let mut plat = GEntity {
+        inuse: true,
+        origin: [0.0, 0.0, 100.0],
+        ..GEntity::default()
+    };
+    init_func_plat(&mut plat, &plat_vars);
+    assert_eq!(plat.pos1, [0.0, 0.0, 0.0], "plat bottom");
+    assert_eq!(plat.pos2, [0.0, 0.0, 100.0], "plat top");
+    assert_eq!(plat.s.pos.tr_duration, 500, "100u at 200u/s = 500ms");
+
+    let mut bob_vars = SpawnVars::new();
+    bob_vars.insert("speed".to_owned(), "4".to_owned());
+    bob_vars.insert("height".to_owned(), "32".to_owned());
+    let mut bob = GEntity {
+        inuse: true,
+        origin: [0.0, 0.0, 64.0],
+        ..GEntity::default()
+    };
+    init_func_bobbing(&mut bob, &bob_vars);
+    assert_eq!(bob.s.pos.tr_type, TR_SINE, "bobbing uses TR_SINE");
+    run_mover_step(&mut bob, 1000); // quarter cycle of 4000ms => sin(pi/2) = 1
+    assert!(
+        (bob.current_origin[2] - 96.0).abs() < 1e-3,
+        "bob peak at 64 + 32 = 96, got {}",
+        bob.current_origin[2]
+    );
+
+    let mut rot = GEntity {
+        inuse: true,
+        speed: 90.0,
+        ..GEntity::default()
+    };
+    init_func_rotating(&mut rot);
+    assert_eq!(rot.s.apos.tr_type, TR_LINEAR, "rotating uses TR_LINEAR");
+    run_mover_step(&mut rot, 2000);
+    assert!(
+        (rot.current_angles[1] - 180.0).abs() < 1e-3,
+        "rotated 180 deg in 2s at 90 deg/s"
+    );
+}
+
+#[test]
+fn asset_bsp_entity_lumps_spawn_and_step_movers() {
+    let basedir = Path::new(DEFAULT_BASEDIR);
+    if !basedir.is_dir() {
+        return;
+    }
+    let Ok(paks) = PakSet::open(basedir) else {
+        return;
+    };
+
+    for map_name in ["q3dm1", "q3dm7", "q3dm17"] {
+        let bytes = paks
+            .load_bsp(map_name)
+            .unwrap_or_else(|e| panic!("load {map_name}.bsp: {e}"));
+        let cm = ClipMap::load(&bytes).unwrap_or_else(|e| panic!("parse {map_name}.bsp: {e}"));
+
+        let raw_entities = parse_entity_lump(&cm.entity_string);
+        assert!(
+            !raw_entities.is_empty(),
+            "{map_name} should have parsed entities"
+        );
+
+        let mut spawned = spawn_map_entities(&cm.entity_string);
+        assert!(
+            spawned.iter().any(|e| e.classname == "worldspawn"),
+            "{map_name} has worldspawn"
+        );
+        assert!(
+            spawned
+                .iter()
+                .any(|e| e.classname == "info_player_deathmatch"),
+            "{map_name} has deathmatch spawns"
+        );
+        assert!(
+            spawned.iter().any(|e| e.s.e_type == ET_ITEM),
+            "{map_name} has items"
+        );
+
+        // Step any movers present in the map and verify finite coordinates.
+        let mut mover_count = 0usize;
+        for ent in &mut spawned {
+            if ent.s.e_type == ET_MOVER {
+                mover_count += 1;
+                if ent.classname == "func_door" || ent.classname == "func_plat" {
+                    set_mover_state(ent, MoverState::OneToTwo, 1000);
+                }
+                run_mover_step(ent, 1500);
+                assert!(
+                    ent.current_origin.iter().all(|v| v.is_finite()),
+                    "{map_name} mover origin finite"
+                );
+                assert!(
+                    ent.current_angles.iter().all(|v| v.is_finite()),
+                    "{map_name} mover angles finite"
+                );
+            }
+        }
+        // q3dm7 has doors/plats/bobbing/etc., q3dm17 has movers/jumppads
+        if map_name == "q3dm7" {
+            assert!(mover_count > 0, "q3dm7 should have movers");
+        }
+    }
+}
