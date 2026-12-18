@@ -28,6 +28,7 @@ pub mod pak;
 pub mod paks_download;
 pub mod player_state;
 pub mod q3asm;
+pub mod q3cpp;
 pub mod q_math;
 mod q_math_tables;
 pub mod q_shared;
