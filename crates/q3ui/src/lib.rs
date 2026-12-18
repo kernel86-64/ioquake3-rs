@@ -4,6 +4,7 @@ pub mod atoms;
 pub mod credits_draw;
 pub mod field_menu;
 pub mod gameinfo;
+pub mod menus;
 pub mod qmenu;
 pub mod text;
 pub mod types;
