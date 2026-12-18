@@ -8,6 +8,7 @@ pub mod g_active;
 pub mod g_client;
 pub mod g_combat;
 pub mod g_items;
+pub mod g_main;
 pub mod g_mem;
 pub mod g_missile;
 pub mod g_mover;
