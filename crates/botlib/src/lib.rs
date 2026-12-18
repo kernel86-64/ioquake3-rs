@@ -21,6 +21,7 @@ pub use aas_world::{
 };
 pub mod aas_debug;
 pub mod aas_reach;
+pub mod ai_char;
 pub mod crc;
 mod crc_table;
 pub mod genetic;
