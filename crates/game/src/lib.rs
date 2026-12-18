@@ -29,3 +29,4 @@ pub mod g_trigger;
 pub mod g_utils;
 pub mod g_weapon;
 pub mod match_sim;
+pub mod missionpack;
