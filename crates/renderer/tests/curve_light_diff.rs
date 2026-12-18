@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use ioq3_qcommon::pak::PakSet;
 use ioq3_renderer::curve::{
@@ -20,6 +21,11 @@ use ioq3_renderer::{RDF_NOWORLDMODEL, RF_LIGHTING_ORIGIN, RF_MINLIGHT, RefEntity
 const ASSET_DIR: &str = "/mnt/TOSHIBA2TB/Games/q3a/baseq3";
 
 fn compile_c_ref() -> PathBuf {
+    static BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
+    BIN_PATH.get_or_init(compile_c_ref_once).clone()
+}
+
+fn compile_c_ref_once() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
