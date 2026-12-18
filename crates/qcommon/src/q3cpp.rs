@@ -1103,6 +1103,81 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn handle_elif_directive(
+        &mut self,
+        rest: &[Token],
+        loc: &SourceLocation,
+        logical_line: usize,
+        cond_stack: &mut [CondFrame],
+    ) -> Result<(), CppError> {
+        let Some(top) = cond_stack.last_mut() else {
+            return Err(CppError::new(
+                &loc.logical_file,
+                logical_line,
+                "#elif without matching #if",
+            ));
+        };
+        if top.else_seen == ElseSeen::Yes {
+            return Err(CppError::new(
+                &loc.logical_file,
+                logical_line,
+                "#elif after #else",
+            ));
+        }
+        if top.parent_active == BranchActivity::Inactive {
+            return Ok(());
+        }
+        match top.branch {
+            CondBranch::Active | CondBranch::Done => {
+                top.branch = CondBranch::Done;
+            }
+            CondBranch::Waiting => {
+                let cond_true = self.eval_if_expr(rest, loc, logical_line)?;
+                if cond_true {
+                    top.branch = CondBranch::Active;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_else_directive(
+        rest: &[Token],
+        loc: &SourceLocation,
+        logical_line: usize,
+        cond_stack: &mut [CondFrame],
+    ) -> Result<(), CppError> {
+        let Some(top) = cond_stack.last_mut() else {
+            return Err(CppError::new(
+                &loc.logical_file,
+                logical_line,
+                "#else without matching #if",
+            ));
+        };
+        if top.else_seen == ElseSeen::Yes {
+            return Err(CppError::new(
+                &loc.logical_file,
+                logical_line,
+                "duplicate #else directive",
+            ));
+        }
+        if top.parent_active == BranchActivity::Active && !rest.is_empty() {
+            return Err(CppError::new(
+                &loc.logical_file,
+                logical_line,
+                "unexpected tokens after #else",
+            ));
+        }
+        top.else_seen = ElseSeen::Yes;
+        if top.parent_active == BranchActivity::Active {
+            top.branch = match top.branch {
+                CondBranch::Waiting => CondBranch::Active,
+                CondBranch::Active | CondBranch::Done => CondBranch::Done,
+            };
+        }
+        Ok(())
+    }
+
     fn handle_conditional_directive(
         &mut self,
         kw: &str,
@@ -1143,66 +1218,8 @@ impl<'a> Engine<'a> {
                     start_line: logical_line,
                 });
             }
-            "elif" => {
-                let Some(top) = cond_stack.last_mut() else {
-                    return Err(CppError::new(
-                        &loc.logical_file,
-                        logical_line,
-                        "#elif without matching #if",
-                    ));
-                };
-                if top.else_seen == ElseSeen::Yes {
-                    return Err(CppError::new(
-                        &loc.logical_file,
-                        logical_line,
-                        "#elif after #else",
-                    ));
-                }
-                if top.parent_active == BranchActivity::Inactive {
-                    return Ok(());
-                }
-                match top.branch {
-                    CondBranch::Active | CondBranch::Done => {
-                        top.branch = CondBranch::Done;
-                    }
-                    CondBranch::Waiting => {
-                        let cond_true = self.eval_if_expr(rest, loc, logical_line)?;
-                        if cond_true {
-                            top.branch = CondBranch::Active;
-                        }
-                    }
-                }
-            }
-            "else" => {
-                let Some(top) = cond_stack.last_mut() else {
-                    return Err(CppError::new(
-                        &loc.logical_file,
-                        logical_line,
-                        "#else without matching #if",
-                    ));
-                };
-                if top.else_seen == ElseSeen::Yes {
-                    return Err(CppError::new(
-                        &loc.logical_file,
-                        logical_line,
-                        "duplicate #else directive",
-                    ));
-                }
-                if top.parent_active == BranchActivity::Active && !rest.is_empty() {
-                    return Err(CppError::new(
-                        &loc.logical_file,
-                        logical_line,
-                        "unexpected tokens after #else",
-                    ));
-                }
-                top.else_seen = ElseSeen::Yes;
-                if top.parent_active == BranchActivity::Active {
-                    top.branch = match top.branch {
-                        CondBranch::Waiting => CondBranch::Active,
-                        CondBranch::Active | CondBranch::Done => CondBranch::Done,
-                    };
-                }
-            }
+            "elif" => self.handle_elif_directive(rest, loc, logical_line, cond_stack)?,
+            "else" => Self::handle_else_directive(rest, loc, logical_line, cond_stack)?,
             "endif" => {
                 if cond_stack.pop().is_none() {
                     return Err(CppError::new(
