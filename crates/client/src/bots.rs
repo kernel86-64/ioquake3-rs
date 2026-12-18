@@ -139,6 +139,7 @@ impl BotPartHandles {
 pub(crate) struct BotModelAssets {
     pub(crate) players: HashMap<String, BotPartHandles>,
     pub(crate) machinegun_model: QHandle,
+    pub(crate) machinegun_barrel_model: QHandle,
     pub(crate) rocketl_model: QHandle,
     pub(crate) railgun_model: QHandle,
 }
@@ -167,6 +168,8 @@ impl BotModelAssets {
         Self {
             players,
             machinegun_model: renderer.register_model("models/weapons2/machinegun/machinegun.md3"),
+            machinegun_barrel_model: renderer
+                .register_model("models/weapons2/machinegun/machinegun_barrel.md3"),
             rocketl_model: renderer.register_model("models/weapons2/rocketl/rocketl.md3"),
             railgun_model: renderer.register_model("models/weapons2/railgun/railgun.md3"),
         }
@@ -1504,11 +1507,17 @@ fn submit_articulated_bot<R: RefExport>(
         renderer.add_ref_entity_to_scene(&upper);
     }
 
+    let weapon_model = assets.weapon_model_for(bot.active_weapon_id());
+    let barrel_model = if weapon_model == assets.machinegun_model {
+        assets.machinegun_barrel_model
+    } else {
+        QHandle::INVALID
+    };
     submit_bot_head_and_weapon(
         renderer,
         &upper,
         parts,
-        assets.weapon_model_for(bot.active_weapon_id()),
+        (weapon_model, barrel_model),
         torso_frame,
         clamped_pitch,
         shader_rgba,
@@ -1519,7 +1528,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
     renderer: &mut R,
     upper: &RefEntity,
     parts: BotPartHandles,
-    weapon_model: QHandle,
+    (weapon_model, barrel_model): (QHandle, QHandle),
     torso_frame: i32,
     clamped_pitch: f32,
     shader_rgba: [u8; 4],
@@ -1590,6 +1599,29 @@ fn submit_bot_head_and_weapon<R: RefExport>(
             ..RefEntity::default()
         };
         renderer.add_ref_entity_to_scene(&weapon);
+
+        // Attach spinning rotary barrel for Machinegun (`CG_AddPlayerWeapon` in `cg_weapons.c`).
+        if barrel_model.is_valid() {
+            let (barrel_origin, barrel_axis) = renderer
+                .lerp_tag(weapon_model, 0, 0, 0.0, "tag_barrel")
+                .map_or((weapon.origin, weapon.axis), |tag| {
+                    position_on_tag(weapon.origin, weapon.axis, tag)
+                });
+            let barrel = RefEntity {
+                re_type: RefEntityType::Model,
+                h_model: barrel_model,
+                origin: barrel_origin,
+                oldorigin: barrel_origin,
+                axis: barrel_axis,
+                frame: 0,
+                oldframe: 0,
+                backlerp: 0.0,
+                renderfx: RF_MINLIGHT,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            };
+            renderer.add_ref_entity_to_scene(&barrel);
+        }
     }
 }
 
@@ -2350,13 +2382,14 @@ mod tests {
 
         assert_eq!(
             renderer.entities.len(),
-            4,
-            "one live articulated bot submits lower + upper + head + weapon (4 RefEntities)"
+            5,
+            "one live articulated bot with machinegun submits lower + upper + head + machinegun + machinegun_barrel (5 RefEntities)"
         );
         let lower_ent = renderer.entities[0];
         let upper_ent = renderer.entities[1];
         let head_ent = renderer.entities[2];
         let weapon_ent = renderer.entities[3];
+        let barrel_ent = renderer.entities[4];
 
         assert_eq!(lower_ent.re_type, RefEntityType::Model, "lower is Model");
         assert_eq!(
@@ -2386,6 +2419,10 @@ mod tests {
         assert_eq!(
             weapon_ent.h_model, assets.machinegun_model,
             "weapon uses machinegun.md3"
+        );
+        assert_eq!(
+            barrel_ent.h_model, assets.machinegun_barrel_model,
+            "machinegun attaches machinegun_barrel.md3 on tag_barrel"
         );
         assert!(
             head_ent.origin[2] > upper_ent.origin[2] && upper_ent.origin[2] > lower_ent.origin[2],

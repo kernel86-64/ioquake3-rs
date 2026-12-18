@@ -3,6 +3,10 @@
 pub(crate) const WEAPON_SLOT_COUNT: usize = 9;
 pub(crate) const DEFAULT_WEAPON_SLOT: usize = 7;
 
+/// Fallback first-person hand tag-carrier MD3 when a weapon's own `*_hand.md3`
+/// is missing (`CG_RegisterWeapon` in `code/cgame/cg_weapons.c`).
+pub(crate) const FALLBACK_HAND_MODEL: &str = "models/weapons2/shotgun/shotgun_hand.md3";
+
 const WEAPON_PATHS: [&str; WEAPON_SLOT_COUNT] = [
     "models/weapons2/gauntlet/gauntlet.md3",
     "models/weapons2/machinegun/machinegun.md3",
@@ -13,6 +17,30 @@ const WEAPON_PATHS: [&str; WEAPON_SLOT_COUNT] = [
     "models/weapons2/lightning/lightning.md3",
     "models/weapons2/plasma/plasma.md3",
     "models/weapons2/bfg/bfg.md3",
+];
+
+const HAND_PATHS: [&str; WEAPON_SLOT_COUNT] = [
+    "models/weapons2/gauntlet/gauntlet_hand.md3",
+    "models/weapons2/machinegun/machinegun_hand.md3",
+    "models/weapons2/shotgun/shotgun_hand.md3",
+    "models/weapons2/grenadel/grenadel_hand.md3",
+    "models/weapons2/rocketl/rocketl_hand.md3",
+    "models/weapons2/railgun/railgun_hand.md3",
+    "models/weapons2/lightning/lightning_hand.md3",
+    "models/weapons2/plasma/plasma_hand.md3",
+    "models/weapons2/bfg/bfg_hand.md3",
+];
+
+const BARREL_PATHS: [&str; WEAPON_SLOT_COUNT] = [
+    "models/weapons2/gauntlet/gauntlet_barrel.md3",
+    "models/weapons2/machinegun/machinegun_barrel.md3",
+    "models/weapons2/shotgun/shotgun_barrel.md3",
+    "models/weapons2/grenadel/grenadel_barrel.md3",
+    "models/weapons2/rocketl/rocketl_barrel.md3",
+    "models/weapons2/railgun/railgun_barrel.md3",
+    "models/weapons2/lightning/lightning_barrel.md3",
+    "models/weapons2/plasma/plasma_barrel.md3",
+    "models/weapons2/bfg/bfg_barrel.md3",
 ];
 
 /// Map an SDL keycode symbol for digit keys '1'..'9' to a weapon slot 0..8.
@@ -29,6 +57,25 @@ pub(crate) fn model_for_slot(slot: usize) -> &'static str {
         .get(slot)
         .copied()
         .unwrap_or("models/weapons2/plasma/plasma.md3")
+}
+
+/// First-person `*_hand.md3` tag-carrier path for a weapon slot (`CG_RegisterWeapon`).
+pub(crate) fn hand_model_for_slot(slot: usize) -> &'static str {
+    HAND_PATHS
+        .get(slot)
+        .copied()
+        .unwrap_or("models/weapons2/plasma/plasma_hand.md3")
+}
+
+/// Optional spinning `*_barrel.md3` path for a weapon slot (`CG_RegisterWeapon`).
+///
+/// Matches C `CG_RegisterWeapon` which queries `<stem>_barrel.md3` for every weapon;
+/// the renderer returns [`ioq3_renderer::QHandle::INVALID`] for weapons without a barrel mesh.
+pub(crate) fn barrel_model_for_slot(slot: usize) -> &'static str {
+    BARREL_PATHS
+        .get(slot)
+        .copied()
+        .unwrap_or("models/weapons2/plasma/plasma_barrel.md3")
 }
 
 #[cfg(test)]

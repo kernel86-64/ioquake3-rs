@@ -61,7 +61,7 @@ fn parse_args() -> Result<Options, String> {
         pos: None,
         yaw: None,
         pitch: None,
-        fov: 60.0,
+        fov: 90.0,
         sensitivity: 1.0,
         noclip: false,
         screenshot: None,
@@ -220,8 +220,8 @@ fn parse_args() -> Result<Options, String> {
     if options.width == 0 || options.height == 0 {
         return Err("width and height must be greater than zero".to_string());
     }
-    if !(1.0..179.0).contains(&options.fov) {
-        return Err(format!("fov {} out of range 1..179", options.fov));
+    if !(1.0..=160.0).contains(&options.fov) {
+        return Err(format!("fov {} out of range 1..=160", options.fov));
     }
     if !(0.05..=20.0).contains(&options.sensitivity) {
         return Err(format!(

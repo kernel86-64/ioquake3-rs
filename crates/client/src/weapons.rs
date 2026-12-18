@@ -33,8 +33,8 @@ use ioq3_qcommon::q_math::{
 };
 use ioq3_renderer::marks::MAX_VERTS_ON_POLY;
 use ioq3_renderer::{
-    Orientation, PolyVert, QHandle, RF_DEPTHHACK, RF_FIRST_PERSON, RF_NOSHADOW, RefEntity,
-    RefEntityType, RefExport,
+    Orientation, PolyVert, QHandle, RF_DEPTHHACK, RF_FIRST_PERSON, RF_MINLIGHT, RF_NOSHADOW,
+    RefEntity, RefEntityType, RefExport,
 };
 
 use crate::weapon_select::WEAPON_SLOT_COUNT;
@@ -1621,11 +1621,17 @@ impl WeaponSystem {
             return;
         }
 
-        let beam_start = if self.last_fired_slot == Some(WeaponSlot::LightningGun)
-            && viewmodel_handle.is_valid()
-            && let Some(tag) = renderer.lerp_tag(viewmodel_handle, 0, 0, 0.0, "tag_flash")
-        {
-            position_on_tag(vm_origin, vm_axis, tag).0
+        let beam_start = if self.last_fired_slot == Some(WeaponSlot::LightningGun) {
+            if viewmodel_handle.is_valid()
+                && let Some(tag) = renderer.lerp_tag(viewmodel_handle, 0, 0, 0.0, "tag_flash")
+            {
+                position_on_tag(vm_origin, vm_axis, tag).0
+            } else if !viewmodel_handle.is_valid() {
+                // `cg_drawGun 0` special case (`CG_AddViewWeapon` in `cg_weapons.c`).
+                vector_ma(&vm_origin, -8.0, &vm_axis[2])
+            } else {
+                bolt.start
+            }
         } else {
             bolt.start
         };
@@ -1754,20 +1760,32 @@ impl WeaponSystem {
         vm_origin: [f32; 3],
         vm_axis: [[f32; 3]; 3],
     ) {
-        if now_ms >= self.muzzle_flash_until_ms {
+        if now_ms >= self.muzzle_flash_until_ms || !viewmodel_handle.is_valid() {
             return;
         }
         let Some(slot) = self.last_fired_slot else {
             return;
         };
 
-        let (flash_origin, flash_axis) = if viewmodel_handle.is_valid()
-            && let Some(tag) = renderer.lerp_tag(viewmodel_handle, 0, 0, 0.0, "tag_flash")
-        {
-            position_on_tag(vm_origin, vm_axis, tag)
-        } else {
-            (vector_ma(&vm_origin, 16.0, &vm_axis[0]), vm_axis)
-        };
+        let mut roll_seed = now_ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let roll_deg = q_crandom(&mut roll_seed) * 10.0_f32;
+        let roll_axis = angles_to_axis(&[0.0, 0.0, roll_deg]);
+
+        let (flash_origin, flash_axis) =
+            if let Some(tag) = renderer.lerp_tag(viewmodel_handle, 0, 0, 0.0, "tag_flash") {
+                let mut origin = vm_origin;
+                for i in 0..3 {
+                    origin = vector_ma(&origin, tag.origin[i], &vm_axis[i]);
+                }
+                let temp_axis = matrix_multiply(&roll_axis, &tag.axis);
+                let axis = matrix_multiply(&temp_axis, &vm_axis);
+                (origin, axis)
+            } else {
+                (
+                    vector_ma(&vm_origin, 16.0, &vm_axis[0]),
+                    matrix_multiply(&roll_axis, &vm_axis),
+                )
+            };
 
         let flash_model = assets.flash_models[slot.index()];
         if flash_model.is_valid() {
@@ -1787,7 +1805,7 @@ impl WeaponSystem {
                 origin: flash_origin,
                 oldorigin: flash_origin,
                 axis: flash_axis,
-                renderfx: RF_DEPTHHACK | RF_FIRST_PERSON | RF_NOSHADOW,
+                renderfx: RF_DEPTHHACK | RF_FIRST_PERSON | RF_MINLIGHT | RF_NOSHADOW,
                 shader_rgba,
                 ..RefEntity::default()
             });

@@ -34,6 +34,18 @@ pub(crate) fn model_for_classname(classname: &str) -> Option<&'static str> {
     }
 }
 
+/// Return the optional attached barrel MD3 model path for a weapon pickup classname
+/// (`CG_Item` in `code/cgame/cg_ents.c`).
+#[must_use]
+pub(crate) fn barrel_model_for_classname(classname: &str) -> Option<&'static str> {
+    match classname {
+        "weapon_gauntlet" => Some("models/weapons2/gauntlet/gauntlet_barrel.md3"),
+        "weapon_machinegun" => Some("models/weapons2/machinegun/machinegun_barrel.md3"),
+        "weapon_bfg" => Some("models/weapons2/bfg/bfg_barrel.md3"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
