@@ -13,6 +13,7 @@ mod aas_validate;
 pub use aas_validate::AasValidationError;
 pub mod aas_world;
 pub mod ai_chat;
+pub mod ai_weap;
 pub mod ai_weight;
 pub use aas_world::{
     AasAreaInfo, AasWorld, AasWorldError, AreaId, BspChecksumCheck, MapChecksumMode,
