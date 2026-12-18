@@ -14,6 +14,7 @@ pub mod shade_calc;
 pub mod shader;
 pub mod shadows;
 pub mod sky;
+pub mod tess;
 pub mod types;
 pub mod world;
 
