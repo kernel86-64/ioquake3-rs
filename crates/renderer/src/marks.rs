@@ -270,7 +270,7 @@ fn project_face(
     let mut plane = CPlane {
         normal: plane_normal,
         dist: plane_dist,
-        plane_type: 0,
+        plane_type: 3,
         signbits: 0,
         pad: [0; 2],
     };
