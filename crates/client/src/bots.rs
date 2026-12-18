@@ -422,6 +422,82 @@ impl BotArena {
         }
     }
 
+    /// Adds a single bot to the arena at an available spawn point, returning its assigned name.
+    pub(crate) fn add_bot(
+        &mut self,
+        requested_name: Option<&str>,
+        skill: f32,
+        now_ms: i32,
+    ) -> Option<String> {
+        let spawn = *self.spawns.get(
+            (usize::from(self.spawns.len() > 1) + self.bots.len()) % self.spawns.len().max(1),
+        )?;
+        let idx = self.bots.len();
+        let entry = requested_name
+            .and_then(|req| {
+                CLASSIC_BOT_ROSTER.iter().copied().find(|candidate| {
+                    candidate.name.eq_ignore_ascii_case(req)
+                        || candidate.model_name.eq_ignore_ascii_case(req)
+                })
+            })
+            .unwrap_or(CLASSIC_BOT_ROSTER[idx % CLASSIC_BOT_ROSTER.len()]);
+        let same_model_count = self
+            .bots
+            .iter()
+            .filter(|b| b.model_name.eq_ignore_ascii_case(entry.model_name))
+            .count();
+        let name = if same_model_count == 0 {
+            entry.name.to_string()
+        } else {
+            format!("{} {}", entry.name, same_model_count + 1)
+        };
+        let clamped_skill = skill.clamp(1.0, 5.0);
+        let skill_profile = BotSkillProfile::for_skill_and_style(clamped_skill, entry.combat_style);
+        let idx_i32 = i32::try_from(idx).unwrap_or(0);
+        let rng_seed = BASE_BOT_RNG_SEED.wrapping_add(idx_i32.wrapping_mul(BOT_RNG_STRIDE));
+        let brain = BotBrain::with_seed(skill_profile, rng_seed);
+        let ps = build_bot_player_state(idx, spawn, now_ms);
+        let patrol_target_idx = if self.waypoints.is_empty() {
+            0
+        } else {
+            (idx + 2) % self.waypoints.len()
+        };
+        self.bots.push(ArenaBot {
+            id: idx,
+            name: name.clone(),
+            model_name: entry.model_name.to_string(),
+            brain,
+            skill_profile,
+            ps,
+            frags: 0,
+            deaths: 0,
+            next_fire_ms: now_ms.saturating_add(SPAWN_FIRE_GRACE_MS),
+            respawn_at_ms: None,
+            pain_flash_until_ms: 0,
+            last_fire_ms: now_ms.saturating_sub(1_000),
+            patrol_target_idx,
+            patrol_retarget_ms: now_ms.saturating_add(PATROL_RETARGET_INTERVAL_MS),
+            rng_seed: rng_seed.wrapping_add(31_337),
+        });
+        Some(name)
+    }
+
+    /// Removes bots matching `target` (`"allbots"`/`"all"` removes every bot), returning how many
+    /// bots were kicked.
+    pub(crate) fn kick_bots(&mut self, target: &str) -> usize {
+        let before = self.bots.len();
+        if target.eq_ignore_ascii_case("allbots") || target.eq_ignore_ascii_case("all") {
+            self.bots.clear();
+        } else {
+            let needle = target.to_ascii_lowercase();
+            self.bots.retain(|bot| {
+                !bot.name.to_ascii_lowercase().contains(&needle)
+                    && !bot.model_name.eq_ignore_ascii_case(&needle)
+            });
+        }
+        before.saturating_sub(self.bots.len())
+    }
+
     /// Read-only slice of all arena bots.
     pub(crate) fn bots(&self) -> &[ArenaBot] {
         &self.bots
