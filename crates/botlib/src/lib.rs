@@ -2,6 +2,11 @@
 
 pub mod aas_data;
 pub mod aas_file;
+pub mod aas_route;
+pub use aas_route::{
+    AasPredictRoute, AasRouting, DISTANCEFACTOR_CROUCH, DISTANCEFACTOR_SWIM, DISTANCEFACTOR_WALK,
+    RSE_ENTERAREA, RSE_ENTERCONTENTS, RSE_NONE, RSE_NOROUTE, RSE_USETRAVELTYPE, RoutingAreaState,
+};
 mod aas_validate;
 pub use aas_validate::AasValidationError;
 pub mod aas_world;
