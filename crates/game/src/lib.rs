@@ -8,3 +8,4 @@ pub mod g_mem;
 pub mod g_mover;
 pub mod g_spawn;
 pub mod g_utils;
+pub mod g_weapon;
