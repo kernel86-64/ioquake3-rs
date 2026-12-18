@@ -155,11 +155,25 @@ pub struct RenderFrameStats {
     pub sky_drawn: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum PicmipPolicy {
+    Apply,
+    Skip,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct TextureCacheKey {
     name: String,
     mip: MipmapFilter,
     wrap: TextureWrapMode,
+    picmip: PicmipPolicy,
+}
+
+#[derive(Clone, Debug)]
+struct CachedTexture {
+    tex_id: u32,
+    source_name: String,
+    registered_rgba: Option<RgbaImageData>,
 }
 
 #[derive(Clone, Debug)]
@@ -207,7 +221,7 @@ pub struct Q3Renderer<G: GlApi> {
     model_by_name: HashMap<String, QHandle>,
     skins: Vec<Skin>,
     skin_by_name: HashMap<String, QHandle>,
-    textures: HashMap<TextureCacheKey, u32>,
+    textures: HashMap<TextureCacheKey, CachedTexture>,
     lightmap_tex_ids: Vec<u32>,
     white_tex_id: u32,
     default_tex_id: u32,
@@ -377,34 +391,78 @@ impl<G: GlApi> Q3Renderer<G> {
 
     /// Configure texture detail reduction (`r_picmip`, clamped to `0..=16`).
     ///
-    /// Changing `r_picmip` evicts cached mipmapped world/model textures so they re-upload at the
-    /// new downsampled resolution while keeping `NoMipmap` 2D HUD and font textures sharp.
+    /// Changing `r_picmip` immediately re-uploads all cached picmip-eligible mipmapped
+    /// world/model textures at the new downsampled resolution (and restores full resolution when
+    /// lowered back toward `0`), while leaving `NoMipmap` 2D HUD/UI/font/lightmap textures and
+    /// `nopicmip` shaders untouched.
     pub fn set_picmip(&mut self, picmip: u32) {
         let clamped = picmip.min(16);
         if self.picmip == clamped {
             return;
         }
         self.picmip = clamped;
-        let builtins = [
-            self.white_tex_id,
-            self.default_tex_id,
-            self.dlight_tex_id,
-            self.fog_tex_id,
-        ];
-        let mut to_delete = Vec::new();
-        self.textures.retain(|key, &mut tex_id| {
-            if key.mip == MipmapFilter::Mipmapped {
-                if tex_id != 0 && !builtins.contains(&tex_id) {
-                    to_delete.push(tex_id);
-                }
-                false
-            } else {
-                true
+        let _ = self.reload_picmip_textures();
+    }
+
+    /// Re-upload all cached picmip-eligible mipmapped textures at the current [`Self::picmip`]
+    /// level, returning the number of textures re-uploaded to OpenGL.
+    ///
+    /// `NoMipmap` textures (HUD, UI, font, skybox, lightmaps) and `nopicmip` shader textures are
+    /// never modified.
+    pub fn reload_picmip_textures(&mut self) -> usize {
+        let mut keys: Vec<TextureCacheKey> = self
+            .textures
+            .keys()
+            .filter(|key| key.mip == MipmapFilter::Mipmapped && key.picmip == PicmipPolicy::Apply)
+            .cloned()
+            .collect();
+        keys.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut reloaded = 0_usize;
+        for key in keys {
+            let Some((old_tex_id, source_name, registered_rgba)) =
+                self.textures.get(&key).map(|entry| {
+                    (
+                        entry.tex_id,
+                        entry.source_name.clone(),
+                        entry.registered_rgba.clone(),
+                    )
+                })
+            else {
+                continue;
+            };
+
+            self.delete_if_non_builtin(old_tex_id);
+
+            let source_img = registered_rgba.or_else(|| {
+                self.assets
+                    .load_texture(&source_name)
+                    .and_then(|bytes| decode_rgba_image(&bytes).ok())
+            });
+
+            let new_tex_id = source_img.map_or(self.default_tex_id, |img| {
+                let adjusted = apply_picmip_downscale(img, key.mip, self.picmip);
+                reloaded = reloaded.saturating_add(1);
+                self.gl.upload_rgba_texture(&adjusted, key.mip, key.wrap)
+            });
+
+            if let Some(entry) = self.textures.get_mut(&key) {
+                entry.tex_id = new_tex_id;
             }
-        });
-        for tex_id in to_delete {
-            self.gl.delete_texture(tex_id);
         }
+        reloaded
+    }
+
+    fn delete_if_non_builtin(&mut self, tex_id: u32) {
+        if tex_id == 0
+            || tex_id == self.white_tex_id
+            || tex_id == self.default_tex_id
+            || tex_id == self.dlight_tex_id
+            || tex_id == self.fog_tex_id
+        {
+            return;
+        }
+        self.gl.delete_texture(tex_id);
     }
 
     /// Current `r_picmip` level (`0..=16`).
@@ -425,6 +483,10 @@ impl<G: GlApi> Q3Renderer<G> {
     }
 
     /// Upload and cache a raw RGBA texture under `name`, returning its GL texture ID.
+    ///
+    /// When `mip == MipmapFilter::Mipmapped`, the uploaded pixels respect [`Self::picmip`] and the
+    /// original full-resolution RGBA image is retained so subsequent [`Self::set_picmip`] calls
+    /// can downscale or restore full sharpness without reloading from disk.
     pub fn register_rgba_texture(
         &mut self,
         name: &str,
@@ -432,13 +494,38 @@ impl<G: GlApi> Q3Renderer<G> {
         mip: MipmapFilter,
         wrap: TextureWrapMode,
     ) -> u32 {
-        let tex_id = self.gl.upload_rgba_texture(img, mip, wrap);
+        let picmip = if mip == MipmapFilter::Mipmapped {
+            PicmipPolicy::Apply
+        } else {
+            PicmipPolicy::Skip
+        };
+        let adjusted = apply_picmip_downscale(
+            img.clone(),
+            mip,
+            effective_picmip_level(self.picmip, picmip),
+        );
+        let tex_id = self.gl.upload_rgba_texture(&adjusted, mip, wrap);
         let key = TextureCacheKey {
             name: normalize_texture_name(name),
             mip,
             wrap,
+            picmip,
         };
-        self.textures.insert(key, tex_id);
+        let registered_rgba = if picmip == PicmipPolicy::Apply {
+            Some(img.clone())
+        } else {
+            None
+        };
+        if let Some(prev) = self.textures.insert(
+            key,
+            CachedTexture {
+                tex_id,
+                source_name: name.to_owned(),
+                registered_rgba,
+            },
+        ) {
+            self.delete_if_non_builtin(prev.tex_id);
+        }
         tex_id
     }
 
@@ -615,6 +702,7 @@ impl<G: GlApi> Q3Renderer<G> {
         image_name: &str,
         mip: MipmapFilter,
         wrap: TextureWrapMode,
+        picmip: PicmipPolicy,
     ) -> u32 {
         let normalized = normalize_texture_name(image_name);
         if normalized.is_empty()
@@ -634,25 +722,39 @@ impl<G: GlApi> Q3Renderer<G> {
             return self.fog_tex_id;
         }
 
+        let effective_policy = if mip == MipmapFilter::Mipmapped {
+            picmip
+        } else {
+            PicmipPolicy::Skip
+        };
         let key = TextureCacheKey {
             name: normalized,
             mip,
             wrap,
+            picmip: effective_policy,
         };
-        if let Some(&cached) = self.textures.get(&key) {
-            return cached;
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.tex_id;
         }
 
+        let level = effective_picmip_level(self.picmip, effective_policy);
         let tex_id = self
             .assets
             .load_texture(image_name)
             .and_then(|bytes| decode_rgba_image(&bytes).ok())
             .map_or(self.default_tex_id, |img| {
-                let adjusted = apply_picmip_downscale(img, mip, self.picmip);
+                let adjusted = apply_picmip_downscale(img, mip, level);
                 self.gl.upload_rgba_texture(&adjusted, mip, wrap)
             });
 
-        self.textures.insert(key, tex_id);
+        self.textures.insert(
+            key,
+            CachedTexture {
+                tex_id,
+                source_name: image_name.to_owned(),
+                registered_rgba: None,
+            },
+        );
         tex_id
     }
 
@@ -662,6 +764,7 @@ impl<G: GlApi> Q3Renderer<G> {
         lightmap_index: i32,
         shader_time: f32,
         mip: MipmapFilter,
+        picmip: PicmipPolicy,
     ) -> u32 {
         if bundle.is_lightmap {
             return self.lightmap_tex_id(lightmap_index);
@@ -675,7 +778,7 @@ impl<G: GlApi> Q3Renderer<G> {
         } else {
             TextureWrapMode::Repeat
         };
-        self.resolve_texture_id(image_name, mip, wrap)
+        self.resolve_texture_id(image_name, mip, wrap, picmip)
     }
 
     fn lightmap_tex_id(&self, lightmap_index: i32) -> u32 {
@@ -737,6 +840,7 @@ impl<G: GlApi> Q3Renderer<G> {
                 LIGHTMAP_2D,
                 self.tess.shader_time,
                 MipmapFilter::NoMipmap,
+                PicmipPolicy::Skip,
             );
             self.tess.evaluate_stage(
                 stage,
@@ -1486,11 +1590,7 @@ impl<G: GlApi> Q3Renderer<G> {
         } else {
             None
         };
-        let stage_mip = if shader.no_mip_maps {
-            MipmapFilter::NoMipmap
-        } else {
-            MipmapFilter::Mipmapped
-        };
+        let (stage_mip, stage_picmip) = shader_texture_policies(shader);
 
         let stages = &shader.stages;
         let mut stage_idx = 0_usize;
@@ -1510,6 +1610,7 @@ impl<G: GlApi> Q3Renderer<G> {
                     lightmap_index,
                     self.tess.shader_time,
                     stage_mip,
+                    stage_picmip,
                 );
                 let tex1 = self.lightmap_tex_id(lightmap_index);
                 self.tess.evaluate_stage(
@@ -1549,6 +1650,7 @@ impl<G: GlApi> Q3Renderer<G> {
                 lightmap_index,
                 self.tess.shader_time,
                 stage_mip,
+                stage_picmip,
             );
             self.tess.evaluate_stage(
                 stage,
@@ -1734,6 +1836,7 @@ impl<G: GlApi> Q3Renderer<G> {
                 tex_name,
                 MipmapFilter::NoMipmap,
                 TextureWrapMode::ClampToEdge,
+                PicmipPolicy::Skip,
             );
             let xyz = [
                 face.corners[0].xyz,
@@ -1793,16 +1896,13 @@ impl<G: GlApi> Q3Renderer<G> {
                     if !stage.active {
                         continue;
                     }
-                    let sky_mip = if shader.no_mip_maps {
-                        MipmapFilter::NoMipmap
-                    } else {
-                        MipmapFilter::Mipmapped
-                    };
+                    let (sky_mip, sky_picmip) = shader_texture_policies(&shader);
                     let tex_id = self.resolve_bundle_texture_id(
                         &stage.bundle[0],
                         LIGHTMAP_NONE,
                         self.tess.shader_time,
                         sky_mip,
+                        sky_picmip,
                     );
                     self.tess.evaluate_stage(
                         stage,
@@ -2443,6 +2543,27 @@ fn usize_to_u8_sat(value: usize) -> u8 {
     u8::try_from(value).unwrap_or(u8::MAX)
 }
 
+const fn shader_texture_policies(shader: &Shader) -> (MipmapFilter, PicmipPolicy) {
+    let mip = if shader.no_mip_maps {
+        MipmapFilter::NoMipmap
+    } else {
+        MipmapFilter::Mipmapped
+    };
+    let picmip = if shader.no_mip_maps || shader.no_pic_mip {
+        PicmipPolicy::Skip
+    } else {
+        PicmipPolicy::Apply
+    };
+    (mip, picmip)
+}
+
+const fn effective_picmip_level(picmip: u32, policy: PicmipPolicy) -> u32 {
+    match policy {
+        PicmipPolicy::Apply => picmip,
+        PicmipPolicy::Skip => 0,
+    }
+}
+
 fn apply_picmip_downscale(mut img: RgbaImageData, mip: MipmapFilter, picmip: u32) -> RgbaImageData {
     if mip != MipmapFilter::Mipmapped || picmip == 0 {
         return img;
@@ -2477,37 +2598,117 @@ mod tests {
         assert_eq!(GLS_DEFAULT, GLS_DEPTHMASK_TRUE);
     }
 
+    fn level0_upload_dims(calls: &[crate::gl_state::GlCall]) -> Vec<(i32, i32)> {
+        calls
+            .iter()
+            .filter_map(|call| match *call {
+                crate::gl_state::GlCall::TexImage2dRgba {
+                    level: 0,
+                    width,
+                    height,
+                    ..
+                } => Some((width, height)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn picmip_downscales_mipmapped_images_only_and_evicts_cache() {
-        let img = RgbaImageData {
-            width: 16,
-            height: 16,
-            rgba: vec![200; 16 * 16 * 4],
+    fn picmip_reuploads_mipmapped_textures_and_preserves_nomipmap() {
+        let wall_img = RgbaImageData {
+            width: 256,
+            height: 256,
+            rgba: vec![200; 256 * 256 * 4],
         };
-        let down = apply_picmip_downscale(img.clone(), MipmapFilter::Mipmapped, 2);
-        assert_eq!((down.width, down.height), (4, 4));
-        let hud = apply_picmip_downscale(img.clone(), MipmapFilter::NoMipmap, 4);
-        assert_eq!((hud.width, hud.height), (16, 16));
-        let min = apply_picmip_downscale(img.clone(), MipmapFilter::Mipmapped, 16);
+        let hud_img = RgbaImageData {
+            width: 64,
+            height: 64,
+            rgba: vec![180; 64 * 64 * 4],
+        };
+
+        assert_eq!(
+            (
+                apply_picmip_downscale(wall_img.clone(), MipmapFilter::Mipmapped, 5).width,
+                apply_picmip_downscale(wall_img.clone(), MipmapFilter::Mipmapped, 5).height,
+            ),
+            (8, 8)
+        );
+        let hud = apply_picmip_downscale(hud_img.clone(), MipmapFilter::NoMipmap, 5);
+        assert_eq!((hud.width, hud.height), (64, 64));
+        let min = apply_picmip_downscale(wall_img.clone(), MipmapFilter::Mipmapped, 16);
         assert_eq!((min.width, min.height), (1, 1));
 
         let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
-        renderer.register_rgba_texture(
+        let wall_tex_0 = renderer.register_rgba_texture(
             "textures/test/wall",
-            &img,
+            &wall_img,
             MipmapFilter::Mipmapped,
             TextureWrapMode::Repeat,
         );
-        renderer.register_rgba_texture(
+        let hud_tex_0 = renderer.register_rgba_texture(
             "gfx/2d/hud_test",
-            &img,
+            &hud_img,
             MipmapFilter::NoMipmap,
             TextureWrapMode::ClampToEdge,
         );
         assert_eq!(renderer.textures.len(), 2);
-        renderer.set_picmip(3);
-        assert_eq!(renderer.picmip(), 3);
-        assert_eq!(renderer.textures.len(), 1);
+
+        // `r_picmip 0 -> 5`: re-uploads 256x256 mipmapped wall as 8x8; HUD stays untouched.
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.set_picmip(5);
+        assert_eq!(renderer.picmip(), 5);
+        assert_eq!(renderer.textures.len(), 2);
+        assert_eq!(
+            level0_upload_dims(renderer.gl_state().gl().calls()),
+            vec![(8, 8)],
+            "set_picmip(5) must immediately re-upload 256x256 mipmapped texture as 8x8"
+        );
+        assert!(renderer.gl_state().gl().calls().iter().any(|call| matches!(
+            call,
+            crate::gl_state::GlCall::DeleteTexture(id) if *id == wall_tex_0
+        )));
+        assert!(
+            !renderer.gl_state().gl().calls().iter().any(|call| matches!(
+                call,
+                crate::gl_state::GlCall::DeleteTexture(id) if *id == hud_tex_0
+            ))
+        );
+        assert_ne!(
+            renderer.resolve_texture_id(
+                "textures/test/wall",
+                MipmapFilter::Mipmapped,
+                TextureWrapMode::Repeat,
+                PicmipPolicy::Apply,
+            ),
+            wall_tex_0
+        );
+        assert_eq!(
+            renderer.resolve_texture_id(
+                "gfx/2d/hud_test",
+                MipmapFilter::NoMipmap,
+                TextureWrapMode::ClampToEdge,
+                PicmipPolicy::Skip,
+            ),
+            hud_tex_0
+        );
+
+        // `r_picmip 5 -> 16`: clamps to 1x1 solid average color.
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.set_picmip(16);
+        assert_eq!(
+            level0_upload_dims(renderer.gl_state().gl().calls()),
+            vec![(1, 1)]
+        );
+
+        // `r_picmip 16 -> 0`: restores full 256x256 resolution without touching HUD.
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.set_picmip(0);
+        assert_eq!(renderer.picmip(), 0);
+        assert_eq!(
+            level0_upload_dims(renderer.gl_state().gl().calls()),
+            vec![(256, 256)],
+            "set_picmip(0) must restore full original 256x256 resolution"
+        );
         assert_eq!(renderer.fastsky(), SkyRenderMode::Normal);
         renderer.set_fastsky(SkyRenderMode::Fast);
         assert_eq!(renderer.fastsky(), SkyRenderMode::Fast);

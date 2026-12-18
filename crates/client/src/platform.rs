@@ -1209,9 +1209,9 @@ fn open_ui_runtime(paks: &PakSet, width: i32, height: i32) -> Option<UiVmRuntime
     Some(runtime)
 }
 
-fn sync_host_cvars_to_console(host: &UiVmHost, console: &mut ConsoleState) {
-    for (name, value) in &host.cvars {
-        console.set_cvar_external(name, &value.string);
+fn sync_host_cvars_to_console(host: &mut UiVmHost, console: &mut ConsoleState) {
+    for (name, value) in host.take_dirty_cvars() {
+        console.set_cvar_external(&name, &value);
     }
 }
 
@@ -2012,7 +2012,14 @@ fn apply_extended_host_command(
             now_i32,
         ),
         "vid_restart" => {
+            let prev_picmip = renderer.picmip();
             let _ = sync_live_cvars(console, renderer, audio);
+            if renderer.picmip() == prev_picmip {
+                let _ = renderer.reload_picmip_textures();
+            }
+            if let Some(runtime) = ui_runtime.as_mut() {
+                sync_console_cvars_to_host(console, &mut runtime.host);
+            }
             match renderer.load_world_bytes(&map_world.bsp_bytes) {
                 Ok(()) => console.print(&format!(
                     "vid_restart: reloaded {} (r_picmip={}, r_overBrightBits={}, r_fastsky={})\n",
@@ -2329,7 +2336,7 @@ pub(crate) fn run_window(
     );
 
     if let Some(runtime) = ui_runtime.as_mut() {
-        sync_host_cvars_to_console(&runtime.host, &mut console);
+        sync_host_cvars_to_console(&mut runtime.host, &mut console);
         for line in runtime.host.prints.drain(..) {
             console.print(&line);
         }
@@ -2438,6 +2445,7 @@ pub(crate) fn run_window(
                             EscMenuAction::CloseConsole => console.close(),
                             EscMenuAction::PassEscapeToUi => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
+                                    sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
                                         eprintln!("ioquake3: UI ESC event: {error}");
                                     }
@@ -2446,6 +2454,7 @@ pub(crate) fn run_window(
                             }
                             EscMenuAction::OpenInGameMenu => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
+                                    sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
                                         eprintln!("ioquake3: UI in-game menu: {error}");
                                     }
@@ -2626,7 +2635,7 @@ pub(crate) fn run_window(
         // (matching `Cbuf_Execute` before `SCR_UpdateScreen` in authentic ioq3 so
         // `globalservers` sets `numglobalservers = -1` before `ArenaServers_DoRefresh`).
         if let Some(runtime) = ui_runtime.as_mut() {
-            sync_host_cvars_to_console(&runtime.host, &mut console);
+            sync_host_cvars_to_console(&mut runtime.host, &mut console);
             for line in runtime.host.prints.drain(..) {
                 console.print(&line);
             }
@@ -2677,7 +2686,7 @@ pub(crate) fn run_window(
                     sub.server_browser
                         .flush_outbox(&mut runtime.host.server_browser);
                     ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
-                    sync_host_cvars_to_console(&runtime.host, &mut console);
+                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
                     for line in runtime.host.prints.drain(..) {
                         console.print(&line);
                     }
@@ -3867,5 +3876,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ui_host_cvar_sync_preserves_console_r_picmip_edits() {
+        let mut console = ConsoleState::new();
+        let mut host = UiVmHost::new();
+
+        // Initial console -> host sync copies `r_picmip = "0"` without marking it VM-dirty.
+        sync_console_cvars_to_host(&console, &mut host);
+        assert_eq!(
+            host.cvars.get("r_picmip").map(|c| c.integer),
+            Some(0),
+            "host should receive initial console r_picmip"
+        );
+
+        // User enters `/r_picmip 5` in console while UI host still holds `"0"`.
+        console.execute_line("/r_picmip 5");
+        assert_eq!(console.cvar_int("r_picmip"), 5);
+
+        // Frame-start host -> console sync MUST NOT clobber console's `/r_picmip 5` back to `0`!
+        sync_host_cvars_to_console(&mut host, &mut console);
+        assert_eq!(
+            console.cvar_int("r_picmip"),
+            5,
+            "stale UiVmHost cvars must not overwrite interactive console r_picmip edits"
+        );
+
+        // Subsequent console -> host sync pushes `r_picmip = 5` into the UI host cleanly.
+        sync_console_cvars_to_host(&console, &mut host);
+        assert_eq!(host.cvars.get("r_picmip").map(|c| c.integer), Some(5));
     }
 }

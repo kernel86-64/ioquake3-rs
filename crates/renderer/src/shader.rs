@@ -659,6 +659,10 @@ impl ShaderRegistry {
             return self.finish_shader(working);
         }
 
+        if mip_mode == MipMode::NoMipClamp {
+            working.no_mip_maps = true;
+            working.no_pic_mip = true;
+        }
         build_implicit_stages(&mut working, name, mip_mode);
         self.finish_shader(working)
     }

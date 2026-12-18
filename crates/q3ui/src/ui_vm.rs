@@ -70,6 +70,7 @@ pub struct UiVmHost {
     pub entity_model: Option<i32>,
     pub server_browser: ServerBrowserState,
     cvar_handles: HashMap<i32, String>,
+    dirty_cvars: Vec<String>,
     next_cvar_handle: i32,
     files: HashMap<i32, (Vec<u8>, usize)>,
     next_file_handle: i32,
@@ -80,6 +81,47 @@ pub struct UiVmHost {
     next_model: i32,
     color: Option<[f32; 4]>,
     cdkey: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CvarWriteOrigin {
+    Host,
+    Vm,
+}
+
+fn parse_cvar_int(raw: &str) -> i32 {
+    let trimmed = raw.trim();
+    if let Ok(int_val) = trimmed.parse::<i32>() {
+        return int_val;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0_usize;
+    let negative = match bytes.first() {
+        Some(&b'-') => {
+            idx = 1;
+            true
+        }
+        Some(&b'+') => {
+            idx = 1;
+            false
+        }
+        _ => false,
+    };
+    let mut acc = 0_i64;
+    let mut saw_digit = false;
+    while let Some(&b) = bytes.get(idx) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        saw_digit = true;
+        acc = acc.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+        idx += 1;
+    }
+    if !saw_digit {
+        return 0;
+    }
+    let signed = if negative { -acc } else { acc };
+    i32::try_from(signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
 }
 
 fn normalize_sound_key(name: &str) -> String {
@@ -267,9 +309,25 @@ impl UiVmHost {
             })
     }
 
-    /// Set a cvar string value from the client console/sync path.
+    /// Set a cvar string value from the client console/sync path without marking it VM-dirty.
     pub fn set_cvar_from_string(&mut self, name: &str, value: &str) {
-        self.set_cvar(name.to_string(), value.to_string());
+        self.set_cvar_with_origin(name.to_string(), value.to_string(), CvarWriteOrigin::Host);
+    }
+
+    /// Drain cvars created or modified by the UI QVM since the previous call, returning
+    /// `(name, value)` pairs in modification order (deduplicated to the latest value).
+    pub fn take_dirty_cvars(&mut self) -> Vec<(String, String)> {
+        let pending = std::mem::take(&mut self.dirty_cvars);
+        let mut seen = HashSet::with_capacity(pending.len());
+        let mut out = Vec::with_capacity(pending.len());
+        for name in pending {
+            if seen.insert(name.clone())
+                && let Some(val) = self.cvars.get(&name)
+            {
+                out.push((name, val.string.clone()));
+            }
+        }
+        out
     }
 
     /// Return the registered shader name for a VM shader handle.
@@ -319,9 +377,12 @@ impl UiVmHost {
         handle
     }
 
-    fn set_cvar(&mut self, name: String, value: String) {
-        let parsed_float = value.parse::<f32>().unwrap_or(0.0);
-        let parsed_int = value.parse::<i32>().unwrap_or(0);
+    fn set_cvar_with_origin(&mut self, name: String, value: String, origin: CvarWriteOrigin) {
+        let parsed_float = value.trim().parse::<f32>().unwrap_or(0.0);
+        let parsed_int = parse_cvar_int(&value);
+        if origin == CvarWriteOrigin::Vm {
+            self.dirty_cvars.push(name.clone());
+        }
         self.cvars.insert(
             name,
             CvarValue {
@@ -502,7 +563,7 @@ impl UiVmHost {
             3 => {
                 let name = read_cstr(image, parms[1], mask);
                 let value = read_cstr(image, parms[2], mask);
-                self.set_cvar(name, value);
+                self.set_cvar_with_origin(name, value, CvarWriteOrigin::Vm);
                 0
             }
             4 => {
@@ -520,8 +581,9 @@ impl UiVmHost {
             }
             6 => {
                 let name = read_cstr(image, parms[1], mask);
-                let value = bits_f32(parms[2]);
-                self.set_cvar(name, value.to_string());
+                let raw = bits_f32(parms[2]);
+                let normalized = if raw == 0.0 { 0.0 } else { raw };
+                self.set_cvar_with_origin(name, normalized.to_string(), CvarWriteOrigin::Vm);
                 0
             }
             7 => {
@@ -533,7 +595,7 @@ impl UiVmHost {
                 let name = read_cstr(image, parms[1], mask);
                 if !self.cvars.contains_key(&name) {
                     let value = read_cstr(image, parms[2], mask);
-                    self.set_cvar(name, value);
+                    self.set_cvar_with_origin(name, value, CvarWriteOrigin::Vm);
                 }
                 0
             }
@@ -719,7 +781,7 @@ impl UiVmHost {
                 let name = read_cstr(image, parms[2], mask);
                 let init = read_cstr(image, parms[3], mask);
                 if !self.cvars.contains_key(&name) {
-                    self.set_cvar(name.clone(), init);
+                    self.set_cvar_with_origin(name.clone(), init, CvarWriteOrigin::Vm);
                 }
                 let handle =
                     if let Some((h, _)) = self.cvar_handles.iter().find(|(_, n)| **n == name) {
@@ -1476,5 +1538,27 @@ mod tests {
             1,
             "UI_LAN_REMOVESERVER removes second favorite"
         );
+    }
+
+    #[test]
+    fn dirty_cvars_tracks_only_vm_writes_not_host_sync() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 4096];
+        let mask = 4095_u32;
+
+        // Host sync writes must NOT be marked VM-dirty.
+        host.set_cvar_from_string("r_picmip", "0");
+        assert_eq!(host.take_dirty_cvars(), Vec::<(String, String)>::new());
+
+        // `trap_Cvar_SetValue("r_picmip", 3.0)` (syscall 6) marks `r_picmip` dirty.
+        let name_ptr = 64_i32;
+        write_str(&mut image, name_ptr, mask, 32, "r_picmip");
+        let _ = call_sys(&mut host, &mut image, mask, &[6, name_ptr, f32_bits(3.0)]);
+        let dirty = host.take_dirty_cvars();
+        assert_eq!(dirty, vec![("r_picmip".to_owned(), "3".to_owned())]);
+        assert_eq!(host.take_dirty_cvars(), Vec::<(String, String)>::new());
+        assert_eq!(host.cvars.get("r_picmip").map(|c| c.integer), Some(3));
+        assert_eq!(parse_cvar_int("2.5"), 2);
+        assert_eq!(parse_cvar_int("-3.7"), -3);
     }
 }

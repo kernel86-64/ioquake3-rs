@@ -379,3 +379,259 @@ fn real_q3a_maps_render_full_3d_scene_via_ref_export() {
     );
     assert!(pts.len() <= 64 && frags.len() <= 16);
 }
+
+fn encode_uncompressed_tga_rgba(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
+    let pixel_count = usize::from(width) * usize::from(height);
+    let [w_lo, w_hi] = width.to_le_bytes();
+    let [h_lo, h_hi] = height.to_le_bytes();
+    let mut out = Vec::with_capacity(18 + pixel_count * 4);
+    out.extend_from_slice(&[
+        0, 0, 2, // uncompressed true-color TGA
+        0, 0, 0, 0, 0, 0, 0, 0, 0, w_lo, w_hi, h_lo, h_hi, 32,   // 32-bit BGRA
+        0x28, // top-left origin + 8 alpha bits
+    ]);
+    let bgra = [rgba[2], rgba[1], rgba[0], rgba[3]];
+    for _ in 0..pixel_count {
+        out.extend_from_slice(&bgra);
+    }
+    out
+}
+
+fn level0_upload_dims(calls: &[GlCall]) -> Vec<(i32, i32)> {
+    calls
+        .iter()
+        .filter_map(|call| match *call {
+            GlCall::TexImage2dRgba {
+                level: 0,
+                width,
+                height,
+                ..
+            } => Some((width, height)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn build_single_wall_bsp(shader_name: &str) -> Vec<u8> {
+    let mut lumps: [Vec<u8>; 17] = std::array::from_fn(|_| Vec::new());
+
+    // Lump 0: entities
+    lumps[0].extend_from_slice(b"{ \"classname\" \"worldspawn\" }\0");
+
+    // Lump 1: shaders (64-byte name + u32 surface_flags + u32 content_flags)
+    let mut raw_name = [0_u8; 64];
+    let src = shader_name.as_bytes();
+    let copy_len = src.len().min(63);
+    raw_name[..copy_len].copy_from_slice(&src[..copy_len]);
+    lumps[1].extend_from_slice(&raw_name);
+    lumps[1].extend_from_slice(&0_u32.to_le_bytes());
+    lumps[1].extend_from_slice(&0_u32.to_le_bytes());
+
+    // Lump 2: 1 plane (x = 256)
+    for c in [1.0_f32, 0.0, 0.0, 256.0] {
+        lumps[2].extend_from_slice(&c.to_le_bytes());
+    }
+
+    // Lump 3: 1 node -> children [-1, -1] (leaf 0 on both sides)
+    for v in [0_i32, -1, -1, -512, -512, -512, 512, 512, 512] {
+        lumps[3].extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Lump 4: 1 leaf (cluster 0, area 0, 1 leaf surface)
+    for v in [0_i32, 0, -512, -512, -512, 512, 512, 512, 0, 1, 0, 0] {
+        lumps[4].extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Lump 5: leafsurfaces -> surface 0
+    lumps[5].extend_from_slice(&0_i32.to_le_bytes());
+
+    // Lump 7: world model 0
+    for c in [-512.0_f32, -512.0, -512.0, 512.0, 512.0, 512.0] {
+        lumps[7].extend_from_slice(&c.to_le_bytes());
+    }
+    for v in [0_i32, 1, 0, 0] {
+        lumps[7].extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Lump 10: 4 draw verts forming a wall at x = 128 facing -X (toward viewer at origin)
+    let verts: [([f32; 3], [f32; 2]); 4] = [
+        ([128.0, -64.0, -64.0], [0.0, 1.0]),
+        ([128.0, 64.0, -64.0], [1.0, 1.0]),
+        ([128.0, 64.0, 64.0], [1.0, 0.0]),
+        ([128.0, -64.0, 64.0], [0.0, 0.0]),
+    ];
+    for (xyz, st) in verts {
+        for c in xyz {
+            lumps[10].extend_from_slice(&c.to_le_bytes());
+        }
+        for c in st {
+            lumps[10].extend_from_slice(&c.to_le_bytes());
+        }
+        for c in [0.5_f32, 0.5] {
+            lumps[10].extend_from_slice(&c.to_le_bytes());
+        }
+        for c in [-1.0_f32, 0.0, 0.0] {
+            lumps[10].extend_from_slice(&c.to_le_bytes());
+        }
+        lumps[10].extend_from_slice(&[255_u8, 255, 255, 255]);
+    }
+
+    // Lump 11: 6 indices (2 triangles)
+    for idx in [0_i32, 1, 2, 0, 2, 3] {
+        lumps[11].extend_from_slice(&idx.to_le_bytes());
+    }
+
+    // Lump 13: 1 planar face surface (lightmap 0)
+    for v in [0_i32, -1, 1, 0, 4, 0, 6, 0, 0, 0, 0, 0] {
+        lumps[13].extend_from_slice(&v.to_le_bytes());
+    }
+    for c in [0.0_f32; 3] {
+        lumps[13].extend_from_slice(&c.to_le_bytes());
+    }
+    // lightmap_vecs[0..3]: normal is lightmap_vecs[2] = [-1, 0, 0]
+    for vec in [[0.0_f32, 0.0, 0.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]] {
+        for c in vec {
+            lumps[13].extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    lumps[13].extend_from_slice(&0_i32.to_le_bytes());
+    lumps[13].extend_from_slice(&0_i32.to_le_bytes());
+
+    // Lump 14: 1 solid lightmap (128x128 RGB)
+    lumps[14].resize(128 * 128 * 3, 180);
+
+    // Lump 16: visibility (1 cluster, 1 byte/cluster, bit 0 set)
+    lumps[16].extend_from_slice(&1_i32.to_le_bytes());
+    lumps[16].extend_from_slice(&1_i32.to_le_bytes());
+    lumps[16].push(0xff);
+
+    let header_size = 8 + 17 * 8;
+    let mut bsp = Vec::with_capacity(header_size);
+    bsp.extend_from_slice(&ioq3_renderer::world::BSP_IDENT.to_le_bytes());
+    bsp.extend_from_slice(&ioq3_renderer::world::BSP_VERSION.to_le_bytes());
+    let mut offset = header_size;
+    for lump in &lumps {
+        let ofs = i32::try_from(offset).unwrap_or(0);
+        let len = i32::try_from(lump.len()).unwrap_or(0);
+        bsp.extend_from_slice(&ofs.to_le_bytes());
+        bsp.extend_from_slice(&len.to_le_bytes());
+        offset += lump.len();
+    }
+    for lump in &lumps {
+        bsp.extend_from_slice(lump);
+    }
+    bsp
+}
+
+#[test]
+fn world_surface_textures_reupload_on_set_picmip_while_hud_and_nopicmip_stay_crisp() {
+    let mut assets = MemoryAssets::new();
+    assets.insert(
+        "textures/picmip_test/wall.tga",
+        encode_uncompressed_tga_rgba(256, 256, [220, 120, 60, 255]),
+    );
+    assets.insert(
+        "gfx/2d/hud_digit.tga",
+        encode_uncompressed_tga_rgba(64, 64, [255, 255, 255, 255]),
+    );
+    assets.insert(
+        "textures/picmip_test/sign_nopicmip.tga",
+        encode_uncompressed_tga_rgba(128, 128, [80, 200, 240, 255]),
+    );
+
+    let mut shaders = ioq3_renderer::shader::ShaderRegistry::new();
+    shaders.load_shader_text(
+        "scripts/picmip_test.shader",
+        r"
+        textures/picmip_test/sign_nopicmip
+        {
+            nopicmip
+            {
+                map textures/picmip_test/sign_nopicmip.tga
+            }
+        }
+        ",
+    );
+
+    let mut renderer = Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(assets), 640, 480);
+    let bsp_bytes = build_single_wall_bsp("textures/picmip_test/wall");
+    renderer
+        .load_world_bytes(&bsp_bytes)
+        .expect("load synthetic single-wall BSP");
+
+    let hud_shader = renderer.register_shader_no_mip("gfx/2d/hud_digit");
+    let nopicmip_shader = renderer.register_shader("textures/picmip_test/sign_nopicmip");
+    assert!(hud_shader.is_valid());
+    assert!(nopicmip_shader.is_valid());
+
+    let refdef = RefDef {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 480,
+        fov_x: 90.0,
+        fov_y: 73.74,
+        vieworg: [0.0, 0.0, 0.0],
+        viewaxis: q3_view_axis(0.0, 0.0),
+        time: 1000,
+        ..RefDef::default()
+    };
+
+    let poly_verts = [
+        PolyVert {
+            xyz: [96.0, -32.0, -32.0],
+            st: [0.0, 1.0],
+            modulate: [255; 4],
+        },
+        PolyVert {
+            xyz: [96.0, 32.0, -32.0],
+            st: [1.0, 1.0],
+            modulate: [255; 4],
+        },
+        PolyVert {
+            xyz: [96.0, 0.0, 32.0],
+            st: [0.5, 0.0],
+            modulate: [255; 4],
+        },
+    ];
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.add_poly_to_scene(nopicmip_shader, &poly_verts);
+    renderer.render_scene(&refdef);
+    renderer.draw_stretch_pic(16.0, 16.0, 64.0, 64.0, 0.0, 0.0, 1.0, 1.0, hud_shader);
+    let _ = renderer.end_frame();
+    assert!(renderer.last_frame_stats().draw_surfs_rendered >= 2);
+
+    let level0_frame1 = level0_upload_dims(renderer.gl_state().gl().calls());
+    assert!(
+        level0_frame1.contains(&(256, 256)),
+        "initial r_picmip=0 world surface should upload 256x256: {level0_frame1:?}"
+    );
+    assert!(
+        level0_frame1.contains(&(128, 128)),
+        "nopicmip shader should upload 128x128: {level0_frame1:?}"
+    );
+    assert!(
+        level0_frame1.contains(&(64, 64)),
+        "2D HUD shader should upload 64x64: {level0_frame1:?}"
+    );
+
+    // Change `r_picmip` to 5: ONLY the world wall re-uploads at 8x8 (256 >> 5).
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.set_picmip(5);
+    assert_eq!(
+        level0_upload_dims(renderer.gl_state().gl().calls()),
+        vec![(8, 8)],
+        "set_picmip(5) must re-upload ONLY the mipmapped world texture at 8x8, not HUD or nopicmip"
+    );
+
+    // Change `r_picmip` back to 0: restores crisp 256x256 world wall.
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.set_picmip(0);
+    assert_eq!(
+        level0_upload_dims(renderer.gl_state().gl().calls()),
+        vec![(256, 256)],
+        "set_picmip(0) must restore the world surface texture to full 256x256"
+    );
+}
