@@ -9,6 +9,7 @@ pub mod cm_trace;
 pub mod cmd;
 pub mod com_frame;
 pub mod common;
+pub mod config_io;
 pub mod cvar;
 pub mod entity_state;
 pub mod files;
