@@ -485,7 +485,8 @@ pub(crate) fn build_offline_snapshot(
     });
 
     for bot in bots.bots() {
-        let (head_model, head_skin) = resolve_head_handles(&bot.model_name, bot_assets, hud_assets);
+        let (head_model, head_skin) =
+            resolve_head_handles(&bot.model_spec(), bot_assets, hud_assets);
         rows.push(ScoreboardRow {
             name: bot.name.clone(),
             score: bot.frags,

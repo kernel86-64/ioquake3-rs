@@ -253,6 +253,15 @@ impl MpWorldClient {
         }
     }
 
+    /// Keep the embedded `CgRuntime` viewport dimensions synced with live window resizes
+    /// and fullscreen toggles (`vid_restart` / `SDL_WINDOWEVENT_SIZE_CHANGED`).
+    pub(crate) fn set_screen_size(&mut self, width: i32, height: i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.cgame.view_config.screen_width = w;
+        self.cgame.view_config.screen_height = h;
+    }
+
     /// Poll incoming UDP packets at `now_ms`, track handshake attempt progress,
     /// ingest gamestates/snapshots/commands, and transmit active client packets
     /// without invoking 3D scene rendering.

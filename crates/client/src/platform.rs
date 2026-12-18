@@ -5404,6 +5404,7 @@ pub(crate) fn run_window(
                 }
             } else if let Some(mp) = sub.mp_client.as_mut() {
                 if mp.is_ready_to_render_world() {
+                    mp.set_screen_size(video.width, video.height);
                     mp.cgame_mut()
                         .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
                     let mut predictor =
