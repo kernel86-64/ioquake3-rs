@@ -1,19 +1,16 @@
-//! Rust client thin-track binary: window milestone HW1 (assets + BSP draw).
+//! Rust Quake III Arena client binary backed by real `ioq3-renderer` (`RefExport`).
 
-mod bsp;
 mod collision;
 mod console;
 mod console_font;
 mod item_models;
-mod md3;
-mod md3_normal;
 mod platform;
-mod ui_present;
 mod view_bob;
 mod weapon_select;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 struct Options {
@@ -37,7 +34,7 @@ struct Options {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "CLI flag parser lists all thin-client options in one match"
+    reason = "CLI flag parser lists all client options in one match"
 )]
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
@@ -176,37 +173,28 @@ fn parse_args() -> Result<Options, String> {
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    let paks = ioq3_qcommon::pak::PakSet::open(&options.basedir)?;
-    let bytes = paks.load_bsp(&options.map)?;
-    let map = bsp::parse(&bytes)?;
-    let collision = ioq3_qcommon::cm_load::ClipMap::load(&bytes)?;
-    eprintln!(
-        "ioquake3: loaded {} ({} vertices, {} renderable surfaces, {} entities, radius {:.0})",
-        options.map,
-        map.vertex_count,
-        map.surfaces.len(),
-        map.entities.len(),
-        map.radius
-    );
-    platform::run_window(
-        options.width,
-        options.height,
-        options.frames,
-        &map,
-        collision,
-        &paks,
-        options.pos,
-        options.yaw,
-        options.pitch,
-        options.fov,
-        options.sensitivity,
-        options.noclip,
-        options.screenshot.as_deref(),
-        options.console_open,
-        options.console_cmd.as_deref(),
-        !options.no_ui,
-        options.weapon_slot,
-    )?;
+    let paks = Arc::new(ioq3_qcommon::pak::PakSet::open(&options.basedir)?);
+    let bsp_bytes = paks.load_bsp(&options.map)?;
+    let collision = ioq3_qcommon::cm_load::ClipMap::load(&bsp_bytes)?;
+    let config = platform::WindowConfig {
+        width: options.width,
+        height: options.height,
+        frames: options.frames,
+        map_name: &options.map,
+        bsp_bytes: &bsp_bytes,
+        start_pos: options.pos,
+        start_yaw: options.yaw,
+        start_pitch: options.pitch,
+        fov: options.fov,
+        sensitivity: options.sensitivity,
+        noclip: options.noclip,
+        screenshot: options.screenshot.as_deref(),
+        console_open: options.console_open,
+        console_cmd: options.console_cmd.as_deref(),
+        ui_enabled: !options.no_ui,
+        initial_weapon: options.weapon_slot,
+    };
+    platform::run_window(&config, collision, &paks)?;
     Ok(())
 }
 
