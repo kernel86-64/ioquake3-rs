@@ -805,3 +805,24 @@ Created `crates/renderer` (`ioq3-renderer`) behind the safe `RefExport` trait
 HW23–HW25 workspace verification:
 - `cargo fmt --all -- --check`: clean; `cargo clippy --offline --all-targets --all-features`: **0 warnings**.
 - Debug and release workspace test suites each passed **350 passed, 0 failed, 0 ignored** (53 test binaries).
+
+## HW26 — Full `renderergl1` world/tess/scene/GL backend + `botlib` AI/AAS + engine Wave 2
+
+Ported 15 parallel subsystems across `renderer`, `botlib`, `cgame`, `server`, `sound`, and `game` (zero `unsafe` except isolated `SystemGl` FFI in `gl_state.rs`, zero `unwrap`/`expect` in `src/`, zero `bool` params):
+- `crates/renderer`: `gl_state.rs` (`GlApi`, `SystemGl` via `#[link(name = "GL")]`, `GlStateTracker<G>`, `MockGl`, multitexture `GL_COMBINE`/`GL_RGB_SCALE` overbright, oblique clip planes, depth-hack, mipmap upload), `flares.rs` (`tr_flares.c` + IQM v2 skeletal parser), `world.rs` (`tr_bsp.c`/`tr_world.c` IBSP v46 loader, patch crack stitching, lightmaps, `LUMP_FOGS`, `LUMP_LIGHTGRID`, brush submodels `*0..*N`, PVS + frustum culling matching `ClipMap` 100% on `q3dm1`/`q3dm7`/`q3dm17`/`q3tourney1`), `tess.rs` (`ShaderCommands` deforms, stage eval, fog & dlight passes, MD3/grid/poly/sprite/beam/rail/lightning), and `scene.rs` (`DrawSurfKey` sorting, recursive portal/mirror views, 2D command queue).
+- `crates/botlib`: `aas_entity.rs` (`be_aas_entity.c` + area linking), `aas_routealt.rs` (`be_aas_routealt.c` verified bit-exact against unmodified C across **594 queries / 2,853 goals = 0 diffs** on synthetic + `q3dm1.aas`, ASan/UBSan/LSan clean), `ai_weight.rs` + `ai_chat.rs` (fuzzy weights + full Q3A bot roster `42 *_i.c`, `43 *_w.c`, `44 *_c.c`), `ai_weap.rs` (`be_ai_weap.c` parsing real `botfiles/weapons.c`), and `aas_move.rs` (`be_aas_move.c` + `AAS_TraceClientBBox` on `q3dm1.aas`).
+- `crates/cgame`: `demo.rs` (`.dm_68` framing reader/writer), `cl_parse.rs` (`CL_ParseServerMessage` decoding all 1,262 packets of real `pak8.pk3:demos/four.dm_68` into `vm/cgame.qvm`), and `cin.rs` (id Tech 3 RoQ video + DPCM audio decoder).
+- `crates/server`: `sv_game.rs` (`g_public.h` + `sv_game.c` running real `vm/qagame.qvm` + `q3dm1.bsp` through full `INIT → CONNECT → BEGIN → THINK → RUN_FRAME → DISCONNECT → SHUTDOWN`).
+- `crates/sound`: `adpcm.rs` (bit-exact IMA ADPCM verified against `snd_adpcm.c` on 5,001-sample LCG corpus) and `dma.rs` (96-channel priority allocator & spatialized 3D `SoundSystem` on real `pak0.pk3` `.wav` files).
+- `crates/game`: `g_weapon.rs`, `g_missile.rs`, `g_combat.rs`, `g_items.rs`, and `g_trigger.rs` (including all 13 `q3dm17` jump pads, teleporters, pickups, and respawns).
+
+## HW27 — `Q3Renderer<G: GlApi>` (`RefExport`) & real-3D `crates/client` cut-over
+
+- Wired `crates/renderer/src/renderer.rs`: `Q3Renderer<G: GlApi>` implementing the full `RefExport` trait (`tr_init.c` + `tr_cmds.c` + `tr_main.c` + `tr_backend.c` + `tr_sky.c` + `tr_shade.c`), with `AssetSource` (`PakSet`/`FileSystem`/`MemoryAssets`), implicit BSP/MD3/2D image-backed shader resolution (`RenderWorld::load_with_images`), multitexture diffuse+lightmap collapsing, adaptive Bezier patch LOD, volumetric fog, dynamic lights, skybox + scrolling cloud dome, portal/mirror pre-pass, and painter's-order 2D/3D interleaving (`RDF_NOWORLDMODEL`). Verified headlessly via `MockGl` across real `q3dm1`, `q3dm7`, `q3dm17`, and `q3tourney1` (`crates/renderer/tests/renderer_tests.rs`).
+- Cut `crates/client` (`ioquake3`) over from its thin-client ad-hoc OpenGL renderer to `ioq3_renderer::Q3Renderer<SystemGl>` via `RefExport`:
+  - Removed all direct `#[link(name = "GL")]` FFI from `crates/client/src/platform.rs` and retired obsolete thin-client renderer files `crates/client/src/{bsp,md3,md3_normal,ui_present}.rs`.
+  - Connected `ioq3_game::g_spawn::spawn_map_entities` + `bg_evaluate_trajectory` for visible brush submodels (`*1..*N`), portal/mirror entities (`misc_portal_surface`), LightGrid-lit MD3 pickups, `RF_DEPTHHACK` weapon viewmodels + muzzle flash dynamic lights, `ui.qvm` + 3D `banner5.md3` (`RDF_NOWORLDMODEL`), drop-down console, and `RefExport` framebuffer screenshot capture.
+- Visual & full workspace verification:
+  - Visually inspected 1280x720 release PNG screenshots rendered on real local Q3A assets: `q3dm1`, `q3dm6`, `q3dm7`, `q3dm17`, `q3tourney1`, `q3ctf1` (verified smooth Bezier patch arches, scrolling sky clouds, `animMap` flame torches, multitexture lightmaps, brush submodels, LightGrid-lit MD3s, `RF_DEPTHHACK` viewmodel), and the `ui.qvm` main menu + 3D flaming `banner5.md3` logo.
+  - `cargo fmt --all -- --check`: clean; `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
+  - Debug and release workspace test suites each passed **570 passed, 0 failed, 0 ignored** (69 test suites).

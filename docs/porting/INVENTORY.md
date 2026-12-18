@@ -136,19 +136,17 @@ Ported so far (phase 2/3 start):
    (now driving real client movement collision), `cm_patch.c` Bezier patch
    collision integrated into `ClipMap`, UDP socket/hostname helpers, botlib
    `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct`, `common.c` helpers,
-   and `crates/game` (`bg_public`, `bg_misc`, `bg_pmove`/`bg_slidemove` baseq3 movement, `g_mem`, `g_utils`, `g_spawn`, `g_mover`), `crates/renderer` (`ioq3-renderer` foundation: `types`/`RefExport`, `noise`, `curve`, `light`, `shader`, `shade_calc`, `model`, `marks`, `image_proc`, `sky`, `frustum`, `shadows`, `font`), `crates/cgame` (`cgame.qvm` host runtime), `crates/server` (`sv_world`, `sv_snapshot`), and `crates/sound` (`wav`, 3D stereo `mixer`); see `PORTING.md` HW16–HW25 for subsequent test totals and slices).
+   and `crates/game` (`bg_public`, `bg_misc`, `bg_pmove`/`bg_slidemove`, `g_mem`, `g_utils`, `g_spawn`, `g_mover`, `g_weapon`, `g_missile`, `g_combat`, `g_items`, `g_trigger`), `crates/renderer` (`ioq3-renderer` complete `renderergl1` + `renderercommon` behind `RefExport`: `types`, `noise`, `curve`, `light`, `shader`, `shade_calc`, `model`, `marks`, `image_proc`, `sky`, `frustum`, `shadows`, `font`, `gl_state`, `flares`/IQM, `world`, `tess`, `scene`, `renderer::Q3Renderer<G: GlApi>`), `crates/cgame` (`cgame.qvm` host runtime, `.dm_68` demo reader/writer, `cl_parse`, RoQ `cin`), `crates/server` (`sv_world`, `sv_snapshot`, `sv_game` running `qagame.qvm`), `crates/sound` (`wav`, `adpcm`, `mixer`, `dma`), and `crates/client` cut over from the thin-client GL renderer to real 3D via `Q3Renderer<SystemGl>: RefExport`; see `PORTING.md` HW16–HW27 for full test totals and visual verification.
 
 Deferred slices include full production cut-over and C-source removal,
-missionpack movement extensions, renderer world BSP/scene/OpenGL `RefExport` backend
-and client cut-over, remaining `botlib` (`be_aas_routealt`, `be_aas_entity`, AI),
-full `server`/`game`/`cgame` loop integration, and `renderergl2`. The movement differential evidence is a
+missionpack movement extensions, remaining `botlib` AI (`be_ai_goal`, `be_ai_move`, `be_ai_chat` match/console),
+live `server`+`qagame.qvm`+`cgame.qvm` client/server gameplay loop wiring, SDL2 audio device callback binding to `ioq3-sound::dma`, and `renderergl2`. The movement differential evidence is a
 small fixture corpus: its C reference is compiled at test time using Linux
 `cc`/GNU linker tools; asset-backed q3dm1 client movement checks require
 local assets described in `docs/porting/ASSETS.md` and skip when unavailable.
-Other module follow-ups remain: AAS alternate routes (`be_aas_routealt.c`), entity linking (`be_aas_entity.c`),
-`MSG_Copy` convenience, `files.c` full
+Other module follow-ups remain: `MSG_Copy` convenience, `files.c` full
 search-path/pak VFS and writer functions, `net_ip` socket and hostname
-resolution, remaining `botlib` AI modules, renderer backend/server/client modules.
+resolution, remaining `botlib` AI modules, and `r_shadows`/`videoMap` renderer passes.
 
 ## Known source quirks and contract notes
 
