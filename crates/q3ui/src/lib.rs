@@ -6,6 +6,7 @@ pub mod field_menu;
 pub mod gameinfo;
 pub mod menus;
 pub mod qmenu;
+pub mod setup_menus;
 pub mod text;
 pub mod types;
 pub mod ui_vm;
