@@ -11,7 +11,9 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use ioq3_cgame::cg_weapons::{PlayerAnim, PlayerAnimationConfig, parse_animation_cfg};
 use ioq3_game::ai_main::{
     BotAiNode, BotBrain, BotCombatStyle, BotEnemyObservation, BotGoalTarget, BotSkillProfile,
     BotWorldPerception,
@@ -23,6 +25,7 @@ use ioq3_game::bg_public::{
     STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
     WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
+use ioq3_game::g_bot::{BotInfo, BotRoster};
 use ioq3_game::g_combat::{
     DAMAGE_RADIUS, DEFAULT_PLAYER_MASS, can_damage, compute_damage, radius_damage_points,
 };
@@ -33,6 +36,7 @@ use ioq3_game::g_weapon::{
 };
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::box_trace;
+use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{
     angle_vectors, angles_to_axis, cross_product, matrix_multiply, perpendicular_vector, q_crandom,
@@ -111,6 +115,179 @@ pub(crate) const CLASSIC_BOT_ROSTER: [BotRosterEntry; 5] = [
     },
 ];
 
+/// Default Q3A fallback model directory (`DEFAULT_MODEL` in `cg_players.c`).
+pub(crate) const DEFAULT_BOT_MODEL: &str = "sarge";
+/// Default Q3A fallback skin name.
+pub(crate) const DEFAULT_BOT_SKIN: &str = "default";
+
+/// Splits a Quake III `model[/skin]` specifier (e.g. `"orbb"` or `"biker/hossman"`)
+/// into lowercase `(model_name, skin_name)`, defaulting empty model to `"sarge"` and
+/// empty skin to `"default"` (`CG_NewClientInfo` / `CG_LoadClientInfo`).
+pub(crate) fn split_model_and_skin(spec: &str) -> (String, String) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return (DEFAULT_BOT_MODEL.to_owned(), DEFAULT_BOT_SKIN.to_owned());
+    }
+    let (raw_model, raw_skin) = trimmed
+        .split_once('/')
+        .map_or((trimmed, ""), |(m, s)| (m, s));
+    let model = raw_model.trim().to_ascii_lowercase();
+    let skin = raw_skin.trim().to_ascii_lowercase();
+    (
+        if model.is_empty() {
+            DEFAULT_BOT_MODEL.to_owned()
+        } else {
+            model
+        },
+        if skin.is_empty() {
+            DEFAULT_BOT_SKIN.to_owned()
+        } else {
+            skin
+        },
+    )
+}
+
+/// Strips Quake III `^X` color escape sequences from a name for case-insensitive matching.
+pub(crate) fn strip_q3_color_codes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '^' && chars.peek().is_some_and(|&next| next != '^') {
+            let _ = chars.next();
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Parsed `addbot <botname> [skill 1-5] [team] [msec delay] [altname]` arguments
+/// matching `Svcmd_AddBot_f` in `code/game/g_bot.c`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AddBotCommand {
+    pub(crate) name: String,
+    pub(crate) skill: Option<f32>,
+    pub(crate) team: Option<String>,
+    pub(crate) delay_ms: i32,
+    pub(crate) altname: Option<String>,
+}
+
+/// Tokenizes a Q3A console argument string respecting double-quoted tokens (`"Tank Jr"`).
+fn tokenize_q3_args(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        if bytes.get(idx) == Some(&b'/') && bytes.get(idx + 1) == Some(&b'/') {
+            break;
+        }
+        if bytes.get(idx) == Some(&b'"') {
+            idx += 1;
+            let start = idx;
+            while bytes.get(idx).is_some_and(|&b| b != b'"') {
+                idx += 1;
+            }
+            if let Some(tok) = input.get(start..idx) {
+                tokens.push(tok.to_owned());
+            }
+            if bytes.get(idx) == Some(&b'"') {
+                idx += 1;
+            }
+        } else {
+            let start = idx;
+            while bytes.get(idx).is_some_and(|b| !b.is_ascii_whitespace()) {
+                idx += 1;
+            }
+            if let Some(tok) = input.get(start..idx) {
+                tokens.push(tok.to_owned());
+            }
+        }
+    }
+    tokens
+}
+
+/// Parses arguments after `addbot`: `<botname> [skill 1-5] [team] [msec delay] [altname]`.
+pub(crate) fn parse_addbot_args(rest: &str) -> Option<AddBotCommand> {
+    let tokens = tokenize_q3_args(rest);
+    let name = tokens.first()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let skill = tokens
+        .get(1)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|s| s.is_finite());
+    let team = tokens
+        .get(2)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let delay_ms = tokens
+        .get(3)
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let altname = tokens
+        .get(4)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(AddBotCommand {
+        name: name.to_owned(),
+        skill,
+        team,
+        delay_ms,
+        altname,
+    })
+}
+
+/// Parses the target name argument after `kick` (supporting quoted names such as `"Tank Jr"`).
+pub(crate) fn parse_kick_arg(rest: &str) -> Option<String> {
+    let tokens = tokenize_q3_args(rest);
+    if tokens.is_empty() {
+        return None;
+    }
+    let joined = if tokens.len() == 1 {
+        tokens[0].clone()
+    } else {
+        tokens.join(" ")
+    };
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Error returned when a requested bot cannot be added to the arena.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AddBotError {
+    /// Map has no deathmatch or player spawn points.
+    NoSpawnPoints,
+    /// Requested bot name was not found in the loaded `scripts/bots.txt` roster.
+    BotNotDefined(String),
+}
+
+/// Summary of a newly spawned bot returned by [`BotArena::add_bot_spec`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AddedBotInfo {
+    pub(crate) name: String,
+    pub(crate) model_name: String,
+    pub(crate) skin_name: String,
+    pub(crate) skill: f32,
+}
+
+impl AddedBotInfo {
+    /// Returns the normalized `"<model>/<skin>"` specifier for this bot.
+    pub(crate) fn model_spec(&self) -> String {
+        format!("{}/{}", self.model_name, self.skin_name)
+    }
+}
+
 /// Registered articulated 3-part MD3 model and skin handles for a single Q3A player model.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BotPartHandles {
@@ -123,7 +300,7 @@ pub(crate) struct BotPartHandles {
 }
 
 impl BotPartHandles {
-    /// Returns `true` when all three MD3 meshes and default skins loaded with valid handles.
+    /// Returns `true` when all three MD3 meshes and skins loaded with valid handles.
     pub(crate) const fn is_complete(self) -> bool {
         self.lower_model.is_valid()
             && self.upper_model.is_valid()
@@ -134,10 +311,21 @@ impl BotPartHandles {
     }
 }
 
-/// Registered MD3 models and skins for classic Q3A bots and their held weapons.
+/// Registered articulated MD3 meshes, skin handles, and parsed `animation.cfg` frame table
+/// for a single Quake III Arena character `model/skin` combination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CharacterModelRig {
+    pub(crate) parts: BotPartHandles,
+    pub(crate) anim: ModelAnimFrames,
+}
+
+/// Dynamically cached MD3 models, skins, and `animation.cfg` rigs for Q3A arena bots
+/// and their held weapons.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BotModelAssets {
-    pub(crate) players: HashMap<String, BotPartHandles>,
+    /// Cached character rigs keyed by normalized `"<model>/<skin>"` (e.g. `"orbb/default"`, `"biker/hossman"`).
+    pub(crate) rigs: HashMap<String, CharacterModelRig>,
+    paks: Option<Arc<PakSet>>,
     pub(crate) machinegun_model: QHandle,
     pub(crate) machinegun_barrel_model: QHandle,
     pub(crate) rocketl_model: QHandle,
@@ -145,28 +333,32 @@ pub(crate) struct BotModelAssets {
 }
 
 impl BotModelAssets {
-    /// Registers articulated 3-part player MD3 models/skins (`sarge`, `visor`, `anarki`,
-    /// `major`, `crash`) and weapon models (`machinegun`, `rocketl`, `railgun`) with `renderer`.
+    /// Registers held weapon models (`machinegun`, `rocketl`, `railgun`) and pre-warms
+    /// the 5 classic Q3A models (`sarge`, `visor`, `anarki`, `major`, `crash`). Additional
+    /// character models and skins are dynamically registered and cached on demand via
+    /// [`Self::ensure_rig`].
     pub(crate) fn register<R: RefExport>(renderer: &mut R) -> Self {
-        let mut players = HashMap::with_capacity(CLASSIC_BOT_ROSTER.len());
+        let mut assets = Self::register_weapons(renderer, None);
         for entry in CLASSIC_BOT_ROSTER {
-            let model = entry.model_name;
-            let handles = BotPartHandles {
-                lower_model: renderer.register_model(&format!("models/players/{model}/lower.md3")),
-                upper_model: renderer.register_model(&format!("models/players/{model}/upper.md3")),
-                head_model: renderer.register_model(&format!("models/players/{model}/head.md3")),
-                lower_skin: renderer
-                    .register_skin(&format!("models/players/{model}/lower_default.skin")),
-                upper_skin: renderer
-                    .register_skin(&format!("models/players/{model}/upper_default.skin")),
-                head_skin: renderer
-                    .register_skin(&format!("models/players/{model}/head_default.skin")),
-            };
-            players.insert(model.to_string(), handles);
+            let _ = assets.ensure_rig(renderer, entry.model_name);
         }
+        assets
+    }
 
+    /// Registers held weapon models and the default `"sarge/default"` fallback rig backed by
+    /// `paks` so any requested bot model/skin (`orbb/default`, `biker/hossman`, `xaero/default`,
+    /// `uriel/default`, `bones/default`, ...) is dynamically loaded with its real
+    /// `animation.cfg` and cached on demand via [`Self::ensure_rig`].
+    pub(crate) fn register_with_paks<R: RefExport>(renderer: &mut R, paks: Arc<PakSet>) -> Self {
+        let mut assets = Self::register_weapons(renderer, Some(paks));
+        let _ = assets.ensure_rig(renderer, DEFAULT_BOT_MODEL);
+        assets
+    }
+
+    fn register_weapons<R: RefExport>(renderer: &mut R, paks: Option<Arc<PakSet>>) -> Self {
         Self {
-            players,
+            rigs: HashMap::new(),
+            paks,
             machinegun_model: renderer.register_model("models/weapons2/machinegun/machinegun.md3"),
             machinegun_barrel_model: renderer
                 .register_model("models/weapons2/machinegun/machinegun_barrel.md3"),
@@ -175,13 +367,60 @@ impl BotModelAssets {
         }
     }
 
-    /// Resolves registered 3-part handles for `model_name`, falling back to `"sarge"`.
-    pub(crate) fn parts_for(&self, model_name: &str) -> Option<BotPartHandles> {
-        let key = model_name.to_ascii_lowercase();
-        self.players
-            .get(&key)
+    /// Dynamically registers (if not yet cached) and returns the [`CharacterModelRig`] for
+    /// `model_spec` (`"<model>"` or `"<model>/<skin>"`), falling back to the `"default"` skin
+    /// for missing skins and to `"sarge/default"` if any MD3 mesh for `model` is missing.
+    pub(crate) fn ensure_rig<R: RefExport>(
+        &mut self,
+        renderer: &mut R,
+        model_spec: &str,
+    ) -> Option<CharacterModelRig> {
+        let (model, skin) = split_model_and_skin(model_spec);
+        let cache_key = format!("{model}/{skin}");
+        if let Some(&cached) = self.rigs.get(&cache_key) {
+            return Some(cached);
+        }
+
+        let rig =
+            load_character_rig(renderer, self.paks.as_deref(), &model, &skin).or_else(|| {
+                let fallback_key = format!("{DEFAULT_BOT_MODEL}/{DEFAULT_BOT_SKIN}");
+                if cache_key == fallback_key {
+                    None
+                } else if let Some(&fallback) = self.rigs.get(&fallback_key) {
+                    Some(fallback)
+                } else {
+                    let loaded = load_character_rig(
+                        renderer,
+                        self.paks.as_deref(),
+                        DEFAULT_BOT_MODEL,
+                        DEFAULT_BOT_SKIN,
+                    )?;
+                    self.rigs.insert(fallback_key, loaded);
+                    Some(loaded)
+                }
+            })?;
+
+        self.rigs.insert(cache_key, rig);
+        Some(rig)
+    }
+
+    /// Resolves cached [`CharacterModelRig`] for `model_spec`, falling back to
+    /// `"<model>/default"` and then `"sarge/default"`.
+    pub(crate) fn rig_for(&self, model_spec: &str) -> Option<CharacterModelRig> {
+        let (model, skin) = split_model_and_skin(model_spec);
+        let exact_key = format!("{model}/{skin}");
+        let default_skin_key = format!("{model}/{DEFAULT_BOT_SKIN}");
+        let fallback_key = format!("{DEFAULT_BOT_MODEL}/{DEFAULT_BOT_SKIN}");
+        self.rigs
+            .get(&exact_key)
             .copied()
-            .or_else(|| self.players.get("sarge").copied())
+            .or_else(|| self.rigs.get(&default_skin_key).copied())
+            .or_else(|| self.rigs.get(&fallback_key).copied())
+    }
+
+    /// Resolves cached 3-part handles for `model_spec`, falling back to `"sarge/default"`.
+    pub(crate) fn parts_for(&self, model_spec: &str) -> Option<BotPartHandles> {
+        self.rig_for(model_spec).map(|rig| rig.parts)
     }
 
     /// Resolves the held 3rd-person weapon MD3 handle for a `bg_public::WP_*` weapon id.
@@ -203,6 +442,111 @@ impl BotModelAssets {
             }
             _ => self.machinegun_model,
         }
+    }
+}
+
+fn register_player_part_model<R: RefExport>(renderer: &mut R, model: &str, part: &str) -> QHandle {
+    let primary = renderer.register_model(&format!("models/players/{model}/{part}.md3"));
+    if primary.is_valid() {
+        return primary;
+    }
+    renderer.register_model(&format!("models/players/characters/{model}/{part}.md3"))
+}
+
+fn register_player_part_skin<R: RefExport>(
+    renderer: &mut R,
+    model: &str,
+    part: &str,
+    skin: &str,
+) -> QHandle {
+    let primary = renderer.register_skin(&format!("models/players/{model}/{part}_{skin}.skin"));
+    if primary.is_valid() {
+        return primary;
+    }
+    if skin != DEFAULT_BOT_SKIN {
+        let default_skin = renderer.register_skin(&format!(
+            "models/players/{model}/{part}_{DEFAULT_BOT_SKIN}.skin"
+        ));
+        if default_skin.is_valid() {
+            return default_skin;
+        }
+    }
+    let char_primary = renderer.register_skin(&format!(
+        "models/players/characters/{model}/{part}_{skin}.skin"
+    ));
+    if char_primary.is_valid() {
+        return char_primary;
+    }
+    if skin != DEFAULT_BOT_SKIN {
+        return renderer.register_skin(&format!(
+            "models/players/characters/{model}/{part}_{DEFAULT_BOT_SKIN}.skin"
+        ));
+    }
+    QHandle::INVALID
+}
+
+fn load_character_rig<R: RefExport>(
+    renderer: &mut R,
+    paks: Option<&PakSet>,
+    model: &str,
+    skin: &str,
+) -> Option<CharacterModelRig> {
+    let lower_model = register_player_part_model(renderer, model, "lower");
+    let upper_model = register_player_part_model(renderer, model, "upper");
+    let head_model = register_player_part_model(renderer, model, "head");
+    if !lower_model.is_valid() || !upper_model.is_valid() || !head_model.is_valid() {
+        return None;
+    }
+    let lower_skin = register_player_part_skin(renderer, model, "lower", skin);
+    let upper_skin = register_player_part_skin(renderer, model, "upper", skin);
+    let head_skin = register_player_part_skin(renderer, model, "head", skin);
+    let anim =
+        load_anim_frames_from_paks(paks, model).unwrap_or_else(|| anim_frames_for_model(model));
+    Some(CharacterModelRig {
+        parts: BotPartHandles {
+            lower_model,
+            upper_model,
+            head_model,
+            lower_skin,
+            upper_skin,
+            head_skin,
+        },
+        anim,
+    })
+}
+
+fn load_anim_frames_from_paks(paks: Option<&PakSet>, model: &str) -> Option<ModelAnimFrames> {
+    let paks = paks?;
+    let paths = [
+        format!("models/players/{model}/animation.cfg"),
+        format!("models/players/characters/{model}/animation.cfg"),
+    ];
+    for path in paths {
+        if let Ok(Some(bytes)) = paks.read_file(&path) {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(cfg) = parse_animation_cfg(&text) {
+                return Some(anim_frames_from_config(&cfg));
+            }
+        }
+    }
+    None
+}
+
+fn anim_frames_from_config(cfg: &PlayerAnimationConfig) -> ModelAnimFrames {
+    let torso_stand = cfg.animation(PlayerAnim::TorsoStand).first_frame;
+    let torso_attack = cfg.animation(PlayerAnim::TorsoAttack);
+    let legs_idle = cfg.animation(PlayerAnim::LegsIdle);
+    let legs_run = cfg.animation(PlayerAnim::LegsRun);
+    let legs_jump = cfg.animation(PlayerAnim::LegsJump);
+    ModelAnimFrames {
+        torso_stand,
+        torso_attack_start: torso_attack.first_frame,
+        torso_attack_len: torso_attack.num_frames.max(1),
+        legs_idle_start: legs_idle.first_frame,
+        legs_idle_len: legs_idle.num_frames.max(1),
+        legs_run_start: legs_run.first_frame,
+        legs_run_len: legs_run.num_frames.max(1),
+        legs_jump_start: legs_jump.first_frame,
     }
 }
 
@@ -249,6 +593,9 @@ pub(crate) struct ArenaBot {
     pub(crate) id: usize,
     pub(crate) name: String,
     pub(crate) model_name: String,
+    pub(crate) skin_name: String,
+    pub(crate) team: Option<String>,
+    pub(crate) skill: f32,
     pub(crate) brain: BotBrain,
     pub(crate) skill_profile: BotSkillProfile,
     pub(crate) ps: PlayerState,
@@ -264,6 +611,11 @@ pub(crate) struct ArenaBot {
 }
 
 impl ArenaBot {
+    /// Returns the normalized `"<model>/<skin>"` specifier for this bot.
+    pub(crate) fn model_spec(&self) -> String {
+        format!("{}/{}", self.model_name, self.skin_name)
+    }
+
     /// Returns `true` when this bot is alive and active in the arena.
     pub(crate) const fn is_alive(&self) -> bool {
         self.ps.stats[STAT_HEALTH] > 0 && self.ps.pm_type != PM_DEAD && self.respawn_at_ms.is_none()
@@ -310,9 +662,12 @@ impl ArenaBot {
 #[derive(Clone, Debug)]
 pub(crate) struct BotArena {
     bots: Vec<ArenaBot>,
+    roster: Arc<BotRoster>,
     spawns: Vec<SpawnPoint>,
     waypoints: Vec<[f32; 3]>,
     player_frags: i32,
+    next_bot_id: usize,
+    roster_rng_seed: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -354,122 +709,299 @@ struct PendingBotHit {
     dir: [f32; 3],
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ModelAnimFrames {
-    torso_stand: i32,
-    torso_attack_start: i32,
-    torso_attack_len: i32,
-    legs_idle_start: i32,
-    legs_idle_len: i32,
-    legs_run_start: i32,
-    legs_run_len: i32,
-    legs_jump_start: i32,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ModelAnimFrames {
+    pub(crate) torso_stand: i32,
+    pub(crate) torso_attack_start: i32,
+    pub(crate) torso_attack_len: i32,
+    pub(crate) legs_idle_start: i32,
+    pub(crate) legs_idle_len: i32,
+    pub(crate) legs_run_start: i32,
+    pub(crate) legs_run_len: i32,
+    pub(crate) legs_jump_start: i32,
+}
+
+struct ResolvedBotSpec {
+    base_name: String,
+    model_name: String,
+    skin_name: String,
+    combat_style: BotCombatStyle,
+}
+
+fn combat_style_for_bot(name: &str, aifile: &str) -> BotCombatStyle {
+    let key = strip_q3_color_codes(name).to_ascii_lowercase();
+    match key.as_str() {
+        "sarge" | "anarki" | "orbb" | "xaero" | "klesk" | "doom" | "bones" | "biker"
+        | "hossman" | "keel" | "tankjr" => BotCombatStyle::Aggressive,
+        "crash" | "mynx" | "angel" | "lucy" | "patriot" | "daemia" => BotCombatStyle::Defensive,
+        _ => {
+            if aifile.to_ascii_lowercase().contains("crash") {
+                BotCombatStyle::Defensive
+            } else {
+                BotCombatStyle::Balanced
+            }
+        }
+    }
+}
+
+fn normalized_bot_key(text: &str) -> String {
+    strip_q3_color_codes(text)
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Looks up a bot in `roster` by canonical `name` (case-insensitive), color-stripped `funname`,
+/// `model` specifier (or skin suffix / model directory), or whitespace-normalized name
+/// (e.g. `"Tank Jr"` -> `TankJr`).
+pub(crate) fn lookup_bot_in_roster<'a>(roster: &'a BotRoster, query: &str) -> Option<&'a BotInfo> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(found) = roster.by_name(trimmed) {
+        return Some(found);
+    }
+    let query_stripped = strip_q3_color_codes(trimmed);
+    if let Some(found) = roster
+        .iter()
+        .find(|bot| strip_q3_color_codes(bot.display_name()).eq_ignore_ascii_case(&query_stripped))
+    {
+        return Some(found);
+    }
+    if let Some(found) = roster
+        .iter()
+        .find(|bot| bot.model.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(found);
+    }
+    if let Some(found) = roster.iter().find(|bot| {
+        let (model_dir, skin) = split_model_and_skin(&bot.model);
+        (skin != DEFAULT_BOT_SKIN && skin.eq_ignore_ascii_case(trimmed))
+            || (skin == DEFAULT_BOT_SKIN && model_dir.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(found);
+    }
+    let query_norm = normalized_bot_key(trimmed);
+    if !query_norm.is_empty() {
+        return roster.iter().find(|bot| {
+            normalized_bot_key(&bot.name) == query_norm
+                || normalized_bot_key(bot.display_name()) == query_norm
+        });
+    }
+    None
+}
+
+fn resolved_spec_from_bot_info(info: &BotInfo) -> ResolvedBotSpec {
+    let base_name = if info.name.is_empty() {
+        "UnnamedPlayer".to_owned()
+    } else {
+        info.name.clone()
+    };
+    let (model_name, skin_name) = split_model_and_skin(&info.model);
+    let combat_style = combat_style_for_bot(&base_name, &info.aifile);
+    ResolvedBotSpec {
+        base_name,
+        model_name,
+        skin_name,
+        combat_style,
+    }
+}
+
+fn effective_skin_for_team(base_skin: &str, team: Option<&str>) -> String {
+    match team.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        Some("red" | "r") => "red".to_owned(),
+        Some("blue" | "b") => "blue".to_owned(),
+        _ => base_skin.to_owned(),
+    }
 }
 
 impl BotArena {
     /// Extracts `info_player_deathmatch` spawns (falling back to `info_player_start`) and
     /// places `bot_count` classic Q3A bots at distinct spawn points.
     pub(crate) fn from_map(entity_string: &str, bot_count: usize, skill: f32, now_ms: i32) -> Self {
+        Self::from_map_with_roster(
+            entity_string,
+            Arc::new(BotRoster::new()),
+            bot_count,
+            skill,
+            now_ms,
+        )
+    }
+
+    /// Extracts `info_player_deathmatch` spawns (falling back to `info_player_start`), binds
+    /// `roster` loaded from `scripts/bots.txt` + `scripts/*.bot`, and optionally spawns
+    /// `bot_count` initial bots (for CLI `--bots N`).
+    pub(crate) fn from_map_with_roster(
+        entity_string: &str,
+        roster: Arc<BotRoster>,
+        bot_count: usize,
+        skill: f32,
+        now_ms: i32,
+    ) -> Self {
         let (spawns, waypoints) = extract_map_spawns_and_waypoints(entity_string);
-        let mut bots = Vec::with_capacity(bot_count);
-
-        if !spawns.is_empty() {
-            // Start at spawn index 1 when multiple spawns exist so index 0 stays free for the player.
-            let start_offset = usize::from(spawns.len() > 1);
-            for idx in 0..bot_count {
-                let spawn = spawns[(start_offset + idx) % spawns.len()];
-                let roster_idx = idx % CLASSIC_BOT_ROSTER.len();
-                let entry = CLASSIC_BOT_ROSTER[roster_idx];
-                let cycle = idx / CLASSIC_BOT_ROSTER.len();
-                let name = if cycle == 0 {
-                    entry.name.to_string()
-                } else {
-                    format!("{} {}", entry.name, cycle + 1)
-                };
-
-                let skill_profile = BotSkillProfile::for_skill_and_style(skill, entry.combat_style);
-                let idx_i32 = i32::try_from(idx).unwrap_or(0);
-                let rng_seed = BASE_BOT_RNG_SEED.wrapping_add(idx_i32.wrapping_mul(BOT_RNG_STRIDE));
-                let brain = BotBrain::with_seed(skill_profile, rng_seed);
-                let ps = build_bot_player_state(idx, spawn, now_ms);
-                let patrol_target_idx = if waypoints.is_empty() {
-                    0
-                } else {
-                    (idx + 2) % waypoints.len()
-                };
-
-                bots.push(ArenaBot {
-                    id: idx,
-                    name,
-                    model_name: entry.model_name.to_string(),
-                    brain,
-                    skill_profile,
-                    ps,
-                    frags: 0,
-                    deaths: 0,
-                    next_fire_ms: now_ms.saturating_add(SPAWN_FIRE_GRACE_MS),
-                    respawn_at_ms: None,
-                    pain_flash_until_ms: 0,
-                    last_fire_ms: now_ms.saturating_sub(1_000),
-                    patrol_target_idx,
-                    patrol_retarget_ms: now_ms.saturating_add(PATROL_RETARGET_INTERVAL_MS),
-                    rng_seed: rng_seed.wrapping_add(31_337),
-                });
-            }
-        }
-
-        Self {
-            bots,
+        let mut arena = Self {
+            bots: Vec::with_capacity(bot_count),
+            roster,
             spawns,
             waypoints,
             player_frags: 0,
+            next_bot_id: 0,
+            roster_rng_seed: BASE_BOT_RNG_SEED ^ 0x1357_2468,
+        };
+
+        if !arena.spawns.is_empty() {
+            for idx in 0..bot_count {
+                let spec = arena.default_bot_spec_for_index(idx);
+                let _ = arena.spawn_resolved_bot(&spec, skill, None, None, now_ms);
+            }
+        }
+
+        arena
+    }
+
+    fn default_bot_spec_for_index(&self, idx: usize) -> ResolvedBotSpec {
+        if let Some(entry) = CLASSIC_BOT_ROSTER.get(idx) {
+            return ResolvedBotSpec {
+                base_name: entry.name.to_owned(),
+                model_name: entry.model_name.to_owned(),
+                skin_name: DEFAULT_BOT_SKIN.to_owned(),
+                combat_style: entry.combat_style,
+            };
+        }
+        if !self.roster.is_empty() {
+            let candidate = self
+                .roster
+                .iter()
+                .find(|info| {
+                    !self
+                        .bots
+                        .iter()
+                        .any(|b| b.name.eq_ignore_ascii_case(&info.name))
+                })
+                .or_else(|| self.roster.by_number(idx % self.roster.len()));
+            if let Some(info) = candidate {
+                return resolved_spec_from_bot_info(info);
+            }
+        }
+        let entry = CLASSIC_BOT_ROSTER[idx % CLASSIC_BOT_ROSTER.len()];
+        ResolvedBotSpec {
+            base_name: entry.name.to_owned(),
+            model_name: entry.model_name.to_owned(),
+            skin_name: DEFAULT_BOT_SKIN.to_owned(),
+            combat_style: entry.combat_style,
         }
     }
 
-    /// Adds a single bot to the arena at an available spawn point, returning its assigned name.
-    pub(crate) fn add_bot(
+    /// Adds a specific bot matching `requested_name` (or `"random"`) from the loaded
+    /// `scripts/bots.txt` roster, returning [`AddedBotInfo`] with its exact resolved name,
+    /// model directory, skin name, and clamped skill (`G_AddBot`).
+    pub(crate) fn add_bot_spec(
         &mut self,
-        requested_name: Option<&str>,
+        requested_name: &str,
         skill: f32,
+        team: Option<&str>,
+        altname: Option<&str>,
         now_ms: i32,
-    ) -> Option<String> {
+    ) -> Result<AddedBotInfo, AddBotError> {
+        if self.spawns.is_empty() {
+            return Err(AddBotError::NoSpawnPoints);
+        }
+        let resolved = self.resolve_requested_bot(requested_name)?;
+        self.spawn_resolved_bot(&resolved, skill, team, altname, now_ms)
+            .ok_or(AddBotError::NoSpawnPoints)
+    }
+
+    fn resolve_requested_bot(
+        &mut self,
+        requested_name: &str,
+    ) -> Result<ResolvedBotSpec, AddBotError> {
+        let trimmed = requested_name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("random") {
+            if !self.roster.is_empty() {
+                let active_names: Vec<&str> = self.bots.iter().map(|b| b.name.as_str()).collect();
+                if let Some(chosen) = self
+                    .roster
+                    .select_random_bot_index(&active_names, &mut self.roster_rng_seed)
+                    .and_then(|idx| self.roster.by_number(idx))
+                {
+                    return Ok(resolved_spec_from_bot_info(chosen));
+                }
+            }
+            let entry = CLASSIC_BOT_ROSTER[self.next_bot_id % CLASSIC_BOT_ROSTER.len()];
+            return Ok(ResolvedBotSpec {
+                base_name: entry.name.to_owned(),
+                model_name: entry.model_name.to_owned(),
+                skin_name: DEFAULT_BOT_SKIN.to_owned(),
+                combat_style: entry.combat_style,
+            });
+        }
+
+        if let Some(info) = lookup_bot_in_roster(&self.roster, trimmed) {
+            return Ok(resolved_spec_from_bot_info(info));
+        }
+
+        if self.roster.is_empty()
+            && let Some(entry) = CLASSIC_BOT_ROSTER.iter().copied().find(|candidate| {
+                candidate.name.eq_ignore_ascii_case(trimmed)
+                    || candidate.model_name.eq_ignore_ascii_case(trimmed)
+            })
+        {
+            return Ok(ResolvedBotSpec {
+                base_name: entry.name.to_owned(),
+                model_name: entry.model_name.to_owned(),
+                skin_name: DEFAULT_BOT_SKIN.to_owned(),
+                combat_style: entry.combat_style,
+            });
+        }
+
+        Err(AddBotError::BotNotDefined(trimmed.to_owned()))
+    }
+
+    fn spawn_resolved_bot(
+        &mut self,
+        spec: &ResolvedBotSpec,
+        skill: f32,
+        team: Option<&str>,
+        altname: Option<&str>,
+        now_ms: i32,
+    ) -> Option<AddedBotInfo> {
         let spawn = *self.spawns.get(
             (usize::from(self.spawns.len() > 1) + self.bots.len()) % self.spawns.len().max(1),
         )?;
-        let idx = self.bots.len();
-        let entry = requested_name
-            .and_then(|req| {
-                CLASSIC_BOT_ROSTER.iter().copied().find(|candidate| {
-                    candidate.name.eq_ignore_ascii_case(req)
-                        || candidate.model_name.eq_ignore_ascii_case(req)
-                })
-            })
-            .unwrap_or(CLASSIC_BOT_ROSTER[idx % CLASSIC_BOT_ROSTER.len()]);
-        let same_model_count = self
-            .bots
-            .iter()
-            .filter(|b| b.model_name.eq_ignore_ascii_case(entry.model_name))
-            .count();
-        let name = if same_model_count == 0 {
-            entry.name.to_string()
+        let id = self.next_bot_id;
+        self.next_bot_id = self.next_bot_id.saturating_add(1);
+
+        let name = if let Some(alt) = altname.map(str::trim).filter(|s| !s.is_empty()) {
+            alt.to_owned()
         } else {
-            format!("{} {}", entry.name, same_model_count + 1)
+            self.deduplicate_bot_name(&spec.base_name)
         };
+        let skin_name = effective_skin_for_team(&spec.skin_name, team);
+        let normalized_team = team
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase);
         let clamped_skill = skill.clamp(1.0, 5.0);
-        let skill_profile = BotSkillProfile::for_skill_and_style(clamped_skill, entry.combat_style);
-        let idx_i32 = i32::try_from(idx).unwrap_or(0);
+        let skill_profile = BotSkillProfile::for_skill_and_style(clamped_skill, spec.combat_style);
+        let idx_i32 = i32::try_from(id).unwrap_or(0);
         let rng_seed = BASE_BOT_RNG_SEED.wrapping_add(idx_i32.wrapping_mul(BOT_RNG_STRIDE));
         let brain = BotBrain::with_seed(skill_profile, rng_seed);
-        let ps = build_bot_player_state(idx, spawn, now_ms);
+        let ps = build_bot_player_state(id, spawn, now_ms);
         let patrol_target_idx = if self.waypoints.is_empty() {
             0
         } else {
-            (idx + 2) % self.waypoints.len()
+            (id + 2) % self.waypoints.len()
         };
+
         self.bots.push(ArenaBot {
-            id: idx,
+            id,
             name: name.clone(),
-            model_name: entry.model_name.to_string(),
+            model_name: spec.model_name.clone(),
+            skin_name: skin_name.clone(),
+            team: normalized_team,
+            skill: clamped_skill,
             brain,
             skill_profile,
             ps,
@@ -483,23 +1015,69 @@ impl BotArena {
             patrol_retarget_ms: now_ms.saturating_add(PATROL_RETARGET_INTERVAL_MS),
             rng_seed: rng_seed.wrapping_add(31_337),
         });
-        Some(name)
+
+        Some(AddedBotInfo {
+            name,
+            model_name: spec.model_name.clone(),
+            skin_name,
+            skill: clamped_skill,
+        })
+    }
+
+    fn deduplicate_bot_name(&self, base_name: &str) -> String {
+        if !self
+            .bots
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case(base_name))
+        {
+            return base_name.to_owned();
+        }
+        let mut suffix = 2_usize;
+        loop {
+            let candidate = format!("{base_name} {suffix}");
+            if !self
+                .bots
+                .iter()
+                .any(|b| b.name.eq_ignore_ascii_case(&candidate))
+            {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
     }
 
     /// Removes bots matching `target` (`"allbots"`/`"all"` removes every bot), returning how many
     /// bots were kicked.
     pub(crate) fn kick_bots(&mut self, target: &str) -> usize {
+        let cleaned = parse_kick_arg(target).unwrap_or_else(|| target.trim().to_owned());
+        if cleaned.is_empty() {
+            return 0;
+        }
         let before = self.bots.len();
-        if target.eq_ignore_ascii_case("allbots") || target.eq_ignore_ascii_case("all") {
+        if cleaned.eq_ignore_ascii_case("allbots") || cleaned.eq_ignore_ascii_case("all") {
             self.bots.clear();
         } else {
-            let needle = target.to_ascii_lowercase();
+            let needle_stripped = strip_q3_color_codes(&cleaned);
+            let needle_norm = normalized_bot_key(&cleaned);
             self.bots.retain(|bot| {
-                !bot.name.to_ascii_lowercase().contains(&needle)
-                    && !bot.model_name.eq_ignore_ascii_case(&needle)
+                let bot_stripped = strip_q3_color_codes(&bot.name);
+                let exact_match = bot.name.eq_ignore_ascii_case(&cleaned)
+                    || bot_stripped.eq_ignore_ascii_case(&needle_stripped)
+                    || (!needle_norm.is_empty() && normalized_bot_key(&bot.name) == needle_norm)
+                    || bot.model_spec().eq_ignore_ascii_case(&cleaned)
+                    || (bot.skin_name != DEFAULT_BOT_SKIN
+                        && bot.skin_name.eq_ignore_ascii_case(&cleaned));
+                !exact_match
             });
         }
         before.saturating_sub(self.bots.len())
+    }
+
+    /// Removes a bot by its `client_num` (`clientkick <clientNum>`), returning `true` if removed.
+    pub(crate) fn kick_client_num(&mut self, client_num: i32) -> bool {
+        let before = self.bots.len();
+        self.bots.retain(|bot| bot.ps.client_num != client_num);
+        self.bots.len() < before
     }
 
     /// Read-only slice of all arena bots.
@@ -718,24 +1296,26 @@ impl BotArena {
     }
 
     /// Submits articulated 3-part MD3 models (`lower.md3`, `upper.md3` via `tag_torso`,
-    /// `head.md3` via `tag_head`) and held weapon MD3 (`tag_weapon`) for every live bot.
+    /// `head.md3` via `tag_head`) and held weapon MD3 (`tag_weapon`) for every live bot,
+    /// dynamically registering and caching each bot's `CharacterModelRig` on demand.
     pub(crate) fn submit_to_renderer<R: RefExport>(
         &self,
         renderer: &mut R,
-        assets: &BotModelAssets,
+        assets: &mut BotModelAssets,
         now_ms: i32,
     ) {
         for bot in &self.bots {
             if !bot.is_alive() {
                 continue;
             }
-            let Some(parts) = assets.parts_for(&bot.model_name) else {
+            let model_spec = bot.model_spec();
+            let Some(rig) = assets.ensure_rig(renderer, &model_spec) else {
                 continue;
             };
-            if !parts.lower_model.is_valid() {
+            if !rig.parts.lower_model.is_valid() {
                 continue;
             }
-            submit_articulated_bot(renderer, bot, parts, assets, now_ms);
+            submit_articulated_bot(renderer, bot, rig, assets, now_ms);
         }
     }
 
@@ -1448,11 +2028,12 @@ fn step_single_bot(
 fn submit_articulated_bot<R: RefExport>(
     renderer: &mut R,
     bot: &ArenaBot,
-    parts: BotPartHandles,
+    rig: CharacterModelRig,
     assets: &BotModelAssets,
     now_ms: i32,
 ) {
-    let anim = anim_frames_for_model(&bot.model_name);
+    let parts = rig.parts;
+    let anim = rig.anim;
     let legs_frame = select_legs_frame(bot, anim, now_ms);
     let torso_frame = select_torso_frame(bot, anim, now_ms);
     let shader_rgba = if now_ms < bot.pain_flash_until_ms {
@@ -1725,8 +2306,10 @@ mod tests {
     };
 
     use super::{
-        BOT_MAXS, BOT_MINS, BOT_PAIN_FLASH_MS, BOT_RESPAWN_DELAY_MS, BOT_SPAWN_HEALTH, BotArena,
-        BotModelAssets, CLASSIC_BOT_ROSTER, f32_to_i32_trunc, i32_to_f32, ray_segment_aabb_hit,
+        AddBotError, BOT_MAXS, BOT_MINS, BOT_PAIN_FLASH_MS, BOT_RESPAWN_DELAY_MS, BOT_SPAWN_HEALTH,
+        BotArena, BotModelAssets, CLASSIC_BOT_ROSTER, f32_to_i32_trunc, i32_to_f32,
+        lookup_bot_in_roster, parse_addbot_args, parse_kick_arg, ray_segment_aabb_hit,
+        split_model_and_skin,
     };
 
     const SYNTHETIC_FOUR_SPAWN_ENTITIES: &str = r#"
@@ -2376,14 +2959,14 @@ mod tests {
             .expect("load q3dm1 world into Q3Renderer");
         let mut renderer = RecordingRenderer::new(inner);
 
-        let assets = BotModelAssets::register(&mut renderer);
+        let mut assets = BotModelAssets::register(&mut renderer);
         let sarge_parts = assets.parts_for("sarge").expect("sarge parts loaded");
         let mut arena = BotArena::from_map(&clip.entity_string, 1, 3.0, 1000);
         let bot_origin = arena.bots()[0].ps.origin;
 
         renderer.begin_frame(StereoFrame::Center);
         renderer.clear_scene();
-        arena.submit_to_renderer(&mut renderer, &assets, 1000);
+        arena.submit_to_renderer(&mut renderer, &mut assets, 1000);
 
         assert_eq!(
             renderer.entities.len(),
@@ -2467,7 +3050,7 @@ mod tests {
         assert!(kill.killed, "150 dmg shot kills Sarge");
 
         renderer.clear_scene();
-        arena.submit_to_renderer(&mut renderer, &assets, 1200);
+        arena.submit_to_renderer(&mut renderer, &mut assets, 1200);
         assert!(
             renderer.entities.is_empty(),
             "dead bot must not submit articulated meshes"
@@ -2534,5 +3117,388 @@ mod tests {
             (i32_to_f32(-98_765) - (-98_765.0)).abs() < 1e-3,
             "negative i32_to_f32"
         );
+    }
+
+    #[test]
+    fn parse_addbot_and_kick_args_handles_quoted_names_and_optional_fields() {
+        assert!(parse_addbot_args("").is_none(), "empty addbot prints usage");
+        assert!(
+            parse_addbot_args("   ").is_none(),
+            "whitespace-only addbot prints usage"
+        );
+
+        let orbb = parse_addbot_args("orbb 2").expect("parse orbb 2");
+        assert_eq!(orbb.name, "orbb");
+        assert_eq!(orbb.skill, Some(2.0));
+        assert_eq!(orbb.team, None);
+        assert_eq!(orbb.delay_ms, 0);
+        assert_eq!(orbb.altname, None);
+
+        let tank = parse_addbot_args("\"Tank Jr\" 3 red 1500 \"Heavy Tank\"")
+            .expect("parse quoted bot name and altname");
+        assert_eq!(tank.name, "Tank Jr");
+        assert_eq!(tank.skill, Some(3.0));
+        assert_eq!(tank.team.as_deref(), Some("red"));
+        assert_eq!(tank.delay_ms, 1500);
+        assert_eq!(tank.altname.as_deref(), Some("Heavy Tank"));
+
+        assert_eq!(parse_kick_arg("\"Tank Jr\"").as_deref(), Some("Tank Jr"));
+        assert_eq!(parse_kick_arg("allbots").as_deref(), Some("allbots"));
+        assert_eq!(parse_kick_arg("   "), None);
+    }
+
+    const SYNTHETIC_BOTS_TXT: &str = r"
+{
+name Orbb
+model orbb
+aifile bots/orbb_c.c
+}
+{
+name Hossman
+model biker/hossman
+aifile bots/hossman_c.c
+}
+{
+name Biker
+model biker
+aifile bots/biker_c.c
+}
+{
+name TankJr
+model tankjr
+aifile bots/tankjr_c.c
+}
+{
+name Anarki
+funname ^1A^2n^3a^4r^5k^6i
+model anarki
+aifile bots/anarki_c.c
+}
+";
+
+    #[test]
+    fn split_model_and_skin_and_roster_lookup_cover_default_and_custom_skins() {
+        assert_eq!(
+            split_model_and_skin("orbb"),
+            ("orbb".to_owned(), "default".to_owned())
+        );
+        assert_eq!(
+            split_model_and_skin("biker/hossman"),
+            ("biker".to_owned(), "hossman".to_owned())
+        );
+        assert_eq!(
+            split_model_and_skin("MAJOR/Daemia"),
+            ("major".to_owned(), "daemia".to_owned())
+        );
+        assert_eq!(
+            split_model_and_skin(""),
+            ("sarge".to_owned(), "default".to_owned())
+        );
+
+        let roster = ioq3_game::g_bot::BotRoster::load_from_text(SYNTHETIC_BOTS_TXT);
+        assert_eq!(
+            lookup_bot_in_roster(&roster, "orbb").map(|b| b.name.as_str()),
+            Some("Orbb")
+        );
+        assert_eq!(
+            lookup_bot_in_roster(&roster, "hossman").map(|b| b.model.as_str()),
+            Some("biker/hossman")
+        );
+        assert_eq!(
+            lookup_bot_in_roster(&roster, "Tank Jr").map(|b| b.name.as_str()),
+            Some("TankJr")
+        );
+        assert_eq!(
+            lookup_bot_in_roster(&roster, "anarki").map(|b| b.name.as_str()),
+            Some("Anarki")
+        );
+    }
+
+    #[test]
+    fn add_bot_spec_and_kick_handle_skins_quoted_names_and_unknown_bots() {
+        let roster = Arc::new(ioq3_game::g_bot::BotRoster::load_from_text(
+            SYNTHETIC_BOTS_TXT,
+        ));
+        let mut arena =
+            BotArena::from_map_with_roster(SYNTHETIC_FOUR_SPAWN_ENTITIES, roster, 0, 2.0, 1000);
+        assert!(
+            arena.bots().is_empty(),
+            "zero initial bots should not spawn default Sarge/Visor"
+        );
+
+        let added_orbb = arena
+            .add_bot_spec("orbb", 2.0, Some("red"), None, 1000)
+            .expect("add Orbb");
+        assert_eq!(added_orbb.name, "Orbb");
+        assert_eq!(added_orbb.model_name, "orbb");
+        assert_eq!(added_orbb.skin_name, "red");
+        assert_eq!(arena.bots()[0].team.as_deref(), Some("red"));
+        assert!((arena.bots()[0].skill - 2.0).abs() < 1e-6);
+
+        let added_biker = arena
+            .add_bot_spec("biker", 2.0, None, None, 1000)
+            .expect("add Biker");
+        assert_eq!(added_biker.name, "Biker");
+
+        let added_hossman = arena
+            .add_bot_spec("hossman", 2.0, None, None, 1000)
+            .expect("add Hossman");
+        assert_eq!(
+            added_hossman.name, "Hossman",
+            "Hossman sharing biker mesh with Biker must keep exact name Hossman"
+        );
+        assert_eq!(added_hossman.model_name, "biker");
+        assert_eq!(added_hossman.skin_name, "hossman");
+
+        let added_tank = arena
+            .add_bot_spec("Tank Jr", 3.0, None, None, 1000)
+            .expect("quoted Tank Jr resolves to TankJr");
+        assert_eq!(added_tank.name, "TankJr");
+        assert_eq!(added_tank.model_name, "tankjr");
+
+        assert_eq!(
+            arena.add_bot_spec("does_not_exist", 2.0, None, None, 1000),
+            Err(AddBotError::BotNotDefined("does_not_exist".to_owned())),
+            "unknown bot must fail cleanly instead of silently spawning Sarge/Visor"
+        );
+
+        assert_eq!(
+            arena.kick_bots("biker"),
+            1,
+            "kicking biker must remove only Biker, not Hossman"
+        );
+        assert!(
+            arena.bots().iter().any(|b| b.name == "Hossman"),
+            "Hossman must survive kick biker"
+        );
+        assert_eq!(
+            arena.kick_bots("\"Tank Jr\""),
+            1,
+            "quoted kick Tank Jr removes TankJr"
+        );
+        assert_eq!(
+            arena.kick_bots("allbots"),
+            2,
+            "kick allbots clears remaining"
+        );
+        assert!(arena.bots().is_empty());
+    }
+
+    #[test]
+    fn real_pak_bots_txt_loads_all_32_bots_including_orbb_and_hossman() {
+        let Some((paks, _bsp, _clip)) = load_q3dm1_clip() else {
+            return;
+        };
+        let roster =
+            ioq3_game::g_bot::BotRoster::load_from_pak_set(&paks).expect("load scripts/bots.txt");
+        assert_eq!(
+            roster.len(),
+            32,
+            "real baseq3/pak0.pk3 scripts/bots.txt must define all 32 Q3A bots"
+        );
+
+        let orbb = lookup_bot_in_roster(&roster, "orbb").expect("Orbb present in scripts/bots.txt");
+        assert_eq!(orbb.name, "Orbb");
+        assert_eq!(orbb.model, "orbb");
+        assert_eq!(
+            split_model_and_skin(&orbb.model),
+            ("orbb".to_owned(), "default".to_owned())
+        );
+
+        let hossman =
+            lookup_bot_in_roster(&roster, "hossman").expect("Hossman present in scripts/bots.txt");
+        assert_eq!(hossman.name, "Hossman");
+        assert_eq!(hossman.model, "biker/hossman");
+        assert_eq!(
+            split_model_and_skin(&hossman.model),
+            ("biker".to_owned(), "hossman".to_owned())
+        );
+
+        for expected in [
+            "Xaero", "Uriel", "Bones", "Klesk", "Keel", "TankJr", "Doom", "Ranger", "Sarge",
+            "Visor", "Crash", "Major", "Anarki",
+        ] {
+            assert!(
+                lookup_bot_in_roster(&roster, expected).is_some(),
+                "expected Q3A bot {expected} in scripts/bots.txt"
+            );
+        }
+    }
+
+    #[test]
+    fn real_pak_addbot_orbb_and_hossman_spawns_exact_bots_with_distinct_models_and_skins() {
+        let Some((paks, bsp_bytes, clip)) = load_q3dm1_clip() else {
+            return;
+        };
+
+        let roster = Arc::new(
+            ioq3_game::g_bot::BotRoster::load_from_pak_set(&paks).expect("load scripts/bots.txt"),
+        );
+        let mut arena = BotArena::from_map_with_roster(&clip.entity_string, roster, 0, 2.0, 1000);
+        assert!(
+            arena.bots().is_empty(),
+            "skirmish map load with 0 CLI bots must start empty before addbot runs"
+        );
+
+        let cmd_orbb = parse_addbot_args("orbb 2").expect("parse addbot orbb 2");
+        let cmd_hossman = parse_addbot_args("hossman 2").expect("parse addbot hossman 2");
+        let added_orbb = arena
+            .add_bot_spec(
+                &cmd_orbb.name,
+                cmd_orbb.skill.unwrap_or(2.0),
+                cmd_orbb.team.as_deref(),
+                cmd_orbb.altname.as_deref(),
+                1000,
+            )
+            .expect("spawn Orbb");
+        let added_hossman = arena
+            .add_bot_spec(
+                &cmd_hossman.name,
+                cmd_hossman.skill.unwrap_or(2.0),
+                cmd_hossman.team.as_deref(),
+                cmd_hossman.altname.as_deref(),
+                1000,
+            )
+            .expect("spawn Hossman");
+
+        let spawned_names: Vec<&str> = arena.bots().iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            spawned_names,
+            vec!["Orbb", "Hossman"],
+            "addbot orbb 2 + addbot hossman 2 must spawn Orbb and Hossman, NOT Sarge/Visor"
+        );
+        assert_eq!(added_orbb.model_spec(), "orbb/default");
+        assert_eq!(added_hossman.model_spec(), "biker/hossman");
+
+        let mut inner = Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&paks), 640, 480)
+            .expect("init Q3Renderer");
+        inner
+            .load_world_bytes(&bsp_bytes)
+            .expect("load q3dm1 world");
+        let mut renderer = RecordingRenderer::new(inner);
+        let mut assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(&paks));
+
+        let sarge_rig = assets
+            .ensure_rig(&mut renderer, "sarge/default")
+            .expect("sarge fallback rig");
+        let visor_rig = assets
+            .ensure_rig(&mut renderer, "visor/default")
+            .expect("visor rig");
+        let biker_default_rig = assets
+            .ensure_rig(&mut renderer, "biker/default")
+            .expect("biker default rig");
+
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        arena.submit_to_renderer(&mut renderer, &mut assets, 1000);
+
+        let orbb_rig = assets
+            .rig_for("orbb/default")
+            .expect("orbb/default dynamically registered & cached");
+        let hossman_rig = assets
+            .rig_for("biker/hossman")
+            .expect("biker/hossman dynamically registered & cached");
+
+        assert!(orbb_rig.parts.is_complete() && hossman_rig.parts.is_complete());
+        assert_ne!(orbb_rig.parts.lower_model, sarge_rig.parts.lower_model);
+        assert_ne!(orbb_rig.parts.head_model, visor_rig.parts.head_model);
+        assert_ne!(hossman_rig.parts.lower_model, sarge_rig.parts.lower_model);
+        assert_ne!(hossman_rig.parts.head_model, visor_rig.parts.head_model);
+        assert_ne!(orbb_rig.parts.lower_model, hossman_rig.parts.lower_model);
+        assert_ne!(
+            hossman_rig.parts.head_skin,
+            biker_default_rig.parts.head_skin
+        );
+        assert_eq!(
+            orbb_rig.anim.torso_attack_start, 93,
+            "Orbb rig must parse real models/players/orbb/animation.cfg (TORSO_ATTACK=93)"
+        );
+
+        assert_eq!(renderer.entities.len(), 10);
+        assert_eq!(renderer.entities[0].h_model, orbb_rig.parts.lower_model);
+        assert_eq!(renderer.entities[0].custom_skin, orbb_rig.parts.lower_skin);
+        assert_eq!(renderer.entities[1].h_model, orbb_rig.parts.upper_model);
+        assert_eq!(renderer.entities[2].h_model, orbb_rig.parts.head_model);
+        assert_eq!(renderer.entities[5].h_model, hossman_rig.parts.lower_model);
+        assert_eq!(
+            renderer.entities[5].custom_skin,
+            hossman_rig.parts.lower_skin
+        );
+        assert_eq!(renderer.entities[6].h_model, hossman_rig.parts.upper_model);
+        assert_eq!(renderer.entities[7].h_model, hossman_rig.parts.head_model);
+        assert_eq!(
+            renderer.entities[7].custom_skin,
+            hossman_rig.parts.head_skin
+        );
+    }
+
+    #[test]
+    fn real_pak_missing_skin_and_model_fall_back_to_default_and_sarge() {
+        let Some((paks, _bsp_bytes, _clip)) = load_q3dm1_clip() else {
+            return;
+        };
+        let inner = Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&paks), 640, 480)
+            .expect("init Q3Renderer");
+        let mut renderer = RecordingRenderer::new(inner);
+        let mut assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(&paks));
+
+        let sarge_rig = assets
+            .ensure_rig(&mut renderer, "sarge/default")
+            .expect("sarge fallback rig");
+        let orbb_rig = assets
+            .ensure_rig(&mut renderer, "orbb/default")
+            .expect("orbb default rig");
+        let orbb_missing_skin = assets
+            .ensure_rig(&mut renderer, "orbb/no_such_skin")
+            .expect("missing skin falls back to default");
+        assert_eq!(
+            orbb_missing_skin.parts, orbb_rig.parts,
+            "missing skin on existing model falls back to default skin"
+        );
+        let missing_model = assets
+            .ensure_rig(&mut renderer, "no_such_model_xyz/default")
+            .expect("missing model falls back to sarge");
+        assert_eq!(
+            missing_model.parts, sarge_rig.parts,
+            "missing model falls back to sarge/default"
+        );
+    }
+
+    #[test]
+    fn real_pak_all_32_bots_register_complete_rigs_without_sarge_fallback() {
+        let Some((paks, _bsp, _clip)) = load_q3dm1_clip() else {
+            return;
+        };
+        let roster =
+            ioq3_game::g_bot::BotRoster::load_from_pak_set(&paks).expect("load scripts/bots.txt");
+        let inner = Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&paks), 640, 480)
+            .expect("init Q3Renderer");
+        let mut renderer = RecordingRenderer::new(inner);
+        let mut assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(&paks));
+        let sarge_rig = assets
+            .ensure_rig(&mut renderer, "sarge/default")
+            .expect("sarge rig");
+
+        for bot in &roster {
+            let rig = assets
+                .ensure_rig(&mut renderer, &bot.model)
+                .unwrap_or_else(|| {
+                    panic!("failed to register rig for {} ({})", bot.name, bot.model)
+                });
+            assert!(
+                rig.parts.is_complete(),
+                "bot {} ({}) must load complete lower/upper/head MD3 + skins",
+                bot.name,
+                bot.model
+            );
+            let (model_dir, _) = split_model_and_skin(&bot.model);
+            if model_dir != "sarge" {
+                assert_ne!(
+                    rig.parts.head_model, sarge_rig.parts.head_model,
+                    "bot {} ({}) must load its own head.md3, not sarge fallback",
+                    bot.name, bot.model
+                );
+            }
+        }
     }
 }

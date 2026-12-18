@@ -981,10 +981,28 @@ impl ConsoleState {
         }
     }
 
-    /// Execute a batch of UI-produced commands separated by newlines or `;`.
+    /// Execute a batch of UI-produced commands separated by newlines or `;`
+    /// while respecting double-quoted arguments.
     pub fn exec_ui_command(&mut self, text: &str) {
-        for piece in text.split(['\n', '\r', ';']) {
-            let command = piece.trim();
+        let mut start = 0;
+        let mut in_quotes = false;
+        for (idx, ch) in text.char_indices() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                '\n' | '\r' | ';' if !in_quotes => {
+                    if let Some(piece) = text.get(start..idx) {
+                        let command = piece.trim();
+                        if !command.is_empty() {
+                            self.execute_line(command);
+                        }
+                    }
+                    start = idx + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        if let Some(tail) = text.get(start..) {
+            let command = tail.trim();
             if !command.is_empty() {
                 self.execute_line(command);
             }
@@ -1636,26 +1654,33 @@ impl ConsoleState {
                 self.host_commands.push(name.to_owned());
                 true
             }
-            "addbot" | "kick" | "clientkick" | "kicknum" | "banuser" | "banclient" | "dumpuser"
-            | "give" | "exec" | "writeconfig" | "say" | "say_team" | "tell" | "sayto" | "vsay"
-            | "vsay_team" | "vtell" | "vtaunt" | "callvote" | "vote" | "callteamvote"
-            | "teamvote" | "team" | "teamtask" | "follow" | "demo" | "record" | "cinematic"
-            | "video" | "bind" | "unbind" | "globalservers" | "ping" | "serverstatus" | "rcon"
-            | "play" | "screenshot" | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile"
-            | "weapon" | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker"
-            | "testgun" | "testmodel" | "setenv" => {
-                let args = tokens[1..].join(" ");
-                if args.is_empty() {
-                    self.host_commands.push(name.to_owned());
-                } else {
-                    self.host_commands.push(format!("{name} {args}"));
-                }
+            "addbot" | "kick" | "clientkick" => {
+                self.push_host_command(name, &format_quoted_host_args(&tokens[1..]));
+                true
+            }
+            "kicknum" | "banuser" | "banclient" | "dumpuser" | "give" | "exec" | "writeconfig"
+            | "say" | "say_team" | "tell" | "sayto" | "vsay" | "vsay_team" | "vtell" | "vtaunt"
+            | "callvote" | "vote" | "callteamvote" | "teamvote" | "team" | "teamtask"
+            | "follow" | "demo" | "record" | "cinematic" | "video" | "bind" | "unbind"
+            | "globalservers" | "ping" | "serverstatus" | "rcon" | "play" | "screenshot"
+            | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile" | "weapon"
+            | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker" | "testgun"
+            | "testmodel" | "setenv" => {
+                self.push_host_command(name, &tokens[1..].join(" "));
                 true
             }
             "togglemenu" | "d1" | "nextdemo" | "messagemode" | "messagemode2" | "messagemode3"
             | "messagemode4" | "wait" => true,
             _ if is_movement_action_command(name) => true,
             _ => false,
+        }
+    }
+
+    fn push_host_command(&mut self, name: &str, args: &str) {
+        if args.is_empty() {
+            self.host_commands.push(name.to_owned());
+        } else {
+            self.host_commands.push(format!("{name} {args}"));
         }
     }
 
@@ -2004,6 +2029,24 @@ impl ConsoleState {
             None => self.print(&format!("\"{name}\" is:\"{value}\"\n")),
         }
     }
+}
+
+fn format_quoted_host_args(tokens: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let needs_quotes = token.is_empty() || token.chars().any(char::is_whitespace);
+        if needs_quotes {
+            out.push('"');
+            out.push_str(&token.replace('"', ""));
+            out.push('"');
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
 }
 
 fn output_segments(text: &str) -> Vec<&str> {
@@ -2951,5 +2994,26 @@ mod tests {
         assert!((console.cvar_float("cg_tracerChance") - 1.0).abs() < 1e-6);
         assert!((console.cvar_float("cg_tracerWidth") - 2.5).abs() < 1e-6);
         assert!((console.cvar_float("cg_tracerLength") - 160.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn queues_skirmish_batch_and_preserves_quotes_for_addbot_and_kick() {
+        let mut console = ConsoleState::new();
+        console
+            .exec_ui_command("wait ; wait ; map q3dm1\nwait 3\naddbot Orbb 2\naddbot Hossman 2\n");
+        console.execute_line("/addbot \"Tank Jr\" 2");
+        console.execute_line("/kick \"Tank Jr\"");
+        console.execute_line("/kick allbots");
+        assert_eq!(
+            console.drain_host_commands(),
+            vec![
+                "map q3dm1",
+                "addbot Orbb 2",
+                "addbot Hossman 2",
+                "addbot \"Tank Jr\" 2",
+                "kick \"Tank Jr\"",
+                "kick allbots",
+            ]
+        );
     }
 }

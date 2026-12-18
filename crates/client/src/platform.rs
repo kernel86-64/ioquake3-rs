@@ -18,6 +18,7 @@ use ioq3_game::bg_public::{
     CROUCH_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_NOCLIP, PM_NORMAL, PMF_DUCKED, Pmove,
     STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
 };
+use ioq3_game::g_bot::{ArenaRoster, BotRoster};
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::server_browser::ServerBrowserState;
@@ -37,7 +38,9 @@ use ioq3_renderer::{
 use ioq3_sound::dma::SoundChannelKind;
 
 use crate::audio::{ClientAudio, WeaponLoopActivity};
-use crate::bots::{BotArena, BotHitResult, BotModelAssets};
+use crate::bots::{
+    AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
+};
 use crate::collision::{Collider, PLAYER_MASK};
 use crate::console::ConsoleState;
 use crate::console_font::{
@@ -1211,12 +1214,31 @@ fn cycle_owned_weapon(weapons: &WeaponSystem, current: usize, dir: WeaponScrollD
     current.min(WEAPON_COUNT - 1)
 }
 
+struct BotHostContext<'a> {
+    roster: &'a Arc<BotRoster>,
+    arenas: &'a ArenaRoster,
+    assets: &'a mut BotModelAssets,
+    default_skill: f32,
+}
+
+fn is_single_player_map_command(raw_cmd: &str) -> bool {
+    let trimmed = raw_cmd
+        .trim()
+        .strip_prefix('/')
+        .or_else(|| raw_cmd.trim().strip_prefix('\\'))
+        .unwrap_or_else(|| raw_cmd.trim())
+        .trim();
+    let verb = trimmed.split_whitespace().next().unwrap_or("");
+    verb.eq_ignore_ascii_case("spmap") || verb.eq_ignore_ascii_case("spdevmap")
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "session constructor bundles map, spawn overrides, initial weapon/bot settings, and clock"
 )]
 fn create_gameplay_session(
     map: &ActiveMapWorld,
+    bot_roster: Arc<BotRoster>,
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
     start_pitch: Option<f32>,
@@ -1230,7 +1252,13 @@ fn create_gameplay_session(
     let yaw = start_yaw.unwrap_or(map.spawn_yaw);
     let pitch = start_pitch.unwrap_or(0.0_f32);
     let weapons = WeaponSystem::new();
-    let bots = BotArena::from_map(&map.entity_string, bot_count, bot_skill, now_i32);
+    let bots = BotArena::from_map_with_roster(
+        &map.entity_string,
+        bot_roster,
+        bot_count,
+        bot_skill,
+        now_i32,
+    );
 
     let mut pm = Pmove {
         ps: PlayerState {
@@ -2221,11 +2249,17 @@ fn print_status_report(
         session.bots.bots().len()
     ));
     for bot in session.bots.bots() {
+        let team_suffix = bot
+            .team
+            .as_deref()
+            .map_or_else(String::new, |t| format!(" team {t}"));
         console.print(&format!(
-            "  bot #{}: {} ({}) HP {} frags {} deaths {}\n",
+            "  bot #{}: {} ({}, skill {:.1}{}) HP {} frags {} deaths {}\n",
             bot.id,
             bot.name,
-            bot.model_name,
+            bot.model_spec(),
+            bot.skill,
+            team_suffix,
             bot.health(),
             bot.frags,
             bot.deaths
@@ -2236,32 +2270,69 @@ fn print_status_report(
 fn apply_bot_or_cheat_command(
     cmd: &str,
     rest: &str,
+    renderer: &mut Q3Renderer<SystemGl>,
+    bot_ctx: &mut BotHostContext<'_>,
     session: &mut GameplaySession,
     console: &mut ConsoleState,
     now_i32: i32,
 ) -> bool {
     match cmd {
         "addbot" => {
-            let mut parts = rest.split_whitespace();
-            let requested_name = parts.next();
-            let skill = parts
-                .next()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(2.0);
-            match session.bots.add_bot(requested_name, skill, now_i32) {
-                Some(bot_name) => {
-                    console.print(&format!("Added bot {bot_name} (skill {skill:.1})\n"));
+            let Some(parsed) = parse_addbot_args(rest) else {
+                console
+                    .print("Usage: addbot <botname> [skill 1-5] [team] [msec delay] [altname]\n");
+                return true;
+            };
+            let sp_skill = console.cvar_float("g_spSkill");
+            let fallback_skill = if sp_skill >= 1.0 {
+                sp_skill
+            } else {
+                bot_ctx.default_skill
+            };
+            let skill = parsed.skill.unwrap_or(fallback_skill).clamp(1.0, 5.0);
+            match session.bots.add_bot_spec(
+                &parsed.name,
+                skill,
+                parsed.team.as_deref(),
+                parsed.altname.as_deref(),
+                now_i32,
+            ) {
+                Ok(added) => {
+                    let _ = bot_ctx.assets.ensure_rig(renderer, &added.model_spec());
+                    console.print(&format!(
+                        "Added bot {} ({}) (skill {:.1})\n",
+                        added.name,
+                        added.model_spec(),
+                        added.skill
+                    ));
                 }
-                None => console.print("addbot: no spawn points available on this map\n"),
+                Err(AddBotError::BotNotDefined(missing)) => {
+                    console.print(&format!("^1Error: Bot '{missing}' not defined\n"));
+                }
+                Err(AddBotError::NoSpawnPoints) => {
+                    console.print("addbot: no spawn points available on this map\n");
+                }
             }
             true
         }
         "kick" => {
-            if rest.is_empty() {
-                console.print("usage: kick <botname|allbots>\n");
+            if let Some(target) = parse_kick_arg(rest) {
+                let removed = session.bots.kick_bots(&target);
+                console.print(&format!("Kicked {removed} bot(s) matching \"{target}\"\n"));
             } else {
-                let removed = session.bots.kick_bots(rest);
-                console.print(&format!("Kicked {removed} bot(s) matching \"{rest}\"\n"));
+                console.print("usage: kick <botname|allbots>\n");
+            }
+            true
+        }
+        "clientkick" => {
+            if let Ok(client_num) = rest.trim().parse::<i32>() {
+                if session.bots.kick_client_num(client_num) {
+                    console.print(&format!("Kicked client #{client_num}\n"));
+                } else {
+                    console.print(&format!("clientkick: no bot with client #{client_num}\n"));
+                }
+            } else {
+                console.print("usage: clientkick <clientNum>\n");
             }
             true
         }
@@ -3029,6 +3100,7 @@ fn apply_extended_host_command<'a>(
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
+    bot_ctx: &mut BotHostContext<'_>,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'a>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
@@ -3044,7 +3116,7 @@ fn apply_extended_host_command<'a>(
         .split_once(char::is_whitespace)
         .map_or((trimmed, ""), |(c, r)| (c, r.trim()));
     let lowered = cmd.to_ascii_lowercase();
-    if apply_bot_or_cheat_command(&lowered, rest, session, console, now_i32) {
+    if apply_bot_or_cheat_command(&lowered, rest, renderer, bot_ctx, session, console, now_i32) {
         return;
     }
     if apply_audio_command(&lowered, rest, paks, audio, console) {
@@ -3127,6 +3199,7 @@ fn apply_extended_host_command<'a>(
                 WorldTriggerSim::from_map(&map_world.entity_string, map_world.collider.map());
             *session = create_gameplay_session(
                 map_world,
+                Arc::clone(bot_ctx.roster),
                 None,
                 None,
                 None,
@@ -3216,6 +3289,93 @@ fn handle_mp_events(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "loads a new map world, resets gameplay session, and populates single-player arena bots"
+)]
+fn apply_start_map_command(
+    raw_cmd: &str,
+    map_name: &str,
+    paks: &Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &mut ActiveMapWorld,
+    session: &mut GameplaySession,
+    bot_ctx: &mut BotHostContext<'_>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    now_i32: i32,
+) {
+    sub.disconnect_all();
+    let noclip = session.noclip;
+    let sp_campaign = is_single_player_map_command(raw_cmd);
+    let load_result = paks
+        .load_bsp(map_name)
+        .map_err(|e| format!("load_bsp {map_name}: {e}"))
+        .and_then(|bsp| {
+            let clip = ClipMap::load(&bsp).map_err(|e| format!("ClipMap {map_name}: {e}"))?;
+            load_map_world(map_name, &bsp, clip, renderer).map_err(|e| e.to_string())
+        });
+    match load_result {
+        Ok(new_world) => {
+            *map_world = new_world;
+            console.set_cvar_external("mapname", &map_world.map_name);
+            // Never auto-spawn default sarge/visor bots on `map` / Skirmish loads:
+            // `ui.qvm` follows `map <name>` with explicit `addbot <name> <skill>` commands,
+            // while `spmap <name>` spawns the arena's authentic `scripts/arenas.txt` bot list.
+            *session = create_gameplay_session(
+                map_world,
+                Arc::clone(bot_ctx.roster),
+                None,
+                None,
+                None,
+                session.selected_weapon,
+                0,
+                bot_ctx.default_skill,
+                noclip,
+                now_i32,
+            );
+            if sp_campaign && let Some(arena) = bot_ctx.arenas.by_map(map_name) {
+                let sp_skill = console.cvar_float("g_spSkill");
+                let skill = if sp_skill >= 1.0 {
+                    sp_skill
+                } else {
+                    bot_ctx.default_skill
+                };
+                for bot_name in &arena.bots {
+                    if let Ok(added) = session
+                        .bots
+                        .add_bot_spec(bot_name, skill, None, None, now_i32)
+                    {
+                        let _ = bot_ctx.assets.ensure_rig(renderer, &added.model_spec());
+                    }
+                }
+            }
+            audio.stop_all();
+            start_map_music(&map_world.entity_string, paks, audio, console);
+            console.close();
+            if let Some(runtime) = ui_runtime.as_mut() {
+                let _ = runtime.set_active_menu(UIMENU_NONE);
+                discard_ui_sounds(runtime);
+                *ui_fullscreen = false;
+            }
+            console.print(&format!(
+                "Loaded map {} ({} surfs, {} items, {} jump pads, {} bots)\n",
+                map_world.map_name,
+                map_world.surf_count,
+                map_world.world_sim.items().len(),
+                map_world.world_sim.jump_pads().len(),
+                session.bots.bots().len()
+            ));
+        }
+        Err(err) => {
+            console.print(&format!("^1Failed to load map {map_name}: {err}\n"));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
 fn apply_host_command<'a>(
@@ -3225,6 +3385,7 @@ fn apply_host_command<'a>(
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
+    bot_ctx: &mut BotHostContext<'_>,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'a>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
@@ -3245,6 +3406,7 @@ fn apply_host_command<'a>(
                 renderer,
                 map_world,
                 session,
+                bot_ctx,
                 sub,
                 ui_runtime,
                 ui_shaders,
@@ -3276,53 +3438,21 @@ fn apply_host_command<'a>(
             false
         }
         ConnTransition::StartMap { map_name } => {
-            sub.disconnect_all();
-            let bot_count = session.bots.bots().len();
-            let noclip = session.noclip;
-            let load_result = paks
-                .load_bsp(&map_name)
-                .map_err(|e| format!("load_bsp {map_name}: {e}"))
-                .and_then(|bsp| {
-                    let clip =
-                        ClipMap::load(&bsp).map_err(|e| format!("ClipMap {map_name}: {e}"))?;
-                    load_map_world(&map_name, &bsp, clip, renderer).map_err(|e| e.to_string())
-                });
-            match load_result {
-                Ok(new_world) => {
-                    *map_world = new_world;
-                    console.set_cvar_external("mapname", &map_world.map_name);
-                    *session = create_gameplay_session(
-                        map_world,
-                        None,
-                        None,
-                        None,
-                        session.selected_weapon,
-                        bot_count,
-                        bot_skill,
-                        noclip,
-                        now_i32,
-                    );
-                    audio.stop_all();
-                    start_map_music(&map_world.entity_string, paks, audio, console);
-                    console.close();
-                    if let Some(runtime) = ui_runtime.as_mut() {
-                        let _ = runtime.set_active_menu(UIMENU_NONE);
-                        discard_ui_sounds(runtime);
-                        *ui_fullscreen = false;
-                    }
-                    console.print(&format!(
-                        "Loaded map {} ({} surfs, {} items, {} jump pads, {} bots)\n",
-                        map_world.map_name,
-                        map_world.surf_count,
-                        map_world.world_sim.items().len(),
-                        map_world.world_sim.jump_pads().len(),
-                        session.bots.bots().len()
-                    ));
-                }
-                Err(err) => {
-                    console.print(&format!("^1Failed to load map {map_name}: {err}\n"));
-                }
-            }
+            apply_start_map_command(
+                raw_cmd,
+                &map_name,
+                paks,
+                renderer,
+                map_world,
+                session,
+                bot_ctx,
+                sub,
+                ui_runtime,
+                ui_fullscreen,
+                console,
+                audio,
+                now_i32,
+            );
             false
         }
     }
@@ -3478,7 +3608,9 @@ pub(crate) fn run_window(
     let viewmodel_models = ViewWeaponModels::register(&mut renderer);
     let hud_assets = HudAssets::register(&mut renderer);
     let weapon_assets = WeaponAssets::register(&mut renderer);
-    let bot_assets = BotModelAssets::register(&mut renderer);
+    let bot_roster = Arc::new(BotRoster::load_from_pak_set(paks).unwrap_or_default());
+    let arena_roster = ArenaRoster::load_from_pak_set(paks).unwrap_or_default();
+    let mut bot_assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(paks));
     renderer.end_registration();
 
     let mut sub = ClientSubsystems::new();
@@ -3526,6 +3658,7 @@ pub(crate) fn run_window(
     let initial_now_i32 = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
     let mut session = create_gameplay_session(
         &map_world,
+        Arc::clone(&bot_roster),
         config.start_pos,
         config.start_yaw,
         config.start_pitch,
@@ -3568,6 +3701,12 @@ pub(crate) fn run_window(
         }
     }
     for host_cmd in console.drain_host_commands() {
+        let mut bot_ctx = BotHostContext {
+            roster: &bot_roster,
+            arenas: &arena_roster,
+            assets: &mut bot_assets,
+            default_skill: config.bot_skill,
+        };
         if apply_host_command(
             &host_cmd,
             &mut conn_state,
@@ -3575,6 +3714,7 @@ pub(crate) fn run_window(
             &mut renderer,
             &mut map_world,
             &mut session,
+            &mut bot_ctx,
             &mut sub,
             &mut ui_runtime,
             &mut ui_shaders,
@@ -3879,6 +4019,12 @@ pub(crate) fn run_window(
             }
         }
         for cmd in console.drain_host_commands() {
+            let mut bot_ctx = BotHostContext {
+                roster: &bot_roster,
+                arenas: &arena_roster,
+                assets: &mut bot_assets,
+                default_skill: config.bot_skill,
+            };
             if apply_host_command(
                 &cmd,
                 &mut conn_state,
@@ -3886,6 +4032,7 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &mut map_world,
                 &mut session,
+                &mut bot_ctx,
                 &mut sub,
                 &mut ui_runtime,
                 &mut ui_shaders,
@@ -3945,6 +4092,12 @@ pub(crate) fn run_window(
         }
 
         for cmd in console.drain_host_commands() {
+            let mut bot_ctx = BotHostContext {
+                roster: &bot_roster,
+                arenas: &arena_roster,
+                assets: &mut bot_assets,
+                default_skill: config.bot_skill,
+            };
             if apply_host_command(
                 &cmd,
                 &mut conn_state,
@@ -3952,6 +4105,7 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &mut map_world,
                 &mut session,
+                &mut bot_ctx,
                 &mut sub,
                 &mut ui_runtime,
                 &mut ui_shaders,
@@ -4559,7 +4713,7 @@ pub(crate) fn run_window(
             // 5b. Articulated 3D arena bots (`lower.md3` + `upper.md3` + `head.md3` + weapon).
             session
                 .bots
-                .submit_to_renderer(&mut renderer, &bot_assets, now_i32);
+                .submit_to_renderer(&mut renderer, &mut bot_assets, now_i32);
 
             let effective_fov = if session.zoomed {
                 let z = console.cvar_float("cg_zoomfov");
