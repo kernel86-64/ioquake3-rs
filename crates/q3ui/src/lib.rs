@@ -10,6 +10,7 @@ pub mod qmenu;
 pub mod setup_menus;
 pub mod sp_menus;
 pub mod ta_menu_parser;
+pub mod ta_menu_runtime;
 pub mod text;
 pub mod types;
 pub mod ui_players;
