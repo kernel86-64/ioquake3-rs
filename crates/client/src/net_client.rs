@@ -27,7 +27,7 @@ use ioq3_qcommon::huffman::huff_compress;
 use ioq3_qcommon::msg::{MAX_STRING_CHARS, Msg, UserCmd, hash_key};
 use ioq3_qcommon::net::{MAX_MSGLEN, MAX_PACKETLEN, NetChan, NetSrc};
 use ioq3_qcommon::net_ip::socket_addr_to_net_adr;
-use ioq3_qcommon::q_shared::{MAX_INFO_STRING, q_isprint};
+use ioq3_qcommon::q_shared::{MAX_INFO_STRING, info_value_for_key, q_isprint};
 
 /// Default Quake III Arena server UDP port (`PORT_SERVER`).
 pub(crate) const DEFAULT_SERVER_PORT: u16 = 27960;
@@ -438,6 +438,7 @@ pub(crate) struct UdpClientSession {
     client_num: Option<i32>,
     checksum_feed: i32,
     last_server_id: i32,
+    server_map_name: Option<String>,
     reliable_sequence: i32,
     reliable_acknowledge: i32,
     server_command_sequence: i32,
@@ -522,6 +523,7 @@ impl UdpClientSession {
             client_num: None,
             checksum_feed: 0,
             last_server_id: 0,
+            server_map_name: None,
             reliable_sequence: 0,
             reliable_acknowledge: 0,
             server_command_sequence: 0,
@@ -587,6 +589,18 @@ impl UdpClientSession {
     #[must_use]
     pub(crate) const fn checksum_feed(&self) -> i32 {
         self.checksum_feed
+    }
+
+    /// Server instance ID (`sv_serverid`) parsed from `CS_SYSTEMINFO` in `SVC_GAMESTATE`.
+    #[must_use]
+    pub(crate) const fn server_id(&self) -> i32 {
+        self.last_server_id
+    }
+
+    /// Map name (`mapname`) parsed from `CS_SERVERINFO` in `SVC_GAMESTATE`, if advertised.
+    #[must_use]
+    pub(crate) fn server_map_name(&self) -> Option<&str> {
+        self.server_map_name.as_deref()
     }
 
     /// Override the `checksum_feed` used for `CLC_MOVE` keyed delta encoding.
@@ -1159,9 +1173,22 @@ impl UdpClientSession {
                 if msg.readcount() > msg.cursize() || !(0..MAX_CONFIGSTRINGS).contains(&idx) {
                     return;
                 }
-                let _ = msg.read_big_string();
+                let raw_cs = msg.read_big_string();
                 if msg.readcount() > msg.cursize() {
                     return;
+                }
+                if idx == 0 {
+                    if let Ok(map_bytes) = info_value_for_key(raw_cs.as_bytes(), b"mapname")
+                        && !map_bytes.is_empty()
+                    {
+                        self.server_map_name =
+                            Some(String::from_utf8_lossy(&map_bytes).into_owned());
+                    }
+                } else if idx == 1
+                    && let Ok(id_bytes) = info_value_for_key(raw_cs.as_bytes(), b"sv_serverid")
+                    && let Ok(parsed) = String::from_utf8_lossy(&id_bytes).trim().parse::<i32>()
+                {
+                    self.last_server_id = parsed;
                 }
             } else if sub_cmd == SVC_BASELINE {
                 let Ok(entity_num) = msg.read_bits(GENTITYNUM_BITS) else {
@@ -1290,6 +1317,7 @@ impl UdpClientSession {
         self.client_num = None;
         self.checksum_feed = 0;
         self.last_server_id = 0;
+        self.server_map_name = None;
         self.reliable_sequence = 0;
         self.reliable_acknowledge = 0;
         self.server_command_sequence = 0;
@@ -2814,5 +2842,113 @@ mod tests {
             "Timeout Display includes detail"
         );
         assert!(timeout_err.source().is_none(), "Timeout has no source");
+    }
+
+    #[test]
+    fn live_udp_client_crossplay_against_dedicated_server_protocol_68_and_71() {
+        use std::path::Path;
+        use std::thread;
+
+        use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+        use ioq3_server::dedicated::DedicatedServerRunner;
+        use ioq3_server::sv_client::ProtocolCompat;
+        use ioq3_server::sv_loopback::{LocalServer, LocalServerConfig};
+
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        let Ok(paks) = PakSet::open(basedir) else {
+            return;
+        };
+
+        for (compat, expected_proto, expected_mode) in [
+            (
+                ProtocolCompat::Legacy,
+                PROTOCOL_LEGACY_VERSION,
+                ProtocolMode::Legacy68,
+            ),
+            (
+                ProtocolCompat::Modern,
+                PROTOCOL_IOQ3_VERSION,
+                ProtocolMode::Ioq3,
+            ),
+        ] {
+            let config = LocalServerConfig {
+                protocol: expected_proto,
+                protocol_compat: compat,
+                max_clients: 8,
+                ..LocalServerConfig::default()
+            };
+            let local = LocalServer::spawn_from_pak_set("q3dm1", &paks, config)
+                .expect("spawn q3dm1 dedicated server");
+            let mut server = DedicatedServerRunner::bind_with_local_server(
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                local,
+            )
+            .expect("bind dedicated UDP socket");
+            let server_addr = server.local_addr().expect("server bound addr");
+
+            let mut client = UdpClientSession::connect_addr(
+                server_addr,
+                ClientUserInfo {
+                    name: "CrossPlayTester".to_owned(),
+                    model: "sarge".to_owned(),
+                    ..ClientUserInfo::default()
+                },
+                BindScope::LoopbackOnly,
+                1000,
+            )
+            .expect("connect UDP client to dedicated server");
+
+            let mut got_gamestate = false;
+            let mut got_snapshot = false;
+            let mut now_ms = 1000_i32;
+
+            for tick in 0..80 {
+                now_ms += 50;
+                let _ = server.poll_and_step(now_ms, 50);
+                thread::sleep(Duration::from_millis(2));
+                for event in client.poll(now_ms) {
+                    match event {
+                        NetServerEvent::GamestateReceived { .. } => {
+                            got_gamestate = true;
+                        }
+                        NetServerEvent::SnapshotPacket { .. } => {
+                            got_snapshot = true;
+                        }
+                        NetServerEvent::Disconnected(reason) => {
+                            panic!("unexpected disconnect on protocol {expected_proto}: {reason}");
+                        }
+                        _ => {}
+                    }
+                }
+                if client.state() == NetSessionState::Active {
+                    let cmd = UserCmd {
+                        server_time: now_ms,
+                        forward_move: 127,
+                        ..UserCmd::default()
+                    };
+                    let server_id = client.server_id();
+                    let msg_ack = client.incoming_sequence();
+                    let rel_ack = client.server_command_sequence();
+                    client
+                        .send_usercmds(server_id, msg_ack, rel_ack, &[cmd], &[])
+                        .expect("send usercmd over cross-play UDP");
+                }
+                if got_gamestate && got_snapshot && tick >= 8 {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                client.protocol_mode(),
+                expected_mode,
+                "client should auto-negotiate protocol {expected_proto}"
+            );
+            assert_eq!(client.server_map_name(), Some("q3dm1"));
+            assert!(got_gamestate, "gamestate missing on {expected_proto}");
+            assert!(got_snapshot, "snapshot missing on {expected_proto}");
+
+            client.disconnect();
+            let _ = server.poll_and_step(now_ms + 50, 50);
+        }
     }
 }

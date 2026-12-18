@@ -17,5 +17,8 @@ ioq3-renderer = { path = "../renderer" }
 ioq3-sound = { path = "../sound" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tga"] }
 
+[dev-dependencies]
+ioq3-server = { path = "../server" }
+
 [lints]
 workspace = true
