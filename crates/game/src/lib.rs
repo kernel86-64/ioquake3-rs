@@ -1,5 +1,6 @@
 //! Ported background/game modules from ioquake3 `code/game`.
 
+pub mod ai_dmq3;
 pub mod ai_main;
 pub mod ai_team;
 pub mod ai_vcmd;
