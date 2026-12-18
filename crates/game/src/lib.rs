@@ -3,6 +3,7 @@
 pub mod ai_main;
 pub mod ai_team;
 pub mod ai_vcmd;
+pub mod bg_lib;
 pub mod bg_misc;
 pub mod bg_pmove;
 pub mod bg_public;
