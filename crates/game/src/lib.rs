@@ -10,6 +10,7 @@ pub mod bg_slidemove;
 pub mod g_active;
 pub mod g_bot;
 pub mod g_client;
+pub mod g_cmd_handlers;
 pub mod g_combat;
 pub mod g_holdables;
 pub mod g_items;
