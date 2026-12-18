@@ -546,6 +546,7 @@ struct GameplaySession {
 
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
+    mp_target_display: Option<String>,
     demo_player: Option<ClientDemoPlayer>,
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
@@ -561,6 +562,7 @@ impl ClientSubsystems {
     fn new() -> Self {
         Self {
             mp_client: None,
+            mp_target_display: None,
             demo_player: None,
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
@@ -577,6 +579,7 @@ impl ClientSubsystems {
         if let Some(mut mp) = self.mp_client.take() {
             mp.disconnect();
         }
+        self.mp_target_display = None;
         self.demo_player = None;
     }
 }
@@ -2106,6 +2109,130 @@ fn next_screenshot_path(name_arg: &str, ext: &str, counter: &mut u32) -> PathBuf
     PathBuf::from(format!("screenshots/shot{idx:04}.{ext}"))
 }
 
+fn draw_centered_colored_line<R: RefExport>(
+    renderer: &mut R,
+    text: &str,
+    center_x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    font_shader: QHandle,
+) {
+    let visible_len = parse_colored(text.as_bytes()).len();
+    let x = (center_x - usize_to_f32(visible_len) * char_w * 0.5).max(char_w);
+    draw_colored_glyphs(renderer, text.as_bytes(), x, y, char_w, char_h, font_shader);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders authentic black connecting screen overlay with target, phase, server message, and controls hint"
+)]
+fn draw_connecting_screen<R: RefExport>(
+    renderer: &mut R,
+    target_label: &str,
+    phase_status: &str,
+    server_message: Option<&str>,
+    font_shader: QHandle,
+    white_shader: QHandle,
+    width: i32,
+    height: i32,
+) {
+    let width_f = int_to_f32(width.max(1));
+    let height_f = int_to_f32(height.max(1));
+
+    // Solid black cleared background — NEVER reveal offline q3dm1 while connecting.
+    renderer.set_color(Some([0.0, 0.0, 0.0, 1.0]));
+    renderer.draw_stretch_pic(
+        0.0,
+        0.0,
+        width_f,
+        height_f,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+
+    let scale = (height_f / 480.0).clamp(1.0, 2.5);
+    let title_w = SMALLCHAR_WIDTH * scale * 1.5;
+    let title_h = SMALLCHAR_HEIGHT * scale * 1.5;
+    let body_w = SMALLCHAR_WIDTH * scale * 1.15;
+    let body_h = SMALLCHAR_HEIGHT * scale * 1.15;
+
+    let box_w = (width_f * 0.72).clamp(360.0, 900.0);
+    let box_h = (height_f * 0.34).clamp(170.0, 320.0);
+    let box_x = (width_f - box_w) * 0.5;
+    let box_y = (height_f - box_h) * 0.5;
+    let center_x = width_f * 0.5;
+
+    // Subtle dark panel with authentic Q3 red-amber border.
+    renderer.set_color(Some([0.06, 0.06, 0.08, 0.92]));
+    renderer.draw_stretch_pic(box_x, box_y, box_w, box_h, 0.0, 0.0, 1.0, 1.0, white_shader);
+    renderer.set_color(Some([0.75, 0.12, 0.08, 0.95]));
+    renderer.draw_stretch_pic(box_x, box_y, box_w, 2.0, 0.0, 0.0, 1.0, 1.0, white_shader);
+    renderer.draw_stretch_pic(
+        box_x,
+        box_y + box_h - 2.0,
+        box_w,
+        2.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+
+    let title = format!("^3Connecting to {target_label}");
+    draw_centered_colored_line(
+        renderer,
+        &title,
+        center_x,
+        box_y + box_h * 0.20,
+        title_w,
+        title_h,
+        font_shader,
+    );
+
+    let phase_line = format!("^7{phase_status}");
+    draw_centered_colored_line(
+        renderer,
+        &phase_line,
+        center_x,
+        box_y + box_h * 0.45,
+        body_w,
+        body_h,
+        font_shader,
+    );
+
+    if let Some(msg) = server_message
+        && !msg.trim().is_empty()
+    {
+        let first_line = msg.lines().next().unwrap_or(msg).trim();
+        let server_line = format!("^1{first_line}");
+        draw_centered_colored_line(
+            renderer,
+            &server_line,
+            center_x,
+            box_y + box_h * 0.62,
+            body_w,
+            body_h,
+            font_shader,
+        );
+    }
+
+    draw_centered_colored_line(
+        renderer,
+        "^7Press ^3ESC^7 to cancel / ^3~^7 for console",
+        center_x,
+        box_y + box_h * 0.78,
+        body_w,
+        body_h,
+        font_shader,
+    );
+    renderer.set_color(None);
+}
+
 fn capture_screenshot_with_format(
     renderer: &mut Q3Renderer<SystemGl>,
     width: u32,
@@ -2624,6 +2751,46 @@ fn apply_audio_command(
     }
 }
 
+fn parse_connect_target(rest: &str) -> Option<&str> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed == "-4" || trimmed == "-6" {
+        return None;
+    }
+    let candidate = if let Some(after) = trimmed
+        .strip_prefix("-4")
+        .or_else(|| trimmed.strip_prefix("-6"))
+        .filter(|s| s.starts_with(char::is_whitespace))
+    {
+        after.trim()
+    } else {
+        trimmed
+    };
+    let unquoted = candidate.trim_matches('"').trim();
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(unquoted)
+    }
+}
+
+fn return_to_main_menu(
+    conn_state: &mut ClientConnState,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    audio: &mut ClientAudio,
+    paks: &PakSet,
+    console: &mut ConsoleState,
+) {
+    *conn_state = ClientConnState::Disconnected;
+    audio.stop_all();
+    if let Some(runtime) = ui_runtime.as_mut() {
+        let _ = runtime.set_active_menu(UIMENU_MAIN);
+        drain_ui_sounds(runtime, audio, paks);
+        *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
+        drain_ui_music_commands(runtime, paks, audio, console);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2930,6 +3097,7 @@ fn apply_gameplay_or_misc_command(
 fn apply_connect_command(
     rest: &str,
     conn_state: &mut ClientConnState,
+    paks: &PakSet,
     renderer: &mut Q3Renderer<SystemGl>,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'_>>,
@@ -2940,15 +3108,25 @@ fn apply_connect_command(
     height_i32: i32,
     now_i32: i32,
 ) {
+    let Some(target) = parse_connect_target(rest) else {
+        console.print("usage: connect [-4|-6] server\n");
+        return;
+    };
     sub.disconnect_all();
-    sub.last_connect_addr = Some(rest.to_owned());
+    sub.last_connect_addr = Some(target.to_owned());
+    let rate = console.cvar_int("rate");
+    let snaps = console.cvar_int("snaps");
+    let handicap = console.cvar_int("handicap");
     let userinfo = ClientUserInfo {
         name: console.cvar_string("name"),
         model: console.cvar_string("model"),
-        ..ClientUserInfo::default()
+        rate: if rate > 0 { rate } else { 25_000 },
+        snaps: if snaps > 0 { snaps } else { 40 },
+        handicap: if handicap > 0 { handicap } else { 100 },
     };
-    match UdpClientSession::connect(rest, userinfo, now_i32) {
+    match UdpClientSession::connect(target, userinfo, now_i32) {
         Ok(client) => {
+            let resolved = client.remote_addr();
             let fov = console.cvar_float("cg_fov").clamp(30.0, 140.0);
             let mp_cfg = MpWorldConfig {
                 screen_width: width_i32,
@@ -2956,19 +3134,31 @@ fn apply_connect_command(
                 fov,
                 ..MpWorldConfig::default()
             };
+            sub.mp_target_display = Some(if target == resolved.to_string() {
+                target.to_owned()
+            } else {
+                format!("{target} ({resolved})")
+            });
             sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
-            *conn_state = ClientConnState::Active;
+            *conn_state = ClientConnState::Connecting;
             audio.stop_all();
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
+                discard_ui_sounds(runtime);
                 *ui_fullscreen = false;
             }
+            console.print(&format!("{target} resolved to {resolved}\n"));
             console.print(&format!(
-                "Connecting to {rest} (auto-negotiating Q3 protocol 68/71)...\n"
+                "Connecting to {resolved} (auto-negotiating Q3 protocol 68/71)...\n"
             ));
         }
-        Err(err) => console.print(&format!("^1connect {rest} failed: {err}\n")),
+        Err(err) => {
+            console.print(&format!("^1connect {target} failed: {err}\n"));
+            if *conn_state == ClientConnState::Connecting {
+                return_to_main_menu(conn_state, ui_runtime, ui_fullscreen, audio, paks, console);
+            }
+        }
     }
 }
 
@@ -3207,6 +3397,7 @@ fn apply_extended_host_command<'a>(
         "connect" => apply_connect_command(
             rest,
             conn_state,
+            paks,
             renderer,
             sub,
             ui_runtime,
@@ -3222,6 +3413,7 @@ fn apply_extended_host_command<'a>(
                 apply_connect_command(
                     &addr,
                     conn_state,
+                    paks,
                     renderer,
                     sub,
                     ui_runtime,
@@ -3308,6 +3500,7 @@ fn apply_extended_host_command<'a>(
 }
 
 fn handle_mp_events(
+    mp: &MpWorldClient,
     events: &[MpFrameEvent],
     session: &mut GameplaySession,
     paks: &PakSet,
@@ -3318,28 +3511,107 @@ fn handle_mp_events(
     let mut disconnected = false;
     for ev in events {
         match ev {
+            MpFrameEvent::HandshakeStatus(status) => {
+                console.print(&format!("{status}\n"));
+            }
             MpFrameEvent::MapChanged(map) => {
                 let msg = format!("CONNECTED: {map}");
-                session.center_print = Some(msg.clone());
+                session.center_print = Some(msg);
                 session.center_print_until_ms = now_i32.saturating_add(2500);
-                console.print(&format!("^2{msg}\n"));
             }
             MpFrameEvent::MusicChanged(raw_music) => {
                 apply_music_configstring(raw_music, paks, audio, console);
             }
-            MpFrameEvent::ServerPrint(text) => console.print(&format!("server: {text}\n")),
+            MpFrameEvent::ServerPrint(text) => {
+                let trimmed = text.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    console.print(&format!("server: {trimmed}\n"));
+                }
+            }
             MpFrameEvent::CenterPrint(text) => {
                 session.center_print = Some(text.clone());
                 session.center_print_until_ms = now_i32.saturating_add(2500);
             }
             MpFrameEvent::Chat(text) => console.print(&format!("{text}\n")),
             MpFrameEvent::Disconnected(reason) => {
-                console.print(&format!("^1Disconnected from server: {reason}\n"));
+                let formatted = mp.format_disconnect_error(reason);
+                console.print(&format!("^1{formatted}\n"));
                 disconnected = true;
             }
         }
     }
     disconnected
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pumps multiplayer network session, pure checksums, BSP map loading, and connection transitions"
+)]
+fn step_multiplayer_network(
+    conn_state: &mut ClientConnState,
+    paks: &PakSet,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &mut ActiveMapWorld,
+    session: &mut GameplaySession,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    now_i32: i32,
+) {
+    let Some(mp) = sub.mp_client.as_mut() else {
+        return;
+    };
+    let usercmds: &[UserCmd] = if *conn_state == ClientConnState::Active {
+        std::slice::from_ref(&sub.last_usercmd)
+    } else {
+        &[]
+    };
+    let poll = mp.poll_network(now_i32, usercmds);
+    let mut should_disconnect =
+        handle_mp_events(mp, &poll.events, session, paks, audio, console, now_i32)
+            || poll.disconnected;
+
+    if let Some(gs) = poll.gamestate_ready {
+        console.print(&format!(
+            "^2Connected to {} (protocol {}, map {})\n",
+            gs.remote_addr, gs.protocol, gs.map_name
+        ));
+        if gs.sv_pure
+            && let Some(cp_cmd) = paks.pure_cp_command(gs.server_id, gs.checksum_feed, &gs.sv_paks)
+        {
+            mp.send_reliable_command(&cp_cmd);
+            console.print("Sent pure server checksums (cp).\n");
+        }
+        if !gs.map_name.is_empty() {
+            let load_result = paks
+                .load_bsp(&gs.map_name)
+                .map_err(|err| format!("Map maps/{}.bsp not found locally ({err})", gs.map_name))
+                .and_then(|bsp| {
+                    let clip =
+                        ClipMap::load(&bsp).map_err(|e| format!("ClipMap {}: {e}", gs.map_name))?;
+                    load_map_world(&gs.map_name, &bsp, clip, renderer).map_err(|e| e.to_string())
+                });
+            match load_result {
+                Ok(new_world) => {
+                    *map_world = new_world;
+                }
+                Err(err) => {
+                    console.print(&format!("^1{err}\n"));
+                    should_disconnect = true;
+                }
+            }
+        }
+    }
+
+    if should_disconnect {
+        sub.disconnect_all();
+        return_to_main_menu(conn_state, ui_runtime, ui_fullscreen, audio, paks, console);
+        console.open();
+    } else if *conn_state == ClientConnState::Connecting && mp.is_ready_to_render_world() {
+        *conn_state = ClientConnState::Active;
+    }
 }
 
 #[expect(
@@ -3903,6 +4175,18 @@ pub(crate) fn run_window(
                                     drain_ui_sounds(runtime, &mut audio, paks);
                                 }
                             }
+                            EscMenuAction::CancelConnect => {
+                                sub.disconnect_all();
+                                console.print("Disconnected.\n");
+                                return_to_main_menu(
+                                    &mut conn_state,
+                                    &mut ui_runtime,
+                                    &mut ui_fullscreen,
+                                    &mut audio,
+                                    paks,
+                                    &mut console,
+                                );
+                            }
                             EscMenuAction::IgnoreStayInMainMenu => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
                                     let _ = runtime.set_active_menu(UIMENU_MAIN);
@@ -4293,7 +4577,19 @@ pub(crate) fn run_window(
 
         // Clear per-frame transient looping sounds (`CG_DrawActiveFrame` -> `S_ClearLoopingSounds`).
         audio.clear_looping_sounds();
-        if conn_state == ClientConnState::Active {
+        if conn_state == ClientConnState::Active && sub.mp_client.is_some() {
+            sub.last_usercmd = build_movement_usercmd(&MovementInput {
+                server_time: now_i32,
+                pitch: session.pitch,
+                yaw: session.yaw,
+                firing,
+                input_captured,
+                run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
+                keys,
+                keybinds: &sub.keybinds,
+            });
+            audio.reset_weapon_trigger_state();
+        } else if conn_state == ClientConnState::Active && sub.demo_player.is_none() {
             let command = build_movement_usercmd(&MovementInput {
                 server_time: now_i32,
                 pitch: session.pitch,
@@ -4579,6 +4875,25 @@ pub(crate) fn run_window(
             audio.reset_weapon_trigger_state();
         }
 
+        // Always pump live multiplayer UDP session in both `Connecting` and `Active` states
+        // so handshake retries, protocol auto-negotiation, rejections, timeouts, gamestate map
+        // loading, and pure checksums progress regardless of UI/console visibility.
+        if sub.mp_client.is_some() {
+            step_multiplayer_network(
+                &mut conn_state,
+                paks,
+                &mut renderer,
+                &mut map_world,
+                &mut session,
+                &mut sub,
+                &mut ui_runtime,
+                &mut ui_fullscreen,
+                &mut console,
+                &mut audio,
+                now_i32,
+            );
+        }
+
         let listener_eye = [
             session.player[0],
             session.player[1],
@@ -4590,8 +4905,8 @@ pub(crate) fn run_window(
 
         if frame.is_multiple_of(15) {
             let stats = renderer.last_frame_stats();
-            let title_text = if conn_state == ClientConnState::Active {
-                format!(
+            let title_text = match conn_state {
+                ClientConnState::Active => format!(
                     "ioquake3 (Rust real 3D) - {} - {:.0} fps - HP {} AP {} - {} surfs / {} tris",
                     map_world.map_name,
                     fps,
@@ -4599,9 +4914,14 @@ pub(crate) fn run_window(
                     session.pm.ps.stats[STAT_ARMOR],
                     stats.draw_surfs_rendered,
                     stats.triangles_drawn
-                )
-            } else {
-                format!("ioquake3 (Rust real 3D) - Main Menu - {fps:.0} fps")
+                ),
+                ClientConnState::Connecting => {
+                    let target = sub.mp_target_display.as_deref().unwrap_or("server");
+                    format!("ioquake3 (Rust real 3D) - Connecting to {target} - {fps:.0} fps")
+                }
+                ClientConnState::Disconnected => {
+                    format!("ioquake3 (Rust real 3D) - Main Menu - {fps:.0} fps")
+                }
             };
             let title = CString::new(title_text).unwrap_or_default();
             // SAFETY: window_ptr live; title NUL-terminated for the call.
@@ -4610,6 +4930,28 @@ pub(crate) fn run_window(
 
         // ---- Render Frame via Real ioq3-renderer (`RefExport`) ----
         renderer.begin_frame(StereoFrame::Center);
+
+        if conn_state == ClientConnState::Connecting && !ui_fullscreen {
+            let target_label = sub.mp_target_display.as_deref().unwrap_or("server");
+            let phase_status = sub.mp_client.as_ref().map_or_else(
+                || "Connecting...".to_owned(),
+                MpWorldClient::connect_phase_status,
+            );
+            let server_msg = sub
+                .mp_client
+                .as_ref()
+                .and_then(|mp| mp.session().last_server_message());
+            draw_connecting_screen(
+                &mut renderer,
+                target_label,
+                &phase_status,
+                server_msg,
+                font_shader,
+                white_shader,
+                video.width,
+                video.height,
+            );
+        }
 
         let should_render_world = conn_state
             .should_render_world(UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen)));
@@ -4631,41 +4973,30 @@ pub(crate) fn run_window(
                     }
                 }
             } else if let Some(mp) = sub.mp_client.as_mut() {
-                let mut predictor =
-                    |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
-                        if let Some(cm) = clip {
-                            let mut pm = Pmove {
-                                ps: *ps,
-                                cmd: *cmd,
-                                tracemask: PLAYER_MASK,
-                                ..Pmove::default()
-                            };
-                            pmove(&mut pm, &mut ClientPmoveHost { map: cm });
-                            *ps = pm.ps;
-                        }
-                    };
-                let summary = mp.poll_and_render(
-                    now_i32,
-                    &[sub.last_usercmd],
-                    map_world.collider.map(),
-                    &mut predictor,
-                    &mut renderer,
-                );
-                let disconnected = handle_mp_events(
-                    &summary.events,
-                    &mut session,
-                    paks,
-                    &mut audio,
-                    &mut console,
-                    now_i32,
-                );
-                if mp.state() == NetSessionState::Active && summary.snapshots_received > 0 {
-                    external_world_rendered = true;
+                if mp.is_ready_to_render_world() {
+                    let mut predictor =
+                        |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
+                            if let Some(cm) = clip {
+                                let mut pm = Pmove {
+                                    ps: *ps,
+                                    cmd: *cmd,
+                                    tracemask: PLAYER_MASK,
+                                    ..Pmove::default()
+                                };
+                                pmove(&mut pm, &mut ClientPmoveHost { map: cm });
+                                *ps = pm.ps;
+                            }
+                        };
+                    let _ = mp.render_world(
+                        now_i32,
+                        &[sub.last_usercmd],
+                        map_world.collider.map(),
+                        &mut predictor,
+                        &mut renderer,
+                    );
                 }
-                if disconnected {
-                    audio.stop_background_track();
-                    sub.mp_client = None;
-                }
+                // Never fall back to rendering offline q3dm1 while attached to an MP session.
+                external_world_rendered = true;
             }
         }
         if should_render_world && !external_world_rendered {
@@ -5714,6 +6045,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_connect_target_handles_flags_quotes_and_empty() {
+        assert_eq!(parse_connect_target(""), None);
+        assert_eq!(parse_connect_target("   "), None);
+        assert_eq!(parse_connect_target("-4   "), None);
+        assert_eq!(
+            parse_connect_target("45.32.237.139:9000"),
+            Some("45.32.237.139:9000")
+        );
+        assert_eq!(
+            parse_connect_target("-4 45.32.237.139:9000"),
+            Some("45.32.237.139:9000")
+        );
+        assert_eq!(
+            parse_connect_target("-6 \"[::1]:27960\""),
+            Some("[::1]:27960")
+        );
+    }
+
+    #[test]
     fn setup_menu_cvars_sync_case_insensitively_between_console_and_ui_host() {
         let mut console = ConsoleState::new();
         let mut host = UiVmHost::new();
@@ -5898,5 +6248,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn draw_connecting_screen_clears_background_and_draws_2d_overlay_without_3d_world() {
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 1280, 720);
+        let white = renderer.register_shader("white");
+        let font = renderer.register_shader("gfx/2d/bigchars");
+
+        renderer.begin_frame(StereoFrame::Center);
+        draw_connecting_screen(
+            &mut renderer,
+            "45.32.237.139:9000",
+            "Awaiting challenge... (attempt 2)",
+            Some("Server uses protocol version 71"),
+            font,
+            white,
+            1280,
+            720,
+        );
+        let _ = renderer.end_frame();
+
+        let stats = renderer.last_frame_stats();
+        assert_eq!(
+            stats.draw_surfs_rendered, 0,
+            "connecting screen must NOT render any 3D offline map surfaces"
+        );
+        assert!(
+            stats.cmds_2d_drawn > 10,
+            "connecting screen must draw black clear + panel + status text, got {}",
+            stats.cmds_2d_drawn
+        );
     }
 }

@@ -41,8 +41,9 @@ pub(crate) const PROTOCOL_IOQ3_VERSION: i32 = 71;
 /// Milliseconds between connection-handshake retransmissions (`RETRANSMIT_TIMEOUT`).
 pub(crate) const RETRANSMIT_TIMEOUT_MS: i32 = 3000;
 
-/// Default connection handshake timeout in milliseconds before abandoning a server.
-pub(crate) const DEFAULT_CONNECT_TIMEOUT_MS: i32 = 30_000;
+/// Default connection handshake timeout in milliseconds before abandoning a server
+/// (15 seconds = 5 retries at `RETRANSMIT_TIMEOUT_MS`).
+pub(crate) const DEFAULT_CONNECT_TIMEOUT_MS: i32 = 15_000;
 
 /// Default connected inactivity timeout in milliseconds (`0` disables inactivity checks).
 pub(crate) const DEFAULT_INACTIVITY_TIMEOUT_MS: i32 = 60_000;
@@ -238,14 +239,15 @@ impl Default for ClientUserInfo {
             name: "UnnamedPlayer".to_owned(),
             model: "sarge".to_owned(),
             rate: 25_000,
-            snaps: 20,
+            snaps: 40,
             handicap: 100,
         }
     }
 }
 
 impl ClientUserInfo {
-    /// Format the base `\name\...\model\...\rate\...\snaps\...\handicap\...` Q3 userinfo string.
+    /// Format the base Q3A userinfo string (`name`, `rate`, `snaps`, `model`, `headmodel`,
+    /// `cl_anonymous`, `color1`, `color2`, `handicap`, `sex`).
     #[must_use]
     pub(crate) fn format_userinfo(&self) -> String {
         let name = sanitize_userinfo_field(&self.name, "UnnamedPlayer");
@@ -254,12 +256,12 @@ impl ClientUserInfo {
         let snaps = self.snaps.clamp(1, 125);
         let handicap = self.handicap.clamp(1, 100);
         format!(
-            "\\name\\{name}\\model\\{model}\\rate\\{rate}\\snaps\\{snaps}\\handicap\\{handicap}"
+            "\\name\\{name}\\rate\\{rate}\\snaps\\{snaps}\\model\\{model}\\headmodel\\{model}\\cl_anonymous\\0\\color1\\4\\color2\\5\\handicap\\{handicap}\\sex\\male"
         )
     }
 
     /// Format a complete Q3 `connect` userinfo string including `protocol`, `qport`, and
-    /// `challenge` (`\name\...\model\...\rate\...\snaps\...\handicap\...\protocol\68\qport\...\challenge\...`).
+    /// `challenge` (`\protocol\<68|71>\qport\<qport>\challenge\<challenge>\name\...`).
     #[must_use]
     pub(crate) fn format_connect_string(
         &self,
@@ -268,7 +270,7 @@ impl ClientUserInfo {
         challenge: i32,
     ) -> String {
         let base = self.format_userinfo();
-        let full = format!("{base}\\protocol\\{protocol}\\qport\\{qport}\\challenge\\{challenge}");
+        let full = format!("\\protocol\\{protocol}\\qport\\{qport}\\challenge\\{challenge}{base}");
         truncate_utf8(&full, MAX_INFO_STRING - 1).to_owned()
     }
 }
@@ -426,6 +428,9 @@ pub(crate) struct UdpClientSession {
     client_challenge: i32,
     challenge: i32,
     protocol_mode: ProtocolMode,
+    forced_protocol_mode: Option<ProtocolMode>,
+    challenge_format: ChallengeRequestFormat,
+    retried_bad_challenge: bool,
     netchan: Option<NetChan>,
     connect_started_ms: i32,
     last_resend_ms: i32,
@@ -439,6 +444,10 @@ pub(crate) struct UdpClientSession {
     checksum_feed: i32,
     last_server_id: i32,
     server_map_name: Option<String>,
+    gamestate_sv_pure: bool,
+    gamestate_sv_paks: String,
+    last_server_message: Option<String>,
+    last_disconnect_phase: Option<NetSessionState>,
     reliable_sequence: i32,
     reliable_acknowledge: i32,
     server_command_sequence: i32,
@@ -511,6 +520,9 @@ impl UdpClientSession {
             client_challenge,
             challenge: client_challenge,
             protocol_mode: ProtocolMode::Legacy68,
+            forced_protocol_mode: None,
+            challenge_format: ChallengeRequestFormat::Extended,
+            retried_bad_challenge: false,
             netchan: None,
             connect_started_ms: now_ms,
             last_resend_ms: now_ms,
@@ -524,6 +536,10 @@ impl UdpClientSession {
             checksum_feed: 0,
             last_server_id: 0,
             server_map_name: None,
+            gamestate_sv_pure: false,
+            gamestate_sv_paks: String::new(),
+            last_server_message: None,
+            last_disconnect_phase: None,
             reliable_sequence: 0,
             reliable_acknowledge: 0,
             server_command_sequence: 0,
@@ -601,6 +617,30 @@ impl UdpClientSession {
     #[must_use]
     pub(crate) fn server_map_name(&self) -> Option<&str> {
         self.server_map_name.as_deref()
+    }
+
+    /// Whether the server advertised `sv_pure 1` in `CS_SYSTEMINFO`.
+    #[must_use]
+    pub(crate) const fn gamestate_sv_pure(&self) -> bool {
+        self.gamestate_sv_pure
+    }
+
+    /// Raw space-separated `sv_paks` checksum list from `CS_SYSTEMINFO`.
+    #[must_use]
+    pub(crate) fn gamestate_sv_paks(&self) -> &str {
+        &self.gamestate_sv_paks
+    }
+
+    /// Most recent OOB `print` message received from the server (`clc.serverMessage`).
+    #[must_use]
+    pub(crate) fn last_server_message(&self) -> Option<&str> {
+        self.last_server_message.as_deref()
+    }
+
+    /// Session phase in which the most recent timeout or server disconnect occurred.
+    #[must_use]
+    pub(crate) const fn last_disconnect_phase(&self) -> Option<NetSessionState> {
+        self.last_disconnect_phase
     }
 
     /// Override the `checksum_feed` used for `CLC_MOVE` keyed delta encoding.
@@ -939,13 +979,96 @@ impl UdpClientSession {
             if from == self.remote_addr {
                 self.last_packet_recv_ms = now_ms;
                 let text = read_oob_body_text(&cmd, &mut msg);
-                events.push(NetServerEvent::Print(text));
+                self.handle_oob_print(&text, now_ms, events);
             }
         } else if command.eq_ignore_ascii_case("disconnect") && from == self.remote_addr {
             let reason = read_oob_reason_text(&cmd, &mut msg);
+            self.last_disconnect_phase = Some(self.state);
             self.reset_to_disconnected();
             events.push(NetServerEvent::Disconnected(reason));
         }
+    }
+
+    fn handle_oob_print(&mut self, text: &str, now_ms: i32, events: &mut Vec<NetServerEvent>) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.last_server_message = Some(trimmed.to_owned());
+        }
+        events.push(NetServerEvent::Print(text.to_owned()));
+
+        if !matches!(
+            self.state,
+            NetSessionState::Challenging | NetSessionState::Connecting
+        ) {
+            return;
+        }
+
+        if let Some(target_mode) = detect_protocol_mismatch_target(trimmed) {
+            if self.forced_protocol_mode.is_none() && target_mode != self.protocol_mode {
+                self.protocol_mode = target_mode;
+                self.forced_protocol_mode = Some(target_mode);
+                self.connect_started_ms = now_ms;
+                self.last_resend_ms = now_ms;
+                self.last_packet_sent_ms = now_ms;
+                events.push(NetServerEvent::Print(format!(
+                    "Auto-switching to protocol {} and retrying...\n",
+                    target_mode.version()
+                )));
+                match self.state {
+                    NetSessionState::Connecting => self.send_connect_packet(),
+                    NetSessionState::Challenging => self.send_getchallenge_packet(),
+                    NetSessionState::Disconnected
+                    | NetSessionState::Connected
+                    | NetSessionState::Active => {}
+                }
+                return;
+            }
+            self.disconnect_with_reason(trimmed, events);
+            return;
+        }
+
+        if self.state == NetSessionState::Challenging && is_game_mismatch_message(trimmed) {
+            if self.challenge_format != ChallengeRequestFormat::Plain {
+                self.challenge_format = ChallengeRequestFormat::Plain;
+                self.connect_started_ms = now_ms;
+                self.last_resend_ms = now_ms;
+                self.last_packet_sent_ms = now_ms;
+                self.send_getchallenge_packet();
+                return;
+            }
+            self.disconnect_with_reason(trimmed, events);
+            return;
+        }
+
+        if self.state == NetSessionState::Connecting && is_bad_challenge_message(trimmed) {
+            if !self.retried_bad_challenge {
+                self.retried_bad_challenge = true;
+                self.state = NetSessionState::Challenging;
+                self.connect_started_ms = now_ms;
+                self.last_resend_ms = now_ms;
+                self.last_packet_sent_ms = now_ms;
+                self.connect_packet_count = 1;
+                self.send_getchallenge_packet();
+                return;
+            }
+            self.disconnect_with_reason(trimmed, events);
+            return;
+        }
+
+        if self.state == NetSessionState::Connecting || is_explicit_rejection_message(trimmed) {
+            self.disconnect_with_reason(trimmed, events);
+        }
+    }
+
+    fn disconnect_with_reason(&mut self, reason: &str, events: &mut Vec<NetServerEvent>) {
+        let message = if reason.is_empty() {
+            "Connection rejected by server".to_owned()
+        } else {
+            reason.to_owned()
+        };
+        self.last_disconnect_phase = Some(self.state);
+        self.reset_to_disconnected();
+        events.push(NetServerEvent::Disconnected(message));
     }
 
     fn handle_challenge_response(
@@ -969,7 +1092,9 @@ impl UdpClientSession {
             parse_strict_i32(cmd.argv(2))
         };
 
-        let protocol_mode = if parse_strict_i32(cmd.argv(3)) == Some(PROTOCOL_IOQ3_VERSION) {
+        let protocol_mode = if let Some(forced) = self.forced_protocol_mode {
+            forced
+        } else if parse_strict_i32(cmd.argv(3)) == Some(PROTOCOL_IOQ3_VERSION) {
             ProtocolMode::Ioq3
         } else {
             ProtocolMode::Legacy68
@@ -982,7 +1107,11 @@ impl UdpClientSession {
                 }
             }
             ProtocolMode::Ioq3 => {
-                if client_echo != Some(self.client_challenge) {
+                if self.forced_protocol_mode.is_none() && client_echo != Some(self.client_challenge)
+                {
+                    return;
+                }
+                if from != self.remote_addr && client_echo != Some(self.client_challenge) {
                     return;
                 }
             }
@@ -1040,6 +1169,7 @@ impl UdpClientSession {
         );
         self.netchan = Some(chan);
         self.state = NetSessionState::Connected;
+        self.connect_started_ms = now_ms;
         self.last_packet_recv_ms = now_ms;
         events.push(NetServerEvent::Connected);
     }
@@ -1184,11 +1314,21 @@ impl UdpClientSession {
                         self.server_map_name =
                             Some(String::from_utf8_lossy(&map_bytes).into_owned());
                     }
-                } else if idx == 1
-                    && let Ok(id_bytes) = info_value_for_key(raw_cs.as_bytes(), b"sv_serverid")
-                    && let Ok(parsed) = String::from_utf8_lossy(&id_bytes).trim().parse::<i32>()
-                {
-                    self.last_server_id = parsed;
+                } else if idx == 1 {
+                    if let Ok(id_bytes) = info_value_for_key(raw_cs.as_bytes(), b"sv_serverid")
+                        && let Ok(parsed) = String::from_utf8_lossy(&id_bytes).trim().parse::<i32>()
+                    {
+                        self.last_server_id = parsed;
+                    }
+                    if let Ok(pure_bytes) = info_value_for_key(raw_cs.as_bytes(), b"sv_pure") {
+                        self.gamestate_sv_pure = String::from_utf8_lossy(&pure_bytes)
+                            .trim()
+                            .parse::<i32>()
+                            .is_ok_and(|v| v != 0);
+                    }
+                    if let Ok(paks_bytes) = info_value_for_key(raw_cs.as_bytes(), b"sv_paks") {
+                        self.gamestate_sv_paks = String::from_utf8_lossy(&paks_bytes).into_owned();
+                    }
                 }
             } else if sub_cmd == SVC_BASELINE {
                 let Ok(entity_num) = msg.read_bits(GENTITYNUM_BITS) else {
@@ -1223,6 +1363,7 @@ impl UdpClientSession {
             NetSessionState::Disconnected => {}
             NetSessionState::Challenging | NetSessionState::Connecting => {
                 if now_ms.wrapping_sub(self.connect_started_ms) >= self.connect_timeout_ms {
+                    self.last_disconnect_phase = Some(self.state);
                     self.reset_to_disconnected();
                     events.push(NetServerEvent::Disconnected(
                         "Server connection timed out".to_owned(),
@@ -1235,8 +1376,7 @@ impl UdpClientSession {
                     self.connect_packet_count = self.connect_packet_count.saturating_add(1);
                     match self.state {
                         NetSessionState::Challenging => {
-                            let pkt = build_getchallenge_packet(self.client_challenge);
-                            let _ = self.socket.send_to(&pkt, self.remote_addr);
+                            self.send_getchallenge_packet();
                         }
                         NetSessionState::Connecting => {
                             self.send_connect_packet();
@@ -1247,10 +1387,25 @@ impl UdpClientSession {
                     }
                 }
             }
-            NetSessionState::Connected | NetSessionState::Active => {
+            NetSessionState::Connected => {
+                let effective_timeout = if self.inactivity_timeout_ms > 0 {
+                    self.connect_timeout_ms.min(self.inactivity_timeout_ms)
+                } else {
+                    self.connect_timeout_ms
+                };
+                if now_ms.wrapping_sub(self.last_packet_recv_ms) >= effective_timeout {
+                    self.last_disconnect_phase = Some(NetSessionState::Connected);
+                    self.reset_to_disconnected();
+                    events.push(NetServerEvent::Disconnected(
+                        "Server connection timed out".to_owned(),
+                    ));
+                }
+            }
+            NetSessionState::Active => {
                 if self.inactivity_timeout_ms > 0
                     && now_ms.wrapping_sub(self.last_packet_recv_ms) >= self.inactivity_timeout_ms
                 {
+                    self.last_disconnect_phase = Some(NetSessionState::Active);
                     self.reset_to_disconnected();
                     events.push(NetServerEvent::Disconnected(
                         "Server connection timed out".to_owned(),
@@ -1258,6 +1413,17 @@ impl UdpClientSession {
                 }
             }
         }
+    }
+
+    fn send_getchallenge_packet(&self) {
+        let pkt = if self.challenge_format == ChallengeRequestFormat::Plain
+            || self.connect_packet_count.is_multiple_of(2)
+        {
+            build_plain_getchallenge_packet()
+        } else {
+            build_getchallenge_packet(self.client_challenge)
+        };
+        let _ = self.socket.send_to(&pkt, self.remote_addr);
     }
 
     fn send_connect_packet(&self) {
@@ -1318,6 +1484,11 @@ impl UdpClientSession {
         self.checksum_feed = 0;
         self.last_server_id = 0;
         self.server_map_name = None;
+        self.gamestate_sv_pure = false;
+        self.gamestate_sv_paks.clear();
+        self.forced_protocol_mode = None;
+        self.challenge_format = ChallengeRequestFormat::Extended;
+        self.retried_bad_challenge = false;
         self.reliable_sequence = 0;
         self.reliable_acknowledge = 0;
         self.server_command_sequence = 0;
@@ -1328,6 +1499,12 @@ impl UdpClientSession {
             entry.clear();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChallengeRequestFormat {
+    Extended,
+    Plain,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1409,6 +1586,64 @@ fn build_getchallenge_packet(client_challenge: i32) -> Vec<u8> {
     build_oob_print(&format!(
         "getchallenge {client_challenge} {GAMENAME_FOR_MASTER}"
     ))
+}
+
+fn build_plain_getchallenge_packet() -> Vec<u8> {
+    build_oob_print("getchallenge")
+}
+
+/// Detect whether a server OOB `print` message reports a protocol version mismatch
+/// targeting protocol 68 or 71 (e.g. `"Server uses protocol version 71."`).
+fn detect_protocol_mismatch_target(text: &str) -> Option<ProtocolMode> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("protocol") {
+        return None;
+    }
+    let after_protocol = lower.split("protocol").nth(1).unwrap_or("");
+    for token in after_protocol.split(|c: char| !c.is_ascii_digit()) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(ver) = token.parse::<i32>() {
+            return match ver {
+                PROTOCOL_IOQ3_VERSION => Some(ProtocolMode::Ioq3),
+                PROTOCOL_LEGACY_VERSION => Some(ProtocolMode::Legacy68),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn is_game_mismatch_message(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("game mismatch")
+}
+
+fn is_bad_challenge_message(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("bad challenge")
+}
+
+fn is_explicit_rejection_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "server is full",
+        "invalid password",
+        "incorrect password",
+        "bad password",
+        "password",
+        "banned",
+        "rejected",
+        "refused",
+        "denied",
+        "kicked",
+        "not allowed",
+        "userinfo",
+        "high pings",
+        "low pings",
+        "protocol version",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Build a Huffman-compressed `connect "<userinfo>"` OOB packet matching `CL_CheckForResend`
@@ -2950,5 +3185,167 @@ mod tests {
             client.disconnect();
             let _ = server.poll_and_step(now_ms + 50, 50);
         }
+    }
+
+    #[test]
+    fn server_print_rejection_server_is_full_disconnects_cleanly() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock server");
+        let server_addr = server_sock.local_addr().expect("mock server addr");
+
+        let mut session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            1_000,
+        )
+        .expect("connect");
+
+        let (_, client_addr) = recv_with_timeout(&server_sock, 500).expect("getchallenge");
+        let ch_reply = build_oob_print("challengeResponse 12345");
+        server_sock
+            .send_to(&ch_reply, client_addr)
+            .expect("send challengeResponse");
+        let _ = poll_until_events(&mut session, 1_050, 500);
+        assert_eq!(session.state(), NetSessionState::Connecting);
+        let _ = recv_with_timeout(&server_sock, 500).expect("connect packet");
+
+        let reject = build_oob_print("print\nServer is full.\n");
+        server_sock
+            .send_to(&reject, client_addr)
+            .expect("send Server is full");
+        let events = poll_until_events(&mut session, 1_100, 500);
+
+        assert_eq!(
+            session.state(),
+            NetSessionState::Disconnected,
+            "Server is full must disconnect cleanly"
+        );
+        assert_eq!(
+            session.last_disconnect_phase(),
+            Some(NetSessionState::Connecting),
+            "disconnect phase recorded as Connecting"
+        );
+        assert!(
+            events.contains(&NetServerEvent::Print("Server is full.\n".to_owned())),
+            "exact server print emitted: {events:?}"
+        );
+        assert!(
+            events.contains(&NetServerEvent::Disconnected("Server is full.".to_owned())),
+            "Disconnected carries server rejection reason: {events:?}"
+        );
+    }
+
+    #[test]
+    fn protocol_mismatch_print_auto_switches_68_to_71_and_succeeds() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock p71 server");
+        let server_addr = server_sock.local_addr().expect("mock server addr");
+
+        let mut session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            2_000,
+        )
+        .expect("connect");
+
+        let (_, client_addr) = recv_with_timeout(&server_sock, 500).expect("getchallenge");
+        // Reply without version 71 so client initially sends protocol 68.
+        let ch_reply = build_oob_print("challengeResponse 77777");
+        server_sock
+            .send_to(&ch_reply, client_addr)
+            .expect("send bare challengeResponse");
+        let _ = poll_until_events(&mut session, 2_050, 500);
+        assert_eq!(session.protocol(), PROTOCOL_LEGACY_VERSION);
+
+        let (pkt_68, _) = recv_with_timeout(&server_sock, 500).expect("receive p68 connect");
+        let info_68 = decompress_connect_userinfo(&pkt_68);
+        assert_eq!(
+            info_value_for_key(info_68.as_bytes(), b"protocol").expect("protocol"),
+            b"68",
+            "first connect attempt uses protocol 68"
+        );
+
+        // Server rejects protocol 68 and announces protocol 71.
+        let proto_err = build_oob_print("print\nServer uses protocol version 71 (yours is 68).\n");
+        server_sock
+            .send_to(&proto_err, client_addr)
+            .expect("send protocol mismatch");
+        let events = poll_until_events(&mut session, 2_100, 500);
+
+        assert_eq!(
+            session.state(),
+            NetSessionState::Connecting,
+            "session stays Connecting while auto-retrying with protocol 71"
+        );
+        assert_eq!(
+            session.protocol_mode(),
+            ProtocolMode::Ioq3,
+            "protocol mode auto-switched to Ioq3 (71)"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, NetServerEvent::Print(m) if m.contains("protocol version 71"))
+            ),
+            "server mismatch print surfaced: {events:?}"
+        );
+
+        // Client immediately sends a second connect packet with protocol 71.
+        let (pkt_71, _) =
+            recv_with_timeout(&server_sock, 500).expect("receive retried p71 connect");
+        let info_71 = decompress_connect_userinfo(&pkt_71);
+        assert_eq!(
+            info_value_for_key(info_71.as_bytes(), b"protocol").expect("protocol"),
+            b"71",
+            "retried connect attempt advertises protocol 71"
+        );
+
+        let ok = build_oob_print("connectResponse 77777");
+        server_sock
+            .send_to(&ok, client_addr)
+            .expect("send p71 connectResponse");
+        let conn_events = poll_until_events(&mut session, 2_150, 500);
+        assert_eq!(
+            conn_events,
+            vec![NetServerEvent::Connected],
+            "auto-switched protocol 71 handshake succeeds"
+        );
+        assert_eq!(session.state(), NetSessionState::Connected);
+    }
+
+    #[test]
+    fn getchallenge_falls_back_to_plain_packet_on_game_mismatch_and_alternating_retries() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind legacy server");
+        let server_addr = server_sock.local_addr().expect("legacy addr");
+
+        let mut session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            0,
+        )
+        .expect("connect");
+
+        let (pkt1, client_addr) = recv_with_timeout(&server_sock, 500).expect("1st getchallenge");
+        assert!(
+            String::from_utf8_lossy(&pkt1[4..]).starts_with("getchallenge "),
+            "first attempt includes client challenge and gamename"
+        );
+
+        // On 2nd attempt (3000ms), client sends plain `getchallenge` for strict Q3A 1.32 servers.
+        let _ = session.poll(3_000);
+        let (pkt2, _) = recv_with_timeout(&server_sock, 500).expect("2nd getchallenge");
+        assert_eq!(
+            &pkt2[4..],
+            b"getchallenge",
+            "2nd attempt falls back to plain getchallenge"
+        );
+
+        let reply = build_oob_print("challengeResponse 9999");
+        server_sock
+            .send_to(&reply, client_addr)
+            .expect("send bare challengeResponse");
+        let events = poll_until_events(&mut session, 3_050, 500);
+        assert_eq!(events, vec![NetServerEvent::Challenged { challenge: 9999 }]);
+        assert_eq!(session.state(), NetSessionState::Connecting);
     }
 }

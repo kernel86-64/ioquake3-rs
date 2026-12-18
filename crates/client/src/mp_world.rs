@@ -14,6 +14,7 @@
 )]
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 
 use ioq3_cgame::cg_draw::HudToggle;
 use ioq3_cgame::cg_runtime::{CgFrameReport, CgRuntime, CgRuntimeConfig};
@@ -44,6 +45,10 @@ const PERS_TEAM: usize = 3;
 
 /// `TEAM_SPECTATOR` value in `PlayerState::persistant[PERS_TEAM]`.
 const TEAM_SPECTATOR: i32 = 3;
+
+/// Interval between empty `NetChan` keepalive/gamestate-request packets while
+/// `NetSessionState::Connected` (`CL_ReadyToSendPacket` sends 1 packet/sec before gamestate).
+const CONNECTED_GAMESTATE_PROBE_MS: i32 = 1000;
 
 /// Maximum millisecond drift allowed between local client clock + offset and
 /// incoming snapshot `server_time` before re-anchoring (`CL_SetCGameTime`).
@@ -94,6 +99,8 @@ impl MpWorldConfig {
 /// High-level multiplayer events surfaced by [`MpWorldClient::poll_and_render`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MpFrameEvent {
+    /// Connection handshake progress line (e.g., `Awaiting challenge... 1`, `Awaiting gamestate...`).
+    HandshakeStatus(String),
     /// Server advertised a new active map name in `CS_SERVERINFO` (`mapname`).
     MapChanged(String),
     /// Server updated `CS_MUSIC` (either via `SVC_GAMESTATE` or `cs 2` server command).
@@ -106,6 +113,40 @@ pub(crate) enum MpFrameEvent {
     Chat(String),
     /// Server terminated the connection or the session timed out.
     Disconnected(String),
+}
+
+/// Metadata captured when `SVC_GAMESTATE` arrives so the host can send pure checksums
+/// (`cp <serverId> <pakChecksums>`) and load the server's actual BSP map.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MpGamestateReady {
+    /// Remote server socket address.
+    pub(crate) remote_addr: SocketAddr,
+    /// Negotiated Q3 network protocol (`68` or `71`).
+    pub(crate) protocol: i32,
+    /// Server map name from `CS_SERVERINFO` (`mapname`).
+    pub(crate) map_name: String,
+    /// Server instance ID from `CS_SYSTEMINFO` (`sv_serverid`).
+    pub(crate) server_id: i32,
+    /// Pure checksum feed from `SVC_GAMESTATE`.
+    pub(crate) checksum_feed: i32,
+    /// Whether `sv_pure` is enabled on the server.
+    pub(crate) sv_pure: bool,
+    /// Space-separated server pak checksums from `CS_SYSTEMINFO` (`sv_paks`).
+    pub(crate) sv_paks: String,
+}
+
+/// Result of polling UDP multiplayer packets and advancing handshake/snapshot state
+/// without rendering the 3D scene yet.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MpPollOutcome {
+    /// Number of valid server snapshots decoded during this poll.
+    pub(crate) snapshots_received: usize,
+    /// Ordered multiplayer events observed during this poll.
+    pub(crate) events: Vec<MpFrameEvent>,
+    /// Populated on the frame a new `SVC_GAMESTATE` is ingested.
+    pub(crate) gamestate_ready: Option<MpGamestateReady>,
+    /// True if the session ended (rejection, server disconnect, or timeout).
+    pub(crate) disconnected: bool,
 }
 
 /// Per-frame telemetry, HUD snapshot, and event summary returned by
@@ -172,6 +213,9 @@ pub(crate) struct MpWorldClient {
     snapshot_sync: SnapshotSyncMode,
     total_snapshots_received: usize,
     last_frame_report: Option<CgFrameReport>,
+    last_logged_phase: Option<(NetSessionState, u32)>,
+    last_connected_probe_ms: Option<i32>,
+    pending_gamestate: Option<MpGamestateReady>,
 }
 
 impl MpWorldClient {
@@ -203,22 +247,21 @@ impl MpWorldClient {
             snapshot_sync: SnapshotSyncMode::Normal,
             total_snapshots_received: 0,
             last_frame_report: None,
+            last_logged_phase: None,
+            last_connected_probe_ms: None,
+            pending_gamestate: None,
         }
     }
 
-    /// Poll incoming UDP packets at `now_ms`, parse gamestates/snapshots/server commands,
-    /// transmit `usercmds` and queued reliable commands when active, and render the 3D scene
-    /// and 2D HUD via `CgRuntime::draw_active_frame`.
-    pub(crate) fn poll_and_render<R: RefExport, P: PmovePredictor>(
-        &mut self,
-        now_ms: i32,
-        usercmds: &[UserCmd],
-        clip: &ClipMap,
-        predictor: &mut P,
-        renderer: &mut R,
-    ) -> MpFrameSummary {
+    /// Poll incoming UDP packets at `now_ms`, track handshake attempt progress,
+    /// ingest gamestates/snapshots/commands, and transmit active client packets
+    /// without invoking 3D scene rendering.
+    pub(crate) fn poll_network(&mut self, now_ms: i32, usercmds: &[UserCmd]) -> MpPollOutcome {
         let mut events = Vec::new();
         let mut snapshots_received = 0_usize;
+        let mut disconnected = false;
+
+        self.record_handshake_progress_if_changed(&mut events);
 
         let net_events = self.session.poll(now_ms);
         for net_event in net_events {
@@ -245,13 +288,32 @@ impl MpWorldClient {
                 NetServerEvent::Disconnected(reason) => {
                     self.clear_session_runtime_state();
                     events.push(MpFrameEvent::Disconnected(reason));
+                    disconnected = true;
                 }
                 NetServerEvent::Challenged { .. } | NetServerEvent::Connected => {}
             }
         }
 
-        self.transmit_active_packet(usercmds);
+        self.record_handshake_progress_if_changed(&mut events);
+        self.transmit_active_packet(now_ms, usercmds);
 
+        MpPollOutcome {
+            snapshots_received,
+            events,
+            gamestate_ready: self.pending_gamestate.take(),
+            disconnected,
+        }
+    }
+
+    /// Render the active multiplayer 3D scene and 2D HUD via `CgRuntime::draw_active_frame`.
+    pub(crate) fn render_world<R: RefExport, P: PmovePredictor>(
+        &mut self,
+        now_ms: i32,
+        usercmds: &[UserCmd],
+        clip: &ClipMap,
+        predictor: &mut P,
+        renderer: &mut R,
+    ) -> MpFrameSummary {
         let render_time_ms = self.effective_render_time_ms(now_ms);
         let frame_report =
             self.cgame
@@ -262,15 +324,134 @@ impl MpWorldClient {
 
         MpFrameSummary {
             render_time_ms: frame_report.render_time_ms,
-            snapshots_received,
+            snapshots_received: 0,
             entities_submitted: frame_report.entities_submitted,
             hud_health,
             hud_armor,
             hud_ammo,
             hud_score,
             connected_map: self.current_map.clone(),
-            events,
+            events: Vec::new(),
         }
+    }
+
+    /// Poll incoming UDP packets at `now_ms`, parse gamestates/snapshots/server commands,
+    /// transmit `usercmds` and queued reliable commands when active, and render the 3D scene
+    /// and 2D HUD via `CgRuntime::draw_active_frame`.
+    pub(crate) fn poll_and_render<R: RefExport, P: PmovePredictor>(
+        &mut self,
+        now_ms: i32,
+        usercmds: &[UserCmd],
+        clip: &ClipMap,
+        predictor: &mut P,
+        renderer: &mut R,
+    ) -> MpFrameSummary {
+        let poll = self.poll_network(now_ms, usercmds);
+        let mut summary = self.render_world(now_ms, usercmds, clip, predictor, renderer);
+        summary.snapshots_received = poll.snapshots_received;
+        summary.events = poll.events;
+        summary
+    }
+
+    /// Whether the session has received `SVC_GAMESTATE` and at least one live snapshot
+    /// so it is ready to render the multiplayer 3D world.
+    #[must_use]
+    pub(crate) const fn is_ready_to_render_world(&self) -> bool {
+        matches!(self.session.state(), NetSessionState::Active) && self.total_snapshots_received > 0
+    }
+
+    /// Human-readable connecting phase string for the authentic Q3A connecting overlay.
+    #[must_use]
+    pub(crate) fn connect_phase_status(&self) -> String {
+        match self.session.state() {
+            NetSessionState::Challenging => format!(
+                "Awaiting challenge... (attempt {})",
+                self.session.connect_packet_count().max(1)
+            ),
+            NetSessionState::Connecting => format!(
+                "Awaiting connection... (attempt {}, protocol {})",
+                self.session.connect_packet_count().max(1),
+                self.session.protocol()
+            ),
+            NetSessionState::Connected => {
+                format!(
+                    "Awaiting gamestate... (protocol {})",
+                    self.session.protocol()
+                )
+            }
+            NetSessionState::Active => match self.server_map() {
+                Some(map) if !map.is_empty() => format!("Loading {map}..."),
+                _ => "Awaiting snapshot...".to_owned(),
+            },
+            NetSessionState::Disconnected => "Disconnected".to_owned(),
+        }
+    }
+
+    /// Format a clear console error line for a disconnect or handshake timeout,
+    /// including which connection phase timed out.
+    #[must_use]
+    pub(crate) fn format_disconnect_error(&self, reason: &str) -> String {
+        let addr = self.session.remote_addr();
+        let phase = self.session.last_disconnect_phase();
+        if reason.eq_ignore_ascii_case("Server connection timed out") {
+            match phase {
+                Some(NetSessionState::Challenging) => {
+                    format!("Connection to {addr} failed: timed out awaiting challenge")
+                }
+                Some(NetSessionState::Connecting) => {
+                    format!("Connection to {addr} failed: timed out awaiting connection")
+                }
+                Some(NetSessionState::Connected) => {
+                    format!("Connection to {addr} failed: timed out awaiting gamestate")
+                }
+                Some(NetSessionState::Active | NetSessionState::Disconnected) | None => {
+                    format!("Disconnected from {addr}: connection timed out")
+                }
+            }
+        } else if matches!(
+            phase,
+            Some(
+                NetSessionState::Challenging
+                    | NetSessionState::Connecting
+                    | NetSessionState::Connected
+            )
+        ) {
+            format!("Connection to {addr} failed: {reason}")
+        } else {
+            format!("Disconnected from server: {reason}")
+        }
+    }
+
+    fn record_handshake_progress_if_changed(&mut self, events: &mut Vec<MpFrameEvent>) {
+        let state = self.session.state();
+        if matches!(
+            state,
+            NetSessionState::Disconnected | NetSessionState::Active
+        ) {
+            return;
+        }
+        let count = self.session.connect_packet_count();
+        let key = (state, count);
+        if self.last_logged_phase == Some(key) {
+            return;
+        }
+        self.last_logged_phase = Some(key);
+        let msg = match state {
+            NetSessionState::Challenging => format!("Awaiting challenge... {}", count.max(1)),
+            NetSessionState::Connecting => format!(
+                "Awaiting connection... {} (protocol {})",
+                count.max(1),
+                self.session.protocol()
+            ),
+            NetSessionState::Connected => {
+                format!(
+                    "Awaiting gamestate... (protocol {})",
+                    self.session.protocol()
+                )
+            }
+            NetSessionState::Disconnected | NetSessionState::Active => return,
+        };
+        events.push(MpFrameEvent::HandshakeStatus(msg));
     }
 
     /// Queue a reliable client command string (such as `"say hello"`, `"score"`, or `"team s"`)
@@ -400,6 +581,17 @@ impl MpWorldClient {
                 .unwrap_or_default()
                 .to_owned();
             self.record_music_if_changed(&gamestate_music, events);
+
+            let (sv_pure, sv_paks) = self.extract_pure_server_info();
+            self.pending_gamestate = Some(MpGamestateReady {
+                remote_addr: self.session.remote_addr(),
+                protocol: self.session.protocol(),
+                map_name: gamestate_map,
+                server_id: self.server_id,
+                checksum_feed: self.parser.checksum_feed,
+                sv_pure,
+                sv_paks,
+            });
         }
 
         let mut cmd_strings = Vec::with_capacity(outcome.server_commands.len());
@@ -495,6 +687,20 @@ impl MpWorldClient {
         }
     }
 
+    fn extract_pure_server_info(&self) -> (bool, String) {
+        if let Some(sys_info) = self.cgame.configstrings.get(CS_SYSTEMINFO) {
+            let pure = extract_info_key(sys_info, b"sv_pure")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .is_some_and(|v| v != 0);
+            let paks = extract_info_key(sys_info, b"sv_paks").unwrap_or_default();
+            return (pure, paks);
+        }
+        (
+            self.session.gamestate_sv_pure(),
+            self.session.gamestate_sv_paks().to_owned(),
+        )
+    }
+
     fn prune_acknowledged_reliable_commands(&mut self, reliable_ack: i32) {
         let session_ack = self.session.reliable_acknowledge();
         let effective_ack = if session_ack.wrapping_sub(reliable_ack) > 0 {
@@ -511,7 +717,20 @@ impl MpWorldClient {
         }
     }
 
-    fn transmit_active_packet(&mut self, usercmds: &[UserCmd]) {
+    fn transmit_active_packet(&mut self, now_ms: i32, usercmds: &[UserCmd]) {
+        // Real Q3A/ioquake3 servers (`SV_ExecuteClientMessage`) stay in `CS_CONNECTED` until
+        // the client transmits a `NetChan` packet with `messageAcknowledge = 0 > gamestateMessageNum (-1)`,
+        // at which point the server calls `SV_SendClientGameState`. Match `CL_ReadyToSendPacket`:
+        // send immediately upon entering `Connected`, then once every 1000 ms until gamestate arrives.
+        if self.session.state() == NetSessionState::Connected {
+            let should_probe = self
+                .last_connected_probe_ms
+                .is_none_or(|prev| now_ms.wrapping_sub(prev) >= CONNECTED_GAMESTATE_PROBE_MS);
+            if should_probe && self.session.send_usercmds(0, 0, 0, &[], &[]).is_ok() {
+                self.last_connected_probe_ms = Some(now_ms);
+            }
+            return;
+        }
         if self.session.state() != NetSessionState::Active {
             return;
         }
@@ -614,6 +833,9 @@ impl MpWorldClient {
         self.last_acked_sequence = 0;
         self.active_packet_state = ActivePacketState::AwaitingInitialAck;
         self.snapshot_sync = SnapshotSyncMode::Normal;
+        self.last_logged_phase = None;
+        self.last_connected_probe_ms = None;
+        self.pending_gamestate = None;
     }
 }
 
@@ -1433,5 +1655,192 @@ mod tests {
             PROTOCOL_IOQ3_VERSION,
             ProtocolMode::Ioq3,
         );
+    }
+
+    #[test]
+    fn silent_server_logs_retries_times_out_and_never_becomes_ready_to_render() {
+        let silent_sock = UdpSocket::bind("127.0.0.1:0").expect("bind silent server");
+        let server_addr = silent_sock.local_addr().expect("silent addr");
+        let mut session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            0,
+        )
+        .expect("connect");
+        session.set_connect_timeout_ms(9_000);
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+
+        let mut logged_statuses = Vec::new();
+        let mut final_error = None;
+        for now_ms in [0_i32, 1_500, 3_000, 6_000, 9_000] {
+            let outcome = client.poll_network(now_ms, &[]);
+            assert!(
+                !client.is_ready_to_render_world(),
+                "silent server must never become ready to render offline world"
+            );
+            for ev in outcome.events {
+                match ev {
+                    MpFrameEvent::HandshakeStatus(msg) => logged_statuses.push(msg),
+                    MpFrameEvent::Disconnected(reason) => {
+                        final_error = Some(client.format_disconnect_error(&reason));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(
+            logged_statuses,
+            vec![
+                "Awaiting challenge... 1",
+                "Awaiting challenge... 2",
+                "Awaiting challenge... 3",
+            ],
+            "each 3000ms retry must log its attempt number"
+        );
+        let err = final_error.expect("silent server must emit timeout disconnect");
+        assert!(
+            err.contains("timed out awaiting challenge"),
+            "timeout error must identify challenge phase, got: {err}"
+        );
+        assert_eq!(client.state(), NetSessionState::Disconnected);
+    }
+
+    #[test]
+    fn server_full_print_rejection_surfaces_exact_error_and_disconnects() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock full server");
+        let server_addr = server_sock.local_addr().expect("mock addr");
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            1_000,
+        )
+        .expect("connect");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+
+        let (_, client_addr) = recv_with_timeout(&server_sock, 500).expect("getchallenge");
+        let ch = build_oob("challengeResponse 4444");
+        server_sock.send_to(&ch, client_addr).expect("send ch");
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && client.state() != NetSessionState::Connecting {
+            let _ = client.poll_network(1_050, &[]);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(client.state(), NetSessionState::Connecting);
+        let _ = recv_with_timeout(&server_sock, 500).expect("connect pkt");
+
+        let full = build_oob("print\nServer is full.\n");
+        server_sock.send_to(&full, client_addr).expect("send full");
+
+        let mut all_events = Vec::new();
+        let mut formatted_err = None;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && client.state() != NetSessionState::Disconnected {
+            let out = client.poll_network(1_100, &[]);
+            for ev in out.events {
+                if let MpFrameEvent::Disconnected(ref reason) = ev {
+                    formatted_err = Some(client.format_disconnect_error(reason));
+                }
+                all_events.push(ev);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(client.state(), NetSessionState::Disconnected);
+        assert!(!client.is_ready_to_render_world());
+        assert!(
+            all_events.iter().any(
+                |e| matches!(e, MpFrameEvent::ServerPrint(m) if m.contains("Server is full."))
+            ),
+            "exact server message must be logged, got {all_events:?}"
+        );
+        let err = formatted_err.expect("formatted disconnect error");
+        assert!(
+            err.contains("Server is full."),
+            "disconnect error must include server reason, got {err}"
+        );
+    }
+
+    #[test]
+    fn poll_network_connect_to_local_dedicated_server_emits_gamestate_and_enters_active_rendering()
+    {
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        let Ok(paks) = PakSet::open(basedir) else {
+            return;
+        };
+        let paks = Arc::new(paks);
+        let bsp_bytes = paks.load_bsp("q3dm1").expect("load q3dm1.bsp");
+        let clip = ClipMap::load(&bsp_bytes).expect("load q3dm1 ClipMap");
+
+        let server_cfg = LocalServerConfig {
+            protocol: PROTOCOL_IOQ3_VERSION,
+            protocol_compat: ProtocolCompat::Modern,
+            max_clients: 8,
+            ..LocalServerConfig::default()
+        };
+        let local = LocalServer::spawn_from_pak_set("q3dm1", &paks, server_cfg)
+            .expect("spawn q3dm1 server");
+        let mut server = DedicatedServerRunner::bind_with_local_server(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            local,
+        )
+        .expect("bind dedicated server");
+        let server_addr = server.local_addr().expect("server addr");
+
+        let mut renderer = Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&paks), 640, 480)
+            .expect("create Q3Renderer");
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            1_000,
+        )
+        .expect("connect");
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+
+        let mut saw_gamestate = None;
+        let mut saw_progress = Vec::new();
+        let mut pred = noop_predictor;
+        let mut now_ms = 1_000_i32;
+
+        for _ in 0..80 {
+            now_ms += 50;
+            let _ = server.poll_and_step(now_ms, 50);
+            thread::sleep(Duration::from_millis(2));
+            let outcome = client.poll_network(now_ms, &[]);
+            for ev in outcome.events {
+                if let MpFrameEvent::HandshakeStatus(line) = ev {
+                    saw_progress.push(line);
+                }
+            }
+            if let Some(gs) = outcome.gamestate_ready {
+                saw_gamestate = Some(gs);
+            }
+            if client.is_ready_to_render_world() {
+                renderer.begin_frame(StereoFrame::Center);
+                let _ = client.render_world(now_ms, &[], &clip, &mut pred, &mut renderer);
+                let _ = renderer.end_frame();
+                break;
+            }
+        }
+
+        let gs = saw_gamestate.expect("must receive gamestate_ready on connect");
+        assert_eq!(gs.map_name, "q3dm1");
+        assert_eq!(gs.remote_addr, server_addr);
+        assert!(
+            !saw_progress.is_empty(),
+            "handshake progress lines must be emitted before gamestate"
+        );
+        assert!(
+            client.is_ready_to_render_world(),
+            "client must enter active MP rendering after first snapshot"
+        );
+        client.disconnect();
     }
 }

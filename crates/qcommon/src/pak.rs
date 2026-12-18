@@ -4,7 +4,7 @@
 //! replace it while keeping the same lookup behavior.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Read;
 use std::ops::Range;
@@ -14,6 +14,7 @@ use flate2::read::DeflateDecoder;
 
 use crate::files::{is_ext, path_cmp};
 use crate::filters::com_filter_path;
+use crate::md4;
 
 /// Default local Quake III asset directory.
 pub const DEFAULT_BASEDIR: &str = "/mnt/TOSHIBA2TB/Games/q3a/baseq3";
@@ -310,6 +311,7 @@ struct PakArchive {
     data: Vec<u8>,
     entries: HashMap<String, ZipEntry>,
     entries_lower: HashMap<String, String>,
+    header_crcs: Vec<u32>,
 }
 
 impl PakArchive {
@@ -337,14 +339,19 @@ impl PakArchive {
             .ok_or_else(|| AssetError(format!("{name}: bad central directory offset")))?;
         let mut entries = HashMap::new();
         let mut entries_lower = HashMap::new();
+        let mut header_crcs = Vec::with_capacity(count);
         let mut off = cd_offset;
         for _ in 0..count {
             if u32_at(&data, off) != Some(0x0201_4b50) {
                 return err(format!("{name}: bad central directory signature"));
             }
             let method = u16_at(&data, off + 10).unwrap_or(0);
+            let crc32 = u32_at(&data, off + 16).unwrap_or(0);
             let compressed = usize_at(&data, off + 20).unwrap_or(0);
             let uncompressed = usize_at(&data, off + 24).unwrap_or(0);
+            if uncompressed > 0 {
+                header_crcs.push(crc32);
+            }
             let name_len = usize::from(u16_at(&data, off + 28).unwrap_or(0));
             let extra_len = usize::from(u16_at(&data, off + 30).unwrap_or(0));
             let comment_len = usize::from(u16_at(&data, off + 32).unwrap_or(0));
@@ -377,7 +384,25 @@ impl PakArchive {
             data,
             entries,
             entries_lower,
+            header_crcs,
         })
+    }
+
+    fn checksum(&self) -> i32 {
+        let mut bytes = Vec::with_capacity(self.header_crcs.len().saturating_mul(4));
+        for &crc in &self.header_crcs {
+            bytes.extend_from_slice(&crc.to_le_bytes());
+        }
+        md4::block_checksum(&bytes).cast_signed()
+    }
+
+    fn pure_checksum(&self, checksum_feed: i32) -> i32 {
+        let mut bytes = Vec::with_capacity((self.header_crcs.len() + 1).saturating_mul(4));
+        bytes.extend_from_slice(&checksum_feed.to_le_bytes());
+        for &crc in &self.header_crcs {
+            bytes.extend_from_slice(&crc.to_le_bytes());
+        }
+        md4::block_checksum(&bytes).cast_signed()
     }
 
     fn contains(&self, entry_name: &str) -> bool {
@@ -806,6 +831,88 @@ impl PakSet {
             Some(bytes) => Ok(bytes),
             None => err(format!("map not found in pk3 archives: {entry}")),
         }
+    }
+
+    /// Build the authentic Quake III `cp <serverId> <cgame> <ui> @ <refs...> <encoded>`
+    /// pure-server verification command (`CL_SendPureChecksums` + `FS_ReferencedPakPureChecksums`).
+    ///
+    /// Filters local archives against the space-separated `sv_paks` checksum list from
+    /// `CS_SYSTEMINFO` when non-empty, locates the highest-priority archives containing
+    /// `vm/cgame.qvm` and `vm/ui.qvm`, and computes the XOR-encoded checksum count expected
+    /// by `SV_VerifyPaks_f`.
+    #[must_use]
+    pub fn pure_cp_command(
+        &self,
+        server_id: i32,
+        checksum_feed: i32,
+        sv_paks: &str,
+    ) -> Option<String> {
+        if self.archives.is_empty() {
+            return None;
+        }
+        let server_checksums: HashSet<i32> = sv_paks
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<i32>().ok())
+            .collect();
+
+        // Higher-priority archives come last in `self.archives` (e.g. pak8.pk3 overrides pak0.pk3).
+        let allowed: Vec<&PakArchive> = if server_checksums.is_empty() {
+            self.archives.iter().rev().collect()
+        } else {
+            let matched: Vec<&PakArchive> = self
+                .archives
+                .iter()
+                .rev()
+                .filter(|arc| server_checksums.contains(&arc.checksum()))
+                .collect();
+            if matched.is_empty() {
+                self.archives.iter().rev().collect()
+            } else {
+                matched
+            }
+        };
+
+        let cgame_chk = allowed
+            .iter()
+            .copied()
+            .find(|arc| arc.contains("vm/cgame.qvm"))
+            .or_else(|| {
+                self.archives
+                    .iter()
+                    .rev()
+                    .find(|arc| arc.contains("vm/cgame.qvm"))
+            })
+            .map_or(0, |arc| arc.pure_checksum(checksum_feed));
+        let ui_chk = allowed
+            .iter()
+            .copied()
+            .find(|arc| arc.contains("vm/ui.qvm"))
+            .or_else(|| {
+                self.archives
+                    .iter()
+                    .rev()
+                    .find(|arc| arc.contains("vm/ui.qvm"))
+            })
+            .map_or(0, |arc| arc.pure_checksum(checksum_feed));
+
+        let mut seen_pure = HashSet::new();
+        let mut refs = Vec::new();
+        let mut encoded = checksum_feed;
+        for arc in &allowed {
+            let pure = arc.pure_checksum(checksum_feed);
+            if seen_pure.insert(pure) {
+                refs.push(pure);
+                encoded ^= pure;
+            }
+        }
+        encoded ^= i32::try_from(refs.len()).unwrap_or(0);
+
+        let mut cmd = format!("cp {server_id} {cgame_chk} {ui_chk} @ ");
+        for pure in refs {
+            let _ = write!(cmd, "{pure} ");
+        }
+        let _ = write!(cmd, "{encoded} ");
+        Some(cmd)
     }
 }
 
@@ -1552,5 +1659,46 @@ textures/test/culled
 
         let caulk = shaders.get("textures/common/caulk").expect("caulk shader");
         assert!(caulk.nodraw);
+    }
+
+    #[test]
+    fn pure_cp_command_satisfies_sv_verify_paks_encoding() {
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 paks");
+        let server_id = 42_i32;
+        let feed = 0x1234_5678_i32;
+        let sv_paks: String = paks
+            .archives
+            .iter()
+            .map(|a| a.checksum().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cp = paks
+            .pure_cp_command(server_id, feed, &sv_paks)
+            .expect("pure cp command");
+        let tokens: Vec<&str> = cp.split_whitespace().collect();
+        assert!(
+            tokens.len() >= 6,
+            "cp command must have >= 6 tokens, got {tokens:?}"
+        );
+        assert_eq!(tokens[0], "cp");
+        assert_eq!(tokens[1].parse::<i32>().ok(), Some(server_id));
+        assert_eq!(tokens[4], "@");
+
+        let ref_tokens = &tokens[5..tokens.len() - 1];
+        let encoded_token: i32 = tokens[tokens.len() - 1].parse().expect("encoded checksum");
+        let mut expected = feed;
+        for tok in ref_tokens {
+            let val: i32 = tok.parse().expect("ref checksum");
+            expected ^= val;
+        }
+        expected ^= i32::try_from(ref_tokens.len()).expect("ref count");
+        assert_eq!(
+            encoded_token, expected,
+            "encoded checksum must satisfy SV_VerifyPaks_f XOR check"
+        );
     }
 }

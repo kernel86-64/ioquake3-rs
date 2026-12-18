@@ -104,12 +104,16 @@ impl UiFullscreenState {
     }
 }
 
-/// Client connection state mirroring `connstate_t` (`CA_DISCONNECTED` vs `CA_ACTIVE`).
+/// Client connection state mirroring `connstate_t` (`CA_DISCONNECTED`,
+/// `CA_CONNECTING`/`CA_CHALLENGING`/`CA_CONNECTED`/`CA_LOADING`, `CA_ACTIVE`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ClientConnState {
     /// Not in a map (`CA_DISCONNECTED`): `UIMENU_MAIN` is forced up whenever UI pops.
     #[default]
     Disconnected,
+    /// Connecting to a remote server (`CA_CONNECTING`..`CA_PRIMED`): offline map is NEVER
+    /// rendered or simulated; a connecting status screen is drawn and ESC cancels cleanly.
+    Connecting,
     /// Active in a loaded map (`CA_ACTIVE`): 3D world renders and ESC toggles `UIMENU_INGAME`.
     Active,
 }
@@ -149,6 +153,8 @@ pub(crate) enum ConnTransition {
 pub(crate) enum EscMenuAction {
     /// Disconnected with no UI catcher: ignore ESC so the client stays in the main menu.
     IgnoreStayInMainMenu,
+    /// Connecting to a remote server: cancel connection, print `Disconnected.`, and return to `UIMENU_MAIN`.
+    CancelConnect,
     /// `KEYCATCH_UI` is active: forward `K_ESCAPE` to `ui.qvm`.
     PassEscapeToUi,
     /// Active in gameplay with no UI menu open: call `set_active_menu(UIMENU_INGAME)`.
@@ -237,6 +243,7 @@ pub(crate) const fn decide_escape_action(
             UiCatcherState::Active => EscMenuAction::PassEscapeToUi,
             UiCatcherState::Inactive => match conn_state {
                 ClientConnState::Active => EscMenuAction::OpenInGameMenu,
+                ClientConnState::Connecting => EscMenuAction::CancelConnect,
                 ClientConnState::Disconnected => EscMenuAction::IgnoreStayInMainMenu,
             },
         },
@@ -260,7 +267,7 @@ pub(crate) const fn reconcile_disconnected_menu(
             (UiFullscreenState::Fullscreen, UiCatcherState::Active) => MenuReconcile::KeepCurrent,
             _ => MenuReconcile::ForceMainMenu,
         },
-        ClientConnState::Active => MenuReconcile::KeepCurrent,
+        ClientConnState::Connecting | ClientConnState::Active => MenuReconcile::KeepCurrent,
     }
 }
 
@@ -1550,6 +1557,44 @@ mod tests {
             ClientConnState::Active,
             "--no-ui starts directly in Active"
         );
+    }
+
+    #[test]
+    fn connecting_state_never_renders_offline_world_and_esc_cancels_connect() {
+        let mut conn = ClientConnState::Connecting;
+        let catcher_off = UiCatcherState::from_bits(0);
+        let fs_off = UiFullscreenState::from_vm_flag(0);
+        let fs_on = UiFullscreenState::from_vm_flag(1);
+
+        assert!(
+            !conn.should_render_world(fs_off),
+            "Connecting state must NEVER render offline 3D world"
+        );
+        assert!(
+            !conn.should_render_world(fs_on),
+            "Connecting state must not render world when fullscreen UI is active"
+        );
+        assert_eq!(
+            conn.reconcile_menu(fs_off, catcher_off),
+            MenuReconcile::KeepCurrent,
+            "Connecting state keeps connect overlay visible without forcing UIMENU_MAIN"
+        );
+        assert_eq!(
+            conn.handle_escape(ConsoleVisibility::Closed, catcher_off),
+            EscMenuAction::CancelConnect,
+            "ESC while Connecting cancels connection cleanly"
+        );
+        assert_eq!(
+            conn.handle_escape(ConsoleVisibility::Open, catcher_off),
+            EscMenuAction::CloseConsole,
+            "ESC while console is open on Connecting screen closes console first"
+        );
+        assert_eq!(
+            conn.apply_command(UiCommandAction::Disconnect),
+            ConnTransition::DisconnectedToMainMenu,
+            "disconnect while Connecting returns to Disconnected + main menu"
+        );
+        assert_eq!(conn, ClientConnState::Disconnected);
     }
 
     #[test]
