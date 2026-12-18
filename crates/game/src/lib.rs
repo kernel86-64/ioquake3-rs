@@ -11,6 +11,7 @@ pub mod g_active;
 pub mod g_bot;
 pub mod g_client;
 pub mod g_combat;
+pub mod g_holdables;
 pub mod g_items;
 pub mod g_main;
 pub mod g_mem;
