@@ -880,3 +880,23 @@ Completed the final 20-subagent parallel wave (**24 small atomic commits**, brin
   - `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
   - Debug `cargo test --offline --all-targets --all-features`: **2,024 passed, 0 failed, 0 ignored** (155 test suites).
   - Release `cargo test --offline --release --all-targets --all-features`: **2,024 passed, 0 failed, 0 ignored** (155 test suites).
+
+## HW30 — Phase 5 Cut-Over: Pure-Rust Repository (Zero C Sources)
+
+Completed the Phase 5 cut-over removing all legacy C sources, C-reference differential test harnesses, and CMake/C build infrastructure so the repository is a standalone 100%-Rust Quake III Arena engine (**375,173 Rust LOC**: `243,116 src/` + `132,057 tests/` across **329 `.rs` files** in **9 workspace crates**, **0 `.c`/`.h`/`.cpp`/`.m`/`.s` files**):
+- **Removed legacy C & C-reference harnesses (6 atomic commits)**:
+  - `test(qcommon)`: dropped 18 C-reference differential test files (`crates/qcommon/tests/*diff*.rs`, `*differential*.rs`), decoupled `crates/qcommon/tests/loopback_tests.rs` from `ioq3_c_reference` onto `ioq3_qcommon::huffman::huff_compress` (preserving all 1,226 lines of loopback tests), and removed `ioq3-c-reference` from `crates/qcommon/Cargo.toml`.
+  - `test(botlib)`: dropped 6 C-diff test files + 4 `.c` probe fixtures (`aas_*_ref.c`) and removed `ioq3-c-reference` from `crates/botlib/Cargo.toml`.
+  - `test(game,renderer)`: dropped `pmove_diff.rs`/`pmove_ref.c` and `curve_light_diff.rs`/`curve_light_ref.c`.
+  - `chore`: deleted `crates/c-reference/` (30 files) and pruned `cc` from `Cargo.lock`.
+  - `chore`: deleted the entire legacy C source tree `code/` (**955 files, 575,560 lines**).
+  - `chore`: deleted `CMakeLists.txt`, `cmake/`, `ui/` (including `ui/menudef.h`), `.github/workflows/build.yml`, and C-only scripts in `misc/` (`COPYING.txt` GPLv2 license and icons/packaging assets preserved; system library FFI links to `libSDL2` and `libGL` retained).
+- **Historical differential parity baseline**: The final commit containing the full C-vs-Rust differential test suite (**2,024/2,024** passing in debug & release against `code/`) is preserved in git history at `a894800f`.
+- **Full Pure-Rust Verification Gate**:
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
+  - Debug `cargo test --offline --all-targets --all-features`: **1,983 passed, 0 failed, 0 ignored** (128 test suites).
+  - Release `cargo test --offline --release --all-targets --all-features`: **1,983 passed, 0 failed, 0 ignored** (128 test suites).
+  - Live `--release` smoke tests on real `baseq3` assets:
+    - `ioquake3 --basedir .../baseq3 --map q3dm1 --no-ui --bots 2 --frames 5`: loaded `q3dm1` (2,097 surfs, 9 lightmaps, 18 items, 987 brushes), exit `0`.
+    - `ioq3ded --basedir .../baseq3 --native-game +map q3dm1 --bind 127.0.0.1 --port 0 --bots 2 --ticks 3`: listening on `protocol=68+71`, completed 3 ticks cleanly, exit `0`.

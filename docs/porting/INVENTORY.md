@@ -60,11 +60,14 @@ Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
 
 ## Seam and call sites
 
-- **Product seam (eventual cut-over):** process/CLI for `ioq3ded`,
-  `ioquake3` and tools; network packets/demo/QVM bytecode and on-disk formats
-  at the boundaries; the game module QVM/syscall ABI remains a product
-  compatibility contract. The C tree remains in production today; deleting it
-  is a later cut-over phase and has not happened.
+- **Product seam (Phase 5 cut-over complete at HW30):** process/CLI for
+  `ioq3ded` and `ioquake3`; network packets (Protocol 68 & 71 cross-play),
+  demo/QVM bytecode, and on-disk formats (`pk3`, `bsp`, `md3`, `aas`,
+  `q3config.cfg`) at the boundaries; the game module QVM/syscall ABI remains a
+  product compatibility contract. The legacy C tree (`code/`), CMake/C build
+  files, and `crates/c-reference` have been removed in HW30 (the final commit
+  with the full C-vs-Rust differential harness passing 2,024/2,024 tests is
+  preserved in git history at `a894800f`).
 - **Incremental port seam (first slice):** a Rust test/reference seam: the
   untouched C modules are compiled into `ioq3-c-reference` (test-support
   crate) and exposed through safe wrappers; `ioq3-qcommon` exports the ported
@@ -138,7 +141,7 @@ Ported so far (phase 2/3 start):
    `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct`, `common.c` helpers,
    and `crates/game` (`bg_public`, `bg_misc`, `bg_lib` + `GameExport`, `bg_pmove`/`bg_slidemove`, `g_mem`, `g_utils`, `g_spawn`, `g_mover`, `g_weapon`, `g_missile`, `g_combat`, `g_items`, `g_trigger`, `g_active`, `g_client`, `g_team`, `g_main`, `g_bot`, `g_target`, `g_svcmds`, `g_holdables`, `g_cmd_handlers`, `g_session`/`g_arenas`/`g_misc`, `ai_main`, `ai_team`, `ai_vcmd`, `ai_dmq3`/`ai_dmnet`, `missionpack` 1FCTF/Overload/Harvester/runes/weapons, `match_sim`), `crates/renderer` (`ioq3-renderer` complete `renderergl1` + `renderercommon` + `renderergl2` math/DDS/FBO/DSA/postprocess/VAO/GLSL/CSM/PBR behind `RefExport`, plus live `r_picmip`/`r_fastsky`), `crates/cgame` (`cgame.qvm` host + complete native `cl_*`/`cg_*` + `cg_runtime::CgRuntime`), `crates/server` (`sv_world`, `sv_snapshot`, `sv_game` running `qagame.qvm`, `sv_init`, `sv_ccmds`, `sv_client` protocol 68/71, `sv_main`, `sv_bot`/RCON, `sv_rotation`, `sv_loopback`, `dedicated`, `sv_native_game` zero-QVM native Rust game backend, standalone `ioq3ded` binary with `--native-game` & `--bots`), `crates/sound` (`wav`, `adpcm`, `mixer`, `dma`, `wavelet`, `music`, `openal`, `codec_stream`, `ogg_opus` + Mumble 3D link), `crates/botlib` (full AAS v4/v5 + routing/reachability/debug + AI char/chat/goal/move/weights/evolution + `be_ea.c`/`be_interface.c` + `BotlibExport`), `crates/qcommon` (+ `com_frame`, `vfs` pure MD4, `hunk`, `loopback`, `paks_download`, `http_dl`, `master`, `config_io`, `vm_disasm`, `q3asm`, `q3cpp`, `sys`), `crates/q3ui` (+ `menus`, `setup_menus`, `sp_menus`, `extra_menus`, `ui_players`, Team Arena `ta_menu_parser` + `ta_menu_runtime`), and `crates/client` (`ioquake3`: real 3D, Q3A 2D HUD, 9 weapons + decals, map triggers/pickups, 3D SDL2 audio, articulated 3D bots, live multiplayer `mp_world` UDP protocol 68/71 cross-play, `crossplay` `sv_pure 1` & LAN `localservers`, live `demo_play` `/demo four`, `keybinds` `bind`/`unbind` + `q3config.cfg`, live cvars `r_picmip`/`cg_fov`/`r_fastsky`/`s_volume`, cheats, ESC menu fix); see `PORTING.md` HW16–HW29 (**385,010 Rust LOC**, **2,024 tests passing** debug & release, 0 clippy warnings).
 
-Remaining optional/Phase-5 items: live OpenGL 3.3+ backend execution hookup for `gl2_*` shaders (all GL2 data/math/FBO/VAO/GLSL/CSM/PBR/DDS modules are ported), x86 QVM native JIT (`vm_x86.c` — portable QVM interpreter runs all real baseq3 QVMs cleanly), C-compiler frontend (`q3lcc` — `q3cpp` preprocessor and `q3asm` QVM assembler are ported), real-world interop testing against external original Q3A 1.32b/c binaries, and Phase 5 removal of legacy C source tree `code/`.
+Phase 5 pure-Rust cut-over completed in HW30 (`code/`, `CMakeLists.txt`, `cmake/`, `ui/`, and `crates/c-reference/` removed — **0 `.c`/`.h` files**, **375,173 Rust LOC**, **1,983 pure-Rust tests passing** in debug & release, 0 clippy warnings). Optional future enhancements: live OpenGL 3.3+ backend execution hookup for `gl2_*` shaders (all GL2 data/math/FBO/VAO/GLSL/CSM/PBR/DDS modules are ported), x86 QVM native JIT (`vm_x86.c` — portable QVM interpreter runs all real baseq3 QVMs cleanly), C-compiler frontend (`q3lcc` — `q3cpp` preprocessor and `q3asm` QVM assembler are ported), and interop testing against external original Q3A 1.32b/c binaries.
 
 ## Known source quirks and contract notes
 
