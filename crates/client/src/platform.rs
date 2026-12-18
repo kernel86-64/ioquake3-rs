@@ -27,6 +27,7 @@ use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
+use ioq3_qcommon::q_shared::Parser;
 use ioq3_renderer::gl_state::SystemGl;
 use ioq3_renderer::{
     Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity, RefEntityType,
@@ -493,11 +494,88 @@ fn sync_live_cvars(
     if vol.is_finite() {
         audio.set_volume(vol.clamp(0.0, 4.0));
     }
+    let music_vol = console.cvar_float("s_musicvolume");
+    if music_vol.is_finite() {
+        audio.set_music_volume(music_vol.clamp(0.0, 1.0));
+    }
     LiveCvarState {
         cg_fov,
         draw_gun,
         gun_offset,
         sensitivity,
+    }
+}
+
+/// Split a Q3A music track specification into `(intro, loop_track)` using `COM_Parse`
+/// semantics (`CG_StartMusic` in `code/cgame/cg_main.c`), normalizing backslashes to `/`.
+fn parse_music_tokens(raw: &str) -> (String, String) {
+    let mut parser = Parser::new();
+    let mut cursor = Some(raw.as_bytes());
+    let intro = String::from_utf8_lossy(&parser.parse(&mut cursor))
+        .trim()
+        .replace('\\', "/");
+    let loop_track = String::from_utf8_lossy(&parser.parse(&mut cursor))
+        .trim()
+        .replace('\\', "/");
+    (intro, loop_track)
+}
+
+/// Parse the `worldspawn` `"music"` key from a BSP entity lump into `(intro, loop_track)`
+/// (`SP_worldspawn` in `code/game/g_spawn.c` + `CG_StartMusic` in `code/cgame/cg_main.c`).
+fn parse_worldspawn_music(entity_string: &str) -> Option<(String, String)> {
+    let raw_vars = parse_entity_lump(entity_string);
+    let worldspawn = raw_vars.iter().find(|vars| {
+        vars.get("classname")
+            .is_some_and(|name| name.eq_ignore_ascii_case("worldspawn"))
+    })?;
+    let music = worldspawn.get("music")?;
+    let (intro, loop_track) = parse_music_tokens(music);
+    if intro.is_empty() {
+        None
+    } else {
+        Some((intro, loop_track))
+    }
+}
+
+fn start_music_track(
+    intro: &str,
+    loop_track: &str,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+) {
+    if let Err(warning) = audio.start_background_track(paks, intro, loop_track) {
+        console.print(&format!("^3{warning}\n"));
+    }
+}
+
+fn start_map_music(
+    entity_string: &str,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+) {
+    match parse_worldspawn_music(entity_string) {
+        Some((intro, loop_track)) => {
+            start_music_track(&intro, &loop_track, paks, audio, console);
+        }
+        None => audio.stop_background_track(),
+    }
+}
+
+fn drain_ui_music_commands(
+    runtime: &mut UiVmRuntime<'_>,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+) {
+    for cmd in runtime.host.take_pending_background_tracks() {
+        match cmd {
+            UiBackgroundTrackEvent::Start { intro, loop_track } => {
+                start_music_track(&intro, &loop_track, paks, audio, console);
+            }
+            UiBackgroundTrackEvent::Stop => audio.stop_background_track(),
+        }
     }
 }
 
@@ -1129,16 +1207,6 @@ fn drain_ui_sounds(runtime: &mut UiVmRuntime<'_>, audio: &mut ClientAudio, paks:
         let channel = SoundChannelKind::from_raw(channel_raw);
         let _ = audio.play_local_sound(paks, &path, channel);
     }
-    for event in runtime.host.take_pending_background_tracks() {
-        match event {
-            UiBackgroundTrackEvent::Start { intro, loop_track } => {
-                audio.start_background_track(paks, &intro, &loop_track);
-            }
-            UiBackgroundTrackEvent::Stop => {
-                audio.stop_background_track();
-            }
-        }
-    }
 }
 
 fn discard_ui_sounds(runtime: &mut UiVmRuntime<'_>) {
@@ -1766,6 +1834,31 @@ fn apply_demo_or_browser_command(
     }
 }
 
+fn apply_music_command(
+    lowered: &str,
+    rest: &str,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+) -> bool {
+    match lowered {
+        "music" => {
+            let (intro, loop_track) = parse_music_tokens(rest);
+            if intro.is_empty() {
+                console.print("Usage: music <musicfile> [loopfile]\n");
+            } else {
+                start_music_track(&intro, &loop_track, paks, audio, console);
+            }
+            true
+        }
+        "stopmusic" => {
+            audio.stop_background_track();
+            true
+        }
+        _ => false,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "handles extended console commands across renderer, map world, session, subsystems, UI VM, and audio"
@@ -1792,6 +1885,9 @@ fn apply_extended_host_command(
         .map_or((trimmed, ""), |(c, r)| (c, r.trim()));
     let lowered = cmd.to_ascii_lowercase();
     if apply_bot_or_cheat_command(&lowered, rest, session, console, now_i32) {
+        return;
+    }
+    if apply_music_command(&lowered, rest, paks, audio, console) {
         return;
     }
     if apply_demo_or_browser_command(
@@ -1967,6 +2063,7 @@ fn apply_host_command(
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
                 drain_ui_sounds(runtime, audio, paks);
                 *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
+                drain_ui_music_commands(runtime, paks, audio, console);
             }
             console.print("Disconnected to main menu.\n");
             false
@@ -1998,6 +2095,7 @@ fn apply_host_command(
                         now_i32,
                     );
                     audio.stop_all();
+                    start_map_music(&map_world.entity_string, paks, audio, console);
                     console.close();
                     if let Some(runtime) = ui_runtime.as_mut() {
                         let _ = runtime.set_active_menu(UIMENU_NONE);
@@ -2158,11 +2256,15 @@ pub(crate) fn run_window(
         for line in runtime.host.prints.drain(..) {
             console.print(&line);
         }
+        drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
         let startup_cmds = std::mem::take(&mut runtime.host.commands);
         for command in &startup_cmds {
             console.exec_ui_command(command);
         }
         sync_console_cvars_to_host(&console, &mut runtime.host);
+    }
+    if conn_state == ClientConnState::Active {
+        start_map_music(&map_world.entity_string, paks, &mut audio, &mut console);
     }
     if config.console_open {
         console.open();
@@ -2452,6 +2554,7 @@ pub(crate) fn run_window(
                     for line in runtime.host.prints.drain(..) {
                         console.print(&line);
                     }
+                    drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
                     for command in runtime.host.commands.drain(..) {
                         console.exec_ui_command(&command);
                         pending_ui_cmds.push(command);
@@ -2509,6 +2612,7 @@ pub(crate) fn run_window(
             let _ = runtime.refresh(now_i32);
             drain_ui_sounds(runtime, &mut audio, paks);
             ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
+            drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
         }
 
         if console.should_quit() {
@@ -3562,6 +3666,51 @@ mod tests {
         assert!(
             audio.last_mixed_pcm().iter().any(|&s| s != 0),
             "menu_move_sound must mix non-silent PCM"
+        );
+    }
+
+    #[test]
+    fn parses_worldspawn_music_single_intro_loop_and_missing() {
+        // Missing "music" key returns None.
+        assert_eq!(
+            parse_worldspawn_music(r#"{ "classname" "worldspawn" "message" "Arena Gate" }"#),
+            None
+        );
+
+        // Empty "music" key returns None.
+        assert_eq!(
+            parse_worldspawn_music(r#"{ "classname" "worldspawn" "music" "   " }"#),
+            None
+        );
+
+        // Single track with Windows backslash (as in real Q3A q3dm1.bsp) normalizes to '/'.
+        assert_eq!(
+            parse_worldspawn_music(
+                r#"{ "classname" "worldspawn" "music" "music\sonic5.wav" "message" "Arena Gate" }"#
+            ),
+            Some(("music/sonic5.wav".to_owned(), String::new()))
+        );
+
+        // Intro + loop two-token specification.
+        assert_eq!(
+            parse_worldspawn_music(
+                r#"{ "classname" "worldspawn" "music" "music/fla22k_02_intro.wav music/fla22k_02_loop.wav" }"#
+            ),
+            Some((
+                "music/fla22k_02_intro.wav".to_owned(),
+                "music/fla22k_02_loop.wav".to_owned()
+            ))
+        );
+
+        // Non-worldspawn entity with a "music" key is ignored.
+        assert_eq!(
+            parse_worldspawn_music(
+                r#"
+                { "classname" "worldspawn" "message" "Silent Map" }
+                { "classname" "target_speaker" "music" "music/sonic1.wav" }
+                "#
+            ),
+            None
         );
     }
 }

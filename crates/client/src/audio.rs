@@ -10,10 +10,16 @@ use std::ffi::{c_char, c_int, c_void};
 use std::num::NonZeroU32;
 
 use ioq3_qcommon::pak::PakSet;
+use ioq3_sound::codec_stream::resolve_codec_candidates;
 use ioq3_sound::dma::{
     DEFAULT_SAMPLE_RATE, DEFAULT_SFX_HANDLE, ENTITYNUM_WORLD, LoopClearMode, SfxHandle,
     SoundChannelKind, SoundSystem, WaterState,
 };
+use ioq3_sound::music::MusicTrackPlayer;
+#[cfg(test)]
+use ioq3_sound::music::{DEFAULT_MUSIC_VOLUME, MusicPhase};
+#[cfg(test)]
+use ioq3_sound::wav::SoundError;
 
 /// SDL2 audio subsystem init flag (`SDL_INIT_AUDIO` in `SDL.h`).
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -465,11 +471,12 @@ pub(crate) enum WeaponLoopActivity {
     Firing,
 }
 
-/// Client audio host owning the software 3D mixer, pre-registered Q3A sound
-/// handles, and an optional SDL2 playback device.
+/// Client audio host owning the software 3D mixer, background music streamer,
+/// pre-registered Q3A sound handles, and an optional SDL2 playback device.
 #[derive(Debug)]
 pub(crate) struct ClientAudio {
     sound: SoundSystem,
+    music: MusicTrackPlayer,
     effects: SoundEffects,
     device: Option<SdlAudioDevice>,
     mg_rotator: MachinegunSoundRotator,
@@ -495,6 +502,7 @@ impl ClientAudio {
 
         Self {
             sound,
+            music: MusicTrackPlayer::new(),
             effects,
             device,
             mg_rotator: MachinegunSoundRotator::default(),
@@ -518,6 +526,7 @@ impl ClientAudio {
 
         Self {
             sound,
+            music: MusicTrackPlayer::new(),
             effects,
             device: None,
             mg_rotator: MachinegunSoundRotator::default(),
@@ -737,32 +746,6 @@ impl ClientAudio {
         true
     }
 
-    /// Start a background music track from `paks` (`S_StartBackgroundTrack`).
-    ///
-    /// An empty `intro` stops any active background track.
-    pub(crate) fn start_background_track(&mut self, paks: &PakSet, intro: &str, loop_track: &str) {
-        if intro.is_empty() {
-            self.sound.stop_background_track();
-            return;
-        }
-        let intro_sfx = self.register_sound(paks, intro);
-        if self.sound.is_default_sound(intro_sfx) {
-            return;
-        }
-        let loop_opt = if loop_track.is_empty() {
-            None
-        } else {
-            let loop_sfx = self.register_sound(paks, loop_track);
-            (!self.sound.is_default_sound(loop_sfx)).then_some(loop_track)
-        };
-        self.sound.start_background_track(intro, loop_opt);
-    }
-
-    /// Stop any active background music track (`S_StopBackgroundTrack`).
-    pub(crate) fn stop_background_track(&mut self) {
-        self.sound.stop_background_track();
-    }
-
     /// Lazily load and cache a `.wav` sound from `paks`, then play it locally.
     pub(crate) fn play_sound_path(&mut self, paks: &PakSet, path: &str) {
         let sfx = self.register_sound(paks, path);
@@ -785,9 +768,97 @@ impl ClientAudio {
         self.sound.set_volume(volume);
     }
 
-    /// Stop all playing sounds and clear any audio queued in SDL2.
+    /// Set the background music volume multiplier (`s_musicvolume`, clamped to `0.0..=1.0`).
+    pub(crate) fn set_music_volume(&mut self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.music.set_volume(clamped);
+    }
+
+    /// Return the current background music volume multiplier (`0.0..=1.0`).
+    #[cfg(test)]
+    pub(crate) fn music_volume(&self) -> f32 {
+        self.music.volume()
+    }
+
+    /// Return the current background music playback phase.
+    #[cfg(test)]
+    pub(crate) fn music_phase(&self) -> MusicPhase {
+        self.music.phase()
+    }
+
+    /// Start streaming a `(intro, loop_track)` background music pair from `paks`
+    /// (`S_StartBackgroundTrack` in `code/client/snd_dma.c`).
+    ///
+    /// - Empty `intro` stops any active background music track.
+    /// - Empty `loop_track` (or one matching `intro`) loops `intro` indefinitely.
+    /// - Backslashes are normalized to `/` and extension-less names (such as
+    ///   `"music/win"`) automatically probe `.wav` via [`resolve_codec_candidates`].
+    ///
+    /// Returns `Err(warning)` when a requested music file cannot be opened or decoded.
+    pub(crate) fn start_background_track(
+        &mut self,
+        paks: &PakSet,
+        intro: &str,
+        loop_track: &str,
+    ) -> Result<(), String> {
+        let intro = intro.trim();
+        let loop_track = loop_track.trim();
+        if intro.is_empty() {
+            self.stop_background_track();
+            return Ok(());
+        }
+
+        // Mirror `S_OpenBackgroundStream`: stop any previous stream before opening the new one.
+        self.stop_background_track();
+
+        let Some(intro_bytes) = read_music_wav_from_paks(paks, intro) else {
+            return Err(format!("WARNING: couldn't open music file {intro}"));
+        };
+
+        let mut loop_warning: Option<String> = None;
+        let loop_bytes = if loop_track.is_empty() || same_music_path(intro, loop_track) {
+            None
+        } else if let Some(bytes) = read_music_wav_from_paks(paks, loop_track) {
+            Some(bytes)
+        } else {
+            loop_warning = Some(format!("WARNING: couldn't open music file {loop_track}"));
+            None
+        };
+
+        self.music
+            .start_from_wav_bytes(&intro_bytes, loop_bytes.as_deref())
+            .map_err(|err| format!("WARNING: couldn't decode music file {intro}: {err}"))?;
+
+        if let Some(warning) = loop_warning {
+            return Err(warning);
+        }
+        Ok(())
+    }
+
+    /// Decode and start background music directly from in-memory RIFF/WAVE slices.
+    #[cfg(test)]
+    pub(crate) fn start_background_track_wav_bytes(
+        &mut self,
+        intro_wav: &[u8],
+        loop_wav: Option<&[u8]>,
+    ) -> Result<(), SoundError> {
+        self.music.start_from_wav_bytes(intro_wav, loop_wav)
+    }
+
+    /// Stop background music playback and release track buffers (`S_StopBackgroundTrack`).
+    pub(crate) fn stop_background_track(&mut self) {
+        self.music.stop();
+    }
+
+    /// Stop all playing sounds (including background music) and clear any audio queued in SDL2
+    /// (`S_Base_StopAllSounds` in `code/client/snd_dma.c`).
     pub(crate) fn stop_all(&mut self) {
         self.lightning_firing = false;
+        self.music.stop();
         self.sound.stop_all_sounds();
         if let Some(dev) = self.device.as_ref() {
             dev.clear_queued();
@@ -795,7 +866,8 @@ impl ClientAudio {
     }
 
     /// Respatialize active channels for the listener, mix PCM frames via
-    /// [`SoundSystem::update`], and queue stereo `i16` little-endian bytes to SDL2.
+    /// [`SoundSystem::update`], mix active background music, and queue stereo `i16`
+    /// little-endian bytes to SDL2.
     pub(crate) fn update(
         &mut self,
         listener_origin: [f32; 3],
@@ -824,7 +896,8 @@ impl ClientAudio {
             return;
         }
 
-        let mixed = self.sound.update(frames);
+        let mut mixed = self.sound.update(frames);
+        self.music.mix_into_stereo_i16(&mut mixed, sample_rate);
         if let Some(dev) = self.device.as_ref() {
             self.pcm_bytes.clear();
             self.pcm_bytes.reserve(mixed.len().saturating_mul(2));
@@ -856,6 +929,26 @@ fn register_from_pak(sound: &mut SoundSystem, paks: &PakSet, path: &str) -> SfxH
     }
     let wav_bytes = paks.read_file(path).ok().flatten();
     sound.register_sound_wav_or_default(path, wav_bytes.as_deref())
+}
+
+fn normalize_music_path(path: &str) -> String {
+    path.trim().replace('\\', "/")
+}
+
+fn same_music_path(a: &str, b: &str) -> bool {
+    let norm_a = normalize_music_path(a);
+    let norm_b = normalize_music_path(b);
+    norm_a.eq_ignore_ascii_case(&norm_b)
+}
+
+fn read_music_wav_from_paks(paks: &PakSet, path: &str) -> Option<Vec<u8>> {
+    let normalized = normalize_music_path(path);
+    for candidate in resolve_codec_candidates(&normalized, &["wav"]) {
+        if let Ok(Some(bytes)) = paks.read_file(&candidate) {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 fn ms_to_frames(ms: u32, sample_rate: u32) -> usize {
@@ -1628,6 +1721,145 @@ mod tests {
         }
     }
 
+    fn build_stereo_wav(frames: &[[i16; 2]], rate: u32) -> Vec<u8> {
+        let data_len = u32::try_from(frames.len() * 4).expect("wav data len fits u32");
+        let byte_rate = rate.saturating_mul(4);
+        let mut body = Vec::with_capacity(36 + frames.len() * 4);
+        body.extend_from_slice(b"WAVEfmt ");
+        body.extend_from_slice(&16_u32.to_le_bytes());
+        body.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        body.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+        body.extend_from_slice(&rate.to_le_bytes());
+        body.extend_from_slice(&byte_rate.to_le_bytes());
+        body.extend_from_slice(&4_u16.to_le_bytes()); // block align
+        body.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&data_len.to_le_bytes());
+        for &[l, r] in frames {
+            body.extend_from_slice(&l.to_le_bytes());
+            body.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"RIFF");
+        let riff_len = u32::try_from(body.len()).expect("riff len fits u32");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn music_volume_defaults_clamps_and_scales_output() {
+        let mut audio = ClientAudio::open_headless(None);
+        assert!(
+            (audio.music_volume() - DEFAULT_MUSIC_VOLUME).abs() < 1e-6,
+            "s_musicvolume must default to 0.25"
+        );
+
+        let wav = build_stereo_wav(&[[16_000, -16_000]; 2048], OUTPUT_SAMPLE_RATE);
+        audio
+            .start_background_track_wav_bytes(&wav, None)
+            .expect("decode valid stereo wav");
+
+        // At default 0.25 volume, 16000 -> ~4000.
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.02);
+        let (l_quarter, r_quarter) = channel_energy(audio.last_mixed_pcm());
+        assert!(
+            l_quarter > 0 && r_quarter > 0,
+            "default 0.25 music volume must produce audible stereo PCM"
+        );
+
+        // At 1.0 volume, energy should be ~4x larger than at 0.25.
+        audio.set_music_volume(1.0);
+        assert!((audio.music_volume() - 1.0).abs() < 1e-6);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.02);
+        let (l_full, r_full) = channel_energy(audio.last_mixed_pcm());
+        assert!(
+            l_full >= l_quarter * 3 && r_full >= r_quarter * 3,
+            "full music volume ({l_full}, {r_full}) must scale linearly above 0.25 ({l_quarter}, {r_quarter})"
+        );
+
+        // At 0.0 volume, music must be silent.
+        audio.set_music_volume(0.0);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.02);
+        assert_eq!(
+            channel_energy(audio.last_mixed_pcm()),
+            (0, 0),
+            "s_musicvolume 0.0 must silence background music"
+        );
+
+        // Clamping and non-finite guards.
+        audio.set_music_volume(5.0);
+        assert!((audio.music_volume() - 1.0).abs() < 1e-6);
+        audio.set_music_volume(-2.0);
+        assert!(audio.music_volume().abs() < 1e-6);
+        audio.set_music_volume(f32::NAN);
+        assert!(audio.music_volume().abs() < 1e-6);
+        audio.set_music_volume(f32::INFINITY);
+        assert!(audio.music_volume().abs() < 1e-6);
+    }
+
+    #[test]
+    fn background_music_transitions_intro_to_loop_resamples_and_stops() {
+        let mut audio = ClientAudio::open_headless(None);
+        audio.set_music_volume(1.0);
+
+        // Short 11,025 Hz intro (~20 ms = 220 frames) -> distinct 44,100 Hz loop (~20 ms = 882 frames).
+        let intro_wav = build_stereo_wav(&[[4_000, -4_000]; 220], 11_025);
+        let loop_wav = build_stereo_wav(&[[12_000, -12_000]; 882], 44_100);
+        audio
+            .start_background_track_wav_bytes(&intro_wav, Some(&loop_wav))
+            .expect("decode intro + loop wavs");
+        assert_eq!(audio.music_phase(), MusicPhase::Intro);
+
+        // Step 5 ms (well inside the 20 ms intro).
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.005);
+        assert_eq!(audio.music_phase(), MusicPhase::Intro);
+        let (intro_l, _) = channel_energy(audio.last_mixed_pcm());
+        assert!(intro_l > 0, "intro segment must produce audio");
+
+        // Step 50 ms across the intro->loop boundary and wrap around the loop multiple times.
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_eq!(
+            audio.music_phase(),
+            MusicPhase::Looping,
+            "music must transition seamlessly from Intro to Looping"
+        );
+
+        // Measure energy during pure looping (amplitude 12,000 >> 4,000 intro).
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.02);
+        let loop_samples = audio.last_mixed_pcm();
+        assert!(!loop_samples.is_empty(), "loop tick must produce PCM");
+        let peak_l = loop_samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l, _]| l.abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak_l >= 11_000,
+            "loop segment amplitude should reach ~12000, got {peak_l}"
+        );
+
+        // stop_background_track silences playback immediately.
+        audio.stop_background_track();
+        assert_eq!(audio.music_phase(), MusicPhase::Stopped);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.02);
+        assert_eq!(
+            channel_energy(audio.last_mixed_pcm()),
+            (0, 0),
+            "stopped music must produce silence"
+        );
+
+        // stop_all also stops active background music.
+        audio
+            .start_background_track_wav_bytes(&loop_wav, None)
+            .expect("restart music");
+        assert_ne!(audio.music_phase(), MusicPhase::Stopped);
+        audio.stop_all();
+        assert_eq!(audio.music_phase(), MusicPhase::Stopped);
+    }
+
     #[test]
     fn play_local_sound_loads_caches_and_mixes_centered_menu_and_ui_sounds() {
         let Some(paks) = open_real_paks() else {
@@ -1715,5 +1947,37 @@ mod tests {
             (0, 0),
             "s_volume=0 must silence local UI sounds"
         );
+    }
+
+    #[test]
+    fn start_background_track_loads_from_paks_and_warns_on_missing() {
+        let Some(paks) = open_real_paks() else {
+            return;
+        };
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        // Missing track returns a warning and leaves playback stopped.
+        let err = audio
+            .start_background_track(&paks, "music/does_not_exist.wav", "")
+            .expect_err("missing music file must return warning");
+        assert!(
+            err.contains("couldn't open music file"),
+            "unexpected warning text: {err}"
+        );
+        assert_eq!(audio.music_phase(), MusicPhase::Stopped);
+
+        // Extension-less path and backslash separator both resolve WAV assets from PakSet.
+        audio
+            .start_background_track(&paks, "sound\\feedback\\fight", "")
+            .expect("extension-less WAV path should resolve via PakSet");
+        assert_ne!(audio.music_phase(), MusicPhase::Stopped);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_nonzero_stereo(&audio, "background track loaded from PakSet");
+
+        // Empty intro stops active music cleanly.
+        audio
+            .start_background_track(&paks, "", "")
+            .expect("empty intro stops music without error");
+        assert_eq!(audio.music_phase(), MusicPhase::Stopped);
     }
 }

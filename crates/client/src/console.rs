@@ -62,6 +62,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "map",
     "messagemode",
     "messagemode2",
+    "music",
     "nextdemo",
     "noclip",
     "print",
@@ -76,6 +77,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "spmap",
     "status",
     "stopdemo",
+    "stopmusic",
     "toggle",
     "toggleconsole",
     "togglemenu",
@@ -113,6 +115,7 @@ const DEFAULT_CVARS: &[(&str, &str)] = &[
     ("r_fastsky", "0"),
     ("r_gamma", "1"),
     ("s_volume", "0.8"),
+    ("s_musicvolume", "0.25"),
     ("cl_protocol", "68"),
     ("name", "UnnamedPlayer"),
     ("model", "sarge"),
@@ -836,8 +839,19 @@ impl ConsoleState {
                 }
                 true
             }
+            "music" => {
+                if tokens.len() == 2 {
+                    self.host_commands.push(format!("music {}", tokens[1]));
+                } else if tokens.len() == 3 {
+                    self.host_commands
+                        .push(format!("music {} {}", tokens[1], tokens[2]));
+                } else {
+                    self.print("Usage: music <musicfile> [loopfile]\n");
+                }
+                true
+            }
             "disconnect" | "vid_restart" | "god" | "noclip" | "kill" | "status" | "stopdemo"
-            | "localservers" | "bindlist" | "unbindall" => {
+            | "stopmusic" | "localservers" | "bindlist" | "unbindall" => {
                 self.host_commands.push(name.to_owned());
                 true
             }
@@ -1430,5 +1444,37 @@ mod tests {
         assert_eq!(console.cvar_int("cl_run"), 0);
         console.execute_line("/cl_run 1");
         assert_eq!(console.cvar_int("cl_run"), 1);
+    }
+
+    #[test]
+    fn music_cvar_default_and_music_commands() {
+        let mut console = ConsoleState::new();
+        assert!(
+            (console.cvar_float("s_musicvolume") - 0.25).abs() < 1e-6,
+            "s_musicvolume must default to 0.25"
+        );
+        console.execute_line("/s_musicvolume 0.5");
+        assert!((console.cvar_float("s_musicvolume") - 0.5).abs() < 1e-6);
+
+        console.execute_line("/music");
+        assert!(
+            line_texts(&console)
+                .iter()
+                .any(|line| line.contains("Usage: music <musicfile> [loopfile]")),
+            "bare music command must print usage"
+        );
+        assert_eq!(console.drain_host_commands(), Vec::<String>::new());
+
+        console.execute_line("/music music/sonic1.wav");
+        console.execute_line("/music music/intro.wav music/loop.wav");
+        console.execute_line("/stopmusic");
+        assert_eq!(
+            console.drain_host_commands(),
+            vec![
+                "music music/sonic1.wav",
+                "music music/intro.wav music/loop.wav",
+                "stopmusic",
+            ]
+        );
     }
 }

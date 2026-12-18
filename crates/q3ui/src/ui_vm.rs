@@ -1085,4 +1085,53 @@ mod tests {
             "ESCAPE from submenu should emit menu3.wav on CHAN_LOCAL_SOUND, got {back_sounds:?}"
         );
     }
+
+    #[test]
+    fn captures_background_music_start_and_stop_syscalls() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 256];
+        let mask = 0xff;
+        let intro_ptr = 16_i32;
+        let loop_ptr = 64_i32;
+        write_str(&mut image, intro_ptr, mask, 48, "music/fla22k_02.wav");
+        write_str(&mut image, loop_ptr, mask, 48, "music/sonic1.wav");
+
+        // UI_S_STARTBACKGROUNDTRACK (syscall 63) with intro + loop.
+        let mut parms = [0_i32; 16];
+        parms[0] = 63;
+        parms[1] = intro_ptr;
+        parms[2] = loop_ptr;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+
+        // UI_S_STARTBACKGROUNDTRACK (syscall 63) with intro only (NULL loop).
+        let mut parms_single = [0_i32; 16];
+        parms_single[0] = 63;
+        parms_single[1] = intro_ptr;
+        parms_single[2] = 0;
+        assert_eq!(host.syscall(&mut parms_single, &mut image, mask, None), 0);
+
+        // UI_S_STOPBACKGROUNDTRACK (syscall 62).
+        let mut parms_stop = [0_i32; 16];
+        parms_stop[0] = 62;
+        assert_eq!(host.syscall(&mut parms_stop, &mut image, mask, None), 0);
+
+        assert!(
+            host.unhandled.is_empty(),
+            "music syscalls 62 and 63 must not be recorded as unhandled"
+        );
+        assert_eq!(
+            host.take_pending_background_tracks(),
+            vec![
+                UiBackgroundTrackEvent::Start {
+                    intro: "music/fla22k_02.wav".to_string(),
+                    loop_track: "music/sonic1.wav".to_string(),
+                },
+                UiBackgroundTrackEvent::Start {
+                    intro: "music/fla22k_02.wav".to_string(),
+                    loop_track: String::new(),
+                },
+                UiBackgroundTrackEvent::Stop,
+            ]
+        );
+    }
 }
