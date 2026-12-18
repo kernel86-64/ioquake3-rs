@@ -7,6 +7,7 @@ pub mod cm_polylib;
 pub mod cm_test;
 pub mod cm_trace;
 pub mod cmd;
+pub mod com_frame;
 pub mod common;
 pub mod cvar;
 pub mod entity_state;
