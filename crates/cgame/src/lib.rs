@@ -3,5 +3,6 @@
 pub mod cg_public;
 pub mod cg_vm;
 pub mod cin;
+pub mod cl_keys;
 pub mod cl_parse;
 pub mod demo;
