@@ -32,6 +32,7 @@ mod q_math_tables;
 pub mod q_shared;
 pub mod vfs;
 pub mod vm;
+pub mod vm_disasm;
 
 /// Compute the ioq3 block checksum (MD4 digest XOR-reduced to 32 bits).
 #[must_use]
