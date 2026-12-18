@@ -186,6 +186,7 @@ pub trait GlApi {
     fn enable(&mut self, cap: u32);
     fn disable(&mut self, cap: u32);
     fn blend_func(&mut self, src: u32, dst: u32);
+    fn color_mask(&mut self, rgba: [bool; 4]);
     fn depth_mask(&mut self, write: DepthWrite);
     fn depth_func(&mut self, func: u32);
     fn depth_range(&mut self, near: f64, far: f64);
@@ -229,6 +230,7 @@ unsafe extern "C" {
     fn glEnable(cap: u32);
     fn glDisable(cap: u32);
     fn glBlendFunc(sfactor: u32, dfactor: u32);
+    fn glColorMask(red: u8, green: u8, blue: u8, alpha: u8);
     fn glDepthMask(flag: u8);
     fn glDepthFunc(func: u32);
     fn glDepthRange(near_val: f64, far_val: f64);
@@ -333,6 +335,18 @@ impl GlApi for SystemGl {
         // SAFETY: `glBlendFunc` takes scalar enum factors and requires only a current GL context.
         unsafe {
             glBlendFunc(src, dst);
+        }
+    }
+
+    fn color_mask(&mut self, rgba: [bool; 4]) {
+        // SAFETY: `glColorMask` takes four GLboolean flags (0 or 1) and requires only a current GL context.
+        unsafe {
+            glColorMask(
+                u8::from(rgba[0]),
+                u8::from(rgba[1]),
+                u8::from(rgba[2]),
+                u8::from(rgba[3]),
+            );
         }
     }
 
@@ -724,6 +738,7 @@ pub enum GlCall {
         src: u32,
         dst: u32,
     },
+    ColorMask([bool; 4]),
     DepthMask(DepthWrite),
     DepthFunc(u32),
     DepthRange {
@@ -869,6 +884,10 @@ impl GlApi for MockGl {
 
     fn blend_func(&mut self, src: u32, dst: u32) {
         self.calls.push(GlCall::BlendFunc { src, dst });
+    }
+
+    fn color_mask(&mut self, rgba: [bool; 4]) {
+        self.calls.push(GlCall::ColorMask(rgba));
     }
 
     fn depth_mask(&mut self, write: DepthWrite) {
@@ -1317,6 +1336,28 @@ impl<G: GlApi> GlStateTracker<G> {
             self.gl.clear_color(rgba);
         }
         self.gl.clear(mask);
+    }
+
+    /// Reset viewport and scissor to the full framebuffer `(0, 0, width, height)`,
+    /// ensure color and depth writes are enabled with scissor testing disabled,
+    /// and clear both color and depth buffers to `clear_color`.
+    ///
+    /// Restores `GL_SCISSOR_TEST` afterward with the full-viewport scissor box so
+    /// subsequent 3D/2D passes inherit the `GL_SetDefaultState` contract while
+    /// preventing any stale sub-viewport scissor from the previous frame (such as
+    /// `banner5` or a 3D HUD icon) from clipping the frame clear.
+    pub fn clear_full_viewport(&mut self, width: i32, height: i32, clear_color: [f32; 4]) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.viewport_size = [w, h];
+        self.gl.viewport(0, 0, w, h);
+        self.gl.scissor(0, 0, w, h);
+        self.gl.disable(GL_SCISSOR_TEST);
+        self.gl.color_mask([true, true, true, true]);
+        self.gl.depth_mask(DepthWrite::Enabled);
+        self.gl.clear_color(clear_color);
+        self.gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        self.gl.enable(GL_SCISSOR_TEST);
     }
 
     /// Bind `tex_id` to texture unit `unit` (`0` or `1`), skipping redundant binds (`GL_Bind`).

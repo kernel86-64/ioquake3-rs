@@ -2028,9 +2028,10 @@ impl<G: GlApi> RefExport for Q3Renderer<G> {
         self.frame_count = self.frame_count.saturating_add(1);
         self.stats = RenderFrameStats::default();
         self.gl.set_default_state();
-        self.gl.clear_buffers(
-            GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT,
-            Some([0.0, 0.0, 0.0, 1.0]),
+        self.gl.clear_full_viewport(
+            self.gl_config.vid_width,
+            self.gl_config.vid_height,
+            [0.0, 0.0, 0.0, 1.0],
         );
     }
 
@@ -2510,5 +2511,166 @@ mod tests {
         assert_eq!(renderer.fastsky(), SkyRenderMode::Normal);
         renderer.set_fastsky(SkyRenderMode::Fast);
         assert_eq!(renderer.fastsky(), SkyRenderMode::Fast);
+    }
+
+    fn assert_full_viewport_black_clear(calls: &[crate::gl_state::GlCall], w: i32, h: i32) {
+        use crate::gl_state::{DepthWrite, GL_SCISSOR_TEST, GlCall};
+
+        let clear_idx = calls
+            .iter()
+            .position(|c| *c == GlCall::Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT))
+            .expect("begin_frame must clear both color and depth buffers");
+        let before_clear = &calls[..clear_idx];
+        let after_clear = &calls[clear_idx + 1..];
+
+        assert!(
+            before_clear.contains(&GlCall::Viewport { x: 0, y: 0, w, h }),
+            "begin_frame must reset viewport to full {w}x{h} before clearing"
+        );
+        assert!(
+            before_clear.contains(&GlCall::Scissor { x: 0, y: 0, w, h }),
+            "begin_frame must reset scissor to full {w}x{h} before clearing"
+        );
+        let disable_idx = before_clear
+            .iter()
+            .rposition(|c| *c == GlCall::Disable(GL_SCISSOR_TEST))
+            .expect("begin_frame must disable GL_SCISSOR_TEST before clearing");
+        assert!(
+            !before_clear[disable_idx + 1..].contains(&GlCall::Enable(GL_SCISSOR_TEST)),
+            "GL_SCISSOR_TEST must remain disabled during glClear"
+        );
+        assert!(
+            before_clear.contains(&GlCall::ColorMask([true, true, true, true])),
+            "begin_frame must enable full RGBA color mask before clearing"
+        );
+        assert!(
+            before_clear.contains(&GlCall::DepthMask(DepthWrite::Enabled)),
+            "begin_frame must enable depth mask before clearing"
+        );
+        assert!(
+            before_clear.contains(&GlCall::ClearColor([0.0, 0.0, 0.0, 1.0])),
+            "begin_frame must set solid opaque black clear color"
+        );
+        let reenable_idx = after_clear
+            .iter()
+            .position(|c| *c == GlCall::Enable(GL_SCISSOR_TEST))
+            .expect("begin_frame must restore GL_SCISSOR_TEST after clearing");
+        if let Some(first_draw_idx) = after_clear
+            .iter()
+            .position(|c| matches!(c, GlCall::DrawArraysStage { .. }))
+        {
+            assert!(
+                reenable_idx < first_draw_idx,
+                "full-viewport clear must finish before 2D UI draw commands flush"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_frame_clears_full_viewport_without_render_scene_after_3d_frame() {
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 1280, 720);
+
+        // Frame 1: 3D world gameplay frame.
+        renderer.begin_frame(StereoFrame::Center);
+        let world_refdef = RefDef {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            fov_x: 106.26,
+            fov_y: 73.74,
+            vieworg: [0.0, 0.0, 0.0],
+            viewaxis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            time: 1000,
+            rdflags: 0,
+            ..RefDef::default()
+        };
+        renderer.render_scene(&world_refdef);
+        let _ = renderer.end_frame();
+
+        // Frame 2: Fullscreen 4:3 UI menu frame with NO `render_scene` call.
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.set_color(Some([1.0, 1.0, 1.0, 1.0]));
+        renderer.draw_stretch_pic(
+            160.0,
+            0.0,
+            960.0,
+            720.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            QHandle::INVALID,
+        );
+        let _ = renderer.end_frame();
+
+        assert_eq!(renderer.last_frame_stats().cmds_2d_drawn, 1);
+        assert_full_viewport_black_clear(renderer.gl_state().gl().calls(), 1280, 720);
+    }
+
+    #[test]
+    fn noworldmodel_banner_subviewport_clears_depth_only_and_next_frame_clears_full_viewport() {
+        use crate::gl_state::GlCall;
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 1280, 720);
+
+        // Frame 1: 4:3 menu + `banner5.md3` 3D sub-viewport leaving GL scissor at (160, 540, 960, 180).
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.draw_stretch_pic(
+            160.0,
+            0.0,
+            960.0,
+            720.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            QHandle::INVALID,
+        );
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        let banner_refdef = RefDef {
+            x: 160,
+            y: 0,
+            width: 960,
+            height: 180,
+            fov_x: 72.0,
+            fov_y: 25.0,
+            vieworg: [0.0, 0.0, 0.0],
+            viewaxis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            time: 1000,
+            rdflags: RDF_NOWORLDMODEL,
+            ..RefDef::default()
+        };
+        renderer.render_scene(&banner_refdef);
+        let _ = renderer.end_frame();
+
+        let banner_calls = renderer.gl_state().gl().calls();
+        assert!(
+            banner_calls.contains(&GlCall::Scissor {
+                x: 160,
+                y: 540,
+                w: 960,
+                h: 180,
+            }),
+            "banner5 sub-viewport must restrict GL scissor to its own rect"
+        );
+        assert!(
+            banner_calls.contains(&GlCall::Clear(GL_DEPTH_BUFFER_BIT)),
+            "RDF_NOWORLDMODEL sub-viewport must clear depth only"
+        );
+        assert!(
+            !banner_calls
+                .iter()
+                .any(|c| matches!(c, GlCall::Clear(mask) if (mask & GL_COLOR_BUFFER_BIT) != 0)),
+            "RDF_NOWORLDMODEL sub-viewport must NOT clear color buffer"
+        );
+
+        // Frame 2: next menu frame must reset viewport/scissor and clear the FULL 1280x720 buffer.
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.begin_frame(StereoFrame::Center);
+        let _ = renderer.end_frame();
+
+        assert_full_viewport_black_clear(renderer.gl_state().gl().calls(), 1280, 720);
     }
 }

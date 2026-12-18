@@ -1152,6 +1152,21 @@ fn scale_mouse_delta(delta: i32, target: i32, actual: i32) -> i32 {
     }
 }
 
+/// Convert SDL relative mouse motion into virtual `640x480` UI deltas matching `UI_Init`'s
+/// pillarboxed widescreen scaling (`uis.xscale == uis.yscale == height / 480` when
+/// `width * 480 > height * 640`).
+fn scale_ui_mouse_delta(delta_x: i32, delta_y: i32, width: i32, height: i32) -> (i32, i32) {
+    let (target_w, actual_w) = if i64::from(width) * 480 > i64::from(height) * 640 {
+        (480, height)
+    } else {
+        (640, width)
+    };
+    (
+        scale_mouse_delta(delta_x, target_w, actual_w),
+        scale_mouse_delta(delta_y, 480, height),
+    )
+}
+
 fn open_ui_runtime(paks: &PakSet, width: i32, height: i32) -> Option<UiVmRuntime<'_>> {
     let qvm = match paks.read_file("vm/ui.qvm") {
         Ok(Some(qvm)) => qvm,
@@ -2120,6 +2135,8 @@ fn apply_host_command(
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
+                runtime.set_time_ms(now_i32);
+                let _ = runtime.refresh(now_i32);
                 drain_ui_sounds(runtime, audio, paks);
                 *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
                 drain_ui_music_commands(runtime, paks, audio, console);
@@ -2518,8 +2535,12 @@ pub(crate) fn run_window(
                     if runtime.host.catcher & KEYCATCH_UI == 0 {
                         continue;
                     }
-                    let dx = scale_mouse_delta(event.data_i32(28), 640, width_i32);
-                    let dy = scale_mouse_delta(event.data_i32(32), 480, height_i32);
+                    let (dx, dy) = scale_ui_mouse_delta(
+                        event.data_i32(28),
+                        event.data_i32(32),
+                        width_i32,
+                        height_i32,
+                    );
                     if dx != 0 || dy != 0 {
                         if let Err(error) = runtime.mouse_event(dx, dy) {
                             eprintln!("ioquake3: UI mouse event: {error}");
@@ -3309,6 +3330,24 @@ pub(crate) fn run_window(
             );
         }
 
+        // Authentic `SCR_DrawScreenField` (`cl_scrn.c`): wide aspect ratio screens clear
+        // pillarbox sides to solid black whenever no 3D world is rendered behind the 4:3 UI.
+        if !should_render_world && i64::from(width_i32) * 480 > i64::from(height_i32) * 640 {
+            renderer.set_color(Some([0.0, 0.0, 0.0, 1.0]));
+            renderer.draw_stretch_pic(
+                0.0,
+                0.0,
+                int_to_f32(width_i32),
+                int_to_f32(height_i32),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                white_shader,
+            );
+            renderer.set_color(None);
+        }
+
         if let Some(runtime) = ui_runtime.as_ref() {
             ensure_ui_shaders(runtime, &mut renderer, &mut ui_shaders);
             draw_ui_layer(runtime, &ui_shaders, white_shader, &mut renderer);
@@ -3478,6 +3517,13 @@ mod tests {
         assert_eq!(scale_mouse_delta(1, 640, 1920), 1);
         assert_eq!(scale_mouse_delta(-1, 480, 1440), -1);
         assert_eq!(scale_mouse_delta(48, 480, 720), 32);
+
+        // 4:3 screen: 1:1 with both axes at 640x480.
+        assert_eq!(scale_ui_mouse_delta(15, -15, 640, 480), (15, -15));
+        // 16:9 screen (1280x720): uis.xscale == uis.yscale == 1.5, so X and Y scale identically.
+        assert_eq!(scale_ui_mouse_delta(48, -48, 1280, 720), (32, -32));
+        // Ultrawide (2560x1080): uis.xscale == uis.yscale == 2.25.
+        assert_eq!(scale_ui_mouse_delta(90, 90, 2560, 1080), (40, 40));
     }
 
     #[test]
