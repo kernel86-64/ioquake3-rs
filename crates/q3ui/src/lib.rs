@@ -2,6 +2,7 @@
 
 pub mod atoms;
 pub mod credits_draw;
+pub mod extra_menus;
 pub mod field_menu;
 pub mod gameinfo;
 pub mod menus;
