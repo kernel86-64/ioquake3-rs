@@ -26,6 +26,7 @@ pub mod ai_chat_engine;
 pub mod ai_evolution;
 pub mod ai_goal;
 pub mod ai_move;
+pub mod botlib_api;
 pub mod crc;
 mod crc_table;
 pub mod genetic;
