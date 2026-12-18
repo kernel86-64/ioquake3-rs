@@ -1,4 +1,36 @@
-![Build](https://github.com/ioquake/ioq3/workflows/Build/badge.svg)
+# ioquake3-rs
+
+A pure-Rust port of **ioquake3** (*Quake III: Arena* / *Team Arena* engine), derived from [ioquake/ioq3](https://github.com/ioquake/ioq3) under the GPLv2 license ([COPYING.txt](COPYING.txt)).
+
+All legacy C sources (`code/`) and CMake build files have been removed in the Phase 5 cut-over; the workspace consists of 9 Rust crates (`crates/qcommon`, `crates/server`, `crates/game`, `crates/cgame`, `crates/q3ui`, `crates/renderer`, `crates/sound`, `crates/botlib`, `crates/client`) producing two binaries:
+
+- **`ioquake3`** — full 3D OpenGL + SDL2 client with authentic Q3A HUD, 9 weapons + impact marks, articulated 3D arena bots, `ui.qvm` + Team Arena menus, drop-down console & live cvars (`r_picmip`, `cg_fov`, `r_fastsky`, `s_volume`, `q3config.cfg`, `bind`/`unbind`), 3D SDL2 audio, live `.dm_68`/`.dm_71` demo playback (`/demo four`), and UDP multiplayer.
+- **`ioq3ded`** — standalone dedicated server supporting both QVM (`vm/qagame.qvm`) and zero-QVM `--native-game` mode, with simultaneous **Protocol 68** (original Quake III Arena 1.32b/c) and **Protocol 71** (ioquake3) cross-play and `sv_pure 1` MD4 pak verification.
+
+## Building and Running (Rust)
+
+Requires a Rust toolchain (edition 2024) and system `SDL2` + `OpenGL` libraries (`libsdl2-dev`, `libgl-dev` on Debian/Ubuntu) plus your own licensed Quake III Arena `baseq3/*.pk3` game assets.
+
+```bash
+# Build release binaries
+cargo build --release --bin ioquake3 --bin ioq3ded
+
+# Run the 3D client (main menu or direct to a map with bots)
+./target/release/ioquake3 --basedir /path/to/q3a/baseq3
+./target/release/ioquake3 --basedir /path/to/q3a/baseq3 --map q3dm1 --no-ui --bots 4
+
+# Run the native pure-Rust dedicated server (cross-play protocol 68 + 71)
+./target/release/ioq3ded --basedir /path/to/q3a/baseq3 --native-game +map q3dm1 --bots 4
+
+# Run the full test suite
+cargo test --release --all-targets --all-features
+```
+
+See [PORTING.md](PORTING.md), [PARITY-CONTRACT.md](PARITY-CONTRACT.md), and [docs/porting/INVENTORY.md](docs/porting/INVENTORY.md) for architecture and porting history.
+
+---
+
+### Upstream ioquake3 Notes
 
                    ,---------------------------------------.
                    |   _                     _       ____  |
@@ -9,11 +41,7 @@
                    |                                       |
                    `--------- https://ioquake3.org --------'
 
-The intent of this project is to provide a baseline engine which may be used
-for further development and to play _Quake 3: Arena,_ _Team Arena,_ and mods.
-
-Our source code is at https://github.com/ioquake/ioq3 
-If you aren't there, then this isn't ioquake3, it's someone else's project.
+This port is based on upstream ioquake3 (https://github.com/ioquake/ioq3). Original upstream documentation follows below for reference on Quake III Arena data files, gameplay cvars, and standalone mods.
 
 Some of the major features currently implemented are:
 
