@@ -178,6 +178,16 @@ enum ClearBehavior {
     DepthOnly,
 }
 
+/// Sky rendering mode (`r_fastsky`: `Normal` draws skybox/clouds, `Fast` skips sky draws).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SkyRenderMode {
+    /// Draw authentic skybox cube and cloud dome (`r_fastsky 0`).
+    #[default]
+    Normal,
+    /// Skip sky geometry and clear to solid background (`r_fastsky 1`).
+    Fast,
+}
+
 /// Complete Quake III Arena OpenGL 1.x renderer implementing [`RefExport`].
 ///
 /// Generic over [`GlApi`], allowing production rendering with [`crate::gl_state::SystemGl`]
@@ -206,6 +216,8 @@ pub struct Q3Renderer<G: GlApi> {
     draw_color_2d: [f32; 4],
     map_overbright_bits: u8,
     overbright_bits: u8,
+    picmip: u32,
+    sky_mode: SkyRenderMode,
     lod_curve_error: f32,
     frame_count: i32,
     last_time_ms: i32,
@@ -326,6 +338,8 @@ impl<G: GlApi> Q3Renderer<G> {
             draw_color_2d: [1.0, 1.0, 1.0, 1.0],
             map_overbright_bits: DEFAULT_MAP_OVERBRIGHT_BITS,
             overbright_bits: DEFAULT_WINDOWED_OVERBRIGHT_BITS,
+            picmip: 0,
+            sky_mode: SkyRenderMode::Normal,
             lod_curve_error: DEFAULT_LOD_CURVE_ERROR,
             frame_count: 0,
             last_time_ms: 0,
@@ -359,6 +373,55 @@ impl<G: GlApi> Q3Renderer<G> {
     pub const fn set_overbright(&mut self, map_overbright_bits: u8, overbright_bits: u8) {
         self.map_overbright_bits = map_overbright_bits;
         self.overbright_bits = overbright_bits;
+    }
+
+    /// Configure texture detail reduction (`r_picmip`, clamped to `0..=16`).
+    ///
+    /// Changing `r_picmip` evicts cached mipmapped world/model textures so they re-upload at the
+    /// new downsampled resolution while keeping `NoMipmap` 2D HUD and font textures sharp.
+    pub fn set_picmip(&mut self, picmip: u32) {
+        let clamped = picmip.min(16);
+        if self.picmip == clamped {
+            return;
+        }
+        self.picmip = clamped;
+        let builtins = [
+            self.white_tex_id,
+            self.default_tex_id,
+            self.dlight_tex_id,
+            self.fog_tex_id,
+        ];
+        let mut to_delete = Vec::new();
+        self.textures.retain(|key, &mut tex_id| {
+            if key.mip == MipmapFilter::Mipmapped {
+                if tex_id != 0 && !builtins.contains(&tex_id) {
+                    to_delete.push(tex_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for tex_id in to_delete {
+            self.gl.delete_texture(tex_id);
+        }
+    }
+
+    /// Current `r_picmip` level (`0..=16`).
+    #[must_use]
+    pub const fn picmip(&self) -> u32 {
+        self.picmip
+    }
+
+    /// Configure fast-sky mode (`r_fastsky`).
+    pub const fn set_fastsky(&mut self, mode: SkyRenderMode) {
+        self.sky_mode = mode;
+    }
+
+    /// Current fast-sky mode (`r_fastsky`).
+    #[must_use]
+    pub const fn fastsky(&self) -> SkyRenderMode {
+        self.sky_mode
     }
 
     /// Upload and cache a raw RGBA texture under `name`, returning its GL texture ID.
@@ -585,7 +648,8 @@ impl<G: GlApi> Q3Renderer<G> {
             .load_texture(image_name)
             .and_then(|bytes| decode_rgba_image(&bytes).ok())
             .map_or(self.default_tex_id, |img| {
-                self.gl.upload_rgba_texture(&img, mip, wrap)
+                let adjusted = apply_picmip_downscale(img, mip, self.picmip);
+                self.gl.upload_rgba_texture(&adjusted, mip, wrap)
             });
 
         self.textures.insert(key, tex_id);
@@ -901,8 +965,10 @@ impl<G: GlApi> Q3Renderer<G> {
             }
         }
 
-        // Draw skybox + animated cloud dome first (behind world geometry).
-        if let Some(sky_handle) = sky_shader {
+        // Draw skybox + animated cloud dome first (behind world geometry), unless `r_fastsky 1`.
+        if self.sky_mode == SkyRenderMode::Normal
+            && let Some(sky_handle) = sky_shader
+        {
             self.render_sky(sky_handle, view, refdef.time);
             self.stats.sky_drawn = true;
             // Restore main world modelview matrix after sky pass.
@@ -2376,10 +2442,24 @@ fn usize_to_u8_sat(value: usize) -> u8 {
     u8::try_from(value).unwrap_or(u8::MAX)
 }
 
+fn apply_picmip_downscale(mut img: RgbaImageData, mip: MipmapFilter, picmip: u32) -> RgbaImageData {
+    if mip != MipmapFilter::Mipmapped || picmip == 0 {
+        return img;
+    }
+    for _ in 0..picmip.min(16) {
+        if img.width <= 1 && img.height <= 1 {
+            break;
+        }
+        img = crate::image_proc::mip_map(&img);
+    }
+    img
+}
+
 /// Ensure default GL state matches [`GLS_DEFAULT`] constant expectations in unit tests.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gl_state::MockGl;
     use crate::shader::GLS_DEFAULT;
 
     #[test]
@@ -2394,5 +2474,41 @@ mod tests {
         assert_eq!(float_color_to_u8(0.5), 128);
         assert_eq!(float_color_to_u8(2.0), 255);
         assert_eq!(GLS_DEFAULT, GLS_DEPTHMASK_TRUE);
+    }
+
+    #[test]
+    fn picmip_downscales_mipmapped_images_only_and_evicts_cache() {
+        let img = RgbaImageData {
+            width: 16,
+            height: 16,
+            rgba: vec![200; 16 * 16 * 4],
+        };
+        let down = apply_picmip_downscale(img.clone(), MipmapFilter::Mipmapped, 2);
+        assert_eq!((down.width, down.height), (4, 4));
+        let hud = apply_picmip_downscale(img.clone(), MipmapFilter::NoMipmap, 4);
+        assert_eq!((hud.width, hud.height), (16, 16));
+        let min = apply_picmip_downscale(img.clone(), MipmapFilter::Mipmapped, 16);
+        assert_eq!((min.width, min.height), (1, 1));
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        renderer.register_rgba_texture(
+            "textures/test/wall",
+            &img,
+            MipmapFilter::Mipmapped,
+            TextureWrapMode::Repeat,
+        );
+        renderer.register_rgba_texture(
+            "gfx/2d/hud_test",
+            &img,
+            MipmapFilter::NoMipmap,
+            TextureWrapMode::ClampToEdge,
+        );
+        assert_eq!(renderer.textures.len(), 2);
+        renderer.set_picmip(3);
+        assert_eq!(renderer.picmip(), 3);
+        assert_eq!(renderer.textures.len(), 1);
+        assert_eq!(renderer.fastsky(), SkyRenderMode::Normal);
+        renderer.set_fastsky(SkyRenderMode::Fast);
+        assert_eq!(renderer.fastsky(), SkyRenderMode::Fast);
     }
 }

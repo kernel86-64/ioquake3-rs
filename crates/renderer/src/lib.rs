@@ -27,5 +27,7 @@ pub mod tess;
 pub mod types;
 pub mod world;
 
-pub use renderer::{AssetSource, EmptyAssets, MemoryAssets, Q3Renderer, RenderFrameStats};
+pub use renderer::{
+    AssetSource, EmptyAssets, MemoryAssets, Q3Renderer, RenderFrameStats, SkyRenderMode,
+};
 pub use types::*;
