@@ -4,6 +4,7 @@ pub mod cg_draw;
 pub mod cg_localents;
 pub mod cg_public;
 pub mod cg_vm;
+pub mod cg_weapons;
 pub mod cin;
 pub mod cl_input;
 pub mod cl_keys;
