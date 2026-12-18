@@ -114,6 +114,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ioq3-cgame"
+version = "0.1.0"
+dependencies = [
+ "ioq3-qcommon",
+ "ioq3-renderer",
+]
+
+[[package]]
 name = "ioq3-game"
 version = "0.1.0"
 dependencies = [
@@ -133,6 +141,28 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "ioq3-c-reference",
+]
+
+[[package]]
+name = "ioq3-renderer"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "ioq3-qcommon",
+]
+
+[[package]]
+name = "ioq3-server"
+version = "0.1.0"
+dependencies = [
+ "ioq3-qcommon",
+]
+
+[[package]]
+name = "ioq3-sound"
+version = "0.1.0"
+dependencies = [
+ "ioq3-qcommon",
 ]
 
 [[package]]
