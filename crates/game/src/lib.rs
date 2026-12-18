@@ -1,6 +1,7 @@
 //! Ported background/game modules from ioquake3 `code/game`.
 
 pub mod ai_main;
+pub mod ai_team;
 pub mod bg_misc;
 pub mod bg_pmove;
 pub mod bg_public;
