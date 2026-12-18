@@ -1,0 +1,996 @@
+//! End-to-end integration tests for [`ioq3_cgame::cg_runtime::CgRuntime`].
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ioq3_cgame::cg_draw::{GameType, HudToggle, Team};
+use ioq3_cgame::cg_localents::{MARK_TOTAL_TIME, MarkFadeMode};
+use ioq3_cgame::cg_public::{CgameGameState, CgameSnapshot};
+use ioq3_cgame::cg_runtime::{CgRuntime, CgRuntimeConfig, ScoreboardVisibility};
+use ioq3_cgame::cg_snapshot::{
+    CS_INTERMISSION, CS_LEVEL_START_TIME, CS_MESSAGE, CS_PLAYERS, CS_SCORES1, CS_SCORES2,
+    CS_SERVERINFO, CgSnapshot, ChatChannel, ET_EVENTS, ET_PLAYER, SNAPFLAG_NOT_ACTIVE,
+    TR_INTERPOLATE,
+};
+use ioq3_cgame::cg_view::{
+    CameraMode, DEFAULT_VIEWHEIGHT, DF_FIXED_FOV, PM_INTERMISSION, PM_NORMAL, PmovePredictor,
+    STAT_HEALTH,
+};
+use ioq3_cgame::cg_weapons::{
+    CgameEffect, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_ITEM_PICKUP, EV_MISSILE_HIT,
+    EV_PLAYER_TELEPORT_IN, EV_RAILTRAIL, WP_RAILGUN, WP_ROCKET_LAUNCHER,
+};
+use ioq3_cgame::cl_parse::ClientMessageParser;
+use ioq3_cgame::demo::DemoReader;
+use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::entity_state::{EntityState, Trajectory};
+use ioq3_qcommon::msg::UserCmd;
+use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+use ioq3_qcommon::player_state::PlayerState;
+use ioq3_renderer::gl_state::{GlCall, MockGl};
+use ioq3_renderer::shader::ShaderRegistry;
+use ioq3_renderer::types::{PolyVert, RefExport, StereoFrame};
+use ioq3_renderer::{EmptyAssets, Q3Renderer};
+
+const STAT_WEAPONS: usize = 2;
+const STAT_ARMOR: usize = 3;
+const PERS_SCORE: usize = 0;
+const WP_ROCKET_AMMO_IDX: usize = 5;
+const WP_RAIL_AMMO_IDX: usize = 7;
+
+struct NoOpPredictor;
+
+impl PmovePredictor for NoOpPredictor {
+    fn step(&mut self, _ps: &mut PlayerState, _cmd: &UserCmd, _clip_map: Option<&ClipMap>) {}
+}
+
+struct LinearPredictor {
+    steps: usize,
+}
+
+impl LinearPredictor {
+    const fn new() -> Self {
+        Self { steps: 0 }
+    }
+}
+
+impl PmovePredictor for LinearPredictor {
+    fn step(&mut self, ps: &mut PlayerState, cmd: &UserCmd, _clip_map: Option<&ClipMap>) {
+        let dt_ms = cmd.server_time.saturating_sub(ps.command_time).max(0);
+        let dt_hundredths = f32::from(i16::try_from(dt_ms).unwrap_or(0)) / 100.0;
+        ps.origin[0] += f32::from(cmd.forward_move) * dt_hundredths;
+        ps.origin[1] += f32::from(cmd.right_move) * dt_hundredths;
+        ps.command_time = cmd.server_time;
+        self.steps += 1;
+    }
+}
+
+fn make_player_state(
+    client_num: i32,
+    command_time: i32,
+    origin: [f32; 3],
+    health: i32,
+    armor: i32,
+) -> PlayerState {
+    let mut ps = PlayerState {
+        command_time,
+        pm_type: PM_NORMAL,
+        origin,
+        viewangles: [0.0, 0.0, 0.0],
+        viewheight: DEFAULT_VIEWHEIGHT,
+        client_num,
+        weapon: WP_ROCKET_LAUNCHER,
+        ..PlayerState::default()
+    };
+    ps.stats[STAT_HEALTH] = health;
+    ps.stats[STAT_ARMOR] = armor;
+    ps.stats[STAT_WEAPONS] = (1 << WP_ROCKET_LAUNCHER) | (1 << WP_RAILGUN);
+    ps.ammo[WP_ROCKET_AMMO_IDX] = 15;
+    ps.ammo[WP_RAIL_AMMO_IDX] = 10;
+    ps.persistant[PERS_SCORE] = 7;
+    ps
+}
+
+fn make_interpolated_player_entity(number: i32, origin: [f32; 3]) -> EntityState {
+    EntityState {
+        number,
+        e_type: ET_PLAYER,
+        pos: Trajectory {
+            tr_type: TR_INTERPOLATE,
+            tr_base: origin,
+            ..Trajectory::default()
+        },
+        origin,
+        client_num: number,
+        weapon: WP_ROCKET_LAUNCHER,
+        ..EntityState::default()
+    }
+}
+
+fn make_event_entity(
+    number: i32,
+    event_code: i32,
+    event_parm: i32,
+    origin: [f32; 3],
+    origin2: [f32; 3],
+    weapon: i32,
+) -> EntityState {
+    EntityState {
+        number,
+        e_type: ET_EVENTS + event_code,
+        pos: Trajectory {
+            tr_type: 0,
+            tr_base: origin,
+            ..Trajectory::default()
+        },
+        origin,
+        origin2,
+        event_parm,
+        weapon,
+        ..EntityState::default()
+    }
+}
+
+fn build_synthetic_gamestate() -> CgameGameState {
+    let mut gs = CgameGameState::new();
+    assert!(
+        gs.set_configstring(
+            CS_SERVERINFO,
+            "\\mapname\\q3dm17\\g_gametype\\0\\fraglimit\\20\\timelimit\\15\\sv_maxclients\\8",
+        ),
+        "setting CS_SERVERINFO must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_LEVEL_START_TIME, "1000"),
+        "setting CS_LEVEL_START_TIME must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_SCORES1, "7"),
+        "setting CS_SCORES1 must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_SCORES2, "4"),
+        "setting CS_SCORES2 must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_PLAYERS, "\\n\\^2Ranger\\t\\0"),
+        "setting CS_PLAYERS+0 must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_PLAYERS + 1, "\\n\\^1Sarge\\t\\0"),
+        "setting CS_PLAYERS+1 must succeed"
+    );
+    gs
+}
+
+fn make_synthetic_renderer(width: i32, height: i32) -> Q3Renderer<MockGl> {
+    let mut shaders = ShaderRegistry::new();
+    shaders.load_shader_text(
+        "scripts/synthetic_fx.shader",
+        r"
+        rocketExplosion
+        {
+            {
+                map *white
+                blendFunc add
+                rgbGen entity
+            }
+        }
+        railExplosion
+        {
+            {
+                map *white
+                blendFunc add
+                rgbGen entity
+            }
+        }
+        railCore
+        {
+            {
+                map *white
+                blendFunc add
+                rgbGen entity
+            }
+        }
+        bulletExplosion
+        {
+            {
+                map *white
+                blendFunc add
+                rgbGen entity
+            }
+        }
+        teleportEffect
+        {
+            {
+                map *white
+                blendFunc add
+                rgbGen entity
+            }
+        }
+        gfx/damage/plasma_mrk
+        {
+            polygonOffset
+            {
+                map *white
+                blendFunc blend
+                rgbGen vertex
+            }
+        }
+        ",
+    );
+    Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(EmptyAssets), width, height)
+}
+
+fn build_three_synthetic_snapshots() -> [CgameSnapshot; 3] {
+    let snap1 = CgameSnapshot {
+        server_time: 1000,
+        ps: make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 50),
+        entities: vec![make_interpolated_player_entity(1, [200.0, 0.0, 24.0])],
+        ..CgameSnapshot::default()
+    };
+    let snap2 = CgameSnapshot {
+        server_time: 1100,
+        ps: make_player_state(0, 1100, [16.0, 0.0, 24.0], 85, 40),
+        entities: vec![
+            make_interpolated_player_entity(1, [240.0, 10.0, 24.0]),
+            make_event_entity(
+                40,
+                EV_MISSILE_HIT,
+                0,
+                [180.0, 0.0, 32.0],
+                [0.0; 3],
+                WP_ROCKET_LAUNCHER,
+            ),
+            make_event_entity(
+                41,
+                EV_RAILTRAIL,
+                0,
+                [260.0, 16.0, 48.0],
+                [40.0, 0.0, 48.0],
+                WP_RAILGUN,
+            ),
+        ],
+        ..CgameSnapshot::default()
+    };
+    let snap3 = CgameSnapshot {
+        server_time: 1200,
+        ps: make_player_state(0, 1200, [32.0, 0.0, 24.0], 85, 40),
+        entities: vec![make_interpolated_player_entity(1, [280.0, 20.0, 24.0])],
+        ..CgameSnapshot::default()
+    };
+    [snap1, snap2, snap3]
+}
+
+fn render_one_frame(
+    runtime: &mut CgRuntime,
+    renderer: &mut Q3Renderer<MockGl>,
+    predictor: &mut impl PmovePredictor,
+    render_time_ms: i32,
+    clip: Option<&ClipMap>,
+) -> ioq3_cgame::cg_runtime::CgFrameReport {
+    renderer.begin_frame(StereoFrame::Center);
+    let report = runtime.draw_active_frame(render_time_ms, &[], clip, predictor, renderer);
+    let _ = renderer.end_frame();
+    report
+}
+
+fn setup_synthetic_runtime() -> (CgRuntime, Q3Renderer<MockGl>) {
+    let mut renderer = make_synthetic_renderer(800, 600);
+    let config = CgRuntimeConfig {
+        screen_width: 800,
+        screen_height: 600,
+        fov: 95.0,
+        draw_2d: HudToggle::Enabled,
+        camera_mode: CameraMode::FirstPerson,
+        error_decay_ms: 100,
+    };
+
+    let mut runtime = CgRuntime::init(config, &mut renderer);
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+    for snap in build_three_synthetic_snapshots() {
+        runtime.ingest_parsed_snapshot(snap);
+    }
+    runtime.queue_server_command("cs 3 \"The Longest Yard\"");
+    runtime.queue_server_command("cp \"FIGHT!\"");
+    runtime.queue_server_command(
+        "scores 2 7 4 0 7 25 3 0 0 55 1 0 0 0 0 0 0 1 4 40 3 0 0 38 0 0 0 0 0 0 0",
+    );
+    (runtime, renderer)
+}
+
+#[test]
+fn synthetic_multi_snapshot_lifecycle_with_q3_renderer_and_explosions() {
+    let (mut runtime, mut renderer) = setup_synthetic_runtime();
+    assert!(
+        runtime.is_initialized()
+            && runtime.hud_media.charset.is_valid()
+            && runtime.effect_media.rocket_explosion.is_valid(),
+        "CgRuntime::init must initialize runtime and register HUD/explosion shaders"
+    );
+    assert_eq!(
+        (
+            runtime.server_info.map_name.as_str(),
+            runtime.scoreboard.gametype,
+            runtime.client_info(0).map(|c| c.name.as_str()),
+        ),
+        ("q3dm17", GameType::Ffa, Some("^2Ranger")),
+        "ingest_gamestate must parse mapname, gametype, and CS_PLAYERS client names"
+    );
+
+    let mut predictor = NoOpPredictor;
+
+    // Frame 1 (t = 1000ms): initial snapshot, configstring/cp/scores commands, and 2D HUD.
+    let report1 = render_one_frame(&mut runtime, &mut renderer, &mut predictor, 1000, None);
+    assert_eq!(
+        (
+            report1.render_time_ms,
+            report1.snapshots_transitioned,
+            report1.server_commands_processed,
+            report1.entities_submitted,
+        ),
+        (1000, 1, 3, 1),
+        "frame 1 report must reflect initial activation, 3 server commands, and 1 entity"
+    );
+    assert_eq!(
+        (
+            runtime.configstrings.get(CS_MESSAGE),
+            runtime
+                .active_center_print
+                .as_ref()
+                .map(|b| b.text.as_str()),
+            runtime.scoreboard.entries.len(),
+        ),
+        (Some("The Longest Yard"), Some("FIGHT!"), 2),
+        "cs, cp, and scores server commands must update configstrings, banner, and scoreboard"
+    );
+    assert!(
+        report1.hud_stats.pics > 0
+            && report1.hud_stats.chars > 0
+            && renderer.last_frame_stats().cmds_2d_drawn == report1.hud_stats.total(),
+        "frame 1 HUD must emit pics/chars matching Q3Renderer cmds_2d_drawn"
+    );
+
+    // Frame 2 (t = 1100ms): transitions to snap2, spawns rocket explosion + rail trail.
+    let report2 = render_one_frame(&mut runtime, &mut renderer, &mut predictor, 1100, None);
+    assert_eq!(
+        (
+            report2.snapshots_transitioned,
+            report2.local_events_count,
+            runtime.local_entities.len()
+        ),
+        (1, 2, 3),
+        "frame 2 must transition snap2, dispatch 2 weapon events, and spawn 3 local entities"
+    );
+    assert!(
+        report2.entities_submitted >= 4 && renderer.last_frame_stats().triangles_drawn > 0,
+        "explosion sprites and rail trail must draw 3D triangles through Q3Renderer<MockGl>"
+    );
+
+    // Frame 3 (t = 1150ms): interpolated halfway between snap2 and snap3 with scoreboard visible.
+    runtime.set_scoreboard_visibility(ScoreboardVisibility::Visible);
+    let report3 = render_one_frame(&mut runtime, &mut renderer, &mut predictor, 1150, None);
+    assert_eq!(
+        report3.snapshots_transitioned, 0,
+        "interpolated frame at 1150ms must remain between snap2 and snap3"
+    );
+    assert!(
+        (runtime.snapshots.frame_interpolation - 0.5).abs() < 1e-4,
+        "frame_interpolation at 1150ms must be 0.5, got {}",
+        runtime.snapshots.frame_interpolation
+    );
+    assert!(
+        report3.hud_stats.total() > report2.hud_stats.total()
+            && renderer.last_frame_stats().cmds_2d_drawn == report3.hud_stats.total(),
+        "scoreboard must add 2D draw calls matching Q3Renderer cmds_2d_drawn"
+    );
+
+    // Frame 4 (t = 1200ms) -> snap3, then shutdown cleanly.
+    let report4 = render_one_frame(&mut runtime, &mut renderer, &mut predictor, 1200, None);
+    assert_eq!(
+        report4.snapshots_transitioned, 1,
+        "frame 4 at 1200ms must transition into snap3"
+    );
+    runtime.shutdown();
+    assert!(
+        !runtime.is_initialized()
+            && runtime.local_entities.is_empty()
+            && runtime.active_center_print.is_none(),
+        "shutdown must reset initialized flag, local entities, and banners"
+    );
+    let post_shutdown = runtime.draw_active_frame(1300, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        (
+            post_shutdown.entities_submitted,
+            post_shutdown.hud_stats.total()
+        ),
+        (0, 0),
+        "draw_active_frame after shutdown must be a clean no-op"
+    );
+}
+
+#[test]
+fn server_commands_dispatch_cs_scores_cp_chat_and_map_restart() {
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+
+    let snap1 = CgSnapshot {
+        server_time: 2000,
+        ps: make_player_state(0, 2000, [0.0, 0.0, 24.0], 100, 0),
+        entities: vec![make_event_entity(
+            55,
+            EV_MISSILE_HIT,
+            0,
+            [100.0, 0.0, 24.0],
+            [0.0; 3],
+            WP_ROCKET_LAUNCHER,
+        )],
+        server_commands: vec![
+            "cs 6 \"14\"".to_owned(),
+            "cs 7 \"11\"".to_owned(),
+            "cs 24 \"textures/a=textures/b:0.5@\"".to_owned(),
+            "cp \"OVERTIME!\"".to_owned(),
+            "chat \"Sarge:\x19 nice shot\"".to_owned(),
+            "tchat \"Visor:\x19 defend base\"".to_owned(),
+            "print \"Sarge entered the game\n\"".to_owned(),
+        ],
+        ..CgSnapshot::default()
+    };
+    runtime.ingest_snapshot(snap1);
+
+    let mut predictor = NoOpPredictor;
+    let rep1 = runtime.draw_active_frame(2000, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        rep1.server_commands_processed, 7,
+        "all 7 server commands on snap1 must be processed"
+    );
+    assert_eq!(runtime.scores1, 14, "cs 6 must update scores1");
+    assert_eq!(runtime.scores2, 11, "cs 7 must update scores2");
+    assert_eq!(
+        runtime.chat_log.len(),
+        2,
+        "chat and tchat must append two ChatMessage entries"
+    );
+    assert_eq!(
+        runtime.chat_log[0].text, "Sarge: nice shot",
+        "chat must strip \\x19 escape marker"
+    );
+    assert_eq!(
+        runtime.chat_log[0].channel,
+        ChatChannel::All,
+        "chat must use ChatChannel::All"
+    );
+    assert_eq!(
+        runtime.chat_log[1].text, "Visor: defend base",
+        "tchat must strip \\x19 escape marker"
+    );
+    assert_eq!(
+        runtime.chat_log[1].channel,
+        ChatChannel::Team,
+        "tchat must use ChatChannel::Team"
+    );
+    assert_eq!(
+        runtime.console_prints.len(),
+        1,
+        "print command must append to console_prints"
+    );
+    assert_eq!(
+        runtime.local_entities.len(),
+        1,
+        "rocket hit must leave 1 explosion before map_restart"
+    );
+
+    // Now deliver a snapshot with `map_restart` and verify transient state resets cleanly.
+    let snap2 = CgSnapshot {
+        server_time: 2100,
+        ps: make_player_state(0, 2100, [0.0, 0.0, 24.0], 100, 0),
+        server_commands: vec!["map_restart".to_owned()],
+        ..CgSnapshot::default()
+    };
+    runtime.ingest_snapshot(snap2);
+    let rep2 = runtime.draw_active_frame(2100, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        rep2.server_commands_processed, 1,
+        "map_restart command must be counted"
+    );
+    assert_eq!(
+        runtime.map_restart_count, 1,
+        "map_restart must increment map_restart_count"
+    );
+    assert!(
+        runtime.local_entities.is_empty(),
+        "map_restart must clear active local entities"
+    );
+    assert!(
+        runtime.active_center_print.is_none(),
+        "map_restart must clear active center print banner"
+    );
+}
+
+#[test]
+fn player_prediction_and_camera_modes_drive_refdef() {
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+    let snap = CgameSnapshot {
+        server_time: 1000,
+        ps: make_player_state(0, 1000, [100.0, 0.0, 24.0], 100, 0),
+        ..CgameSnapshot::default()
+    };
+    runtime.ingest_parsed_snapshot(snap);
+
+    let cmds = vec![
+        UserCmd {
+            server_time: 1050,
+            forward_move: 100,
+            ..UserCmd::default()
+        },
+        UserCmd {
+            server_time: 1100,
+            forward_move: 100,
+            ..UserCmd::default()
+        },
+    ];
+    let mut predictor = LinearPredictor::new();
+
+    let _ = runtime.draw_active_frame(1100, &cmds, None, &mut predictor, &mut renderer);
+    assert_eq!(
+        predictor.steps, 2,
+        "CgPredictState must replay both unacknowledged usercmds"
+    );
+
+    let predicted = runtime
+        .last_predicted_ps
+        .expect("last_predicted_ps must be populated");
+    assert!(
+        (predicted.origin[0] - 200.0).abs() < 1e-3,
+        "predicted origin[0] must advance from 100 to 200, got {}",
+        predicted.origin[0]
+    );
+    let first_person_refdef = runtime
+        .last_refdef
+        .clone()
+        .expect("last_refdef must be populated");
+    assert!(
+        (first_person_refdef.vieworg[0] - 200.0).abs() < 1e-3,
+        "first-person refdef.vieworg[0] must match predicted origin"
+    );
+    assert!(
+        (first_person_refdef.vieworg[2] - (24.0 + 26.0)).abs() < 1e-3,
+        "first-person refdef.vieworg[2] must include DEFAULT_VIEWHEIGHT (26), got {}",
+        first_person_refdef.vieworg[2]
+    );
+
+    // Switch to third-person and verify camera pulls back behind player.
+    runtime.set_camera_mode(CameraMode::ThirdPerson);
+    let _ = runtime.draw_active_frame(1100, &cmds, None, &mut predictor, &mut renderer);
+    let third_person_refdef = runtime
+        .last_refdef
+        .clone()
+        .expect("third-person refdef must be populated");
+    assert!(
+        third_person_refdef.vieworg[0] < predicted.origin[0] - 10.0,
+        "third-person camera must pull behind player along -X (vieworg={:?}, player={:?})",
+        third_person_refdef.vieworg,
+        predicted.origin
+    );
+
+    // Disabling 2D HUD suppresses both HUD and scoreboard rendering cleanly.
+    runtime.set_scoreboard_visibility(ScoreboardVisibility::Visible);
+    runtime.set_hud_draw_2d(HudToggle::Disabled);
+    let disabled_report =
+        runtime.draw_active_frame(1100, &cmds, None, &mut predictor, &mut renderer);
+    assert_eq!(
+        disabled_report.hud_stats.total(),
+        0,
+        "HudToggle::Disabled must suppress all 2D HUD and scoreboard draw calls"
+    );
+}
+
+#[test]
+fn entity_events_spawn_pickup_banner_bullet_impacts_and_teleport_effects() {
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+    let mut local_player_ent = make_interpolated_player_entity(0, [0.0, 0.0, 24.0]);
+    local_player_ent.event = EV_ITEM_PICKUP;
+    local_player_ent.event_parm = 12; // Rocket Launcher
+
+    let snap = CgameSnapshot {
+        server_time: 3000,
+        ps: make_player_state(0, 3000, [0.0, 0.0, 24.0], 100, 25),
+        entities: vec![
+            local_player_ent,
+            make_event_entity(60, EV_BULLET_HIT_WALL, 0, [120.0, 0.0, 24.0], [0.0; 3], 2),
+            make_event_entity(61, EV_BULLET_HIT_FLESH, 0, [140.0, 0.0, 24.0], [0.0; 3], 2),
+            make_event_entity(
+                62,
+                EV_PLAYER_TELEPORT_IN,
+                0,
+                [160.0, 0.0, 24.0],
+                [0.0; 3],
+                0,
+            ),
+        ],
+        ..CgameSnapshot::default()
+    };
+    runtime.ingest_parsed_snapshot(snap);
+
+    let mut predictor = NoOpPredictor;
+    let rep = runtime.draw_active_frame(3000, &[], None, &mut predictor, &mut renderer);
+
+    assert_eq!(
+        rep.local_events_count, 4,
+        "all 4 entity events must be dispatched"
+    );
+    let banner = runtime
+        .pickup_banner
+        .as_ref()
+        .expect("EV_ITEM_PICKUP on local player must set pickup_banner");
+    assert_eq!(
+        banner.name, "Rocket Launcher",
+        "item index 12 must map to Rocket Launcher"
+    );
+    assert!(
+        banner.icon.is_valid(),
+        "Rocket Launcher pickup banner must have a valid icon handle"
+    );
+    assert_eq!(
+        runtime.local_entities.len(),
+        3,
+        "bullet wall hit, bullet flesh hit, and teleport-in must spawn 3 local entities"
+    );
+    assert!(
+        runtime
+            .last_effects
+            .iter()
+            .any(|eff| matches!(eff, CgameEffect::SpawnTeleportEffect { .. })),
+        "last_effects must record SpawnTeleportEffect"
+    );
+
+    // Advance beyond all effect lifetimes (300..600ms) -> all 3 local entities expire cleanly.
+    let snap_later = CgameSnapshot {
+        server_time: 4000,
+        ps: make_player_state(0, 4000, [0.0, 0.0, 24.0], 100, 25),
+        ..CgameSnapshot::default()
+    };
+    runtime.ingest_parsed_snapshot(snap_later);
+    let _ = runtime.draw_active_frame(4000, &[], None, &mut predictor, &mut renderer);
+    assert!(
+        runtime.local_entities.is_empty(),
+        "local entities must expire once render_time_ms >= end_time"
+    );
+}
+
+#[test]
+fn marks_pool_and_inactive_snapshots_behave_accurately() {
+    let mut renderer = make_synthetic_renderer(640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+    let mut predictor = NoOpPredictor;
+
+    // Inactive snapshot (`SNAPFLAG_NOT_ACTIVE`) is skipped by SnapshotTimeline.
+    let inactive = CgameSnapshot {
+        snap_flags: SNAPFLAG_NOT_ACTIVE,
+        server_time: 500,
+        ps: make_player_state(0, 500, [0.0; 3], 100, 0),
+        ..CgameSnapshot::default()
+    };
+    runtime.ingest_parsed_snapshot(inactive);
+    let skipped = runtime.draw_active_frame(500, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        skipped.entities_submitted, 0,
+        "SNAPFLAG_NOT_ACTIVE snapshot must not submit entities"
+    );
+
+    // Add a persistent impact mark polygon directly into MarkPolyPool and verify submission + expiry.
+    let mark_shader = runtime.effect_media.energy_mark;
+    let tri = vec![
+        PolyVert {
+            xyz: [100.0, -8.0, 0.0],
+            st: [0.0, 0.0],
+            modulate: [255, 255, 255, 255],
+        },
+        PolyVert {
+            xyz: [100.0, 8.0, 0.0],
+            st: [1.0, 0.0],
+            modulate: [255, 255, 255, 255],
+        },
+        PolyVert {
+            xyz: [100.0, 0.0, 16.0],
+            st: [0.5, 1.0],
+            modulate: [255, 255, 255, 255],
+        },
+    ];
+    let _ = runtime.marks.add_mark_poly(
+        mark_shader,
+        1000,
+        MarkFadeMode::AlphaFade,
+        [255, 255, 255, 255],
+        tri,
+    );
+
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps: make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0),
+        ..CgameSnapshot::default()
+    });
+    renderer.begin_frame(StereoFrame::Center);
+    let active_rep = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+    let _ = renderer.end_frame();
+    assert_eq!(
+        active_rep.marks_drawn, 1,
+        "active mark polygon must be submitted and reported in marks_drawn"
+    );
+    assert!(
+        renderer.last_frame_stats().triangles_drawn > 0,
+        "mark polygon must produce triangles in Q3Renderer<MockGl>"
+    );
+
+    // After MARK_TOTAL_TIME (10_000 ms), mark expires cleanly.
+    let expired_time = 1000 + MARK_TOTAL_TIME + 100;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: expired_time,
+        ps: make_player_state(0, expired_time, [0.0, 0.0, 24.0], 100, 0),
+        ..CgameSnapshot::default()
+    });
+    let expired_rep =
+        runtime.draw_active_frame(expired_time, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        expired_rep.marks_drawn, 0,
+        "expired mark polygon must not be drawn"
+    );
+}
+
+#[test]
+fn intermission_and_fixed_fov_match_q3a_rules() {
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let config = CgRuntimeConfig {
+        fov: 120.0,
+        ..CgRuntimeConfig::default()
+    };
+    let mut runtime = CgRuntime::init(config, &mut renderer);
+
+    let mut gs = CgameGameState::new();
+    let serverinfo = format!("\\mapname\\q3tourney2\\g_gametype\\3\\dmflags\\{DF_FIXED_FOV}");
+    assert!(
+        gs.set_configstring(CS_SERVERINFO, &serverinfo),
+        "setting CS_SERVERINFO with DF_FIXED_FOV must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_PLAYERS, "\\n\\RedLead\\t\\1"),
+        "setting CS_PLAYERS+0 red player must succeed"
+    );
+    assert!(
+        gs.set_configstring(CS_PLAYERS + 1, "\\n\\BlueLead\\t\\2"),
+        "setting CS_PLAYERS+1 blue player must succeed"
+    );
+    runtime.ingest_gamestate(&gs);
+    assert_eq!(
+        runtime.scoreboard.gametype,
+        GameType::Team,
+        "g_gametype 3 must map to GameType::Team"
+    );
+    assert_eq!(
+        runtime.client_info(0).map(|c| c.team),
+        Some(Team::Red),
+        "t=1 must map to Team::Red"
+    );
+    assert_eq!(
+        runtime.client_info(1).map(|c| c.team),
+        Some(Team::Blue),
+        "t=2 must map to Team::Blue"
+    );
+
+    let mut predictor = NoOpPredictor;
+
+    // Regular gameplay frame: DF_FIXED_FOV locks 4:3 fov_x to 90 degrees despite config.fov = 120.
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps: make_player_state(0, 1000, [0.0; 3], 100, 0),
+        ..CgameSnapshot::default()
+    });
+    let normal_rep = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+    let refdef = runtime
+        .last_refdef
+        .clone()
+        .expect("refdef must exist after active frame");
+    assert!(
+        (refdef.fov_x - 90.0).abs() < 1e-2,
+        "DF_FIXED_FOV must lock 4:3 fov_x to 90.0 degrees, got {}",
+        refdef.fov_x
+    );
+
+    // Intermission (via CS_INTERMISSION + PM_INTERMISSION) auto-renders scoreboard without explicit toggle.
+    let mut inter_ps = make_player_state(0, 2000, [0.0; 3], 100, 0);
+    inter_ps.pm_type = PM_INTERMISSION;
+    runtime.queue_server_command(format!("cs {CS_INTERMISSION} \"1\""));
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 2000,
+        ps: inter_ps,
+        ..CgameSnapshot::default()
+    });
+    let inter_rep = runtime.draw_active_frame(2000, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        runtime.intermission, 1,
+        "cs CS_INTERMISSION 1 must set intermission flag"
+    );
+    assert!(
+        inter_rep.hud_stats.total() > normal_rep.hud_stats.total(),
+        "intermission must automatically draw scoreboard overlay ({} vs {})",
+        inter_rep.hud_stats.total(),
+        normal_rep.hud_stats.total()
+    );
+}
+
+#[derive(Default)]
+struct DemoPlaybackTotals {
+    gamestate_ingested: bool,
+    live_snapshots_fed: usize,
+    total_transitions: usize,
+    total_entities_submitted: usize,
+    total_local_events: usize,
+    total_hud_draws: usize,
+    total_3d_surfs: usize,
+    total_3d_tris: usize,
+    total_2d_cmds: usize,
+}
+
+fn drive_demo_playback(
+    demo_bytes: &[u8],
+    pak_set: &PakSet,
+    runtime: &mut CgRuntime,
+    renderer: &mut Q3Renderer<MockGl>,
+    max_snapshots: usize,
+) -> Result<DemoPlaybackTotals, String> {
+    let mut demo_reader = DemoReader::new(demo_bytes);
+    let mut parser = ClientMessageParser::new();
+    let mut predictor = NoOpPredictor;
+    let mut clip_map: Option<ClipMap> = None;
+    let mut totals = DemoPlaybackTotals::default();
+
+    while totals.live_snapshots_fed < max_snapshots {
+        let Some(packet) = demo_reader
+            .next_packet()
+            .map_err(|err| format!("read demo packet failed: {err}"))?
+        else {
+            break;
+        };
+
+        let outcome = parser
+            .parse_server_message(&packet.data, packet.sequence)
+            .map_err(|err| format!("parse server message failed: {err}"))?;
+
+        if outcome.received_gamestate {
+            runtime.ingest_gamestate(&parser.game_state);
+            totals.gamestate_ingested = true;
+
+            if !runtime.server_info.map_path.is_empty()
+                && let Ok(Some(bsp_bytes)) = pak_set.read_file(&runtime.server_info.map_path)
+            {
+                clip_map = ClipMap::load(&bsp_bytes).ok();
+            }
+        }
+
+        if let Some(parsed_snap) = outcome.snapshot {
+            let cmds: Vec<String> = outcome
+                .server_commands
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect();
+            let render_time = parsed_snap.server_time;
+            let cg_snap = parsed_snap.to_cgame_snapshot(parser.server_command_sequence);
+
+            if cmds.is_empty() {
+                runtime.ingest_parsed_snapshot(cg_snap);
+            } else {
+                runtime.ingest_parsed_snapshot_with_commands(cg_snap, cmds);
+            }
+
+            let report = render_one_frame(
+                runtime,
+                renderer,
+                &mut predictor,
+                render_time,
+                clip_map.as_ref(),
+            );
+            let stats = renderer.last_frame_stats();
+            totals.live_snapshots_fed += 1;
+            totals.total_transitions += report.snapshots_transitioned;
+            totals.total_entities_submitted += report.entities_submitted;
+            totals.total_local_events += report.local_events_count;
+            totals.total_hud_draws += report.hud_stats.total();
+            totals.total_3d_surfs += stats.draw_surfs_rendered;
+            totals.total_3d_tris += stats.triangles_drawn;
+            totals.total_2d_cmds += stats.cmds_2d_drawn;
+        }
+    }
+
+    Ok(totals)
+}
+
+#[test]
+fn baseq3_four_dm68_end_to_end_native_cgame_playback_if_present() {
+    let basedir = Path::new(DEFAULT_BASEDIR);
+    let pak0_path = basedir.join("pak0.pk3");
+    if !pak0_path.is_file() {
+        eprintln!(
+            "skipping baseq3 four.dm_68 native CgRuntime playback test: {} missing",
+            pak0_path.display()
+        );
+        return;
+    }
+
+    let Ok(opened_paks) = PakSet::open(basedir) else {
+        eprintln!(
+            "skipping baseq3 four.dm_68 native CgRuntime playback test: failed opening {}",
+            basedir.display()
+        );
+        return;
+    };
+    let Ok(Some(demo_bytes)) = opened_paks.read_file("demos/four.dm_68") else {
+        eprintln!(
+            "skipping baseq3 four.dm_68 native CgRuntime playback test: demos/four.dm_68 not in pak"
+        );
+        return;
+    };
+
+    let pak_set = Arc::new(opened_paks);
+    let mut renderer = Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&pak_set), 640, 480)
+        .expect("construct Q3Renderer<MockGl> from baseq3 PakSet");
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+    let totals = drive_demo_playback(&demo_bytes, &pak_set, &mut runtime, &mut renderer, 40)
+        .expect("drive 40 live frames from demos/four.dm_68");
+
+    assert!(
+        totals.gamestate_ingested && !runtime.server_info.map_name.is_empty(),
+        "demos/four.dm_68 must yield gamestate with a non-empty map name"
+    );
+    assert!(
+        renderer.world().is_some(),
+        "CgRuntime must load the real BSP world ({}) into Q3Renderer",
+        runtime.server_info.map_path
+    );
+    assert_eq!(
+        totals.live_snapshots_fed, 40,
+        "expected to feed 40 live demo snapshots from demos/four.dm_68"
+    );
+    assert!(
+        totals.total_transitions >= 35 && totals.total_entities_submitted > 0,
+        "expected >=35 transitions ({}) and submitted entities ({})",
+        totals.total_transitions,
+        totals.total_entities_submitted
+    );
+    assert!(
+        totals.total_3d_surfs > 0 && totals.total_3d_tris > 0,
+        "real Q3A demo frames must render 3D geometry (surfs={}, tris={})",
+        totals.total_3d_surfs,
+        totals.total_3d_tris
+    );
+    assert!(
+        totals.total_hud_draws > 0 && totals.total_2d_cmds == totals.total_hud_draws,
+        "native 2D HUD must draw through Q3Renderer<MockGl> (hud={}, cmds_2d={})",
+        totals.total_hud_draws,
+        totals.total_2d_cmds
+    );
+
+    let draw_arrays_calls = renderer
+        .gl_state()
+        .gl()
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, GlCall::DrawArraysStage { .. }))
+        .count();
+    assert!(
+        draw_arrays_calls > 100,
+        "expected >100 MockGl DrawArraysStage calls across 40 frames, got {draw_arrays_calls} (local_events={})",
+        totals.total_local_events
+    );
+
+    runtime.shutdown();
+    assert!(
+        !runtime.is_initialized(),
+        "runtime must shut down cleanly after 40 live demo frames"
+    );
+}
