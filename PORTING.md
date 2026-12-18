@@ -92,7 +92,8 @@ after the window is proven on real assets.
 | `code/qcommon/q_shared.c` `Com_SkipCharset`/`Com_SkipTokens` | `crates/qcommon/src/q_shared.rs` `com_skip_charset`, `com_skip_tokens` | ported (offsets; C string terminates at NUL) |
 | `code/botlib/be_ai_gen.c` (`GeneticSelection`, `GeneticParentsAndChildSelection`) | `crates/botlib/src/genetic.rs` | ported deterministic weighted selection; C's `random() * numranks` fallback is UB, Rust uses a caller-supplied fallback seed |
 | `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory`/`l_precomp`/`l_script`/`l_struct` ported in `memory.rs`, `precomp.rs`, `script.rs`, `structs.rs` |
-| `code/botlib/aasfile.h` header/lump structs and header portion of `be_aas_file.c` `AAS_LoadAASFile` | `crates/botlib/src/aas_file.rs` (`AasFile`, `LumpKind`, checked descriptors and borrowed lump slices) | AAS v4/v5 header, checksum, XOR handling and 14-lump directory only; C-sized record alignment checked. Record decoding, checksum policy, filesystem loading and `aasworld` remain deferred. |
+| `code/botlib/aasfile.h` header/lump structs and header portion of `be_aas_file.c` `AAS_LoadAASFile` | `crates/botlib/src/aas_file.rs` (`AasFile`, `LumpKind`, checked descriptors and borrowed lump slices) | AAS v4/v5 header, checksum, XOR handling and 14-lump directory; C-sized record alignment checked. Filesystem loading and `aasworld` remain deferred. |
+| AAS lump record layouts in `code/botlib/aasfile.h` and `AAS_SwapAASData` in `be_aas_file.c` | `crates/botlib/src/aas_data.rs` (`AasData::decode`, typed record structs) | Owns typed vectors for all fourteen lumps, decoding little-endian fields and preserving f32 bit patterns. Reachability `face_num` and `edge_num` stay raw/opaque; its `u16` travel time is read at byte 40 and the C alignment padding bytes are ignored. Cross-record validation is a separate `AasData::validate` API. |
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
 | `code/qcommon/vm_interpreted.c` (`VM_PrepareInterpreter`, `VM_CallInterpreted`, 60 opcodes) | `crates/qcommon/src/vm.rs` (`Vm`, `prepare_interpreter`, `call_interpreted`) | ported portable QVM interpreter (bytecode expansion/jump translation, integer/float ops, branches, calls, syscalls, stack frames, block copy); native JIT path in `vm.c` remains deferred |
@@ -151,6 +152,7 @@ after the window is proven on real assets.
   | `md5_file`: files 0..5000 bytes, length limits, prefixes (incl NUL) | 140 comparisons | 0 |
   | `botlib` leaf: CRC init/byte/string/continue, libvar parser/CRUD, deterministic genetic selection/parents | 61 comparisons | 0 |
   | AAS header/lump reader: v4/v5 and XOR, 14 lump descriptors, record size alignment and malformed extents | Three asset-independent unit tests; separate q3dm1 C probe compares version/checksum/14 descriptors | 0 differences |
+  | AAS typed records and graph validation: all fourteen C lump layouts, little-endian decode, float bit preservation, reference/span/index checks, root and node cycles | 2 decoder tests + 1 C differential fixture (69 scalar fields × v4/v5) + 8 validator tests, including 39 installed PK3 maps | 0 differences across 138 scalar comparisons |
   | `q_shared` skip charset/tokens (inputs/seps incl NUL, token counts -1..4; 47 C-UB past-NUL cases skipped) | 443 comparisons | 0 |
   | `cm_polylib`: base windings, clip/chop across planes/eps, plane/area/bounds/center/reverse/side/hull/colinear | 2,863 comparisons | 0 |
   | `net_ip`: 8 address types squared, IPv4/IPv6 bytes, masks -5..200, ports, local/string/LAN/numeric-parse checks | 25,131 comparisons | 0 |
@@ -634,6 +636,47 @@ rejected instead of being read or silently truncated. This slice validates the
 header and byte ranges only; it does not establish parity for AAS graph
 interpretation or bot routing.
 
-HW20 verification: workspace build, debug/release suites (267 passed each),
-Clippy and formatting checks pass. The separate q3dm1 C probe compares 14
-descriptors with 0 differences.
+HW20 verification at that milestone: workspace build and debug/release suites
+reported 267 passed each; Clippy and formatting checks passed. The separate
+q3dm1 C probe compares 14 descriptors with 0 differences.
+
+### HW21 — typed AAS record decoding
+
+`crates/botlib/src/aas_data.rs` decodes all fourteen validated lumps into owned
+Rust vectors with the C fields represented directly. Integer and float values
+are read from little-endian bytes; `f32::from_bits` preserves NaN payloads and
+signed zero. `AasReachability` retains `face_num` and `edge_num` as raw C fields
+because their meaning depends on travel type; `travel_time` is decoded as
+`u16`, and the two bytes of C struct alignment padding are ignored. Record
+decoding is `AasData::decode(&AasFile)`; graph/index constraints are handled by
+the distinct `AasData::validate` API rather than by decoding.
+
+Validation requires a root node at index 1 and area-settings coverage for all
+areas. It checks edge-to-vertex references; face planes, edge spans and signed
+edge references, and nonzero front/back area references; area face spans and
+signed face references; area-settings reachability spans and positive cluster /
+negative portal references; nonzero reachability area references; portal
+area/cluster references and nonnegative cluster ordinals; nonnegative cluster
+counts, portal-index spans and direct positive portal references; and node
+plane/child references plus cycles. Portal-index entries are ordinary direct
+indices, not signed face/edge references. Node child zero remains
+the C solid leaf, positive children reference nodes, and negative children
+reference nonzero areas with corresponding area settings. Checks cover every
+live record, including records not reachable from the root, and every stored
+index entry is checked linearly. Tables with C dummy records skip record zero;
+index arrays are checked at all offsets. Reachability `face_num` and `edge_num`
+are intentionally opaque because travel types reuse them for non-index data.
+Node cycles are detected iteratively.
+
+Two asset-independent decoder tests cover all lump types and reachability
+padding/float bit patterns. A generated v4/v5 fixture is compared to C
+`AAS_SwapAASData`: 69 scalar values per version, 138 scalar comparisons total,
+zero differences. Eight validation tests cover dummy/sentinel and reference
+rules, spans, signed-index overflow, area/settings coverage, portal ordinals,
+iterative cycle detection, and the asset-gated local PK3 corpus (39 AAS maps
+decoded and validated). The C reference swap probe passed with ASan and UBSan
+enabled, with leak detection disabled for the legacy C harness.
+
+HW21 verification: targeted botlib tests, Clippy, workspace build, and format
+checks pass. Full debug and release workspace suites each report 278 passed,
+zero failed, and zero ignored.

@@ -1,8 +1,8 @@
 //! Borrowed byte-slice reader for the Quake III AAS v4/v5 header and its 14 lumps.
 //!
 //! C correspondence: `aas_header_t`, `aas_lump_t`, `AAS_DData`, and the ordered
-//! lump loads in `be_aas_file.c`. Record decoding/endian swapping is a follow-up;
-//! this module validates nonempty lump boundaries and exposes checked raw slices.
+//! lump loads in `be_aas_file.c`. This module validates nonempty lump boundaries
+//! and exposes checked raw slices; typed owned record decoding is in `aas_data`.
 //! It preserves C overlap acceptance and zero-length offset behavior; for nonempty
 //! lumps it rejects out-of-file extents and partial records that C would read or
 //! count unsafely/truncate.

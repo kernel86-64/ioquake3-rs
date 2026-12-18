@@ -1,6 +1,9 @@
 //! Ported botlib leaf modules from ioquake3.
 
+pub mod aas_data;
 pub mod aas_file;
+mod aas_validate;
+pub use aas_validate::AasValidationError;
 pub mod crc;
 mod crc_table;
 pub mod genetic;
