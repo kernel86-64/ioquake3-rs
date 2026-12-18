@@ -5,6 +5,7 @@ pub mod bg_pmove;
 pub mod bg_public;
 pub mod bg_slidemove;
 pub mod g_active;
+pub mod g_client;
 pub mod g_combat;
 pub mod g_items;
 pub mod g_mem;
