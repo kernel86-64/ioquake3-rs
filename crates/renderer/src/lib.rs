@@ -9,6 +9,7 @@ pub mod font;
 pub mod frustum;
 pub mod gl2_fbo;
 pub mod gl2_math;
+pub mod gl2_vbo;
 pub mod gl_state;
 pub mod image_loaders;
 pub mod image_proc;
