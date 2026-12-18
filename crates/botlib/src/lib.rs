@@ -3,6 +3,7 @@
 pub mod aas_data;
 pub mod aas_entity;
 pub mod aas_file;
+pub mod aas_move;
 pub mod aas_route;
 pub mod aas_routealt;
 pub use aas_route::{
