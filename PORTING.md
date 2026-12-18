@@ -826,3 +826,29 @@ Ported 15 parallel subsystems across `renderer`, `botlib`, `cgame`, `server`, `s
   - Visually inspected 1280x720 release PNG screenshots rendered on real local Q3A assets: `q3dm1`, `q3dm6`, `q3dm7`, `q3dm17`, `q3tourney1`, `q3ctf1` (verified smooth Bezier patch arches, scrolling sky clouds, `animMap` flame torches, multitexture lightmaps, brush submodels, LightGrid-lit MD3s, `RF_DEPTHHACK` viewmodel), and the `ui.qvm` main menu + 3D flaming `banner5.md3` logo.
   - `cargo fmt --all -- --check`: clean; `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
   - Debug and release workspace test suites each passed **570 passed, 0 failed, 0 ignored** (69 test suites).
+
+## HW28 — Full Core Engine Wave (75 Subagents), Playable HUD/Weapons/Bots/Audio, `ioq3ded`, Live Cvars & Cross-Play (Protocol 68/71)
+
+Completed a massive 75-subagent parallel porting wave covering the core `baseq3` architecture across all 9 Rust crates (**329,670 Rust LOC**: `205,845 src/` + `123,825 tests/`, **86 small atomic commits** since HW27):
+- **`crates/client` (`ioquake3` real-3D client)**:
+  - Authentic Q3A 2D HUD (`hud.rs`: `gfx/2d/numbers/*`, status bar, 9-slot weapon bar, crosshair, timer/FPS/frags, 3s pickup banner, damage vignette, center-print frag announcements).
+  - Real 9-weapon shooting (`weapons.rs`: hitscan Gauntlet/MG/SG/Railgun/LG + ballistic Rocket/Grenade/Plasma/BFG, explosions, rocket-jump knockback, wall impact marks via `mark_fragments`, `tag_flash` muzzle flashes — also fixed pre-existing `PLANE_NON_AXIAL` bug in `crates/renderer/src/marks.rs:273`).
+  - Real map triggers/pickups (`world_sim.rs`: jump pads, teleporters, hurt volumes, timed respawns) + fixed ESC-in-main-menu bug (`CA_DISCONNECTED` keeps `UIMENU_MAIN`).
+  - 3D SDL2 audio host (`audio.rs` backed by `ioq3-sound::dma::SoundSystem` with live `s_volume`).
+  - Articulated 3D AI arena bots (`bots.rs`: `Sarge`, `Visor`, `Anarki`, `Major`, `Crash` with `lower`/`upper`/`head`+weapon MD3s via `tag_torso`/`tag_head`/`tag_weapon`, `bg_pmove`, LOS combat, hitscan/splash damage, frag scoring, 3s respawn; `--bots N`, `/addbot`, `/kick`).
+  - Non-blocking UDP cross-play client (`net_client.rs` + `/connect <host[:port]>`): auto-negotiates **Protocol 68 (Quake III Arena 1.32b/c)** and **Protocol 71 (ioquake3)**, parses `sv_serverid`/`mapname` from `SVC_GAMESTATE`, sends keyed delta `CLC_MOVE` packets, verified live over localhost UDP against `ioq3ded` on `q3dm1.bsp` + `vm/qagame.qvm`.
+  - Live interactive console & cvars (`console.rs`, `platform.rs`): bare `/cvar [value]` queries/assignments, Tab-completion for commands + cvars, live `r_picmip` texture downsampling (with `NoMipmap` HUD staying crisp), `r_fastsky`, `r_overBrightBits`/`r_mapOverBrightBits`, `cg_fov`, `sensitivity`, `s_volume`, `vid_restart`, `god`/`noclip`/`give`/`kill`/`status`/`say`, and `exec`/`writeconfig` (`q3config.cfg`). Visually verified 1280×720 `--release` screenshots (HUD, Railgun decals, Rockets, UI main menu, `r_picmip 5` + `cg_fov 110` + `addbot sarge` + `status`).
+- **`crates/server` (`ioq3-server` + standalone `ioq3ded` binary)**: `sv_init`, `sv_ccmds`, `sv_client` (`ProtocolCompat::Legacy` 68 & `Modern` 71), `sv_main`, `sv_bot` (RCON), `sv_rotation` (CIDR `serverbans.dat` + `vstr` map rotation), `sv_loopback`, `dedicated` (live UDP runtime + master heartbeats), and `src/bin/ioq3ded.rs` (`--protocol 68|71`, `+map`, `--port`, `--ticks`).
+- **`crates/cgame`**: `cl_keys`, `cl_input`, `cl_main`, `cg_draw`, `cg_localents`, `cg_weapons` (all 23 player `animation.cfg`s), `cg_view`, `cg_snapshot`, `cg_ents`, `cg_effects`, `cg_main`, `cl_avi`, `cl_demo_rec` (all 1,262 packets of `four.dm_68`), `cg_newdraw`, and unified native `cg_runtime::CgRuntime` (plays real `demos/four.dm_68` into `Q3Renderer<MockGl>` without `cgame.qvm`).
+- **`crates/game`**: `g_active`, `g_client`, `g_team`, `g_main`, `g_bot`, `g_target`, `g_svcmds`, `ai_main`, `ai_team`, `ai_vcmd`, `g_holdables`, `g_cmd_handlers`, and `match_sim` (headless multi-bot FFA/CTF arena matches on `q3dm1`/`q3dm17`/`q3ctf1`).
+- **`crates/botlib`**: `aas_reach` (all 39 `.aas` maps), `aas_debug`, `ai_char` (all 32 bots), `ai_chat_engine` (all 22 chat files), `ai_goal`, `ai_move`, `ai_evolution` (fuzzy-weight serialization + genetic evolution), and unified `botlib_api::BotlibExport`.
+- **`crates/qcommon`**: `com_frame`, `vfs` (bit-exact `pak0..pak8` MD4 CRCs for `sv_pure 1`), `hunk`, `loopback`, `paks_download` (`SVC_DOWNLOAD = 6`), `master`, `config_io` (`q3config.cfg`), `vm_disasm` (QVM disassembler + static verifier verified on 588k+ real QVM instructions), and `sys`.
+- **`crates/renderer`**: `effects`, `r_cmds`, `bsp_vis`, `animation`, `image_loaders`, `sky_portal`, `skin_tags`, plus live `Q3Renderer::set_picmip` and `Q3Renderer::set_fastsky`.
+- **`crates/sound`**: `wavelet`, `music`, `openal` (`MockAl` + OpenAL 3D spatial backend), and `codec_stream` (streaming WAV/PCM + LRU cache).
+- **`crates/q3ui`**: `menus`, `setup_menus`, `sp_menus`, `extra_menus`, and `ui_players` (3D player preview animator across all 23 baseq3 `animation.cfg`s).
+- **Cross-play roadmap commitment**: First-class wire compatibility with original Quake III Arena 1.32b/c (protocol `68`) and ioquake3 (protocol `71`), including `sv_pure 1` pak checksums and live UDP `ioq3ded` ↔ original client / Rust `ioquake3` ↔ original server.
+- **Full Workspace Verification Gate**:
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --offline --all-targets --all-features -- -D warnings`: **0 warnings**.
+  - Debug `cargo test --offline --all-targets --all-features`: **1,697 passed, 0 failed, 0 ignored** (139 test suites).
+  - Release `cargo test --offline --release --all-targets --all-features`: **1,697 passed, 0 failed, 0 ignored** (139 test suites).
