@@ -15,5 +15,6 @@ pub mod shader;
 pub mod shadows;
 pub mod sky;
 pub mod types;
+pub mod world;
 
 pub use types::*;
