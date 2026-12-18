@@ -390,6 +390,22 @@ impl RenderWorld {
         shaders: &mut ShaderRegistry,
         map_overbright_bits: u8,
     ) -> Result<Self, WorldError> {
+        Self::load_with_images(bsp_bytes, shaders, map_overbright_bits, &|_| false)
+    }
+
+    /// Parse an IBSP v46 buffer into a [`RenderWorld`], using `image_exists` to
+    /// instantiate implicit image-backed shaders when no explicit `.shader` script exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorldError`] if the header, magic, version, lump ranges,
+    /// lump alignments, or cross-lump indices are invalid.
+    pub fn load_with_images(
+        bsp_bytes: &[u8],
+        shaders: &mut ShaderRegistry,
+        map_overbright_bits: u8,
+        image_exists: &dyn Fn(&str) -> bool,
+    ) -> Result<Self, WorldError> {
         let lumps = parse_header(bsp_bytes)?;
         let overbright_shift = map_overbright_bits.min(MAX_OVERBRIGHT_SHIFT);
 
@@ -415,6 +431,7 @@ impl RenderWorld {
             fogs.len(),
             overbright_shift,
             shaders,
+            image_exists,
         )?;
         stitch_all_patches(&mut surfaces, &mut surface_meta);
         fix_shared_vertex_lod_error(&mut surfaces, &surface_meta);
@@ -1609,6 +1626,7 @@ fn resolve_shader(
     shader_num: i32,
     lightmap_num: i32,
     shaders: &mut ShaderRegistry,
+    image_exists: &dyn Fn(&str) -> bool,
 ) -> Result<(QHandle, CullType, u32), WorldError> {
     let Ok(idx) = usize::try_from(shader_num) else {
         return Err(WorldError::InvalidIndex {
@@ -1622,7 +1640,12 @@ fn resolve_shader(
         index: shader_num,
         limit: bsp_shaders.len(),
     })?;
-    let shader_idx = shaders.find_shader(&bsp_shader.name, lightmap_num, MipMode::MipMap);
+    let shader_idx = shaders.find_shader_with_images(
+        &bsp_shader.name,
+        lightmap_num,
+        MipMode::MipMap,
+        image_exists,
+    );
     let cull_type = shaders.get(shader_idx).cull_type;
     let handle_raw = i32::try_from(shader_idx).map_err(|_err| WorldError::InvalidIndex {
         kind: "shader handle",
@@ -1660,6 +1683,7 @@ struct SurfaceLoadCtx<'a> {
     bsp_shaders: &'a [BspShader],
     fog_table_len: usize,
     overbright_shift: u8,
+    image_exists: &'a dyn Fn(&str) -> bool,
 }
 
 impl SurfaceLoadCtx<'_> {
@@ -1669,8 +1693,13 @@ impl SurfaceLoadCtx<'_> {
         fog_index: usize,
         shaders: &mut ShaderRegistry,
     ) -> Result<(WorldSurface, SurfaceMeta), WorldError> {
-        let (shader_handle, cull_type, _) =
-            resolve_shader(self.bsp_shaders, ds.shader_num, ds.lightmap_num, shaders)?;
+        let (shader_handle, cull_type, _) = resolve_shader(
+            self.bsp_shaders,
+            ds.shader_num,
+            ds.lightmap_num,
+            shaders,
+            self.image_exists,
+        )?;
         let verts = read_verts_range(
             self.verts_lump,
             self.total_verts,
@@ -1712,8 +1741,13 @@ impl SurfaceLoadCtx<'_> {
         fog_index: usize,
         shaders: &mut ShaderRegistry,
     ) -> Result<(WorldSurface, SurfaceMeta), WorldError> {
-        let (shader_handle, cull_type, surface_flags) =
-            resolve_shader(self.bsp_shaders, ds.shader_num, ds.lightmap_num, shaders)?;
+        let (shader_handle, cull_type, surface_flags) = resolve_shader(
+            self.bsp_shaders,
+            ds.shader_num,
+            ds.lightmap_num,
+            shaders,
+            self.image_exists,
+        )?;
         if (surface_flags & SURF_NODRAW) != 0 {
             return Ok((
                 WorldSurface::Grid {
@@ -1780,8 +1814,13 @@ impl SurfaceLoadCtx<'_> {
         fog_index: usize,
         shaders: &mut ShaderRegistry,
     ) -> Result<(WorldSurface, SurfaceMeta), WorldError> {
-        let (shader_handle, cull_type, _) =
-            resolve_shader(self.bsp_shaders, ds.shader_num, LIGHTMAP_BY_VERTEX, shaders)?;
+        let (shader_handle, cull_type, _) = resolve_shader(
+            self.bsp_shaders,
+            ds.shader_num,
+            LIGHTMAP_BY_VERTEX,
+            shaders,
+            self.image_exists,
+        )?;
         let verts = read_verts_range(
             self.verts_lump,
             self.total_verts,
@@ -1816,8 +1855,13 @@ impl SurfaceLoadCtx<'_> {
         fog_index: usize,
         shaders: &mut ShaderRegistry,
     ) -> Result<(WorldSurface, SurfaceMeta), WorldError> {
-        let (shader_handle, cull_type, _) =
-            resolve_shader(self.bsp_shaders, ds.shader_num, LIGHTMAP_BY_VERTEX, shaders)?;
+        let (shader_handle, cull_type, _) = resolve_shader(
+            self.bsp_shaders,
+            ds.shader_num,
+            LIGHTMAP_BY_VERTEX,
+            shaders,
+            self.image_exists,
+        )?;
         Ok((
             WorldSurface::Flare {
                 shader_handle,
@@ -1831,6 +1875,10 @@ impl SurfaceLoadCtx<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "surface lump loader threads borrowed BSP lump slices, shader registry, and image lookup callback"
+)]
 fn load_surfaces(
     surfs_lump: &[u8],
     verts_lump: &[u8],
@@ -1839,6 +1887,7 @@ fn load_surfaces(
     fog_table_len: usize,
     overbright_shift: u8,
     shaders: &mut ShaderRegistry,
+    image_exists: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<WorldSurface>, Vec<SurfaceMeta>), WorldError> {
     let count = check_aligned("surfaces", surfs_lump.len(), DSURFACE_SIZE)?;
     let ctx = SurfaceLoadCtx {
@@ -1849,6 +1898,7 @@ fn load_surfaces(
         bsp_shaders,
         fog_table_len,
         overbright_shift,
+        image_exists,
     };
 
     let mut surfaces = Vec::with_capacity(count);
