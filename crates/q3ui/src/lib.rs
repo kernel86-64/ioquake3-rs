@@ -7,6 +7,7 @@ pub mod field_menu;
 pub mod gameinfo;
 pub mod menus;
 pub mod qmenu;
+pub mod server_browser;
 pub mod setup_menus;
 pub mod sp_menus;
 pub mod ta_menu_parser;

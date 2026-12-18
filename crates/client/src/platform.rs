@@ -20,6 +20,7 @@ use ioq3_game::bg_public::{
 };
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
+use ioq3_q3ui::server_browser::ServerBrowserState;
 use ioq3_q3ui::ui_vm::{UiBackgroundTrackEvent, UiVmHost, UiVmRuntime};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
@@ -42,7 +43,6 @@ use crate::console::ConsoleState;
 use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
 };
-use crate::crossplay::{default_localhost_lan_targets, scan_lan_servers};
 use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
 use crate::hud::{
     CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudSnapshot, PICKUP_ICON_ARMOR,
@@ -52,6 +52,7 @@ use crate::item_models::{barrel_model_for_classname, model_for_classname};
 use crate::keybinds::{ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier};
 use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
+use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
 use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
     bob_metrics_from_ps, calc_fov_in_world, submit_view_weapon,
@@ -373,6 +374,8 @@ struct ClientSubsystems {
     demo_player: Option<ClientDemoPlayer>,
     keybinds: ClientKeyBinds,
     last_usercmd: UserCmd,
+    server_browser: ServerBrowserNet,
+    fallback_browser_state: ServerBrowserState,
 }
 
 impl ClientSubsystems {
@@ -382,6 +385,8 @@ impl ClientSubsystems {
             demo_player: None,
             keybinds: ClientKeyBinds::with_q3_defaults(),
             last_usercmd: UserCmd::default(),
+            server_browser: ServerBrowserNet::new(),
+            fallback_browser_state: ServerBrowserState::new(),
         }
     }
 
@@ -1744,9 +1749,26 @@ fn apply_bot_or_cheat_command(
     }
 }
 
+fn active_browser_state<'a>(
+    ui_runtime: &'a mut Option<UiVmRuntime<'_>>,
+    fallback: &'a mut ServerBrowserState,
+) -> &'a mut ServerBrowserState {
+    if let Some(runtime) = ui_runtime.as_mut() {
+        &mut runtime.host.server_browser
+    } else {
+        fallback
+    }
+}
+
+fn configured_master_servers(console: &ConsoleState) -> Vec<String> {
+    (1..=MAX_MASTER_SERVERS)
+        .map(|i| console.cvar_string(&format!("sv_master{i}")))
+        .collect()
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches demo playback and LAN browser commands across renderer, paks, UI VM, and subsystems"
+    reason = "dispatches demo playback and LAN/master browser commands across renderer, paks, UI VM, and subsystems"
 )]
 fn apply_demo_or_browser_command(
     lowered: &str,
@@ -1760,6 +1782,7 @@ fn apply_demo_or_browser_command(
     console: &mut ConsoleState,
     width_i32: i32,
     height_i32: i32,
+    now_i32: i32,
 ) -> bool {
     match lowered {
         "demo" => {
@@ -1807,26 +1830,27 @@ fn apply_demo_or_browser_command(
             true
         }
         "localservers" => {
-            console.print("Scanning local LAN servers (ports 27960..27963)...\n");
-            match scan_lan_servers(&default_localhost_lan_targets(), 150) {
-                Ok(servers) if servers.is_empty() => {
-                    console.print("No local servers found.\n");
-                }
-                Ok(servers) => {
-                    for srv in servers {
-                        console.print(&format!(
-                            "  {} | {} | map={} | {}/{} | proto={} | {}ms\n",
-                            srv.addr,
-                            srv.hostname,
-                            srv.mapname,
-                            srv.clients,
-                            srv.max_clients,
-                            srv.protocol,
-                            srv.ping_ms
-                        ));
-                    }
-                }
-                Err(err) => console.print(&format!("^1localservers scan failed: {err}\n")),
+            console.print("Scanning for servers on the local network (ports 27960..27963)...\n");
+            let state = active_browser_state(ui_runtime, &mut sub.fallback_browser_state);
+            sub.server_browser.start_local_servers(state);
+            true
+        }
+        "globalservers" => {
+            let masters = configured_master_servers(console);
+            let default_proto = console.cvar_int("protocol");
+            let state = active_browser_state(ui_runtime, &mut sub.fallback_browser_state);
+            let log = sub
+                .server_browser
+                .start_global_servers(state, rest, &masters, default_proto);
+            if !log.is_empty() {
+                console.print(&log);
+            }
+            true
+        }
+        "ping" => {
+            let state = active_browser_state(ui_runtime, &mut sub.fallback_browser_state);
+            if !sub.server_browser.ping_command(state, rest, now_i32) {
+                console.print("usage: ping [-4|-6] server\n");
             }
             true
         }
@@ -1856,6 +1880,52 @@ fn apply_music_command(
             true
         }
         _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connects multiplayer client and transitions UI/connection state"
+)]
+fn apply_connect_command(
+    rest: &str,
+    conn_state: &mut ClientConnState,
+    renderer: &mut Q3Renderer<SystemGl>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    width_i32: i32,
+    height_i32: i32,
+    now_i32: i32,
+) {
+    sub.disconnect_all();
+    let userinfo = ClientUserInfo {
+        name: console.cvar_string("name"),
+        model: console.cvar_string("model"),
+        ..ClientUserInfo::default()
+    };
+    match UdpClientSession::connect(rest, userinfo, now_i32) {
+        Ok(client) => {
+            let fov = console.cvar_float("cg_fov").clamp(30.0, 140.0);
+            let mp_cfg = MpWorldConfig {
+                screen_width: width_i32,
+                screen_height: height_i32,
+                fov,
+                ..MpWorldConfig::default()
+            };
+            sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
+            *conn_state = ClientConnState::Active;
+            console.close();
+            if let Some(runtime) = ui_runtime.as_mut() {
+                let _ = runtime.set_active_menu(UIMENU_NONE);
+                *ui_fullscreen = false;
+            }
+            console.print(&format!(
+                "Connecting to {rest} (auto-negotiating Q3 protocol 68/71)...\n"
+            ));
+        }
+        Err(err) => console.print(&format!("^1connect {rest} failed: {err}\n")),
     }
 }
 
@@ -1902,6 +1972,7 @@ fn apply_extended_host_command(
         console,
         width_i32,
         height_i32,
+        now_i32,
     ) {
         return;
     }
@@ -1913,30 +1984,18 @@ fn apply_extended_host_command(
                 Err(err) => console.print(&format!("{err}\n")),
             }
         }
-        "connect" => {
-            sub.disconnect_all();
-            let userinfo = ClientUserInfo {
-                name: console.cvar_string("name"),
-                model: console.cvar_string("model"),
-                ..ClientUserInfo::default()
-            };
-            match UdpClientSession::connect(rest, userinfo, now_i32) {
-                Ok(client) => {
-                    let fov = console.cvar_float("cg_fov").clamp(MIN_FOV, MAX_FOV);
-                    let mp_cfg = MpWorldConfig {
-                        screen_width: width_i32,
-                        screen_height: height_i32,
-                        fov,
-                        ..MpWorldConfig::default()
-                    };
-                    sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
-                    console.print(&format!(
-                        "Connecting to {rest} (auto-negotiating Q3 protocol 68/71)...\n"
-                    ));
-                }
-                Err(err) => console.print(&format!("^1connect {rest} failed: {err}\n")),
-            }
-        }
+        "connect" => apply_connect_command(
+            rest,
+            conn_state,
+            renderer,
+            sub,
+            ui_runtime,
+            ui_fullscreen,
+            console,
+            width_i32,
+            height_i32,
+            now_i32,
+        ),
         "vid_restart" => {
             let _ = sync_live_cvars(console, renderer, audio);
             match renderer.load_world_bytes(&map_world.bsp_bytes) {
@@ -2219,6 +2278,7 @@ pub(crate) fn run_window(
     );
     console.set_cvar_external("sensitivity", &format!("{}", config.sensitivity));
     console.set_cvar_external("cl_protocol", &config.protocol_version.to_string());
+    console.set_cvar_external("protocol", &config.protocol_version.to_string());
     console.set_columns(console_columns(width_i32, console.cvar_float("con_scale")));
     console.print(&format!(
         "ioquake3 (Rust real 3D) - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
@@ -2541,42 +2601,21 @@ pub(crate) fn run_window(
             session.pickup_time_ms = 0;
         }
 
-        let mut pending_ui_cmds: Vec<String> = Vec::new();
-        let mut refresh_error = None;
+        // 1. Drain UI commands queued by SDL input events BEFORE `UI_REFRESH`
+        // (matching `Cbuf_Execute` before `SCR_UpdateScreen` in authentic ioq3 so
+        // `globalservers` sets `numglobalservers = -1` before `ArenaServers_DoRefresh`).
         if let Some(runtime) = ui_runtime.as_mut() {
-            sync_console_cvars_to_host(&console, &mut runtime.host);
-            runtime.set_time_ms(now_i32);
-            match runtime.refresh(now_i32) {
-                Ok(_) => {
-                    drain_ui_sounds(runtime, &mut audio, paks);
-                    ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
-                    sync_host_cvars_to_console(&runtime.host, &mut console);
-                    for line in runtime.host.prints.drain(..) {
-                        console.print(&line);
-                    }
-                    drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
-                    for command in runtime.host.commands.drain(..) {
-                        console.exec_ui_command(&command);
-                        pending_ui_cmds.push(command);
-                    }
-                    sync_console_cvars_to_host(&console, &mut runtime.host);
-                }
-                Err(error) => {
-                    refresh_error = Some(error);
-                }
+            sync_host_cvars_to_console(&runtime.host, &mut console);
+            for line in runtime.host.prints.drain(..) {
+                console.print(&line);
+            }
+            for command in runtime.host.commands.drain(..) {
+                console.exec_ui_command(&command);
             }
         }
-        if let Some(error) = refresh_error {
-            eprintln!("ioquake3: UI refresh: {error}");
-            ui_runtime = None;
-            ui_fullscreen = false;
-            conn_state = ClientConnState::Active;
-        }
-
-        pending_ui_cmds.extend(console.drain_host_commands());
-        for cmd in &pending_ui_cmds {
+        for cmd in console.drain_host_commands() {
             if apply_host_command(
-                cmd,
+                &cmd,
                 &mut conn_state,
                 paks,
                 &mut renderer,
@@ -2594,6 +2633,76 @@ pub(crate) fn run_window(
             ) {
                 return Ok(());
             }
+        }
+
+        // 2. Pump non-blocking server browser UDP socket and async DNS completions
+        // before `UI_REFRESH` so newly arrived master lists and ping replies are
+        // visible to `ui.qvm` on this frame.
+        {
+            let browser_state =
+                active_browser_state(&mut ui_runtime, &mut sub.fallback_browser_state);
+            let _ = sub.server_browser.poll(browser_state, now_i32);
+        }
+
+        let mut refresh_error = None;
+        if let Some(runtime) = ui_runtime.as_mut() {
+            sync_console_cvars_to_host(&console, &mut runtime.host);
+            runtime.set_time_ms(now_i32);
+            match runtime.refresh(now_i32) {
+                Ok(_) => {
+                    drain_ui_sounds(runtime, &mut audio, paks);
+                    // Immediately transmit any `EXEC_NOW` ping / status probes queued
+                    // during `UI_REFRESH`.
+                    sub.server_browser
+                        .flush_outbox(&mut runtime.host.server_browser);
+                    ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
+                    sync_host_cvars_to_console(&runtime.host, &mut console);
+                    for line in runtime.host.prints.drain(..) {
+                        console.print(&line);
+                    }
+                    drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
+                    for command in runtime.host.commands.drain(..) {
+                        console.exec_ui_command(&command);
+                    }
+                    sync_console_cvars_to_host(&console, &mut runtime.host);
+                }
+                Err(error) => {
+                    refresh_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = refresh_error {
+            eprintln!("ioquake3: UI refresh: {error}");
+            ui_runtime = None;
+            ui_fullscreen = false;
+            conn_state = ClientConnState::Active;
+        }
+
+        for cmd in console.drain_host_commands() {
+            if apply_host_command(
+                &cmd,
+                &mut conn_state,
+                paks,
+                &mut renderer,
+                &mut map_world,
+                &mut session,
+                &mut sub,
+                &mut ui_runtime,
+                &mut ui_fullscreen,
+                &mut console,
+                &mut audio,
+                width_i32,
+                height_i32,
+                config.bot_skill,
+                now_i32,
+            ) {
+                return Ok(());
+            }
+        }
+        {
+            let browser_state =
+                active_browser_state(&mut ui_runtime, &mut sub.fallback_browser_state);
+            sub.server_browser.flush_outbox(browser_state);
         }
         let live_cvars = sync_live_cvars(&console, &mut renderer, &mut audio);
         let sensitivity = live_cvars.sensitivity;

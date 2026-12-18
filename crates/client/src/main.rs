@@ -13,6 +13,7 @@ mod keybinds;
 mod mp_world;
 mod net_client;
 mod platform;
+mod server_browser;
 mod view_bob;
 mod weapon_select;
 mod weapons;

@@ -65,6 +65,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "music",
     "nextdemo",
     "noclip",
+    "ping",
     "print",
     "quit",
     "say",
@@ -117,6 +118,13 @@ const DEFAULT_CVARS: &[(&str, &str)] = &[
     ("s_volume", "0.8"),
     ("s_musicvolume", "0.25"),
     ("cl_protocol", "68"),
+    ("protocol", "68"),
+    ("cl_maxPing", "800"),
+    ("sv_master1", "master.ioquake3.org"),
+    ("sv_master2", "master.quake3arena.com"),
+    ("sv_master3", "master.maverickservers.com"),
+    ("sv_master4", "master.q3retro.com"),
+    ("sv_master5", ""),
     ("name", "UnnamedPlayer"),
     ("model", "sarge"),
     ("sv_cheats", "1"),
@@ -856,7 +864,7 @@ impl ConsoleState {
                 true
             }
             "addbot" | "kick" | "give" | "exec" | "writeconfig" | "say" | "demo" | "bind"
-            | "unbind" => {
+            | "unbind" | "globalservers" | "ping" => {
                 let args = tokens[1..].join(" ");
                 if args.is_empty() {
                     self.host_commands.push(name.to_owned());
@@ -865,8 +873,8 @@ impl ConsoleState {
                 }
                 true
             }
-            "togglemenu" | "globalservers" | "d1" | "nextdemo" | "say_team" | "messagemode"
-            | "messagemode2" => true,
+            "togglemenu" | "d1" | "nextdemo" | "say_team" | "messagemode" | "messagemode2"
+            | "wait" => true,
             _ => false,
         }
     }

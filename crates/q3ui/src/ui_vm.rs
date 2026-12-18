@@ -10,6 +10,10 @@ use std::collections::{HashMap, HashSet};
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::vm::{Vm, VmError};
 
+use crate::server_browser::{
+    DEFAULT_MAX_PING_MS, ServerBrowserState, ServerVisibility, StatusBufferMode,
+};
+
 /// Captured `UI_R_DrawStretchPic` call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawCall {
@@ -64,6 +68,7 @@ pub struct UiVmHost {
     pub unhandled: Vec<i32>,
     pub keys_down: HashSet<i32>,
     pub entity_model: Option<i32>,
+    pub server_browser: ServerBrowserState,
     cvar_handles: HashMap<i32, String>,
     next_cvar_handle: i32,
     files: HashMap<i32, (Vec<u8>, usize)>,
@@ -230,7 +235,7 @@ impl UiVmHost {
     /// Create a fresh host with default 640x480 GL config and zeroed state.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut host = Self {
             time_ms: 1000,
             vid_width: 640,
             vid_height: 480,
@@ -240,7 +245,26 @@ impl UiVmHost {
             next_model: 1,
             cdkey: "2222222222222222".to_string(),
             ..Self::default()
-        }
+        };
+        host.set_cvar_from_string("protocol", "68");
+        host.set_cvar_from_string("cl_maxPing", "800");
+        host.set_cvar_from_string("sv_master1", "master.ioquake3.org");
+        host.set_cvar_from_string("sv_master2", "master.quake3arena.com");
+        host.set_cvar_from_string("sv_master3", "master.maverickservers.com");
+        host.set_cvar_from_string("sv_master4", "master.q3retro.com");
+        host
+    }
+
+    fn max_ping_ms(&self) -> i32 {
+        self.cvars
+            .get("cl_maxPing")
+            .map_or(DEFAULT_MAX_PING_MS, |c| {
+                if c.integer > 0 {
+                    c.integer
+                } else {
+                    DEFAULT_MAX_PING_MS
+                }
+            })
     }
 
     /// Set a cvar string value from the client console/sync path.
@@ -359,30 +383,107 @@ impl UiVmHost {
                 }
                 0
             }
-            17 | 23 | 24 | 28 | 35 | 45 | 47 | 56 | 64 | 68..=74 | 76..=80 | 83..=85 | 87 | 88 => 0,
-            46 | 65 => 0,
+            17 | 23 | 24 | 28 | 35 | 45 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
+            // UI_LAN_GETPINGQUEUECOUNT
+            46 => self.server_browser.get_ping_queue_count(),
+            // UI_LAN_CLEARPING
+            47 => {
+                self.server_browser.clear_ping(parms[1]);
+                0
+            }
+            // UI_LAN_GETPING
             48 => {
-                write_str(image, parms[2], mask, parms[3], "");
-                write_i32(image, parms[4], mask, 0);
+                let max_ping = self.max_ping_ms();
+                let (addr_str, ping_time) =
+                    self.server_browser
+                        .get_ping(parms[1], self.time_ms, max_ping);
+                write_str(image, parms[2], mask, parms[3], &addr_str);
+                write_i32(image, parms[4], mask, ping_time);
                 0
             }
+            // UI_LAN_GETPINGINFO
             49 => {
-                write_str(image, parms[2], mask, parms[3], "");
+                let info = self.server_browser.get_ping_info(parms[1]);
+                write_str(image, parms[2], mask, parms[3], &info);
                 0
             }
+            // UI_LAN_GETSERVERCOUNT
+            65 => self.server_browser.get_server_count(parms[1]),
+            // UI_LAN_GETSERVERADDRESSSTRING
             66 => {
-                write_str(image, parms[3], mask, parms[4], "");
+                let addr = self
+                    .server_browser
+                    .get_server_address_string(parms[1], parms[2]);
+                write_str(image, parms[3], mask, parms[4], &addr);
                 0
             }
+            // UI_LAN_GETSERVERINFO
             67 => {
-                write_str(image, parms[3], mask, parms[4], "");
+                let info = self.server_browser.get_server_info(parms[1], parms[2]);
+                write_str(image, parms[3], mask, parms[4], &info);
+                0
+            }
+            // UI_LAN_MARKSERVERVISIBLE
+            68 => {
+                self.server_browser.mark_server_visible(
+                    parms[1],
+                    parms[2],
+                    ServerVisibility::from_qbool(parms[3]),
+                );
+                0
+            }
+            // UI_LAN_UPDATEVISIBLEPINGS
+            69 => {
+                let max_ping = self.max_ping_ms();
+                i32::from(self.server_browser.update_visible_pings(
+                    parms[1],
+                    self.time_ms,
+                    max_ping,
+                ))
+            }
+            // UI_LAN_RESETPINGS
+            70 => {
+                self.server_browser.reset_pings(parms[1]);
+                0
+            }
+            // UI_LAN_ADDSERVER
+            73 => {
+                let name = read_cstr(image, parms[2], mask);
+                let addr = read_cstr(image, parms[3], mask);
+                self.server_browser.add_server(parms[1], &name, &addr)
+            }
+            // UI_LAN_REMOVESERVER
+            74 => {
+                let addr = read_cstr(image, parms[2], mask);
+                self.server_browser.remove_server(parms[1], &addr);
                 0
             }
             75 => -1,
+            // UI_LAN_SERVERSTATUS
             82 => {
-                write_str(image, parms[2], mask, parms[3], "");
-                0
+                let addr = (parms[1] != 0).then(|| read_cstr(image, parms[1], mask));
+                let has_buf = parms[2] != 0 && parms[3] > 0;
+                let mode = if has_buf {
+                    StatusBufferMode::WriteStatus
+                } else {
+                    StatusBufferMode::ResetOnly
+                };
+                let (ready, status) =
+                    self.server_browser
+                        .server_status(addr.as_deref(), mode, self.time_ms);
+                if has_buf {
+                    write_str(image, parms[2], mask, parms[3], &status);
+                }
+                i32::from(ready)
             }
+            // UI_LAN_GETSERVERPING
+            83 => self.server_browser.get_server_ping(parms[1], parms[2]),
+            // UI_LAN_SERVERISVISIBLE
+            84 => i32::from(self.server_browser.server_is_visible(parms[1], parms[2])),
+            // UI_LAN_COMPARESERVERS
+            85 => self
+                .server_browser
+                .compare_servers(parms[1], parms[2], parms[3], parms[4], parms[5]),
             33 => {
                 let key = parms[1];
                 let text = key_to_string(key);
@@ -449,7 +550,24 @@ impl UiVmHost {
                 0
             }
             12 => {
-                self.commands.push(read_cstr(image, parms[2], mask));
+                let text = read_cstr(image, parms[2], mask);
+                let exec_when = parms[1];
+                let trimmed = text.trim();
+                // `ui_servers2.c` issues `trap_Cmd_ExecuteText(EXEC_NOW, "ping <addr>\n")`
+                // and immediately queries `trap_LAN_GetPingQueueCount()` before returning
+                // from `UI_REFRESH`. Handle `ping` synchronously so the slot is visible
+                // on the very next QVM instruction.
+                if exec_when == 0
+                    && !trimmed.contains(';')
+                    && let Some((cmd, rest)) = trimmed.split_once(char::is_whitespace)
+                    && cmd.eq_ignore_ascii_case("ping")
+                {
+                    let _ = self
+                        .server_browser
+                        .queue_ping_command(rest.trim(), self.time_ms);
+                } else {
+                    self.commands.push(text);
+                }
                 0
             }
             13 => {
@@ -1086,6 +1204,136 @@ mod tests {
         );
     }
 
+    fn write_test_cstr(image: &mut [u8], addr: usize, text: &str) -> i32 {
+        let bytes = text.as_bytes();
+        image[addr..addr + bytes.len()].copy_from_slice(bytes);
+        image[addr + bytes.len()] = 0;
+        i32::try_from(addr).unwrap_or(0)
+    }
+
+    fn call_sys(host: &mut UiVmHost, image: &mut [u8], mask: u32, args: &[i32]) -> i32 {
+        let mut parms = [0_i32; 16];
+        for (dst, &src) in parms.iter_mut().zip(args.iter()) {
+            *dst = src;
+        }
+        host.syscall(&mut parms, image, mask, None)
+    }
+
+    #[test]
+    fn ui_lan_global_servers_and_ping_syscall_round_trip() {
+        use std::net::SocketAddr;
+
+        use crate::server_browser::{AS_GLOBAL, AS_LOCAL, info_value_for_key};
+        use ioq3_qcommon::master::{MasterProtocol, encode_getservers_response};
+        use ioq3_qcommon::net::{NetAdr, NetAdrType};
+
+        let mut host = UiVmHost::new();
+        host.time_ms = 2000;
+        let mut image = vec![0_u8; 4096];
+        let mask = 0xfff_u32;
+
+        host.server_browser.begin_global_scan();
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[65, AS_GLOBAL]),
+            -1,
+            "UI_LAN_GETSERVERCOUNT returns -1 while awaiting master"
+        );
+
+        let make_adr = |port: u16| NetAdr {
+            kind: NetAdrType::Ip,
+            ip: [127, 0, 0, 1],
+            port: port.to_be(),
+            ..NetAdr::default()
+        };
+        let master_pkt = encode_getservers_response(
+            &[make_adr(27960), make_adr(27961)],
+            MasterProtocol::LegacyIpv4,
+        );
+        assert_eq!(
+            host.server_browser
+                .ingest_getservers_response(&master_pkt)
+                .ok(),
+            Some(2),
+            "master response parsed 2 servers"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[65, AS_GLOBAL]),
+            2,
+            "UI_LAN_GETSERVERCOUNT returns 2 after master reply"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[66, AS_GLOBAL, 0, 256, 64]);
+        assert_eq!(
+            read_cstr(&image, 256, mask),
+            "127.0.0.1:27960",
+            "UI_LAN_GETSERVERADDRESSSTRING writes ip:port"
+        );
+
+        // EXEC_NOW ping must synchronously populate the ping queue inside UI_REFRESH.
+        let cmd_ptr = write_test_cstr(&mut image, 64, "ping 127.0.0.1:27960\n");
+        let _ = call_sys(&mut host, &mut image, mask, &[12, 0, cmd_ptr]);
+        assert!(
+            host.commands.is_empty(),
+            "EXEC_NOW ping is handled inline and not duplicated in commands"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[46]),
+            1,
+            "UI_LAN_GETPINGQUEUECOUNT immediately reports 1 after EXEC_NOW ping"
+        );
+
+        let info_pkt = b"\xff\xff\xff\xffinfoResponse\n\\challenge\\q3p0001\\protocol\\68\\hostname\\Arena One\\mapname\\q3dm17\\clients\\5\\sv_maxclients\\16\\gametype\\0\\pure\\1";
+        let from: SocketAddr = "127.0.0.1:27960"
+            .parse()
+            .unwrap_or_else(|e| panic!("valid addr: {e}"));
+        assert!(
+            host.server_browser
+                .ingest_info_response(from, info_pkt, 2025),
+            "infoResponse matched queued ping"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[48, 0, 512, 64, 600]);
+        let ping_ms = i32::from_ne_bytes([image[600], image[601], image[602], image[603]]);
+        assert_eq!(
+            (read_cstr(&image, 512, mask), ping_ms),
+            ("127.0.0.1:27960".to_owned(), 25),
+            "UI_LAN_GETPING writes matching address and 25ms RTT"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[49, 0, 1024, 512]);
+        let ping_info = read_cstr(&image, 1024, mask);
+        assert_eq!(
+            (
+                info_value_for_key(&ping_info, "hostname"),
+                info_value_for_key(&ping_info, "nettype"),
+            ),
+            (Some("Arena One"), Some("1")),
+            "UI_LAN_GETPINGINFO returns hostname and nettype=1"
+        );
+
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[83, AS_GLOBAL, 0]),
+            25,
+            "UI_LAN_GETSERVERPING returns updated ping"
+        );
+        let _ = call_sys(&mut host, &mut image, mask, &[67, AS_GLOBAL, 0, 2048, 512]);
+        assert_eq!(
+            info_value_for_key(&read_cstr(&image, 2048, mask), "mapname"),
+            Some("q3dm17"),
+            "UI_LAN_GETSERVERINFO returns mapname"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[47, 0]);
+        assert_eq!(
+            (
+                call_sys(&mut host, &mut image, mask, &[46]),
+                call_sys(&mut host, &mut image, mask, &[65, AS_LOCAL]),
+            ),
+            (0, 0),
+            "UI_LAN_CLEARPING empties queue and AS_LOCAL starts at 0"
+        );
+    }
+
     #[test]
     fn captures_background_music_start_and_stop_syscalls() {
         let mut host = UiVmHost::new();
@@ -1132,6 +1380,101 @@ mod tests {
                 },
                 UiBackgroundTrackEvent::Stop,
             ]
+        );
+    }
+
+    #[test]
+    fn ui_lan_favorites_compare_reset_and_status_syscalls() {
+        use std::net::SocketAddr;
+
+        use crate::server_browser::{AS_FAVORITES, SORT_PING};
+
+        let mut host = UiVmHost::new();
+        host.time_ms = 2000;
+        let mut image = vec![0_u8; 4096];
+        let mask = 0xfff_u32;
+
+        let name1 = write_test_cstr(&mut image, 1600, "FavOne");
+        let addr1 = write_test_cstr(&mut image, 1664, "127.0.0.1:27960");
+        let name2 = write_test_cstr(&mut image, 1728, "FavTwo");
+        let addr2 = write_test_cstr(&mut image, 1792, "192.0.2.55:27960");
+
+        assert_eq!(
+            call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[73, AS_FAVORITES, name1, addr1]
+            ),
+            1,
+            "UI_LAN_ADDSERVER adds first favorite"
+        );
+        assert_eq!(
+            call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[73, AS_FAVORITES, name2, addr2]
+            ),
+            1,
+            "UI_LAN_ADDSERVER adds second favorite"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[68, AS_FAVORITES, 0, 0]);
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[84, AS_FAVORITES, 0]),
+            0,
+            "UI_LAN_SERVERISVISIBLE reflects mark_server_visible(Hidden)"
+        );
+
+        host.server_browser.favorite_servers[0].ping = 25;
+        assert_eq!(
+            call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[85, AS_FAVORITES, SORT_PING, 0, 0, 1],
+            ),
+            1,
+            "ping 25 sorts after ping -1 ascending"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[70, AS_FAVORITES]);
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[83, AS_FAVORITES, 0]),
+            -1,
+            "UI_LAN_RESETPINGS resets ping to -1"
+        );
+
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[82, addr1, 3072, 512]),
+            0,
+            "UI_LAN_SERVERSTATUS returns 0 while status request is pending"
+        );
+        let from: SocketAddr = "127.0.0.1:27960"
+            .parse()
+            .unwrap_or_else(|e| panic!("valid addr: {e}"));
+        let status_pkt = b"\xff\xff\xff\xffstatusResponse\n\\sv_hostname\\Arena One\\mapname\\q3dm17\n10 15 \"Sarge\"\n";
+        assert!(
+            host.server_browser.ingest_status_response(from, status_pkt),
+            "statusResponse ingested"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[82, addr1, 3072, 512]),
+            1,
+            "UI_LAN_SERVERSTATUS returns 1 once statusResponse arrives"
+        );
+        let status_str = read_cstr(&image, 3072, mask);
+        assert!(
+            status_str.contains("q3dm17") && status_str.contains("Sarge"),
+            "status string contains mapname and player line"
+        );
+
+        let _ = call_sys(&mut host, &mut image, mask, &[74, AS_FAVORITES, addr2]);
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[65, AS_FAVORITES]),
+            1,
+            "UI_LAN_REMOVESERVER removes second favorite"
         );
     }
 }
