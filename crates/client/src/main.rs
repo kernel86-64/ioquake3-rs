@@ -1,6 +1,7 @@
 //! Rust Quake III Arena client binary backed by real `ioq3-renderer` (`RefExport`).
 
 mod audio;
+mod bots;
 mod collision;
 mod console;
 mod console_font;
