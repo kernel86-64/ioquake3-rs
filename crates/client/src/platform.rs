@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::fmt;
-use std::path::Path;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{ColorType, ImageFormat};
@@ -48,7 +48,9 @@ use crate::hud::{
     CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudSnapshot, PICKUP_ICON_ARMOR,
     PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
 };
-use crate::item_models::{barrel_model_for_classname, model_for_classname};
+use crate::item_models::{
+    SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
+};
 use crate::keybinds::{ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier};
 use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
@@ -57,7 +59,7 @@ use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
     bob_metrics_from_ps, calc_fov_in_world, submit_view_weapon,
 };
-use crate::weapons::{WeaponAssets, WeaponSlot, WeaponSystem};
+use crate::weapons::{WallMarksMode, WeaponAssets, WeaponSlot, WeaponSystem};
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
     ItemCategory, KEYCATCH_UI, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
@@ -109,7 +111,6 @@ const R_MODES: [(i32, i32); 12] = [
     (2048, 1536), // Mode 10
     (856, 480),   // Mode 11 (wide)
 ];
-const FRAME_DELAY_MS: u32 = 16;
 const SDL_SCANCODE_A: usize = 4;
 const SDL_SCANCODE_C: usize = 6;
 const SDL_SCANCODE_D: usize = 7;
@@ -485,13 +486,20 @@ struct SceneEntities {
     portals: Vec<PortalEntity>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ItemRenderHandles {
+    model: QHandle,
+    barrel_model: QHandle,
+    icon_shader: QHandle,
+}
+
 struct ActiveMapWorld {
     map_name: String,
     bsp_bytes: Vec<u8>,
     entity_string: String,
     collider: Collider,
     world_sim: WorldTriggerSim,
-    item_models: Vec<(QHandle, QHandle)>,
+    item_models: Vec<ItemRenderHandles>,
     scene: SceneEntities,
     map_center: [f32; 3],
     map_radius: f32,
@@ -515,6 +523,8 @@ struct GameplaySession {
     view_state: CgViewState,
     bots: BotArena,
     god_mode: bool,
+    notarget: bool,
+    zoomed: bool,
     noclip: NoclipMode,
     score: i32,
     items_collected: u32,
@@ -536,6 +546,8 @@ struct ClientSubsystems {
     server_browser: ServerBrowserNet,
     fallback_browser_state: ServerBrowserState,
     gl_config: UiGlConfig,
+    last_connect_addr: Option<String>,
+    screenshot_counter: u32,
 }
 
 impl ClientSubsystems {
@@ -548,6 +560,8 @@ impl ClientSubsystems {
             server_browser: ServerBrowserNet::new(),
             fallback_browser_state: ServerBrowserState::new(),
             gl_config: UiGlConfig::default(),
+            last_connect_addr: None,
+            screenshot_counter: 0,
         }
     }
 
@@ -1004,17 +1018,27 @@ fn load_map_world(
 
     let scene = build_scene_entities(&entity_string, renderer);
     let world_sim = WorldTriggerSim::from_map(&entity_string, &collision);
-    let item_models: Vec<(QHandle, QHandle)> = world_sim
+    let item_models: Vec<ItemRenderHandles> = world_sim
         .items()
         .iter()
         .map(|item| {
-            let main_model = item
+            let model = item
                 .world_model()
                 .or_else(|| model_for_classname(item.classname()))
                 .map_or(QHandle::INVALID, |path| renderer.register_model(path));
             let barrel_model = barrel_model_for_classname(item.classname())
                 .map_or(QHandle::INVALID, |path| renderer.register_model(path));
-            (main_model, barrel_model)
+            let icon_path = icon_for_classname(item.classname()).or_else(|| {
+                let icon = item.icon();
+                (!icon.is_empty()).then_some(icon)
+            });
+            let icon_shader =
+                icon_path.map_or(QHandle::INVALID, |path| renderer.register_shader(path));
+            ItemRenderHandles {
+                model,
+                barrel_model,
+                icon_shader,
+            }
         })
         .collect();
 
@@ -1212,6 +1236,8 @@ fn create_gameplay_session(
         view_state: CgViewState::new(),
         bots,
         god_mode: false,
+        notarget: false,
+        zoomed: false,
         noclip,
         score: 0,
         items_collected: 0,
@@ -1952,12 +1978,64 @@ fn draw_console_layer<R: RefExport>(
     }
 }
 
-fn capture_screenshot(
+/// Compute the `SDL_Delay` duration in milliseconds needed to honor `com_maxfps`.
+///
+/// Mirrors `Com_Frame` (`code/qcommon/common.c`): `com_maxfps <= 0` is uncapped (`0` ms),
+/// while positive values cap frame rate to `1..=1000` Hz.
+fn frame_delay_ms_for_maxfps(maxfps: i32, elapsed_ms: u32) -> u32 {
+    if maxfps <= 0 {
+        return 0;
+    }
+    let clamped = u32::try_from(maxfps.clamp(1, 1000)).unwrap_or(85);
+    let target_ms = (1000 / clamped).max(1);
+    target_ms.saturating_sub(elapsed_ms)
+}
+
+/// Resolve the destination path for `screenshot [name]` / `screenshotJPEG [name]`.
+fn next_screenshot_path(name_arg: &str, ext: &str, counter: &mut u32) -> PathBuf {
+    let trimmed = name_arg.trim().trim_matches('"');
+    if !trimmed.is_empty() {
+        let cleaned = trimmed.replace('\\', "/");
+        let base = if cleaned.contains('/') {
+            cleaned
+        } else {
+            format!("screenshots/{cleaned}")
+        };
+        let has_known_ext = Path::new(&base).extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("png")
+                || e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+                || e.eq_ignore_ascii_case("tga")
+        });
+        let with_ext = if has_known_ext {
+            base
+        } else {
+            format!("{base}.{ext}")
+        };
+        return PathBuf::from(with_ext);
+    }
+    let idx = *counter;
+    *counter = counter.saturating_add(1);
+    PathBuf::from(format!("screenshots/shot{idx:04}.{ext}"))
+}
+
+fn capture_screenshot_with_format(
     renderer: &mut Q3Renderer<SystemGl>,
     width: u32,
     height: u32,
     path: &Path,
+    format: ImageFormat,
 ) -> Result<(), PlatformError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            PlatformError(format!(
+                "create screenshot dir {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
     let w_i32 = i32::try_from(width).unwrap_or(1280);
     let h_i32 = i32::try_from(height).unwrap_or(720);
     let raw = renderer.read_pixels_rgba(0, 0, w_i32, h_i32);
@@ -1975,15 +2053,25 @@ fn capture_screenshot(
         flipped[dst_start..dst_start + row_bytes]
             .copy_from_slice(&raw[src_start..src_start + row_bytes]);
     }
-    image::save_buffer_with_format(
-        path,
-        &flipped,
-        width,
-        height,
-        ColorType::Rgba8,
-        ImageFormat::Png,
-    )
+    if format == ImageFormat::Jpeg {
+        let mut rgb = Vec::with_capacity((flipped.len() / 4) * 3);
+        for pixel in flipped.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        image::save_buffer_with_format(path, &rgb, width, height, ColorType::Rgb8, format)
+    } else {
+        image::save_buffer_with_format(path, &flipped, width, height, ColorType::Rgba8, format)
+    }
     .map_err(|error| PlatformError(format!("save screenshot {}: {error}", path.display())))
+}
+
+fn capture_screenshot(
+    renderer: &mut Q3Renderer<SystemGl>,
+    width: u32,
+    height: u32,
+    path: &Path,
+) -> Result<(), PlatformError> {
+    capture_screenshot_with_format(renderer, width, height, path, ImageFormat::Png)
 }
 
 fn world_center_and_radius(renderer: &Q3Renderer<SystemGl>) -> ([f32; 3], f32) {
@@ -2301,7 +2389,7 @@ fn apply_demo_or_browser_command(
     }
 }
 
-fn apply_music_command(
+fn apply_audio_command(
     lowered: &str,
     rest: &str,
     paks: &PakSet,
@@ -2309,6 +2397,26 @@ fn apply_music_command(
     console: &mut ConsoleState,
 ) -> bool {
     match lowered {
+        "play" => {
+            if rest.is_empty() {
+                console.print("usage: play <soundname>\n");
+                return true;
+            }
+            for raw_token in rest.split_whitespace() {
+                let normalized = raw_token.trim_matches('"').replace('\\', "/");
+                let path = if normalized.contains('.') {
+                    normalized
+                } else {
+                    format!("{normalized}.wav")
+                };
+                if audio.play_local_sound(paks, &path, SoundChannelKind::Local) {
+                    console.print(&format!("Playing {path}\n"));
+                } else {
+                    console.print(&format!("^3Couldn't play sound \"{path}\"\n"));
+                }
+            }
+            true
+        }
         "music" => {
             let (intro, loop_track) = parse_music_tokens(rest);
             if intro.is_empty() {
@@ -2322,6 +2430,358 @@ fn apply_music_command(
             audio.stop_background_track();
             true
         }
+        "snd_restart" => {
+            audio.stop_all();
+            *audio = ClientAudio::open(paks);
+            let vol = console.cvar_float("s_volume");
+            if vol.is_finite() {
+                audio.set_volume(vol.clamp(0.0, 4.0));
+            }
+            let music_vol = console.cvar_float("s_musicvolume");
+            if music_vol.is_finite() {
+                audio.set_music_volume(music_vol.clamp(0.0, 1.0));
+            }
+            console.print("Sound subsystem restarted.\n");
+            true
+        }
+        "s_list" | "soundlist" => {
+            let sound = audio.sound();
+            let count = sound.sound_count();
+            let mut out = String::new();
+            for idx in 0..count {
+                let handle = ioq3_sound::dma::SfxHandle(idx);
+                if let Some(name) = sound.sound_name(handle) {
+                    let frames = sound.sound_frame_count(handle).unwrap_or(0);
+                    let ch = sound.sound_channels(handle).unwrap_or(1);
+                    let _ = writeln!(out, "{idx:4}: {frames:7} frames ({ch}ch) {name}");
+                }
+            }
+            let _ = writeln!(out, "Total resident sounds: {count}");
+            console.print(&out);
+            true
+        }
+        "s_info" | "soundinfo" => {
+            let sound = audio.sound();
+            let device = if audio.has_device() {
+                "SDL2 audio active"
+            } else {
+                "software/headless mixer"
+            };
+            console.print(&format!(
+                "----- Sound Info -----\nbackend: {device}\nsample rate: {} Hz\nregistered sounds: {}\nactive channels: {}\nlooping sounds: {}\ns_volume: {:.2}, s_musicvolume: {:.2}\n",
+                sound.sample_rate(),
+                sound.sound_count(),
+                sound.active_channel_count(),
+                sound.active_loop_sound_count(),
+                sound.volume(),
+                audio.music_volume(),
+            ));
+            true
+        }
+        "s_stop" => {
+            audio.stop_all();
+            console.print("Stopped all sounds.\n");
+            true
+        }
+        _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "handles filesystem and renderer diagnostic/screenshot console commands"
+)]
+fn apply_fs_or_renderer_command(
+    lowered: &str,
+    rest: &str,
+    paks: &PakSet,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &ActiveMapWorld,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    width_i32: i32,
+    height_i32: i32,
+) -> bool {
+    match lowered {
+        "path" => {
+            let archives = paks.archive_names();
+            let mut out = String::from("Current search path:\n");
+            for archive in &archives {
+                let _ = writeln!(out, "  {archive}");
+            }
+            let _ = writeln!(out, "{} .pk3 archive(s) loaded", archives.len());
+            console.print(&out);
+            true
+        }
+        "dir" => {
+            let mut parts = rest.split_whitespace();
+            let dir = parts.next().unwrap_or("");
+            let ext = parts.next().unwrap_or("");
+            let files = paks.file_list(dir, ext);
+            let mut out = format!("Directory of \"{dir}\" (ext \"{ext}\"):\n");
+            for file in &files {
+                let _ = writeln!(out, "  {file}");
+            }
+            let _ = writeln!(out, "{} files", files.len());
+            console.print(&out);
+            true
+        }
+        "fdir" => {
+            if rest.is_empty() {
+                console.print("usage: fdir <filter>\nexample: fdir *q3dm*.bsp\n");
+                return true;
+            }
+            let files = paks.filtered_file_list(rest);
+            let mut out = format!("Files matching \"{rest}\":\n");
+            for file in &files {
+                let _ = writeln!(out, "  {file}");
+            }
+            let _ = writeln!(out, "{} files listed", files.len());
+            console.print(&out);
+            true
+        }
+        "which" => {
+            if rest.is_empty() {
+                console.print("usage: which <filename>\n");
+            } else if paks.contains_file(rest) {
+                console.print(&format!(
+                    "File \"{rest}\" found in loaded .pk3 search path.\n"
+                ));
+            } else {
+                console.print(&format!("File not found: \"{rest}\"\n"));
+            }
+            true
+        }
+        "gfxinfo" => {
+            console.print(&format_gfxinfo(&sub.gl_config));
+            console.print(&format!(
+                "r_picmip: {}, r_overBrightBits: {}, r_mapOverBrightBits: {}, r_fastsky: {}\nshaders: {}, cached textures: {}, models: {}, skins: {}\nworld: {} ({} surfs, {} lightmaps, {} fogs)\n",
+                renderer.picmip(),
+                console.cvar_int("r_overBrightBits"),
+                console.cvar_int("r_mapOverBrightBits"),
+                console.cvar_int("r_fastsky"),
+                renderer.shaders().shader_count(),
+                renderer.texture_count(),
+                renderer.model_names().len(),
+                renderer.skin_count(),
+                map_world.map_name,
+                map_world.surf_count,
+                map_world.lm_count,
+                map_world.fog_count,
+            ));
+            true
+        }
+        "imagelist" => {
+            let names = renderer.texture_names();
+            let mut out = String::new();
+            for (idx, name) in names.iter().enumerate() {
+                let _ = writeln!(out, "{idx:4}: {name}");
+            }
+            let _ = writeln!(out, "{} total images", names.len());
+            console.print(&out);
+            true
+        }
+        "shaderlist" => {
+            let shaders = renderer.shaders().shaders();
+            let mut out = String::new();
+            for (idx, shader) in shaders.iter().enumerate() {
+                let _ = writeln!(out, "{idx:4}: {}", shader.name);
+            }
+            let _ = writeln!(out, "{} total shaders", shaders.len());
+            console.print(&out);
+            true
+        }
+        "modellist" => {
+            let names = renderer.model_names();
+            let mut out = String::new();
+            for (idx, name) in names.iter().enumerate() {
+                let _ = writeln!(out, "{idx:4}: {name}");
+            }
+            let _ = writeln!(out, "{} total models", names.len());
+            console.print(&out);
+            true
+        }
+        "skinlist" => {
+            console.print(&format!("{} registered skins\n", renderer.skin_count()));
+            true
+        }
+        "modelist" => {
+            console.print(&format!(
+                "Current mode: {width_i32}x{height_i32}\nStandard Q3 modes: 0=320x240, 1=400x300, 2=512x384, 3=640x480, 4=800x600, 5=960x720, 6=1024x768, 7=1152x864, 8=1280x1024, 9=1600x1200, -1=custom, -2=desktop\n"
+            ));
+            true
+        }
+        "screenshot" | "screenshotjpeg" | "levelshot" => {
+            let is_jpeg = lowered == "screenshotjpeg";
+            let (arg, ext, format) = if lowered == "levelshot" {
+                (map_world.map_name.as_str(), "png", ImageFormat::Png)
+            } else if is_jpeg {
+                (rest, "jpg", ImageFormat::Jpeg)
+            } else {
+                (rest, "png", ImageFormat::Png)
+            };
+            let path = next_screenshot_path(arg, ext, &mut sub.screenshot_counter);
+            let w_u32 = u32::try_from(width_i32.max(1)).unwrap_or(1280);
+            let h_u32 = u32::try_from(height_i32.max(1)).unwrap_or(720);
+            match capture_screenshot_with_format(renderer, w_u32, h_u32, &path, format) {
+                Ok(()) => console.print(&format!("Wrote {}\n", path.display())),
+                Err(err) => console.print(&format!("^1{lowered} failed: {err}\n")),
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches gameplay, weapon, zoom, and multiplayer client console commands"
+)]
+fn apply_gameplay_or_misc_command(
+    lowered: &str,
+    rest: &str,
+    session: &mut GameplaySession,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    now_i32: i32,
+) -> bool {
+    match lowered {
+        "in_restart" => {
+            sub.keybinds.release_all_actions();
+            console.print("Input restarted.\n");
+            true
+        }
+        "notarget" => {
+            if console.cvar_int("sv_cheats") == 0 {
+                console.print("Cheats are not enabled on this server.\n");
+            } else {
+                session.notarget = !session.notarget;
+                let state = if session.notarget { "ON" } else { "OFF" };
+                console.print(&format!("notarget {state}\n"));
+            }
+            true
+        }
+        "viewpos" | "where" => {
+            let [x, y, z] = session.pm.ps.origin;
+            console.print(&format!(
+                "({:.0} {:.0} {:.0}) : {:.0}\n",
+                x, y, z, session.yaw
+            ));
+            true
+        }
+        "weapnext" => {
+            let next = cycle_owned_weapon(
+                &session.weapons,
+                session.selected_weapon,
+                WeaponScrollDir::Next,
+            );
+            if next != session.selected_weapon {
+                session.selected_weapon = next;
+                session.weapon_select_time_ms = now_i32.max(1);
+                session.weapon_anim.record_weapon_switch(now_i32);
+            }
+            true
+        }
+        "weapprev" => {
+            let prev = cycle_owned_weapon(
+                &session.weapons,
+                session.selected_weapon,
+                WeaponScrollDir::Prev,
+            );
+            if prev != session.selected_weapon {
+                session.selected_weapon = prev;
+                session.weapon_select_time_ms = now_i32.max(1);
+                session.weapon_anim.record_weapon_switch(now_i32);
+            }
+            true
+        }
+        "weapon" => {
+            if let Ok(num) = rest.parse::<usize>()
+                && (1..=WEAPON_COUNT).contains(&num)
+            {
+                let slot = num - 1;
+                if session.weapons.owns_slot(slot) {
+                    session.selected_weapon = slot;
+                    session.weapon_select_time_ms = now_i32.max(1);
+                    session.weapon_anim.record_weapon_switch(now_i32);
+                }
+            } else {
+                console.print("usage: weapon <1-9>\n");
+            }
+            true
+        }
+        "sizeup" => {
+            let next = (console.cvar_int("cg_viewsize") + 10).clamp(30, 100);
+            console.set_cvar_external("cg_viewsize", &next.to_string());
+            true
+        }
+        "sizedown" => {
+            let next = (console.cvar_int("cg_viewsize") - 10).clamp(30, 100);
+            console.set_cvar_external("cg_viewsize", &next.to_string());
+            true
+        }
+        "+zoom" => {
+            session.zoomed = true;
+            true
+        }
+        "-zoom" => {
+            session.zoomed = false;
+            true
+        }
+        "+attack" => {
+            let _ = sub.keybinds.handle_key_edge(Q3_MOUSE1, KeyEdge::Pressed);
+            true
+        }
+        "-attack" => {
+            let _ = sub.keybinds.handle_key_edge(Q3_MOUSE1, KeyEdge::Released);
+            true
+        }
+        "kickbots" | "kickall" => {
+            let removed = session.bots.kick_bots("allbots");
+            console.print(&format!("Kicked {removed} bot(s).\n"));
+            true
+        }
+        "clientkick" | "kicknum" => {
+            if rest.is_empty() {
+                console.print(&format!("usage: {lowered} <clientnum>\n"));
+            } else {
+                let removed = session.bots.kick_bots(rest);
+                console.print(&format!("Kicked {removed} client(s) matching \"{rest}\"\n"));
+            }
+            true
+        }
+        "say_team" | "tell" | "callvote" | "vote" | "team" | "follow" | "rcon" => {
+            if let Some(mp) = sub.mp_client.as_mut() {
+                let full = if rest.is_empty() {
+                    lowered.to_owned()
+                } else {
+                    format!("{lowered} {rest}")
+                };
+                mp.send_reliable_command(&full);
+            } else if !rest.is_empty() {
+                console.print(&format!("{lowered}: {rest}\n"));
+            }
+            true
+        }
+        "serverstatus" => {
+            if rest.is_empty() {
+                console.print("usage: serverstatus <host[:port]>\n");
+            } else {
+                console.print(&format!("Querying serverstatus for {rest}...\n"));
+            }
+            true
+        }
+        "record" => {
+            let name = if rest.is_empty() { "demo0000" } else { rest };
+            console.print(&format!("Demo recording requested for \"{name}\".\n"));
+            true
+        }
+        "stoprecord" => {
+            console.print("Not currently recording a demo.\n");
+            true
+        }
+        "+scores" | "-scores" | "scoresup" | "scoresdown" => true,
         _ => false,
     }
 }
@@ -2343,6 +2803,7 @@ fn apply_connect_command(
     now_i32: i32,
 ) {
     sub.disconnect_all();
+    sub.last_connect_addr = Some(rest.to_owned());
     let userinfo = ClientUserInfo {
         name: console.cvar_string("name"),
         model: console.cvar_string("model"),
@@ -2531,6 +2992,7 @@ fn save_q3config_on_exit(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "handles extended console commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
 fn apply_extended_host_command<'a>(
@@ -2538,7 +3000,7 @@ fn apply_extended_host_command<'a>(
     conn_state: &mut ClientConnState,
     paks: &'a Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
-    map_world: &ActiveMapWorld,
+    map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'a>>,
@@ -2547,6 +3009,7 @@ fn apply_extended_host_command<'a>(
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
     video: &mut VideoHostState,
+    bot_skill: f32,
     now_i32: i32,
 ) {
     let trimmed = raw_cmd.trim();
@@ -2557,7 +3020,23 @@ fn apply_extended_host_command<'a>(
     if apply_bot_or_cheat_command(&lowered, rest, session, console, now_i32) {
         return;
     }
-    if apply_music_command(&lowered, rest, paks, audio, console) {
+    if apply_audio_command(&lowered, rest, paks, audio, console) {
+        return;
+    }
+    if apply_fs_or_renderer_command(
+        &lowered,
+        rest,
+        paks,
+        renderer,
+        map_world,
+        sub,
+        console,
+        video.width,
+        video.height,
+    ) {
+        return;
+    }
+    if apply_gameplay_or_misc_command(&lowered, rest, session, sub, console, now_i32) {
         return;
     }
     if apply_demo_or_browser_command(
@@ -2596,6 +3075,44 @@ fn apply_extended_host_command<'a>(
             video.height,
             now_i32,
         ),
+        "reconnect" => {
+            if let Some(addr) = sub.last_connect_addr.clone() {
+                apply_connect_command(
+                    &addr,
+                    conn_state,
+                    renderer,
+                    sub,
+                    ui_runtime,
+                    ui_fullscreen,
+                    console,
+                    video.width,
+                    video.height,
+                    now_i32,
+                );
+            } else {
+                console.print("No previous server to reconnect to.\n");
+            }
+        }
+        "map_restart" => {
+            let bot_count = session.bots.bots().len();
+            let noclip = session.noclip;
+            map_world.world_sim =
+                WorldTriggerSim::from_map(&map_world.entity_string, map_world.collider.map());
+            *session = create_gameplay_session(
+                map_world,
+                None,
+                None,
+                None,
+                session.selected_weapon,
+                bot_count,
+                bot_skill,
+                noclip,
+                now_i32,
+            );
+            audio.stop_all();
+            start_map_music(&map_world.entity_string, paks, audio, console);
+            console.print(&format!("Map restarted: {}\n", map_world.map_name));
+        }
         "vid_restart" => {
             apply_vid_restart(
                 video,
@@ -2614,7 +3131,6 @@ fn apply_extended_host_command<'a>(
             sub.gl_config.window_aspect = window_aspect_ratio(video.width, video.height);
             sub.gl_config.is_fullscreen = video.fullscreen.is_fullscreen();
         }
-        "gfxinfo" => console.print(&format_gfxinfo(&sub.gl_config)),
         "status" => print_status_report(map_world, session, sub, console),
         "exec" => {
             if rest.is_empty() {
@@ -2709,6 +3225,7 @@ fn apply_host_command<'a>(
                 console,
                 audio,
                 video,
+                bot_skill,
                 now_i32,
             );
             false
@@ -2746,6 +3263,7 @@ fn apply_host_command<'a>(
             match load_result {
                 Ok(new_world) => {
                     *map_world = new_world;
+                    console.set_cvar_external("mapname", &map_world.map_name);
                     *session = create_gameplay_session(
                         map_world,
                         None,
@@ -2956,6 +3474,7 @@ pub(crate) fn run_window(
         .as_mut()
         .is_some_and(|rt| rt.is_fullscreen().is_ok_and(|v| v != 0));
 
+    console.set_cvar_external("mapname", &map_world.map_name);
     console.set_columns(console_columns(
         video.width,
         console.cvar_float("con_scale"),
@@ -3442,6 +3961,9 @@ pub(crate) fn run_window(
         }
         let live_cvars = sync_live_cvars(&console, &mut renderer, &mut audio);
         video.apply_gamma(live_cvars.gamma);
+        session
+            .weapons
+            .set_marks_mode(WallMarksMode::from_cvar(console.cvar_int("cg_marks")));
 
         // Enforce real ioq3 `cl_scrn.c` invariant: while CA_DISCONNECTED, never drop into a map
         // if ESC popped `UIMENU_MAIN`; immediately re-open `UIMENU_MAIN`.
@@ -3891,19 +4413,38 @@ pub(crate) fn run_window(
                 });
             }
 
-            // 3. Active spinning MD3 pickup models driven by `WorldTriggerSim` (respecting respawns).
+            // 3. Active pickup items driven by `WorldTriggerSim` (respecting respawns):
+            //    `cg_simpleItems != 0` renders authentic Q3A 2D billboard sprites (`CG_Item`, radius 14);
+            //    otherwise renders spinning 3D MD3 models + optional attached barrel.
+            let simple_items = console.cvar_int("cg_simpleItems") != 0;
             let spin_seconds = ticks_to_seconds(now % 8000);
             let spin = (spin_seconds * 45.0_f32) % 360.0_f32;
             for (idx, item) in map_world.world_sim.active_items() {
-                let Some(&(model, barrel_model)) = map_world.item_models.get(idx) else {
+                let Some(&handles) = map_world.item_models.get(idx) else {
                     continue;
                 };
-                if !model.is_valid() {
+                if simple_items
+                    && item.category() != ItemCategory::Team
+                    && handles.icon_shader.is_valid()
+                {
+                    let ent = RefEntity {
+                        re_type: RefEntityType::Sprite,
+                        origin: item.origin(),
+                        oldorigin: item.origin(),
+                        radius: SIMPLE_ITEM_RADIUS,
+                        custom_shader: handles.icon_shader,
+                        shader_rgba: [255, 255, 255, 255],
+                        ..RefEntity::default()
+                    };
+                    renderer.add_ref_entity_to_scene(&ent);
+                    continue;
+                }
+                if !handles.model.is_valid() {
                     continue;
                 }
                 let ent = RefEntity {
                     re_type: RefEntityType::Model,
-                    h_model: model,
+                    h_model: handles.model,
                     origin: item.origin(),
                     oldorigin: item.origin(),
                     axis: q3_axis_from_angles(0.0, spin + item.yaw(), 0.0),
@@ -3911,10 +4452,10 @@ pub(crate) fn run_window(
                     ..RefEntity::default()
                 };
                 renderer.add_ref_entity_to_scene(&ent);
-                if barrel_model.is_valid() {
+                if handles.barrel_model.is_valid() {
                     let mut barrel = RefEntity {
                         re_type: RefEntityType::Model,
-                        h_model: barrel_model,
+                        h_model: handles.barrel_model,
                         axis: q3_axis_from_angles(0.0, 0.0, 0.0),
                         renderfx: RF_MINLIGHT,
                         ..RefEntity::default()
@@ -3922,7 +4463,7 @@ pub(crate) fn run_window(
                     let _ = position_rotated_entity_on_tag(
                         &mut barrel,
                         &ent,
-                        model,
+                        handles.model,
                         "tag_barrel",
                         &renderer,
                     );
@@ -3977,8 +4518,18 @@ pub(crate) fn run_window(
                 .bots
                 .submit_to_renderer(&mut renderer, &bot_assets, now_i32);
 
+            let effective_fov = if session.zoomed {
+                let z = console.cvar_float("cg_zoomfov");
+                if z.is_finite() && z > 0.0 {
+                    z.clamp(MIN_FOV, MAX_FOV)
+                } else {
+                    22.5_f32
+                }
+            } else {
+                live_cvars.cg_fov
+            };
             let fov_result = calc_fov_in_world(
-                live_cvars.cg_fov,
+                effective_fov,
                 video.width,
                 video.height,
                 Some(map_world.collider.map()),
@@ -4002,64 +4553,68 @@ pub(crate) fn run_window(
 
             // 6. Authentic Quake III Arena HUD (`CG_DrawStatusBar`, 3D Sarge head/armor/ammo,
             //    `CG_DrawScores`, `CG_DrawWeaponSelect`, `CG_DrawPickupItem`, `CG_DrawUpperRight`).
-            let (score1, score2) = compute_match_scores(session.score, &session.bots);
-            let draw_crosshair_cvar = console.cvar_int("cg_drawCrosshair");
-            let crosshair_size_cvar = console.cvar_float("cg_crosshairSize");
-            let crosshair_mode = if draw_crosshair_cvar == 0 {
-                CrosshairMode::Hidden
-            } else if console.cvar_int("cg_crosshairHealth") != 0 {
-                CrosshairMode::HealthColored
-            } else {
-                CrosshairMode::Static
-            };
-            let icon_mode = if console.cvar_int("cg_drawIcons") == 0 {
-                HudIconMode::Hidden
-            } else if console.cvar_int("cg_draw3dIcons") != 0 {
-                HudIconMode::Models3D
-            } else {
-                HudIconMode::Icons2D
-            };
-            let hud_snap = HudSnapshot {
-                health: session.pm.ps.stats[STAT_HEALTH],
-                armor: session.pm.ps.stats[STAT_ARMOR],
-                ammo: session.weapons.ammo_for_slot(session.selected_weapon),
-                selected_weapon: session.selected_weapon,
-                owned_weapons_mask: build_hud_owned_mask(&session.weapons),
-                weapon_ammo: build_hud_weapon_ammo(&session.weapons),
-                weapon_select_time_ms: session.weapon_select_time_ms,
-                score: session.score,
-                score1,
-                score2,
-                fraglimit: console.cvar_int("fraglimit").max(0),
-                match_time_ms: now_i32.saturating_sub(session.match_start_ms),
-                fps,
-                pickup_name: session.pickup_name.clone(),
-                pickup_icon_slot: session.pickup_icon_slot,
-                pickup_time_ms: session.pickup_time_ms,
-                damage_flash_alpha: session.damage_flash_alpha,
-                hit_confirm_alpha: session.hit_confirm_alpha,
-                center_print: session.center_print.clone(),
-                crosshair_index: usize::try_from(draw_crosshair_cvar.max(0)).unwrap_or(0)
-                    % CROSSHAIR_COUNT,
-                crosshair_size: if crosshair_size_cvar.is_finite() && crosshair_size_cvar > 0.0 {
-                    crosshair_size_cvar
+            //    Skipped completely when `cg_draw2D == 0` (`CG_DrawActiveFrame` in `cg_draw.c`).
+            if console.cvar_int("cg_draw2D") != 0 {
+                let (score1, score2) = compute_match_scores(session.score, &session.bots);
+                let draw_crosshair_cvar = console.cvar_int("cg_drawCrosshair");
+                let crosshair_size_cvar = console.cvar_float("cg_crosshairSize");
+                let crosshair_mode = if draw_crosshair_cvar == 0 {
+                    CrosshairMode::Hidden
+                } else if console.cvar_int("cg_crosshairHealth") != 0 {
+                    CrosshairMode::HealthColored
                 } else {
-                    24.0
-                },
-                crosshair_mode,
-                icon_mode,
-                draw_status: console.cvar_int("cg_drawStatus") != 0,
-                draw_fps: console.cvar_int("cg_drawFPS") != 0,
-                draw_timer: console.cvar_int("cg_drawTimer") != 0,
-            };
-            draw_hud(
-                &mut renderer,
-                &hud_assets,
-                &hud_snap,
-                video.width,
-                video.height,
-                now_i32,
-            );
+                    CrosshairMode::Static
+                };
+                let icon_mode = if console.cvar_int("cg_drawIcons") == 0 {
+                    HudIconMode::Hidden
+                } else if console.cvar_int("cg_draw3dIcons") != 0 {
+                    HudIconMode::Models3D
+                } else {
+                    HudIconMode::Icons2D
+                };
+                let hud_snap = HudSnapshot {
+                    health: session.pm.ps.stats[STAT_HEALTH],
+                    armor: session.pm.ps.stats[STAT_ARMOR],
+                    ammo: session.weapons.ammo_for_slot(session.selected_weapon),
+                    selected_weapon: session.selected_weapon,
+                    owned_weapons_mask: build_hud_owned_mask(&session.weapons),
+                    weapon_ammo: build_hud_weapon_ammo(&session.weapons),
+                    weapon_select_time_ms: session.weapon_select_time_ms,
+                    score: session.score,
+                    score1,
+                    score2,
+                    fraglimit: console.cvar_int("fraglimit").max(0),
+                    match_time_ms: now_i32.saturating_sub(session.match_start_ms),
+                    fps,
+                    pickup_name: session.pickup_name.clone(),
+                    pickup_icon_slot: session.pickup_icon_slot,
+                    pickup_time_ms: session.pickup_time_ms,
+                    damage_flash_alpha: session.damage_flash_alpha,
+                    hit_confirm_alpha: session.hit_confirm_alpha,
+                    center_print: session.center_print.clone(),
+                    crosshair_index: usize::try_from(draw_crosshair_cvar.max(0)).unwrap_or(0)
+                        % CROSSHAIR_COUNT,
+                    crosshair_size: if crosshair_size_cvar.is_finite() && crosshair_size_cvar > 0.0
+                    {
+                        crosshair_size_cvar
+                    } else {
+                        24.0
+                    },
+                    crosshair_mode,
+                    icon_mode,
+                    draw_status: console.cvar_int("cg_drawStatus") != 0,
+                    draw_fps: console.cvar_int("cg_drawFPS") != 0,
+                    draw_timer: console.cvar_int("cg_drawTimer") != 0,
+                };
+                draw_hud(
+                    &mut renderer,
+                    &hud_assets,
+                    &hud_snap,
+                    video.width,
+                    video.height,
+                    now_i32,
+                );
+            }
         }
 
         // Authentic `SCR_DrawScreenField` (`cl_scrn.c`): wide aspect ratio screens clear
@@ -4139,8 +4694,14 @@ pub(crate) fn run_window(
         {
             return Ok(());
         }
-        // SAFETY: SDL_Delay accepts milliseconds.
-        unsafe { SDL_Delay(FRAME_DELAY_MS) };
+        // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+        let frame_end_ticks = unsafe { SDL_GetTicks() };
+        let frame_elapsed = frame_end_ticks.wrapping_sub(now);
+        let delay_ms = frame_delay_ms_for_maxfps(console.cvar_int("com_maxfps"), frame_elapsed);
+        if delay_ms > 0 {
+            // SAFETY: SDL_Delay accepts milliseconds.
+            unsafe { SDL_Delay(delay_ms) };
+        }
     }
 }
 
@@ -4886,5 +5447,52 @@ mod tests {
         assert!((console.cvar_float("m_pitch") + 0.022).abs() < 1e-5);
         assert_eq!(console.cvar_int("cg_autoswitch"), 0);
         assert!((console.cvar_float("r_gamma") - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn com_maxfps_frame_delay_and_screenshot_paths_work() {
+        assert_eq!(
+            frame_delay_ms_for_maxfps(0, 0),
+            0,
+            "com_maxfps 0 must be uncapped"
+        );
+        assert_eq!(
+            frame_delay_ms_for_maxfps(-10, 0),
+            0,
+            "negative com_maxfps must be uncapped"
+        );
+        assert_eq!(
+            frame_delay_ms_for_maxfps(85, 0),
+            11,
+            "com_maxfps 85 targets ~11 ms frame period"
+        );
+        assert_eq!(
+            frame_delay_ms_for_maxfps(125, 3),
+            5,
+            "com_maxfps 125 (8 ms target) minus 3 ms elapsed leaves 5 ms delay"
+        );
+        assert_eq!(
+            frame_delay_ms_for_maxfps(125, 20),
+            0,
+            "elapsed >= target must not sleep"
+        );
+
+        let mut counter = 0_u32;
+        assert_eq!(
+            next_screenshot_path("", "png", &mut counter),
+            PathBuf::from("screenshots/shot0000.png")
+        );
+        assert_eq!(
+            next_screenshot_path("", "jpg", &mut counter),
+            PathBuf::from("screenshots/shot0001.jpg")
+        );
+        assert_eq!(
+            next_screenshot_path("q3dm1_test", "png", &mut counter),
+            PathBuf::from("screenshots/q3dm1_test.png")
+        );
+        assert_eq!(
+            next_screenshot_path("custom/view.jpg", "jpg", &mut counter),
+            PathBuf::from("custom/view.jpg")
+        );
     }
 }

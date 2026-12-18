@@ -538,7 +538,6 @@ impl ClientAudio {
     }
 
     /// Return `true` when an SDL2 audio playback device is open.
-    #[cfg(test)]
     pub(crate) fn has_device(&self) -> bool {
         self.device.is_some()
     }
@@ -550,7 +549,6 @@ impl ClientAudio {
     }
 
     /// Borrow the underlying [`SoundSystem`].
-    #[cfg(test)]
     pub(crate) fn sound(&self) -> &SoundSystem {
         &self.sound
     }
@@ -779,7 +777,6 @@ impl ClientAudio {
     }
 
     /// Return the current background music volume multiplier (`0.0..=1.0`).
-    #[cfg(test)]
     pub(crate) fn music_volume(&self) -> f32 {
         self.music.volume()
     }

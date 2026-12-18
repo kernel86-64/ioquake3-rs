@@ -5,8 +5,17 @@
     reason = "the console API is consumed by the client binary root, not by other crates"
 )]
 
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
 use ioq3_qcommon::cmd::CmdSystem;
-use ioq3_qcommon::cvar::{CVAR_ARCHIVE, CvarSystem};
+use ioq3_qcommon::cvar::{
+    CVAR_ARCHIVE, CVAR_CHEAT, CVAR_INIT, CVAR_LATCH, CVAR_NONEXISTENT, CVAR_NORESTART,
+    CVAR_PROTECTED, CVAR_ROM, CVAR_SERVERINFO, CVAR_SYSTEMINFO, CVAR_TEMP, CVAR_USER_CREATED,
+    CVAR_USERINFO, CvarSystem,
+};
+use ioq3_qcommon::filters::com_filter;
 
 /// Default number of console columns.
 pub const CONSOLE_COLUMNS: usize = 78;
@@ -38,141 +47,717 @@ const KEY_L: i32 = 108; // 'l'
 const KEY_N: i32 = 110; // 'n'
 const KEY_P: i32 = 112; // 'p'
 
+const MAX_VSTR_DEPTH: usize = 16;
+
+/// Complete authentic Quake III Arena / ioquake3 console command inventory
+/// (`code/qcommon/{cmd,cvar,common,files,net_ip}.c`, `code/client/{cl_main,cl_console,cl_keys,cl_input,snd_main}.c`,
+/// `code/renderergl1/tr_init.c`, `code/server/sv_ccmds.c`, `code/cgame/cg_consolecmds.c`, `code/game/g_cmds.c`).
 const BUILTIN_COMMANDS: &[&str] = &[
+    "+attack",
+    "+back",
+    "+button0",
+    "+button1",
+    "+button10",
+    "+button11",
+    "+button12",
+    "+button13",
+    "+button14",
+    "+button2",
+    "+button3",
+    "+button4",
+    "+button5",
+    "+button6",
+    "+button7",
+    "+button8",
+    "+button9",
+    "+forward",
+    "+left",
+    "+lookdown",
+    "+lookup",
+    "+mlook",
+    "+movedown",
+    "+moveleft",
+    "+moveright",
+    "+moveup",
+    "+right",
+    "+scores",
+    "+speed",
+    "+strafe",
+    "+zoom",
+    "-attack",
+    "-back",
+    "-button0",
+    "-button1",
+    "-button10",
+    "-button11",
+    "-button12",
+    "-button13",
+    "-button14",
+    "-button2",
+    "-button3",
+    "-button4",
+    "-button5",
+    "-button6",
+    "-button7",
+    "-button8",
+    "-button9",
+    "-forward",
+    "-left",
+    "-lookdown",
+    "-lookup",
+    "-mlook",
+    "-movedown",
+    "-moveleft",
+    "-moveright",
+    "-moveup",
+    "-right",
+    "-scores",
+    "-speed",
+    "-strafe",
+    "-zoom",
     "addbot",
+    "banClient",
+    "banUser",
     "bind",
     "bindlist",
+    "callteamvote",
+    "callvote",
+    "centerview",
+    "cinematic",
     "clear",
+    "clientinfo",
+    "clientkick",
+    "cmd",
     "cmdlist",
+    "condump",
+    "configstrings",
     "connect",
+    "cvar_modified",
+    "cvar_restart",
     "cvarlist",
     "d1",
     "demo",
     "devmap",
+    "dir",
     "disconnect",
+    "dumpuser",
     "echo",
     "exec",
+    "execq",
     "exit",
+    "fdir",
+    "find",
+    "follow",
+    "follownext",
+    "followprev",
+    "fs_openedList",
+    "fs_referencedList",
+    "game_restart",
     "gfxinfo",
     "give",
     "globalservers",
     "god",
+    "heartbeat",
+    "imagelist",
     "in_restart",
     "kick",
+    "kickall",
+    "kickbots",
+    "kicknum",
     "kill",
+    "killserver",
+    "levelshot",
+    "loaddeferred",
     "localservers",
     "map",
+    "map_restart",
+    "meminfo",
     "messagemode",
     "messagemode2",
+    "messagemode3",
+    "messagemode4",
+    "minimize",
+    "model",
+    "modelist",
+    "modellist",
     "music",
+    "net_restart",
     "nextdemo",
+    "nextframe",
+    "nextskin",
     "noclip",
+    "notarget",
+    "path",
     "ping",
+    "play",
+    "prevframe",
+    "prevskin",
     "print",
     "quit",
+    "rcon",
+    "reconnect",
+    "record",
+    "reset",
+    "s_info",
+    "s_list",
+    "s_stop",
     "say",
     "say_team",
+    "sayto",
+    "score",
+    "scoresDown",
+    "scoresUp",
+    "screenshot",
+    "screenshotJPEG",
+    "sectorlist",
+    "serverinfo",
+    "serverstatus",
     "set",
     "seta",
+    "setenv",
     "sets",
     "setu",
+    "setviewpos",
+    "shaderlist",
+    "showip",
+    "sizedown",
+    "sizeup",
+    "skinlist",
     "snd_restart",
+    "soundinfo",
+    "soundlist",
     "spdevmap",
     "spmap",
+    "startOrbit",
+    "stats",
     "status",
     "stopdemo",
     "stopmusic",
+    "stoprecord",
+    "stopvideo",
+    "systeminfo",
+    "tcmd",
+    "team",
+    "teamtask",
+    "teamvote",
+    "tell",
+    "tell_attacker",
+    "tell_target",
+    "testgun",
+    "testmodel",
+    "timedemo",
     "toggle",
     "toggleconsole",
     "togglemenu",
+    "touchFile",
     "unbind",
     "unbindall",
+    "unset",
+    "userinfo",
+    "version",
     "vid_restart",
+    "video",
+    "viewpos",
+    "vote",
+    "vsay",
+    "vsay_team",
+    "vstr",
+    "vtaunt",
+    "vtell",
+    "wait",
+    "weapnext",
+    "weapon",
+    "weapprev",
+    "where",
+    "which",
     "writeconfig",
 ];
 
-const DEFAULT_CVARS: &[(&str, &str)] = &[
-    ("con_notifytime", "3"),
-    ("con_notifylines", "3"),
-    ("scr_conspeed", "3"),
-    ("con_autoclear", "1"),
-    ("con_scale", "1"),
-    ("cg_fov", "90"),
-    ("cg_drawStatus", "1"),
-    ("cg_draw3dIcons", "1"),
-    ("cg_drawIcons", "1"),
-    ("cg_drawCrosshair", "4"),
-    ("cg_crosshairSize", "24"),
-    ("cg_crosshairHealth", "1"),
-    ("cg_drawFPS", "0"),
-    ("cg_drawTimer", "0"),
-    ("fraglimit", "20"),
-    ("cg_drawGun", "1"),
-    ("cg_gunX", "0"),
-    ("cg_gunY", "0"),
-    ("cg_gunZ", "0"),
-    ("cg_viewsize", "100"),
-    ("cg_autoswitch", "1"),
-    ("cg_simpleItems", "0"),
-    ("cg_marks", "1"),
-    ("cg_brassTime", "2500"),
-    ("cg_drawCrosshairNames", "1"),
-    ("cg_forceModel", "0"),
-    ("cg_drawTeamOverlay", "0"),
-    ("cg_shadows", "1"),
-    ("sensitivity", "5"),
-    ("m_pitch", "0.022"),
-    ("m_yaw", "0.022"),
-    ("m_filter", "0"),
-    ("in_mouse", "1"),
-    ("in_joystick", "0"),
-    ("joy_threshold", "0.15"),
-    ("cl_freelook", "1"),
-    ("cl_run", "1"),
-    ("cl_allowDownload", "0"),
-    ("sv_allowDownload", "0"),
-    ("r_mode", "3"),
-    ("r_fullscreen", "0"),
-    ("r_customwidth", "1600"),
-    ("r_customheight", "1024"),
-    ("r_colorbits", "0"),
-    ("r_depthbits", "0"),
-    ("r_stencilbits", "0"),
-    ("r_texturebits", "0"),
-    ("r_allowExtensions", "1"),
-    ("r_ext_compressed_textures", "0"),
-    ("r_detailtextures", "1"),
-    ("r_picmip", "0"),
-    ("r_vertexLight", "0"),
-    ("r_lodBias", "0"),
-    ("r_subdivisions", "4"),
-    ("r_textureMode", "GL_LINEAR_MIPMAP_NEAREST"),
-    ("r_dynamiclight", "1"),
-    ("r_finish", "0"),
-    ("r_swapInterval", "0"),
-    ("r_overBrightBits", "0"),
-    ("r_mapOverBrightBits", "2"),
-    ("r_fastsky", "0"),
-    ("r_gamma", "1"),
-    ("s_volume", "0.8"),
-    ("s_musicvolume", "0.25"),
-    ("s_khz", "22"),
-    ("s_sdlSpeed", "22050"),
-    ("s_useOpenAL", "0"),
-    ("s_doppler", "1"),
-    ("rate", "25000"),
-    ("cl_protocol", "68"),
-    ("protocol", "68"),
-    ("cl_maxPing", "800"),
-    ("sv_master1", "master.ioquake3.org"),
-    ("sv_master2", "master.quake3arena.com"),
-    ("sv_master3", "master.maverickservers.com"),
-    ("sv_master4", "master.q3retro.com"),
-    ("sv_master5", ""),
-    ("name", "UnnamedPlayer"),
-    ("model", "sarge"),
-    ("sv_cheats", "1"),
-    ("timedemo", "0"),
+/// Complete authentic Quake III Arena / ioquake3 cvar table (`name`, `default`, `flags`)
+/// extracted directly from `a894800f`:
+/// - `code/cgame/cg_main.c` (`cvarTable[]`)
+/// - `code/client/{cl_main,cl_console,cl_input,snd_main,snd_dma}.c`
+/// - `code/sdl/sdl_input.c`
+/// - `code/renderergl1/tr_init.c`
+/// - `code/server/sv_init.c`
+/// - `code/game/{g_main,g_bot,ai_main}.c`
+/// - `code/q3_ui/ui_main.c`
+/// - `code/qcommon/{common,files,net_ip}.c`
+const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
+    // --- Console & Common (cl_console.c, common.c, files.c) ---
+    ("con_notifytime", "3", CVAR_ARCHIVE),
+    ("con_notifylines", "3", CVAR_ARCHIVE),
+    ("scr_conspeed", "3", CVAR_ARCHIVE),
+    ("con_autoclear", "1", CVAR_ARCHIVE),
+    ("con_scale", "1", CVAR_ARCHIVE),
+    ("con_autochat", "1", CVAR_ARCHIVE),
+    ("com_maxfps", "85", CVAR_ARCHIVE),
+    ("com_maxfpsUnfocused", "0", CVAR_ARCHIVE),
+    ("com_maxfpsMinimized", "0", CVAR_ARCHIVE),
+    ("com_hunkMegs", "128", CVAR_ARCHIVE | CVAR_LATCH),
+    ("com_zoneMegs", "24", CVAR_ARCHIVE | CVAR_LATCH),
+    ("com_soundMegs", "8", CVAR_ARCHIVE | CVAR_LATCH),
+    ("com_blood", "1", CVAR_ARCHIVE),
+    ("com_introplayed", "0", CVAR_ARCHIVE),
+    ("com_altivec", "1", CVAR_ARCHIVE),
+    ("com_ansiColor", "0", CVAR_ARCHIVE),
+    ("com_busyWait", "0", CVAR_ARCHIVE),
+    ("com_speeds", "0", 0),
+    ("com_showtrace", "0", CVAR_CHEAT),
+    ("com_cameraMode", "0", CVAR_CHEAT),
+    ("com_buildScript", "0", 0),
+    ("com_unfocused", "0", CVAR_ROM),
+    ("com_minimized", "0", CVAR_ROM),
+    ("com_standalone", "0", CVAR_ROM),
+    ("com_abnormalExit", "0", CVAR_ROM),
+    ("com_errorMessage", "", CVAR_ROM | CVAR_NORESTART),
+    ("com_gamename", "Quake3Arena", CVAR_SERVERINFO | CVAR_INIT),
+    ("com_protocol", "71", CVAR_SERVERINFO | CVAR_INIT),
+    ("com_legacyprotocol", "68", CVAR_INIT),
+    ("protocol", "68", CVAR_ROM),
+    (
+        "version",
+        "ioq3 1.36-rust linux-x86_64",
+        CVAR_ROM | CVAR_SERVERINFO,
+    ),
+    ("developer", "0", CVAR_TEMP),
+    ("dedicated", "0", CVAR_LATCH),
+    ("journal", "0", CVAR_INIT),
+    ("logfile", "0", CVAR_TEMP),
+    ("timescale", "1", CVAR_CHEAT | CVAR_SYSTEMINFO),
+    ("fixedtime", "0", CVAR_CHEAT),
+    ("timedemo", "0", 0),
+    ("cl_paused", "0", CVAR_ROM),
+    ("sv_paused", "0", CVAR_ROM),
+    ("cl_running", "1", CVAR_ROM),
+    ("sv_running", "0", CVAR_ROM),
+    ("fs_debug", "0", 0),
+    ("fs_game", "", CVAR_INIT | CVAR_SYSTEMINFO),
+    ("fs_basegame", "baseq3", CVAR_INIT),
+    ("fs_basepath", "", CVAR_INIT | CVAR_PROTECTED),
+    ("fs_homepath", "", CVAR_INIT | CVAR_PROTECTED),
+    // --- Client, Input, Mouse, Network (cl_main.c, cl_input.c, sdl_input.c, net_ip.c) ---
+    ("cl_protocol", "68", CVAR_ARCHIVE),
+    ("cl_renderer", "opengl1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("cl_noprint", "0", 0),
+    ("cl_motd", "1", 0),
+    ("cl_motdString", "", CVAR_ROM),
+    ("cl_timeout", "200", 0),
+    ("cl_timeNudge", "0", CVAR_TEMP),
+    ("cl_shownet", "0", CVAR_TEMP),
+    ("cl_showSend", "0", CVAR_TEMP),
+    ("cl_showTimeDelta", "0", CVAR_TEMP),
+    ("cl_freezeDemo", "0", CVAR_TEMP),
+    ("cl_nodelta", "0", 0),
+    ("cl_debugMove", "0", 0),
+    ("cl_yawspeed", "140", CVAR_ARCHIVE),
+    ("cl_pitchspeed", "140", CVAR_ARCHIVE),
+    ("cl_anglespeedkey", "1.5", 0),
+    ("cl_maxpackets", "30", CVAR_ARCHIVE),
+    ("cl_packetdup", "1", CVAR_ARCHIVE),
+    ("cl_run", "1", CVAR_ARCHIVE),
+    ("sensitivity", "5", CVAR_ARCHIVE),
+    ("cl_mouseAccel", "0", CVAR_ARCHIVE),
+    ("cl_mouseAccelStyle", "0", CVAR_ARCHIVE),
+    ("cl_mouseAccelOffset", "5", CVAR_ARCHIVE),
+    ("cl_showmouserate", "0", 0),
+    ("cl_freelook", "1", CVAR_ARCHIVE),
+    ("cl_allowDownload", "0", CVAR_ARCHIVE),
+    ("cl_conXOffset", "0", 0),
+    ("cl_serverStatusResendTime", "750", 0),
+    ("cl_maxPing", "800", CVAR_ARCHIVE),
+    ("cl_lanForcePackets", "1", CVAR_ARCHIVE),
+    ("cl_guidServerUniq", "1", CVAR_ARCHIVE),
+    ("cl_consoleKeys", "~ ` 0x7e 0x60", CVAR_ARCHIVE),
+    ("cl_anonymous", "0", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("cl_autoRecordDemo", "0", CVAR_ARCHIVE),
+    ("cl_aviFrameRate", "25", CVAR_ARCHIVE),
+    ("cl_aviMotionJpeg", "1", CVAR_ARCHIVE),
+    ("cl_forceavidemo", "0", 0),
+    ("cl_timedemoLog", "", CVAR_ARCHIVE),
+    ("cl_packetdelay", "0", CVAR_CHEAT),
+    ("cl_guid", "", CVAR_USERINFO | CVAR_ROM),
+    ("rconAddress", "", 0),
+    ("rconPassword", "", CVAR_TEMP),
+    ("activeAction", "", CVAR_TEMP),
+    ("m_pitch", "0.022", CVAR_ARCHIVE),
+    ("m_yaw", "0.022", CVAR_ARCHIVE),
+    ("m_forward", "0.25", CVAR_ARCHIVE),
+    ("m_side", "0.25", CVAR_ARCHIVE),
+    ("m_filter", "0", CVAR_ARCHIVE),
+    ("in_mouse", "1", CVAR_ARCHIVE),
+    ("in_nograb", "0", CVAR_ARCHIVE),
+    ("in_joystick", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("in_joystickNo", "0", CVAR_ARCHIVE),
+    ("in_joystickUseAnalog", "0", CVAR_ARCHIVE),
+    ("in_keyboardDebug", "0", CVAR_ARCHIVE),
+    ("in_availableJoysticks", "", CVAR_ROM),
+    ("joy_threshold", "0.15", CVAR_ARCHIVE),
+    ("net_enabled", "3", CVAR_ARCHIVE | CVAR_LATCH),
+    ("net_ip", "0.0.0.0", CVAR_LATCH),
+    ("net_ip6", "::", CVAR_LATCH),
+    ("net_port", "27960", CVAR_LATCH),
+    ("net_port6", "27960", CVAR_LATCH),
+    ("net_socksEnabled", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("net_socksServer", "", CVAR_ARCHIVE | CVAR_LATCH),
+    ("net_socksPort", "1080", CVAR_ARCHIVE | CVAR_LATCH),
+    ("net_socksUsername", "", CVAR_ARCHIVE | CVAR_LATCH),
+    ("net_socksPassword", "", CVAR_ARCHIVE | CVAR_LATCH),
+    ("net_dropsim", "", CVAR_TEMP),
+    // --- Player Userinfo (cl_main.c) ---
+    ("name", "UnnamedPlayer", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("rate", "25000", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("snaps", "20", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("model", "sarge", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("headmodel", "sarge", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("team_model", "james", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("team_headmodel", "*james", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("color1", "4", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("color2", "5", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("handicap", "100", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("sex", "male", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("teamtask", "0", CVAR_USERINFO),
+    ("teamoverlay", "0", CVAR_ROM | CVAR_USERINFO),
+    ("password", "", CVAR_USERINFO),
+    // --- CGame (code/cgame/cg_main.c: complete cvarTable[]) ---
+    ("cg_ignore", "0", 0),
+    ("cg_autoswitch", "1", CVAR_ARCHIVE),
+    ("cg_drawGun", "1", CVAR_ARCHIVE),
+    ("cg_zoomfov", "22.5", CVAR_ARCHIVE),
+    ("cg_fov", "90", CVAR_ARCHIVE),
+    ("cg_viewsize", "100", CVAR_ARCHIVE),
+    ("cg_shadows", "1", CVAR_ARCHIVE),
+    ("cg_gibs", "1", CVAR_ARCHIVE),
+    ("cg_draw2D", "1", CVAR_ARCHIVE),
+    ("cg_drawStatus", "1", CVAR_ARCHIVE),
+    ("cg_drawTimer", "0", CVAR_ARCHIVE),
+    ("cg_drawFPS", "0", CVAR_ARCHIVE),
+    ("cg_drawSnapshot", "0", CVAR_ARCHIVE),
+    ("cg_draw3dIcons", "1", CVAR_ARCHIVE),
+    ("cg_drawIcons", "1", CVAR_ARCHIVE),
+    ("cg_drawAmmoWarning", "1", CVAR_ARCHIVE),
+    ("cg_drawAttacker", "1", CVAR_ARCHIVE),
+    ("cg_drawCrosshair", "4", CVAR_ARCHIVE),
+    ("cg_drawCrosshairNames", "1", CVAR_ARCHIVE),
+    ("cg_drawRewards", "1", CVAR_ARCHIVE),
+    ("cg_crosshairSize", "24", CVAR_ARCHIVE),
+    ("cg_crosshairHealth", "1", CVAR_ARCHIVE),
+    ("cg_crosshairX", "0", CVAR_ARCHIVE),
+    ("cg_crosshairY", "0", CVAR_ARCHIVE),
+    ("cg_brassTime", "2500", CVAR_ARCHIVE),
+    ("cg_simpleItems", "0", CVAR_ARCHIVE),
+    ("cg_marks", "1", CVAR_ARCHIVE),
+    ("cg_lagometer", "1", CVAR_ARCHIVE),
+    ("cg_railTrailTime", "400", CVAR_ARCHIVE),
+    ("cg_gunX", "0", CVAR_CHEAT),
+    ("cg_gunY", "0", CVAR_CHEAT),
+    ("cg_gunZ", "0", CVAR_CHEAT),
+    ("cg_centertime", "3", CVAR_CHEAT),
+    ("cg_runpitch", "0.002", CVAR_ARCHIVE),
+    ("cg_runroll", "0.005", CVAR_ARCHIVE),
+    ("cg_bobup", "0.005", CVAR_CHEAT),
+    ("cg_bobpitch", "0.002", CVAR_ARCHIVE),
+    ("cg_bobroll", "0.002", CVAR_ARCHIVE),
+    ("cg_swingSpeed", "0.3", CVAR_CHEAT),
+    ("cg_animspeed", "1", CVAR_CHEAT),
+    ("cg_debuganim", "0", CVAR_CHEAT),
+    ("cg_debugposition", "0", CVAR_CHEAT),
+    ("cg_debugevents", "0", CVAR_CHEAT),
+    ("cg_errordecay", "100", 0),
+    ("cg_nopredict", "0", 0),
+    ("cg_noplayeranims", "0", CVAR_CHEAT),
+    ("cg_showmiss", "0", 0),
+    ("cg_footsteps", "1", CVAR_CHEAT),
+    ("cg_tracerchance", "0.4", CVAR_CHEAT),
+    ("cg_tracerwidth", "1", CVAR_CHEAT),
+    ("cg_tracerlength", "100", CVAR_CHEAT),
+    ("cg_thirdPersonRange", "40", CVAR_CHEAT),
+    ("cg_thirdPersonAngle", "0", CVAR_CHEAT),
+    ("cg_thirdPerson", "0", 0),
+    ("cg_teamChatTime", "3000", CVAR_ARCHIVE),
+    ("cg_teamChatHeight", "0", CVAR_ARCHIVE),
+    ("cg_forceModel", "0", CVAR_ARCHIVE),
+    ("cg_predictItems", "1", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("cg_deferPlayers", "1", CVAR_ARCHIVE),
+    ("cg_drawTeamOverlay", "0", CVAR_ARCHIVE),
+    ("cg_stats", "0", 0),
+    ("cg_drawFriend", "1", CVAR_ARCHIVE),
+    ("cg_teamChatsOnly", "0", CVAR_ARCHIVE),
+    ("cg_cameraOrbit", "0", CVAR_CHEAT),
+    ("cg_cameraOrbitDelay", "50", CVAR_ARCHIVE),
+    ("cg_timescaleFadeEnd", "1", 0),
+    ("cg_timescaleFadeSpeed", "0", 0),
+    ("cg_scorePlums", "1", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("cg_smoothClients", "0", CVAR_USERINFO | CVAR_ARCHIVE),
+    ("cg_noProjectileTrail", "0", CVAR_ARCHIVE),
+    ("cg_oldRail", "1", CVAR_ARCHIVE),
+    ("cg_oldRocket", "1", CVAR_ARCHIVE),
+    ("cg_oldPlasma", "1", CVAR_ARCHIVE),
+    ("cg_trueLightning", "0.0", CVAR_ARCHIVE),
+    ("cg_noTaunt", "0", CVAR_ARCHIVE),
+    // --- Renderer (code/renderergl1/tr_init.c: complete r_* inventory) ---
+    ("r_allowExtensions", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_ext_compressed_textures", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_ext_multitexture", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    (
+        "r_ext_compiled_vertex_array",
+        "1",
+        CVAR_ARCHIVE | CVAR_LATCH,
+    ),
+    ("r_ext_texture_env_add", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    (
+        "r_ext_texture_filter_anisotropic",
+        "0",
+        CVAR_ARCHIVE | CVAR_LATCH,
+    ),
+    ("r_ext_max_anisotropy", "2", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_picmip", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_roundImagesDown", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_colorMipLevels", "0", CVAR_LATCH),
+    ("r_detailtextures", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_texturebits", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_colorbits", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_stencilbits", "8", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_depthbits", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_ext_multisample", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_overBrightBits", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_ignorehwgamma", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_mode", "-2", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_fullscreen", "1", CVAR_ARCHIVE),
+    ("r_noborder", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_customwidth", "1600", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_customheight", "1024", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_customPixelAspect", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_simpleMipMaps", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_vertexLight", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_uifullscreen", "0", 0),
+    ("r_subdivisions", "4", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_stereoEnabled", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_ignoreFastPath", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_greyscale", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_displayRefresh", "0", CVAR_LATCH),
+    ("r_fullbright", "0", CVAR_LATCH | CVAR_CHEAT),
+    ("r_mapOverBrightBits", "2", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_intensity", "1", CVAR_LATCH),
+    ("r_singleShader", "0", CVAR_CHEAT | CVAR_LATCH),
+    ("r_lodCurveError", "250", CVAR_ARCHIVE | CVAR_CHEAT),
+    ("r_lodbias", "0", CVAR_ARCHIVE),
+    ("r_flares", "0", CVAR_ARCHIVE),
+    ("r_znear", "4", CVAR_CHEAT),
+    ("r_zproj", "64", CVAR_ARCHIVE),
+    ("r_stereoSeparation", "64", CVAR_ARCHIVE),
+    ("r_ignoreGLErrors", "1", CVAR_ARCHIVE),
+    ("r_fastsky", "0", CVAR_ARCHIVE),
+    ("r_inGameVideo", "1", CVAR_ARCHIVE),
+    ("r_drawSun", "0", CVAR_ARCHIVE),
+    ("r_dynamiclight", "1", CVAR_ARCHIVE),
+    ("r_dlightBacks", "1", CVAR_ARCHIVE),
+    ("r_finish", "0", CVAR_ARCHIVE),
+    ("r_textureMode", "GL_LINEAR_MIPMAP_LINEAR", CVAR_ARCHIVE),
+    ("r_swapInterval", "0", CVAR_ARCHIVE),
+    ("r_gamma", "1", CVAR_ARCHIVE),
+    ("r_facePlaneCull", "1", CVAR_ARCHIVE),
+    ("r_railWidth", "16", CVAR_ARCHIVE),
+    ("r_railCoreWidth", "6", CVAR_ARCHIVE),
+    ("r_railSegmentLength", "32", CVAR_ARCHIVE),
+    ("r_primitives", "0", CVAR_ARCHIVE),
+    ("r_ambientScale", "0.6", CVAR_CHEAT),
+    ("r_directedScale", "1", CVAR_CHEAT),
+    ("r_anaglyphMode", "0", CVAR_ARCHIVE),
+    ("r_showImages", "0", CVAR_TEMP),
+    ("r_debuglight", "0", CVAR_TEMP),
+    ("r_debugSort", "0", CVAR_CHEAT),
+    ("r_printShaders", "0", 0),
+    ("r_saveFontData", "0", 0),
+    ("r_nocurves", "0", CVAR_CHEAT),
+    ("r_drawworld", "1", CVAR_CHEAT),
+    ("r_lightmap", "0", 0),
+    ("r_portalOnly", "0", CVAR_CHEAT),
+    ("r_flareSize", "40", CVAR_CHEAT),
+    ("r_flareFade", "7", CVAR_CHEAT),
+    ("r_flareCoeff", "150", CVAR_CHEAT),
+    ("r_skipBackEnd", "0", CVAR_CHEAT),
+    ("r_measureOverdraw", "0", CVAR_CHEAT),
+    ("r_lodscale", "5", CVAR_CHEAT),
+    ("r_norefresh", "0", CVAR_CHEAT),
+    ("r_drawentities", "1", CVAR_CHEAT),
+    ("r_ignore", "1", CVAR_CHEAT),
+    ("r_nocull", "0", CVAR_CHEAT),
+    ("r_novis", "0", CVAR_CHEAT),
+    ("r_showcluster", "0", CVAR_CHEAT),
+    ("r_speeds", "0", CVAR_CHEAT),
+    ("r_verbose", "0", CVAR_CHEAT),
+    ("r_logFile", "0", CVAR_CHEAT),
+    ("r_debugSurface", "0", CVAR_CHEAT),
+    ("r_nobind", "0", CVAR_CHEAT),
+    ("r_showtris", "0", CVAR_CHEAT),
+    ("r_showsky", "0", CVAR_CHEAT),
+    ("r_shownormals", "0", CVAR_CHEAT),
+    ("r_clear", "0", CVAR_CHEAT),
+    ("r_offsetfactor", "-1", CVAR_CHEAT),
+    ("r_offsetunits", "-2", CVAR_CHEAT),
+    ("r_drawBuffer", "GL_BACK", CVAR_CHEAT),
+    ("r_lockpvs", "0", CVAR_CHEAT),
+    ("r_noportals", "0", CVAR_CHEAT),
+    ("r_marksOnTriangleMeshes", "0", CVAR_ARCHIVE),
+    ("r_aviMotionJpegQuality", "90", CVAR_ARCHIVE),
+    ("r_screenshotJpegQuality", "90", CVAR_ARCHIVE),
+    ("r_maxpolys", "600", 0),
+    ("r_maxpolyverts", "3000", 0),
+    // --- Sound (code/client/snd_main.c, snd_dma.c) ---
+    ("s_volume", "0.8", CVAR_ARCHIVE),
+    ("s_musicvolume", "0.25", CVAR_ARCHIVE),
+    ("s_muted", "0", CVAR_ROM),
+    ("s_doppler", "1", CVAR_ARCHIVE),
+    ("s_backend", "base", CVAR_ROM),
+    ("s_muteWhenMinimized", "0", CVAR_ARCHIVE),
+    ("s_muteWhenUnfocused", "0", CVAR_ARCHIVE),
+    ("s_initsound", "1", 0),
+    ("s_useOpenAL", "0", CVAR_ARCHIVE | CVAR_LATCH),
+    ("s_mixahead", "0.2", CVAR_ARCHIVE),
+    ("s_mixPreStep", "0.05", CVAR_ARCHIVE),
+    ("s_show", "0", CVAR_CHEAT),
+    ("s_testsound", "0", CVAR_CHEAT),
+    // --- Server (code/server/sv_init.c) ---
+    ("sv_hostname", "noname", CVAR_SERVERINFO | CVAR_ARCHIVE),
+    (
+        "sv_maxclients",
+        "8",
+        CVAR_SERVERINFO | CVAR_LATCH | CVAR_ARCHIVE,
+    ),
+    ("sv_privateClients", "0", CVAR_SERVERINFO),
+    ("sv_privatePassword", "", CVAR_TEMP),
+    ("sv_minRate", "0", CVAR_ARCHIVE | CVAR_SERVERINFO),
+    ("sv_maxRate", "0", CVAR_ARCHIVE | CVAR_SERVERINFO),
+    ("sv_dlRate", "100", CVAR_ARCHIVE | CVAR_SERVERINFO),
+    ("sv_minPing", "0", CVAR_ARCHIVE | CVAR_SERVERINFO),
+    ("sv_maxPing", "0", CVAR_ARCHIVE | CVAR_SERVERINFO),
+    ("sv_floodProtect", "1", CVAR_ARCHIVE | CVAR_SERVERINFO),
+    ("sv_keywords", "", CVAR_SERVERINFO),
+    ("sv_pure", "1", CVAR_SYSTEMINFO),
+    ("sv_serverid", "0", CVAR_SYSTEMINFO | CVAR_ROM),
+    ("sv_fps", "20", CVAR_TEMP),
+    ("sv_timeout", "200", CVAR_TEMP),
+    ("sv_zombietime", "2", CVAR_TEMP),
+    ("sv_allowDownload", "0", CVAR_SERVERINFO),
+    ("sv_dlURL", "", CVAR_SERVERINFO | CVAR_ARCHIVE),
+    ("sv_master1", "master.ioquake3.org", CVAR_ARCHIVE),
+    ("sv_master2", "master.quake3arena.com", CVAR_ARCHIVE),
+    ("sv_master3", "master.maverickservers.com", CVAR_ARCHIVE),
+    ("sv_master4", "master.q3retro.com", CVAR_ARCHIVE),
+    ("sv_master5", "", CVAR_ARCHIVE),
+    ("sv_reconnectlimit", "3", 0),
+    ("sv_showloss", "0", 0),
+    ("sv_padPackets", "0", 0),
+    ("sv_killserver", "0", 0),
+    ("sv_mapChecksum", "", CVAR_ROM),
+    ("sv_lanForceRate", "1", CVAR_ARCHIVE),
+    ("sv_strictAuth", "1", CVAR_ARCHIVE),
+    ("sv_banFile", "serverbans.dat", CVAR_ARCHIVE),
+    ("sv_packetdelay", "0", CVAR_CHEAT),
+    ("mapname", "nomap", CVAR_SERVERINFO | CVAR_ROM),
+    ("nextmap", "", CVAR_TEMP),
+    // --- Game, Bots & UI (code/game/g_main.c, g_bot.c, ai_main.c, code/q3_ui/ui_main.c) ---
+    ("gamename", "baseq3", CVAR_SERVERINFO | CVAR_ROM),
+    ("dmflags", "0", CVAR_SERVERINFO | CVAR_ARCHIVE),
+    (
+        "fraglimit",
+        "20",
+        CVAR_SERVERINFO | CVAR_ARCHIVE | CVAR_NORESTART,
+    ),
+    (
+        "timelimit",
+        "0",
+        CVAR_SERVERINFO | CVAR_ARCHIVE | CVAR_NORESTART,
+    ),
+    (
+        "capturelimit",
+        "8",
+        CVAR_SERVERINFO | CVAR_ARCHIVE | CVAR_NORESTART,
+    ),
+    (
+        "g_gametype",
+        "0",
+        CVAR_SERVERINFO | CVAR_USERINFO | CVAR_LATCH,
+    ),
+    (
+        "g_maxGameClients",
+        "0",
+        CVAR_SERVERINFO | CVAR_LATCH | CVAR_ARCHIVE,
+    ),
+    ("g_synchronousClients", "0", CVAR_SYSTEMINFO),
+    ("g_friendlyFire", "0", CVAR_ARCHIVE),
+    ("g_teamAutoJoin", "0", CVAR_ARCHIVE),
+    ("g_teamForceBalance", "0", CVAR_ARCHIVE),
+    ("g_warmup", "20", CVAR_ARCHIVE),
+    ("g_doWarmup", "0", CVAR_ARCHIVE),
+    ("g_log", "games.log", CVAR_ARCHIVE),
+    ("g_logsync", "0", CVAR_ARCHIVE),
+    ("g_password", "", CVAR_USERINFO),
+    ("g_banIPs", "", CVAR_ARCHIVE),
+    ("g_filterBan", "1", CVAR_ARCHIVE),
+    ("g_needpass", "0", CVAR_SERVERINFO | CVAR_ROM),
+    ("g_speed", "320", 0),
+    ("g_gravity", "800", 0),
+    ("g_knockback", "1000", 0),
+    ("g_quadfactor", "3", 0),
+    ("g_weaponrespawn", "5", 0),
+    ("g_weaponTeamRespawn", "30", 0),
+    ("g_forcerespawn", "20", 0),
+    ("g_inactivity", "0", 0),
+    ("g_debugMove", "0", 0),
+    ("g_debugDamage", "0", 0),
+    ("g_debugAlloc", "0", 0),
+    ("g_motd", "", 0),
+    ("g_podiumDist", "80", 0),
+    ("g_podiumDrop", "70", 0),
+    ("g_allowVote", "1", CVAR_ARCHIVE),
+    ("g_listEntity", "0", 0),
+    ("g_smoothClients", "1", 0),
+    ("g_rankings", "0", 0),
+    ("g_localTeamPref", "", 0),
+    ("g_redTeam", "Stroggs", CVAR_SERVERINFO | CVAR_ARCHIVE),
+    ("g_blueTeam", "Pagans", CVAR_SERVERINFO | CVAR_ARCHIVE),
+    ("g_spSkill", "2", CVAR_ARCHIVE | CVAR_LATCH),
+    ("g_spScores1", "", CVAR_ARCHIVE),
+    ("g_spScores2", "", CVAR_ARCHIVE),
+    ("g_spScores3", "", CVAR_ARCHIVE),
+    ("g_spScores4", "", CVAR_ARCHIVE),
+    ("g_spScores5", "", CVAR_ARCHIVE),
+    ("g_spAwards", "", CVAR_ARCHIVE),
+    ("g_spVideos", "", CVAR_ARCHIVE),
+    ("g_arenasFile", "", CVAR_INIT | CVAR_ROM),
+    ("g_botsFile", "", CVAR_INIT | CVAR_ROM),
+    ("pmove_fixed", "0", CVAR_SYSTEMINFO),
+    ("pmove_msec", "8", CVAR_SYSTEMINFO),
+    ("bot_enable", "1", 0),
+    ("bot_minplayers", "0", CVAR_SERVERINFO),
+    ("bot_nochat", "0", 0),
+    ("bot_challenge", "0", 0),
+    ("bot_thinktime", "100", CVAR_CHEAT),
+    ("bot_pause", "0", CVAR_CHEAT),
+    ("bot_report", "0", CVAR_CHEAT),
+    ("bot_developer", "0", CVAR_CHEAT),
+    ("bot_fastchat", "0", 0),
+    ("bot_rocketjump", "1", 0),
+    ("bot_grapple", "0", 0),
+    ("ui_ffa_fraglimit", "20", CVAR_ARCHIVE),
+    ("ui_ffa_timelimit", "0", CVAR_ARCHIVE),
+    ("ui_tourney_fraglimit", "0", CVAR_ARCHIVE),
+    ("ui_tourney_timelimit", "15", CVAR_ARCHIVE),
+    ("ui_team_fraglimit", "0", CVAR_ARCHIVE),
+    ("ui_team_timelimit", "20", CVAR_ARCHIVE),
+    ("ui_team_friendly", "1", CVAR_ARCHIVE),
+    ("ui_ctf_capturelimit", "8", CVAR_ARCHIVE),
+    ("ui_ctf_timelimit", "30", CVAR_ARCHIVE),
+    ("ui_ctf_friendly", "0", CVAR_ARCHIVE),
+    ("ui_browserMaster", "1", CVAR_ARCHIVE),
+    ("ui_browserGameType", "0", CVAR_ARCHIVE),
+    ("ui_browserSortKey", "4", CVAR_ARCHIVE),
+    ("ui_browserShowFull", "1", CVAR_ARCHIVE),
+    ("ui_browserShowEmpty", "1", CVAR_ARCHIVE),
+    ("ui_cdkeychecked", "0", CVAR_ROM),
+    ("ui_ioq3", "1", CVAR_ROM),
 ];
 
 /// One line of console scrollback.
@@ -212,6 +797,7 @@ pub struct ConsoleState {
     clock_ms: u32,
     quit_requested: bool,
     host_commands: Vec<String>,
+    vstr_depth: usize,
 }
 
 impl Default for ConsoleState {
@@ -228,8 +814,8 @@ impl ConsoleState {
         cmd.cbuf_init();
         let mut cvars = CvarSystem::new();
         cvars.init();
-        for &(name, value) in DEFAULT_CVARS {
-            let _ = cvars.get(Some(name.as_bytes()), Some(value.as_bytes()), CVAR_ARCHIVE);
+        for &(name, value, flags) in DEFAULT_CVARS {
+            let _ = cvars.get(Some(name.as_bytes()), Some(value.as_bytes()), flags);
         }
         Self {
             cmd,
@@ -249,6 +835,7 @@ impl ConsoleState {
             clock_ms: 0,
             quit_requested: false,
             host_commands: Vec::new(),
+            vstr_depth: 0,
         }
     }
 
@@ -587,6 +1174,28 @@ impl ConsoleState {
             .collect()
     }
 
+    /// All registered console command names (builtin + `CmdSystem`), sorted.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "command inventory inspection API used by tests and diagnostics"
+        )
+    )]
+    pub fn command_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = BUILTIN_COMMANDS.iter().map(|&s| s.to_owned()).collect();
+        names.extend(
+            self.cmd
+                .command_names()
+                .into_iter()
+                .map(|name| String::from_utf8_lossy(&name).into_owned()),
+        );
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
+    }
+
     /// Set a cvar from outside the console (UI, config, ...).
     pub fn set_cvar_external(&mut self, name: &str, value: &str) {
         if !name.is_empty() {
@@ -780,9 +1389,11 @@ impl ConsoleState {
             let first_lower = String::from_utf8_lossy(first).to_ascii_lowercase();
             if matches!(
                 first_lower.as_str(),
-                "set" | "seta" | "sets" | "setu" | "toggle" | "print"
+                "set" | "seta" | "sets" | "setu" | "toggle" | "print" | "reset" | "unset" | "vstr"
             ) {
-                self.cvars.ordered_names()
+                let mut names = self.cvars.ordered_names();
+                names.sort_by_key(|n| n.to_ascii_lowercase());
+                names
             } else {
                 return;
             }
@@ -835,6 +1446,10 @@ impl ConsoleState {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches the complete authentic Q3A / ioquake3 console command table"
+    )]
     fn run_builtin(&mut self, name: &str, tokens: &[String]) -> bool {
         match name {
             "echo" => {
@@ -847,6 +1462,10 @@ impl ConsoleState {
                 self.scroll = 0;
                 true
             }
+            "condump" => {
+                self.builtin_condump(tokens);
+                true
+            }
             "toggleconsole" => {
                 self.toggle();
                 true
@@ -856,31 +1475,105 @@ impl ConsoleState {
                 true
             }
             "cmdlist" => {
-                self.builtin_cmdlist();
+                self.builtin_cmdlist(tokens.get(1).map(String::as_str));
                 true
             }
             "cvarlist" => {
-                self.builtin_cvarlist();
+                self.builtin_cvarlist(tokens.get(1).map(String::as_str));
                 true
             }
-            "set" | "seta" => {
-                self.builtin_set(tokens, false);
+            "cvar_modified" => {
+                self.builtin_cvar_modified();
+                true
+            }
+            "find" => {
+                self.builtin_find(tokens);
+                true
+            }
+            "set" => {
+                self.builtin_set_with_flags(tokens, 0);
+                true
+            }
+            "seta" => {
+                self.builtin_set_with_flags(tokens, CVAR_ARCHIVE);
                 true
             }
             "sets" => {
-                self.builtin_set(tokens, true);
+                self.builtin_set_with_flags(tokens, CVAR_SERVERINFO);
                 true
             }
             "setu" => {
                 self.builtin_setu(tokens);
                 true
             }
+            "reset" => {
+                self.builtin_reset(tokens);
+                true
+            }
+            "unset" => {
+                self.builtin_unset(tokens);
+                true
+            }
+            "cvar_restart" => {
+                self.cvars.restart(false);
+                self.print("Cvars reset to default values.\n");
+                true
+            }
             "toggle" => {
                 self.builtin_toggle(tokens);
                 true
             }
+            "vstr" => {
+                self.builtin_vstr(tokens);
+                true
+            }
             "print" => {
                 self.builtin_print(tokens);
+                true
+            }
+            "version" => {
+                let ver = self.cvar_string("version");
+                self.print(&format!("\"version\" is:\"{ver}\"\n"));
+                true
+            }
+            "meminfo" => {
+                self.builtin_meminfo();
+                true
+            }
+            "userinfo" | "clientinfo" => {
+                self.builtin_print_info_bit("User info settings:", CVAR_USERINFO);
+                true
+            }
+            "serverinfo" => {
+                self.builtin_print_info_bit("Server info settings:", CVAR_SERVERINFO);
+                true
+            }
+            "systeminfo" => {
+                self.builtin_print_info_bit("System info settings:", CVAR_SYSTEMINFO);
+                true
+            }
+            "model" => {
+                if tokens.len() < 2 {
+                    let current = self.cvar_string("model");
+                    self.print(&format!("\"model\" is:\"{current}\"\n"));
+                } else {
+                    let chosen = tokens[1].trim();
+                    self.cvars.set(b"model", chosen.as_bytes());
+                    self.cvars.set(b"headmodel", chosen.as_bytes());
+                    self.print(&format!("model = \"{chosen}\"\n"));
+                }
+                true
+            }
+            "timedemo" => {
+                if tokens.len() < 2 {
+                    self.print_cvar_value("timedemo");
+                } else if matches!(tokens[1].as_str(), "0" | "1") {
+                    self.cvars.set(b"timedemo", tokens[1].as_bytes());
+                    self.print(&format!("timedemo = \"{}\"\n", tokens[1]));
+                } else {
+                    self.cvars.set(b"timedemo", b"1");
+                    self.host_commands.push(format!("demo {}", tokens[1]));
+                }
                 true
             }
             "connect" => {
@@ -891,10 +1584,19 @@ impl ConsoleState {
                 }
                 true
             }
-            "map" | "spmap" | "devmap" | "spdevmap" => {
+            "map" | "spmap" => {
                 if tokens.len() < 2 {
                     self.print(&format!("usage: {name} <mapname>\n"));
                 } else {
+                    self.host_commands.push(format!("{name} {}", tokens[1]));
+                }
+                true
+            }
+            "devmap" | "spdevmap" => {
+                if tokens.len() < 2 {
+                    self.print(&format!("usage: {name} <mapname>\n"));
+                } else {
+                    self.cvars.set(b"sv_cheats", b"1");
                     self.host_commands.push(format!("{name} {}", tokens[1]));
                 }
                 true
@@ -910,13 +1612,38 @@ impl ConsoleState {
                 }
                 true
             }
-            "disconnect" | "vid_restart" | "gfxinfo" | "god" | "noclip" | "kill" | "status"
-            | "stopdemo" | "stopmusic" | "localservers" | "bindlist" | "unbindall" => {
+            "execq" => {
+                let args = tokens[1..].join(" ");
+                if args.is_empty() {
+                    self.print("usage: execq <filename>\n");
+                } else {
+                    self.host_commands.push(format!("exec {args}"));
+                }
+                true
+            }
+            "disconnect" | "reconnect" | "vid_restart" | "snd_restart" | "in_restart"
+            | "net_restart" | "game_restart" | "map_restart" | "god" | "noclip" | "notarget"
+            | "kill" | "status" | "stopdemo" | "stopmusic" | "stoprecord" | "stopvideo"
+            | "localservers" | "bindlist" | "unbindall" | "path" | "gfxinfo" | "imagelist"
+            | "shaderlist" | "skinlist" | "modellist" | "modelist" | "s_list" | "soundlist"
+            | "s_info" | "soundinfo" | "s_stop" | "viewpos" | "where" | "weapnext" | "weapprev"
+            | "scoresup" | "scoresdown" | "sizeup" | "sizedown" | "levelshot" | "centerview"
+            | "showip" | "configstrings" | "fs_openedlist" | "fs_referencedlist" | "kickbots"
+            | "kickall" | "killserver" | "heartbeat" | "sectorlist" | "score" | "stats"
+            | "follownext" | "followprev" | "minimize" | "loaddeferred" | "startorbit"
+            | "nextframe" | "prevframe" | "nextskin" | "prevskin" | "+scores" | "-scores"
+            | "+attack" | "-attack" | "+zoom" | "-zoom" => {
                 self.host_commands.push(name.to_owned());
                 true
             }
-            "addbot" | "kick" | "give" | "exec" | "writeconfig" | "say" | "demo" | "bind"
-            | "unbind" | "globalservers" | "ping" => {
+            "addbot" | "kick" | "clientkick" | "kicknum" | "banuser" | "banclient" | "dumpuser"
+            | "give" | "exec" | "writeconfig" | "say" | "say_team" | "tell" | "sayto" | "vsay"
+            | "vsay_team" | "vtell" | "vtaunt" | "callvote" | "vote" | "callteamvote"
+            | "teamvote" | "team" | "teamtask" | "follow" | "demo" | "record" | "cinematic"
+            | "video" | "bind" | "unbind" | "globalservers" | "ping" | "serverstatus" | "rcon"
+            | "play" | "screenshot" | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile"
+            | "weapon" | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker"
+            | "testgun" | "testmodel" | "setenv" => {
                 let args = tokens[1..].join(" ");
                 if args.is_empty() {
                     self.host_commands.push(name.to_owned());
@@ -925,71 +1652,170 @@ impl ConsoleState {
                 }
                 true
             }
-            "togglemenu" | "d1" | "nextdemo" | "say_team" | "messagemode" | "messagemode2"
-            | "wait" | "in_restart" | "snd_restart" => true,
+            "togglemenu" | "d1" | "nextdemo" | "messagemode" | "messagemode2" | "messagemode3"
+            | "messagemode4" | "wait" => true,
+            _ if is_movement_action_command(name) => true,
             _ => false,
         }
     }
 
-    fn builtin_cmdlist(&mut self) {
+    fn builtin_cmdlist(&mut self, filter: Option<&str>) {
         let mut names: Vec<Vec<u8>> = BUILTIN_COMMANDS
             .iter()
             .map(|name| name.as_bytes().to_vec())
             .collect();
         names.extend(self.cmd.command_names());
-        names.sort();
-        names.dedup();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let mut output = String::new();
+        let mut count = 0_usize;
         for name in &names {
+            if let Some(pattern) = filter
+                && !com_filter(pattern.as_bytes(), name, false)
+            {
+                continue;
+            }
             output.push_str(&String::from_utf8_lossy(name));
             output.push('\n');
+            count += 1;
         }
-        if output.is_empty() {
-            output.push_str("0 commands\n");
-        }
+        let _ = writeln!(output, "{count} commands");
         self.print(&output);
     }
 
-    fn builtin_cvarlist(&mut self) {
+    fn builtin_cvarlist(&mut self, filter: Option<&str>) {
         let mut names = self.cvars.ordered_names();
-        names.sort();
-        names.dedup();
-        if names.is_empty() {
-            self.print("0 total variables\n");
-            return;
-        }
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let mut output = String::new();
+        let mut count = 0_usize;
         for name in &names {
+            if let Some(pattern) = filter
+                && !com_filter(pattern.as_bytes(), name, false)
+            {
+                continue;
+            }
+            let flags = self.cvars.flags(name);
             let value = self.cvars.variable_string(name);
+            let badge = format_cvar_flags(flags);
+            output.push_str(&badge);
+            output.push(' ');
             output.push_str(&String::from_utf8_lossy(name));
-            output.push_str(" = \"");
+            output.push_str(" \"");
             output.push_str(&String::from_utf8_lossy(&value));
             output.push_str("\"\n");
+            count += 1;
         }
+        let _ = writeln!(output, "\n{count} total cvars");
         self.print(&output);
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "set and sets share implementation with/without latching"
-    )]
-    fn builtin_set(&mut self, tokens: &[String], latched: bool) {
+    fn builtin_cvar_modified(&mut self) {
+        let mut names = self.cvars.ordered_names();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        let mut output = String::new();
+        let mut count = 0_usize;
+        for name in &names {
+            let value = self.cvars.variable_string(name);
+            if let Some(reset) = self.cvars.reset_string(name)
+                && value != reset
+            {
+                let badge = format_cvar_flags(self.cvars.flags(name));
+                let _ = writeln!(
+                    output,
+                    "{badge} {} \"{}\" (default \"{}\")",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(&value),
+                    String::from_utf8_lossy(&reset),
+                );
+                count += 1;
+            }
+        }
+        let _ = writeln!(output, "{count} modified cvars");
+        self.print(&output);
+    }
+
+    fn builtin_find(&mut self, tokens: &[String]) {
         if tokens.len() < 2 {
-            self.print("usage: set <variable> <value>\n");
+            self.print("usage: find <substring>\n");
+            return;
+        }
+        let needle = tokens[1].to_ascii_lowercase();
+        let mut cmd_matches = Vec::new();
+        for &cmd_name in BUILTIN_COMMANDS {
+            if cmd_name.to_ascii_lowercase().contains(&needle) {
+                cmd_matches.push(cmd_name.to_owned());
+            }
+        }
+        for cmd_bytes in self.cmd.command_names() {
+            let cmd_name = String::from_utf8_lossy(&cmd_bytes).into_owned();
+            if cmd_name.to_ascii_lowercase().contains(&needle) {
+                cmd_matches.push(cmd_name);
+            }
+        }
+        cmd_matches.sort_by_key(|s| s.to_ascii_lowercase());
+        cmd_matches.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+        let mut cvar_matches = Vec::new();
+        for cvar_bytes in self.cvars.ordered_names() {
+            let cvar_name = String::from_utf8_lossy(&cvar_bytes).into_owned();
+            if cvar_name.to_ascii_lowercase().contains(&needle) {
+                let val =
+                    String::from_utf8_lossy(&self.cvars.variable_string(&cvar_bytes)).into_owned();
+                cvar_matches.push((cvar_name, val));
+            }
+        }
+        cvar_matches.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+
+        let mut output = String::new();
+        if !cmd_matches.is_empty() {
+            output.push_str("Commands:\n");
+            for cmd in &cmd_matches {
+                let _ = writeln!(output, "  {cmd}");
+            }
+        }
+        if !cvar_matches.is_empty() {
+            output.push_str("Cvars:\n");
+            for (name, val) in &cvar_matches {
+                let _ = writeln!(output, "  {name} = \"{val}\"");
+            }
+        }
+        let _ = writeln!(
+            output,
+            "Found {} command(s) and {} cvar(s) matching \"{}\"",
+            cmd_matches.len(),
+            cvar_matches.len(),
+            tokens[1]
+        );
+        self.print(&output);
+    }
+
+    fn builtin_set_with_flags(&mut self, tokens: &[String], extra_flags: i32) {
+        if tokens.len() < 2 {
+            self.print(&format!("usage: {} <variable> <value>\n", tokens[0]));
             return;
         }
         let name = &tokens[1];
         if tokens.len() == 2 {
-            let value = self.cvar_string(name);
-            self.print(&format!("{name} = \"{value}\"\n"));
+            self.print_cvar_value(name);
             return;
         }
         let value = tokens[2..].join(" ");
         let value = value.trim();
-        if latched {
-            self.cvars.set_latched(name.as_bytes(), value.as_bytes());
-        } else {
+        let existed = self.cvars.exists(name.as_bytes());
+        if existed {
             self.cvars.set(name.as_bytes(), value.as_bytes());
+            if extra_flags != 0 {
+                let _ = self
+                    .cvars
+                    .get(Some(name.as_bytes()), Some(value.as_bytes()), extra_flags);
+            }
+        } else {
+            let _ = self.cvars.get(
+                Some(name.as_bytes()),
+                Some(value.as_bytes()),
+                CVAR_USER_CREATED | extra_flags,
+            );
         }
         self.print(&format!("{name} = \"{value}\"\n"));
     }
@@ -1005,9 +1831,121 @@ impl ConsoleState {
             self.print(&format!("{name} removed\n"));
             return;
         }
-        let value = tokens[2..].join(" ");
-        let value = value.trim();
-        self.cvars.set(name.as_bytes(), value.as_bytes());
+        self.builtin_set_with_flags(tokens, CVAR_USERINFO);
+    }
+
+    fn builtin_reset(&mut self, tokens: &[String]) {
+        if tokens.len() != 2 {
+            self.print("usage: reset <variable>\n");
+            return;
+        }
+        let name = &tokens[1];
+        let flags = self.cvars.flags(name.as_bytes());
+        if flags == CVAR_NONEXISTENT {
+            self.print(&format!("Cvar \"{name}\" does not exist.\n"));
+            return;
+        }
+        if flags & CVAR_ROM != 0 {
+            self.print(&format!("{name} is read only.\n"));
+            return;
+        }
+        self.cvars.force_reset(name.as_bytes());
+        let val = self.cvar_string(name);
+        self.print(&format!("{name} = \"{val}\"\n"));
+    }
+
+    fn builtin_unset(&mut self, tokens: &[String]) {
+        if tokens.len() != 2 {
+            self.print("usage: unset <variable>\n");
+            return;
+        }
+        let name = &tokens[1];
+        if self.cvars.unset(name.as_bytes()) {
+            self.print(&format!("{name} removed\n"));
+        } else {
+            self.print(&format!("Cvar \"{name}\" does not exist.\n"));
+        }
+    }
+
+    fn builtin_vstr(&mut self, tokens: &[String]) {
+        if tokens.len() != 2 {
+            self.print("vstr <variablename> : execute a variable command\n");
+            return;
+        }
+        if self.vstr_depth >= MAX_VSTR_DEPTH {
+            self.print("^1vstr: maximum recursion depth exceeded\n");
+            return;
+        }
+        let name = &tokens[1];
+        if !self.cvars.exists(name.as_bytes()) {
+            self.print(&format!("vstr: variable \"{name}\" does not exist\n"));
+            return;
+        }
+        let script = self.cvar_string(name);
+        if script.trim().is_empty() {
+            return;
+        }
+        self.vstr_depth += 1;
+        self.exec_ui_command(&script);
+        self.vstr_depth = self.vstr_depth.saturating_sub(1);
+    }
+
+    fn builtin_condump(&mut self, tokens: &[String]) {
+        if tokens.len() < 2 {
+            self.print("usage: condump <filename>\n");
+            return;
+        }
+        let path_str = tokens[1].trim();
+        if path_str.is_empty() {
+            self.print("usage: condump <filename>\n");
+            return;
+        }
+        let path = Path::new(path_str);
+        let mut out = String::new();
+        for line in &self.lines {
+            out.push_str(&String::from_utf8_lossy(&line.text));
+            out.push('\n');
+        }
+        match fs::write(path, out) {
+            Ok(()) => self.print(&format!("Dumped console text to {path_str}.\n")),
+            Err(err) => self.print(&format!("^1condump {path_str} failed: {err}\n")),
+        }
+    }
+
+    fn builtin_meminfo(&mut self) {
+        let cvar_count = self.cvars.count();
+        let cmd_count = BUILTIN_COMMANDS.len() + self.cmd.command_names().len();
+        let scroll_lines = self.lines.len();
+        let hunk = self.cvar_int("com_hunkMegs");
+        let zone = self.cvar_int("com_zoneMegs");
+        let sound = self.cvar_int("com_soundMegs");
+        self.print(&format!(
+            "Memory info:\n  com_hunkMegs: {hunk} MB, com_zoneMegs: {zone} MB, com_soundMegs: {sound} MB\n  cvars: {cvar_count}, commands: {cmd_count}, console lines: {scroll_lines}/{MAX_LINES}\n"
+        ));
+    }
+
+    fn builtin_print_info_bit(&mut self, header: &str, bit: i32) {
+        let mut names = self.cvars.ordered_names();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        let mut output = format!("{header}\n");
+        let mut count = 0_usize;
+        for name in &names {
+            let flags = self.cvars.flags(name);
+            if flags != CVAR_NONEXISTENT && flags & bit != 0 {
+                let value = self.cvars.variable_string(name);
+                let _ = writeln!(
+                    output,
+                    "{:<20} {}",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(&value)
+                );
+                count += 1;
+            }
+        }
+        if count == 0 {
+            output.push_str("(none)\n");
+        }
+        self.print(&output);
     }
 
     fn builtin_toggle(&mut self, tokens: &[String]) {
@@ -1105,9 +2043,72 @@ fn command_candidates(cmd: &CmdSystem, cvars: &CvarSystem) -> Vec<Vec<u8>> {
         .collect();
     names.extend(cmd.command_names());
     names.extend(cvars.ordered_names());
-    names.sort();
-    names.dedup();
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
+}
+
+fn is_movement_action_command(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('+').or_else(|| name.strip_prefix('-')) else {
+        return false;
+    };
+    matches!(
+        rest,
+        "forward"
+            | "back"
+            | "moveleft"
+            | "moveright"
+            | "moveup"
+            | "movedown"
+            | "left"
+            | "right"
+            | "lookup"
+            | "lookdown"
+            | "strafe"
+            | "speed"
+            | "mlook"
+            | "button0"
+            | "button1"
+            | "button2"
+            | "button3"
+            | "button4"
+            | "button5"
+            | "button6"
+            | "button7"
+            | "button8"
+            | "button9"
+            | "button10"
+            | "button11"
+            | "button12"
+            | "button13"
+            | "button14"
+    )
+}
+
+fn format_cvar_flags(flags: i32) -> String {
+    let mut out = String::with_capacity(9);
+    out.push(if flags & CVAR_SERVERINFO != 0 {
+        'S'
+    } else {
+        ' '
+    });
+    out.push(if flags & CVAR_SYSTEMINFO != 0 {
+        's'
+    } else {
+        ' '
+    });
+    out.push(if flags & CVAR_USERINFO != 0 { 'U' } else { ' ' });
+    out.push(if flags & CVAR_ROM != 0 { 'R' } else { ' ' });
+    out.push(if flags & CVAR_INIT != 0 { 'I' } else { ' ' });
+    out.push(if flags & CVAR_ARCHIVE != 0 { 'A' } else { ' ' });
+    out.push(if flags & CVAR_LATCH != 0 { 'L' } else { ' ' });
+    out.push(if flags & CVAR_CHEAT != 0 { 'C' } else { ' ' });
+    out.push(if flags & CVAR_USER_CREATED != 0 {
+        '?'
+    } else {
+        ' '
+    });
+    out
 }
 
 fn starts_with_ignore_case(candidate: &[u8], prefix: &[u8]) -> bool {
@@ -1536,6 +2537,402 @@ mod tests {
                 "music music/sonic1.wav",
                 "music music/intro.wav music/loop.wav",
                 "stopmusic",
+            ]
+        );
+    }
+
+    #[test]
+    fn cg_simple_items_and_core_gameplay_cvars_exist_and_toggle() {
+        let mut console = ConsoleState::new();
+        assert_eq!(
+            console.cvar_string("cg_simpleItems"),
+            "0",
+            "cg_simpleItems must default to 0"
+        );
+        assert_eq!(
+            console.cvar_int("cg_draw2D"),
+            1,
+            "cg_draw2D must default to 1"
+        );
+        assert_eq!(
+            console.cvar_int("cg_marks"),
+            1,
+            "cg_marks must default to 1"
+        );
+        assert_eq!(
+            console.cvar_int("com_maxfps"),
+            85,
+            "com_maxfps must default to 85"
+        );
+
+        console.execute_line("toggle cg_simpleItems");
+        assert_eq!(
+            console.cvar_int("cg_simpleItems"),
+            1,
+            "toggle cg_simpleItems must flip 0 -> 1"
+        );
+        console.execute_line("toggle cg_simpleItems");
+        assert_eq!(
+            console.cvar_int("cg_simpleItems"),
+            0,
+            "toggle cg_simpleItems must flip 1 -> 0"
+        );
+        console.execute_line("toggle cg_fov 90 100 110");
+        assert_eq!(
+            console.cvar_int("cg_fov"),
+            100,
+            "multi-value toggle must advance from current value"
+        );
+        console.execute_line("toggle cg_fov 90 100 110");
+        assert_eq!(console.cvar_int("cg_fov"), 110);
+
+        // Verify tab-completion finds cg_simpleItems uniquely.
+        console.open();
+        type_text(&mut console, "cg_simple");
+        console.handle_key(9, false, false);
+        assert_eq!(
+            console.input(),
+            &b"cg_simpleItems "[..],
+            "tab completion must resolve cg_simple -> cg_simpleItems"
+        );
+    }
+
+    #[test]
+    fn authentic_cvar_inventory_is_comprehensive_and_completable() {
+        let mut console = ConsoleState::new();
+        let cvar_names = console.cvar_names();
+        assert!(
+            cvar_names.len() >= 150,
+            "expected at least 150 authentic Q3A cvars, found {}",
+            cvar_names.len()
+        );
+        for required_cvar in [
+            "cg_simpleItems",
+            "cg_draw2D",
+            "cg_marks",
+            "cg_fov",
+            "cg_zoomfov",
+            "cg_drawGun",
+            "cg_railTrailTime",
+            "cg_lagometer",
+            "cg_thirdPerson",
+            "cg_predictItems",
+            "com_maxfps",
+            "com_hunkMegs",
+            "r_picmip",
+            "r_gamma",
+            "r_vertexLight",
+            "r_fullscreen",
+            "r_mode",
+            "r_fastsky",
+            "s_volume",
+            "s_musicvolume",
+            "s_doppler",
+            "sv_hostname",
+            "sv_maxclients",
+            "sv_pure",
+            "g_gravity",
+            "g_speed",
+            "fraglimit",
+            "timelimit",
+            "capturelimit",
+            "bot_minplayers",
+            "cl_maxpackets",
+            "cl_run",
+            "m_pitch",
+            "in_mouse",
+            "rate",
+            "snaps",
+            "name",
+            "model",
+        ] {
+            assert!(
+                cvar_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(required_cvar)),
+                "missing required Q3A cvar: {required_cvar}"
+            );
+        }
+
+        // Verify 2nd-token tab completion works for reset/vstr as well.
+        console.open();
+        type_text(&mut console, "reset cg_simple");
+        console.handle_key(9, false, false);
+        assert_eq!(
+            console.input(),
+            &b"reset cg_simpleItems "[..],
+            "tab completion must complete cvar after reset"
+        );
+    }
+
+    const REQUIRED_Q3A_COMMANDS: &[&str] = &[
+        "cmdlist",
+        "cvarlist",
+        "find",
+        "echo",
+        "toggle",
+        "vstr",
+        "set",
+        "seta",
+        "sets",
+        "setu",
+        "reset",
+        "cvar_restart",
+        "unset",
+        "wait",
+        "exec",
+        "writeconfig",
+        "clear",
+        "condump",
+        "path",
+        "dir",
+        "fdir",
+        "meminfo",
+        "version",
+        "userinfo",
+        "serverinfo",
+        "systeminfo",
+        "play",
+        "snd_restart",
+        "in_restart",
+        "screenshot",
+        "screenshotJPEG",
+        "map",
+        "devmap",
+        "spmap",
+        "spdevmap",
+        "map_restart",
+        "disconnect",
+        "reconnect",
+        "connect",
+        "demo",
+        "stopdemo",
+        "record",
+        "stoprecord",
+        "timedemo",
+        "addbot",
+        "kick",
+        "clientkick",
+        "status",
+        "serverstatus",
+        "ping",
+        "localservers",
+        "globalservers",
+        "rcon",
+        "bind",
+        "unbind",
+        "unbindall",
+        "bindlist",
+        "music",
+        "stopmusic",
+        "vid_restart",
+        "gfxinfo",
+        "imagelist",
+        "shaderlist",
+        "modellist",
+        "soundlist",
+        "say",
+        "say_team",
+        "tell",
+        "callvote",
+        "vote",
+        "team",
+        "follow",
+        "kill",
+        "give",
+        "god",
+        "noclip",
+        "notarget",
+        "levelshot",
+        "quit",
+        "exit",
+        "+scores",
+        "-scores",
+        "+attack",
+        "+zoom",
+        "weapnext",
+        "weapprev",
+        "weapon",
+        "scoresUp",
+        "scoresDown",
+    ];
+
+    #[test]
+    fn authentic_command_inventory_is_comprehensive() {
+        let console = ConsoleState::new();
+        let cmd_names = console.command_names();
+        assert!(
+            cmd_names.len() >= 60,
+            "expected at least 60 authentic Q3A commands, found {}",
+            cmd_names.len()
+        );
+        for &required_cmd in REQUIRED_Q3A_COMMANDS {
+            assert!(
+                cmd_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(required_cmd)),
+                "missing required Q3A command: {required_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn vstr_reset_unset_cvarlist_cmdlist_and_find_work() {
+        let mut console = ConsoleState::new();
+
+        console.execute_line("seta cg_fov 115");
+        assert_eq!(console.cvar_int("cg_fov"), 115);
+        console.execute_line("reset cg_fov");
+        assert_eq!(
+            console.cvar_int("cg_fov"),
+            90,
+            "reset cg_fov must restore default 90"
+        );
+
+        console.execute_line("set temp_flag 42");
+        assert_eq!(console.cvar_int("temp_flag"), 42);
+        console.execute_line("unset temp_flag");
+        assert!(
+            !console.cvar_names().iter().any(|n| n == "temp_flag"),
+            "unset must remove temp_flag"
+        );
+
+        // vstr executes stored command chain and guards infinite recursion.
+        console.execute_line("set mycombo \"set cg_simpleItems 1; echo combo_ok\"");
+        console.execute_line("vstr mycombo");
+        assert_eq!(
+            console.cvar_int("cg_simpleItems"),
+            1,
+            "vstr must execute commands stored in cvar"
+        );
+        assert!(
+            line_texts(&console).iter().any(|l| l == "combo_ok"),
+            "vstr must run semicolon-separated echo"
+        );
+        console.execute_line("set inf_loop \"vstr inf_loop\"");
+        console.execute_line("vstr inf_loop");
+        assert!(
+            line_texts(&console)
+                .iter()
+                .any(|l| l.contains("recursion depth")),
+            "vstr must prevent infinite recursion"
+        );
+
+        // cvarlist <filter>
+        console.execute_line("clear");
+        console.execute_line("cvarlist cg_simple*");
+        let list_out = line_texts(&console);
+        assert!(
+            list_out.iter().any(|l| l.contains("cg_simpleItems")),
+            "cvarlist filter must include cg_simpleItems"
+        );
+        assert!(
+            !list_out.iter().any(|l| l.contains("r_picmip")),
+            "cvarlist cg_simple* must exclude unrelated cvars"
+        );
+
+        // cmdlist <filter>
+        console.execute_line("clear");
+        console.execute_line("cmdlist screenshot*");
+        let cmd_out = line_texts(&console);
+        assert!(
+            cmd_out.iter().any(|l| l == "screenshot"),
+            "cmdlist screenshot* must include screenshot"
+        );
+        assert!(
+            cmd_out.iter().any(|l| l == "screenshotJPEG"),
+            "cmdlist screenshot* must include screenshotJPEG"
+        );
+        assert!(
+            !cmd_out.iter().any(|l| l == "quit"),
+            "cmdlist screenshot* must exclude unrelated commands"
+        );
+
+        // find <substr>
+        console.execute_line("clear");
+        console.execute_line("find simpleitems");
+        assert!(
+            line_texts(&console)
+                .iter()
+                .any(|l| l.contains("cg_simpleItems")),
+            "find must match cvars case-insensitively"
+        );
+    }
+
+    #[test]
+    fn version_info_condump_and_extended_host_commands_work() {
+        let mut console = ConsoleState::new();
+
+        console.execute_line("version");
+        assert!(
+            line_texts(&console).iter().any(|l| l.contains("ioq3")),
+            "version must print engine version string"
+        );
+        console.execute_line("userinfo");
+        assert!(
+            line_texts(&console)
+                .iter()
+                .any(|l| l.contains("UnnamedPlayer")),
+            "userinfo must include player name"
+        );
+        console.execute_line("serverinfo");
+        assert!(
+            line_texts(&console).iter().any(|l| l.contains("fraglimit")),
+            "serverinfo must include fraglimit"
+        );
+        console.execute_line("systeminfo");
+        assert!(
+            line_texts(&console).iter().any(|l| l.contains("sv_cheats")),
+            "systeminfo must include sv_cheats"
+        );
+        console.execute_line("meminfo");
+        assert!(
+            line_texts(&console)
+                .iter()
+                .any(|l| l.contains("com_hunkMegs")),
+            "meminfo must report memory and table stats"
+        );
+
+        // condump writes scrollback cleanly to disk.
+        let dump_path =
+            std::env::temp_dir().join(format!("ioq3_condump_test_{}.txt", std::process::id()));
+        console.execute_line(&format!("condump {}", dump_path.display()));
+        let dumped = std::fs::read_to_string(&dump_path).expect("read condump output");
+        assert!(
+            dumped.contains("UnnamedPlayer"),
+            "condump file must contain prior console scrollback"
+        );
+        let _ = std::fs::remove_file(&dump_path);
+
+        // Host-queued extended commands
+        let _ = console.drain_host_commands();
+        console.execute_line("play sound/misc/menu1.wav");
+        console.execute_line("screenshot");
+        console.execute_line("screenshotJPEG shot_test");
+        console.execute_line("map_restart");
+        console.execute_line("reconnect");
+        console.execute_line("dir maps bsp");
+        console.execute_line("fdir *q3dm*.bsp");
+        console.execute_line("path");
+        console.execute_line("gfxinfo");
+        console.execute_line("soundlist");
+        console.execute_line("snd_restart");
+        console.execute_line("in_restart");
+        assert_eq!(
+            console.drain_host_commands(),
+            vec![
+                "play sound/misc/menu1.wav",
+                "screenshot",
+                "screenshotjpeg shot_test",
+                "map_restart",
+                "reconnect",
+                "dir maps bsp",
+                "fdir *q3dm*.bsp",
+                "path",
+                "gfxinfo",
+                "soundlist",
+                "snd_restart",
+                "in_restart",
             ]
         );
     }

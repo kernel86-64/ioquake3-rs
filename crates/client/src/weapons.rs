@@ -487,6 +487,27 @@ struct PendingDetonation {
     fallback: MarkFallback,
 }
 
+/// Wall impact decal rendering mode (`cg_marks`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WallMarksMode {
+    /// Spawn and render wall impact decals (`cg_marks != 0`).
+    #[default]
+    Enabled,
+    /// Skip spawning and rendering wall impact decals (`cg_marks == 0`).
+    Disabled,
+}
+
+impl WallMarksMode {
+    /// Convert the `cg_marks` cvar integer into a [`WallMarksMode`].
+    pub(crate) const fn from_cvar(value: i32) -> Self {
+        if value == 0 {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
 /// Complete client weapon simulation: inventory, ammo, cooldowns, hitscan traces,
 /// `g_missile` projectiles, splash knockback, rail/lightning beams, explosions, and wall marks.
 #[derive(Clone, Debug)]
@@ -502,6 +523,7 @@ pub(crate) struct WeaponSystem {
     active_lightning: Option<LightningBolt>,
     explosions: Vec<ImpactExplosion>,
     wall_marks: Vec<WallMark>,
+    marks_mode: WallMarksMode,
 }
 
 impl Default for WeaponSystem {
@@ -529,6 +551,7 @@ impl WeaponSystem {
             active_lightning: None,
             explosions: Vec::new(),
             wall_marks: Vec::new(),
+            marks_mode: WallMarksMode::Enabled,
         }
     }
 
@@ -550,7 +573,13 @@ impl WeaponSystem {
             active_lightning: None,
             explosions: Vec::new(),
             wall_marks: Vec::new(),
+            marks_mode: WallMarksMode::Enabled,
         }
+    }
+
+    /// Enable or disable bullet/explosion wall marks (`cg_marks`).
+    pub(crate) const fn set_marks_mode(&mut self, mode: WallMarksMode) {
+        self.marks_mode = mode;
     }
 
     /// Current ammo count for `slot` (`-1` for Gauntlet, `0` if out of range).
@@ -1342,7 +1371,7 @@ impl WeaponSystem {
         now_ms: i32,
         spec: MarkSpec,
     ) {
-        if spec.radius <= 0.0 {
+        if self.marks_mode == WallMarksMode::Disabled || spec.radius <= 0.0 {
             return;
         }
         let (norm_len, axis0) = vector_normalize2(&normal);
@@ -1722,6 +1751,9 @@ impl WeaponSystem {
         assets: &WeaponAssets,
         now_ms: i32,
     ) {
+        if self.marks_mode == WallMarksMode::Disabled {
+            return;
+        }
         for mark in &self.wall_marks {
             if now_ms >= mark.expires_at_ms || mark.verts.len() < 3 {
                 continue;
@@ -3198,5 +3230,49 @@ mod tests {
                 "unexpected MG inter-shot gap {gap} ms in {shot_times:?}"
             );
         }
+    }
+
+    #[test]
+    fn cg_marks_zero_disables_spawning_wall_marks() {
+        use super::{MarkFallback, MarkSpec, WallMarksMode};
+
+        let mut ws = WeaponSystem::new();
+        ws.set_marks_mode(WallMarksMode::from_cvar(0));
+        let renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        ws.project_wall_mark(
+            &renderer,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1000,
+            MarkSpec {
+                kind: MarkKind::Bullet,
+                fade_mode: MarkFadeMode::Color,
+                radius: 8.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                fallback: MarkFallback::SurfaceQuad,
+            },
+        );
+        assert!(
+            ws.wall_marks().is_empty(),
+            "cg_marks 0 must prevent spawning new wall marks"
+        );
+        ws.set_marks_mode(WallMarksMode::from_cvar(1));
+        ws.project_wall_mark(
+            &renderer,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1000,
+            MarkSpec {
+                kind: MarkKind::Bullet,
+                fade_mode: MarkFadeMode::Color,
+                radius: 8.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                fallback: MarkFallback::SurfaceQuad,
+            },
+        );
+        assert!(
+            !ws.wall_marks().is_empty(),
+            "cg_marks 1 must spawn wall marks normally"
+        );
     }
 }

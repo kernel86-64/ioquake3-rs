@@ -643,7 +643,6 @@ impl WorldItem {
     }
 
     /// HUD icon shader path from `bg_itemlist`.
-    #[cfg(test)]
     pub(crate) fn icon(&self) -> &'static str {
         self.item().icon.as_str()
     }
@@ -655,7 +654,6 @@ impl WorldItem {
     }
 
     /// High-level item category (`Weapon`, `Ammo`, `Armor`, `Health`, ...).
-    #[cfg(test)]
     pub(crate) fn category(&self) -> ItemCategory {
         ItemCategory::from_gi_type(self.item().gi_type)
     }

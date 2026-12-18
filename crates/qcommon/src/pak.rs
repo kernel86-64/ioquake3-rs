@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use flate2::read::DeflateDecoder;
 
 use crate::files::{is_ext, path_cmp};
+use crate::filters::com_filter_path;
 
 /// Default local Quake III asset directory.
 pub const DEFAULT_BASEDIR: &str = "/mnt/TOSHIBA2TB/Games/q3a/baseq3";
@@ -592,6 +593,34 @@ impl PakSet {
     /// occurrence, and the result is sorted with [`path_cmp`].
     pub fn file_list(&self, dir: &str, ext: &str) -> Vec<String> {
         file_list_from_archives(&self.archives, dir, ext)
+    }
+
+    /// List all unique files across loaded archives whose normalized path
+    /// matches `filter` using Quake III `Com_FilterPath` wildcards (`fdir`).
+    #[must_use]
+    pub fn filtered_file_list(&self, filter: &str) -> Vec<String> {
+        let filter_bytes = filter.as_bytes();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut names: Vec<String> = Vec::new();
+        for archive in self.archives.iter().rev() {
+            for entry_name in archive.entries_lower.values() {
+                let entry_norm = normalize_name(entry_name);
+                if entry_norm.ends_with('/') {
+                    continue;
+                }
+                if !com_filter_path(filter_bytes, entry_norm.as_bytes(), false) {
+                    continue;
+                }
+                if seen.insert(entry_norm) {
+                    names.push(entry_name.clone());
+                }
+            }
+        }
+        names.sort_by(|a, b| {
+            let order = path_cmp(a.as_bytes(), b.as_bytes());
+            if order == 0 { a.cmp(b) } else { order.cmp(&0) }
+        });
+        names
     }
 
     pub(crate) fn file_list_in_range(

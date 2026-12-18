@@ -691,6 +691,35 @@ impl<G: GlApi> Q3Renderer<G> {
         &self.shaders
     }
 
+    /// Number of currently cached GL textures (`imagelist` / `gfxinfo`).
+    #[must_use]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Sorted list of cached texture names (`imagelist`).
+    #[must_use]
+    pub fn texture_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.textures.keys().map(|key| key.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Sorted list of registered model names (`modellist`).
+    #[must_use]
+    pub fn model_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.model_by_name.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Number of registered `.skin` files (`skinlist` / `gfxinfo`).
+    #[must_use]
+    pub fn skin_count(&self) -> usize {
+        self.skins.len()
+    }
+
     /// Access the underlying [`GlStateTracker`].
     #[must_use]
     pub const fn gl_state(&self) -> &GlStateTracker<G> {
