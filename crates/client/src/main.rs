@@ -1,12 +1,16 @@
 //! Rust Quake III Arena client binary backed by real `ioq3-renderer` (`RefExport`).
 
+mod audio;
 mod collision;
 mod console;
 mod console_font;
+mod hud;
 mod item_models;
 mod platform;
 mod view_bob;
 mod weapon_select;
+mod weapons;
+mod world_sim;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +34,7 @@ struct Options {
     console_cmd: Option<String>,
     no_ui: bool,
     weapon_slot: usize,
+    auto_fire: platform::AutoFireMode,
 }
 
 #[expect(
@@ -54,6 +59,7 @@ fn parse_args() -> Result<Options, String> {
         console_cmd: None,
         no_ui: false,
         weapon_slot: crate::weapon_select::DEFAULT_WEAPON_SLOT,
+        auto_fire: platform::AutoFireMode::Disabled,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -113,6 +119,9 @@ fn parse_args() -> Result<Options, String> {
             }
             "--no-ui" => {
                 options.no_ui = true;
+            }
+            "--fire" => {
+                options.auto_fire = platform::AutoFireMode::Enabled;
             }
             "--weapon" => {
                 let v = value("--weapon")?;
@@ -193,6 +202,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         console_cmd: options.console_cmd.as_deref(),
         ui_enabled: !options.no_ui,
         initial_weapon: options.weapon_slot,
+        auto_fire: options.auto_fire,
     };
     platform::run_window(&config, collision, &paks)?;
     Ok(())

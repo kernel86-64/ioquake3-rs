@@ -1,4 +1,5 @@
-//! SDL2 window + input host driving the real `ioq3-renderer` (`Q3Renderer<SystemGl>: RefExport`).
+//! SDL2 window + input host driving the real `ioq3-renderer` (`Q3Renderer<SystemGl>: RefExport`),
+//! Quake III Arena 2D HUD, 9-weapon simulation, map triggers/pickups, and 3D SDL2 audio.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -9,7 +10,10 @@ use std::sync::Arc;
 use image::{ColorType, ImageFormat};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
-use ioq3_game::bg_public::{PM_NOCLIP, PM_NORMAL, Pmove, STAT_HEALTH};
+use ioq3_game::bg_public::{
+    CROUCH_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_NOCLIP, PM_NORMAL, PMF_DUCKED, Pmove,
+    STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
+};
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
@@ -18,19 +22,30 @@ use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
-use ioq3_qcommon::q_math::{angle_vectors, dot_product, vector_length, vector_normalize};
+use ioq3_qcommon::q_math::{angle_vectors, vector_length};
 use ioq3_renderer::gl_state::SystemGl;
 use ioq3_renderer::{
     Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_DEPTHHACK, RF_FIRST_PERSON, RF_MINLIGHT, RefDef,
     RefEntity, RefEntityType, RefExport, StereoFrame,
 };
 
+use crate::audio::ClientAudio;
 use crate::collision::{Collider, PLAYER_MASK};
 use crate::console::ConsoleState;
 use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
 };
+use crate::hud::{
+    HudAssets, HudSnapshot, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, WEAPON_COUNT, draw_hud,
+};
 use crate::item_models::model_for_classname;
+use crate::weapons::{WeaponAssets, WeaponSlot, WeaponSystem};
+use crate::world_sim::{
+    ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
+    ItemCategory, KEYCATCH_UI, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
+    UIMENU_NONE, UiCatcherState, UiFullscreenState, UiStartupMode, WorldTriggerSim,
+    parse_ui_or_console_command,
+};
 
 const SDL_INIT_VIDEO: u32 = 0x20;
 const SDL_INIT_EVENTS: u32 = 0x4000;
@@ -43,6 +58,7 @@ const SDL_KEYUP: u32 = 0x301;
 const SDL_MOUSEMOTION: u32 = 0x400;
 const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
+const SDL_MOUSEWHEEL: u32 = 0x403;
 const SDL_TEXTINPUT: u32 = 0x303;
 const FRAME_DELAY_MS: u32 = 16;
 const SDL_SCANCODE_A: usize = 4;
@@ -56,9 +72,16 @@ const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
 const PLAYER_EYE_HEIGHT: f32 = 50.0;
 const CROUCH_EYE_SPEED: f32 = 240.0;
-const KEYCATCH_UI: i32 = 0x02;
 const Q3_KEY_ESCAPE: i32 = 27;
 const Q3_MOUSE1: i32 = 178;
+const GRENADE_BOUNCE_SOUND_PATH: &str = "sound/weapons/grenade/hgrenb1a.wav";
+
+/// Whether CLI requested continuous automatic weapon firing (for verification/screenshots).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AutoFireMode {
+    Disabled,
+    Enabled,
+}
 
 /// Client window & session configuration passed from CLI parsing.
 #[derive(Debug)]
@@ -79,6 +102,7 @@ pub(crate) struct WindowConfig<'a> {
     pub console_cmd: Option<&'a str>,
     pub ui_enabled: bool,
     pub initial_weapon: usize,
+    pub auto_fire: AutoFireMode,
 }
 
 /// Error returned by the platform window layer.
@@ -255,14 +279,6 @@ struct SpawnPose {
 }
 
 #[derive(Clone, Debug)]
-struct MapItem {
-    origin: [f32; 3],
-    yaw: f32,
-    kind: &'static str,
-    model: QHandle,
-}
-
-#[derive(Clone, Debug)]
 struct BrushEntity {
     model: QHandle,
     entity: GEntity,
@@ -279,15 +295,45 @@ struct PortalEntity {
 
 struct SceneEntities {
     spawn: Option<SpawnPose>,
-    items: Vec<MapItem>,
     brushes: Vec<BrushEntity>,
     portals: Vec<PortalEntity>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FireFlashState {
-    Idle,
-    Active,
+struct ActiveMapWorld {
+    map_name: String,
+    collider: Collider,
+    world_sim: WorldTriggerSim,
+    item_models: Vec<QHandle>,
+    scene: SceneEntities,
+    map_center: [f32; 3],
+    map_radius: f32,
+    spawn_feet: [f32; 3],
+    spawn_yaw: f32,
+    surf_count: usize,
+    lm_count: usize,
+    fog_count: usize,
+}
+
+struct GameplaySession {
+    player: [f32; 3],
+    eye_height: f32,
+    pm: Pmove,
+    yaw: f32,
+    pitch: f32,
+    selected_weapon: usize,
+    weapons: WeaponSystem,
+    fire_age_s: f32,
+    score: i32,
+    items_collected: u32,
+    match_start_ms: i32,
+    pickup_name: Option<String>,
+    pickup_icon_slot: Option<usize>,
+    pickup_time_ms: i32,
+    damage_flash_alpha: f32,
+    hit_confirm_alpha: f32,
+    center_print: Option<String>,
+    center_print_until_ms: i32,
+    crosshair_index: usize,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -296,25 +342,15 @@ enum NotifyVisibility {
     Hide,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WeaponScrollDir {
+    Next,
+    Prev,
+}
+
 fn is_visible_brush_classname(classname: &str) -> bool {
     !classname.eq_ignore_ascii_case("worldspawn")
         && !classname.to_ascii_lowercase().starts_with("trigger_")
-}
-
-fn item_kind_for_classname(classname: &str) -> Option<&'static str> {
-    if classname.contains("weapon") {
-        Some("weapon")
-    } else if classname.contains("ammo") {
-        Some("ammo")
-    } else if classname.contains("armor") {
-        Some("armor")
-    } else if classname.contains("health") {
-        Some("health")
-    } else if classname.contains("holdable") || classname.contains("item") {
-        Some("item")
-    } else {
-        None
-    }
 }
 
 /// Convert Quake III `(pitch, yaw, roll)` Euler angles into `[forward, left, up]` basis.
@@ -333,28 +369,17 @@ fn compute_fov_xy(fov_y_deg: f32, width: i32, height: i32) -> (f32, f32) {
     (fov_x, fov_y_deg.clamp(1.0, 179.0))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "collects spawns, portal cameras, visible brush submodels, and items from one entity lump"
-)]
 fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> SceneEntities {
     let raw_vars = parse_entity_lump(entity_string);
     let spawned = spawn_map_entities(entity_string);
 
     let mut spawn: Option<SpawnPose> = None;
-    let mut items: Vec<MapItem> = Vec::new();
     let mut brushes: Vec<BrushEntity> = Vec::new();
     let mut portal_cameras: HashMap<String, ([f32; 3], [f32; 3], i32, i32)> = HashMap::new();
-    let mut target_origins: HashMap<String, [f32; 3]> = HashMap::new();
 
     for vars in &raw_vars {
         let classname = vars.get("classname").unwrap_or("");
         let (origin, has_origin) = spawn_vector(vars, "origin", "0 0 0");
-        if let Some(tname) = vars.get("targetname")
-            && has_origin
-        {
-            target_origins.insert(tname.to_ascii_lowercase(), origin);
-        }
         if spawn.is_none()
             && (classname.eq_ignore_ascii_case("info_player_deathmatch")
                 || classname.eq_ignore_ascii_case("info_player_start"))
@@ -407,7 +432,6 @@ fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> 
                 sway,
             });
         } else {
-            // Mirror surface (`oldorigin == origin`).
             portals.push(PortalEntity {
                 origin,
                 camera_origin: origin,
@@ -417,7 +441,6 @@ fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> 
             });
         }
     }
-    let _ = target_origins;
 
     for ent in spawned {
         if ent.model.starts_with('*') && is_visible_brush_classname(&ent.classname) {
@@ -428,26 +451,255 @@ fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> 
                     entity: ent,
                 });
             }
-            continue;
-        }
-        if let Some(kind) = item_kind_for_classname(&ent.classname) {
-            let model = model_for_classname(&ent.classname)
-                .map_or(QHandle::INVALID, |path| renderer.register_model(path));
-            items.push(MapItem {
-                origin: ent.origin,
-                yaw: ent.angles[1],
-                kind,
-                model,
-            });
         }
     }
 
     SceneEntities {
         spawn,
-        items,
         brushes,
         portals,
     }
+}
+
+fn load_map_world(
+    map_name: &str,
+    bsp_bytes: &[u8],
+    collision: ClipMap,
+    renderer: &mut Q3Renderer<SystemGl>,
+) -> Result<ActiveMapWorld, PlatformError> {
+    renderer
+        .load_world_bytes(bsp_bytes)
+        .map_err(|e| PlatformError(format!("load BSP {map_name}: {e}")))?;
+
+    let (map_center, map_radius) = world_center_and_radius(renderer);
+    let (surf_count, lm_count, fog_count, bmodel_count, entity_string) =
+        renderer.world().map_or((0, 0, 0, 0, String::new()), |w| {
+            (
+                w.surfaces().len(),
+                w.lightmaps().len(),
+                w.fogs().len().saturating_sub(1),
+                w.models().len().saturating_sub(1),
+                w.entity_string().to_owned(),
+            )
+        });
+
+    let scene = build_scene_entities(&entity_string, renderer);
+    let world_sim = WorldTriggerSim::from_map(&entity_string, &collision);
+    let item_models: Vec<QHandle> = world_sim
+        .items()
+        .iter()
+        .map(|item| {
+            item.world_model()
+                .or_else(|| model_for_classname(item.classname()))
+                .map_or(QHandle::INVALID, |path| renderer.register_model(path))
+        })
+        .collect();
+
+    let spawn_feet = scene.spawn.map_or(
+        [
+            map_center[0] - map_radius * 0.5_f32,
+            map_center[1],
+            map_center[2] + 64.0_f32,
+        ],
+        |spawn| [spawn.origin[0], spawn.origin[1], spawn.origin[2] - 24.0_f32],
+    );
+    let spawn_yaw = scene.spawn.map_or(0.0_f32, |spawn| spawn.yaw);
+    let collider = Collider::new(collision);
+
+    eprintln!(
+        "ioquake3: loaded {map_name} ({surf_count} surfs, {lm_count} lightmaps, {fog_count} fogs, {bmodel_count} bmodels, {} jump pads, {} teleporters, {} items, {} brushes)",
+        world_sim.jump_pads().len(),
+        world_sim.teleporters().len(),
+        world_sim.items().len(),
+        collider.brush_count()
+    );
+
+    Ok(ActiveMapWorld {
+        map_name: map_name.to_owned(),
+        collider,
+        world_sim,
+        item_models,
+        scene,
+        map_center,
+        map_radius,
+        spawn_feet,
+        spawn_yaw,
+        surf_count,
+        lm_count,
+        fog_count,
+    })
+}
+
+fn sync_weapons_to_player_state(weapons: &WeaponSystem, ps: &mut PlayerState) {
+    ps.stats[STAT_WEAPONS] = weapons.owned_mask();
+    for slot in WeaponSlot::ALL {
+        let wp_id = slot.wp_id();
+        if wp_id < ps.ammo.len() {
+            ps.ammo[wp_id] = weapons.ammo_for_slot(slot.index());
+        }
+    }
+}
+
+fn sync_pickup_into_weapons(picked: &PickedUpItem, ps: &PlayerState, weapons: &mut WeaponSystem) {
+    let Ok(wp_id) = usize::try_from(picked.tag) else {
+        return;
+    };
+    let Some(slot) = WeaponSlot::from_wp_id(wp_id) else {
+        return;
+    };
+    match picked.category {
+        ItemCategory::Weapon => {
+            weapons.give_weapon_by_wp(wp_id, 0);
+            if let Some(&ps_ammo) = ps.ammo.get(wp_id) {
+                weapons.set_ammo_for_slot(slot.index(), ps_ammo);
+            }
+        }
+        ItemCategory::Ammo => {
+            if let Some(&ps_ammo) = ps.ammo.get(wp_id) {
+                weapons.set_ammo_for_slot(slot.index(), ps_ammo);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hud_icon_slot_for_pickup(picked: &PickedUpItem) -> Option<usize> {
+    match picked.category {
+        ItemCategory::Weapon | ItemCategory::Ammo => usize::try_from(picked.tag)
+            .ok()
+            .and_then(WeaponSlot::from_wp_id)
+            .map(WeaponSlot::index),
+        ItemCategory::Health => Some(PICKUP_ICON_HEALTH),
+        ItemCategory::Armor => Some(PICKUP_ICON_ARMOR),
+        _ => None,
+    }
+}
+
+fn build_hud_owned_mask(weapons: &WeaponSystem) -> u16 {
+    let mut mask = 0_u16;
+    for slot in WeaponSlot::ALL {
+        if weapons.owns_slot(slot.index()) {
+            mask |= 1_u16 << slot.index();
+        }
+    }
+    mask
+}
+
+fn build_hud_weapon_ammo(weapons: &WeaponSystem) -> [i32; WEAPON_COUNT] {
+    std::array::from_fn(|slot| weapons.ammo_for_slot(slot))
+}
+
+fn cycle_owned_weapon(weapons: &WeaponSystem, current: usize, dir: WeaponScrollDir) -> usize {
+    for step in 1..=WEAPON_COUNT {
+        let candidate = match dir {
+            WeaponScrollDir::Next => (current + step) % WEAPON_COUNT,
+            WeaponScrollDir::Prev => {
+                (current + WEAPON_COUNT - (step % WEAPON_COUNT)) % WEAPON_COUNT
+            }
+        };
+        if weapons.owns_slot(candidate) {
+            return candidate;
+        }
+    }
+    current.min(WEAPON_COUNT - 1)
+}
+
+fn create_gameplay_session(
+    map: &ActiveMapWorld,
+    start_pos: Option<[f32; 3]>,
+    start_yaw: Option<f32>,
+    start_pitch: Option<f32>,
+    initial_weapon: usize,
+    now_i32: i32,
+) -> GameplaySession {
+    let player = start_pos.unwrap_or(map.spawn_feet);
+    let yaw = start_yaw.unwrap_or(map.spawn_yaw);
+    let pitch = start_pitch.unwrap_or(0.0_f32);
+    let weapons = WeaponSystem::new();
+
+    let mut pm = Pmove {
+        ps: PlayerState {
+            origin: [player[0], player[1], player[2] + 24.0_f32],
+            gravity: 800,
+            speed: 320,
+            client_num: 0,
+            viewheight: 26,
+            command_time: now_i32,
+            ..PlayerState::default()
+        },
+        tracemask: PLAYER_MASK,
+        ..Pmove::default()
+    };
+    pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
+    pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
+    pm.ps.stats[STAT_ARMOR] = 0;
+    sync_weapons_to_player_state(&weapons, &mut pm.ps);
+
+    GameplaySession {
+        player,
+        eye_height: PLAYER_EYE_HEIGHT,
+        pm,
+        yaw,
+        pitch,
+        selected_weapon: initial_weapon.min(WEAPON_COUNT - 1),
+        weapons,
+        fire_age_s: 1.0_f32,
+        score: 0,
+        items_collected: 0,
+        match_start_ms: now_i32,
+        pickup_name: None,
+        pickup_icon_slot: None,
+        pickup_time_ms: 0,
+        damage_flash_alpha: 0.0_f32,
+        hit_confirm_alpha: 0.0_f32,
+        center_print: None,
+        center_print_until_ms: 0,
+        crosshair_index: 0,
+    }
+}
+
+fn respawn_player_in_place(session: &mut GameplaySession, map: &ActiveMapWorld, now_i32: i32) {
+    session.player = map.spawn_feet;
+    session.yaw = map.spawn_yaw;
+    session.pitch = 0.0_f32;
+    session.eye_height = PLAYER_EYE_HEIGHT;
+    session.pm.ps.origin = [
+        map.spawn_feet[0],
+        map.spawn_feet[1],
+        map.spawn_feet[2] + 24.0_f32,
+    ];
+    session.pm.ps.velocity = [0.0; 3];
+    session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
+    session.pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
+    session.pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
+    session.pm.ps.stats[STAT_ARMOR] = 0;
+    session.damage_flash_alpha = 0.85_f32;
+    session.center_print = Some("RESPAWNED".to_owned());
+    session.center_print_until_ms = now_i32.saturating_add(1500);
+    sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+}
+
+fn apply_self_damage(ps: &mut PlayerState, damage: i32) {
+    if damage <= 0 {
+        return;
+    }
+    let armor = ps.stats[STAT_ARMOR].max(0);
+    let armor_save = ((damage * 2) / 3).min(armor);
+    let health_take = damage - armor_save;
+    ps.stats[STAT_ARMOR] = armor - armor_save;
+    ps.stats[STAT_HEALTH] = ps.stats[STAT_HEALTH].saturating_sub(health_take);
+}
+
+fn current_player_bounds(ps: &PlayerState) -> ([f32; 3], [f32; 3]) {
+    let max_z = if ps.pm_flags & PMF_DUCKED != 0 {
+        CROUCH_HEIGHT
+    } else {
+        DEFAULT_HEIGHT
+    };
+    (
+        [-PLAYER_WIDTH, -PLAYER_WIDTH, MINS_Z],
+        [PLAYER_WIDTH, PLAYER_WIDTH, max_z],
+    )
 }
 
 fn key_down(keys: &[u8], scancode: usize) -> bool {
@@ -639,7 +891,7 @@ fn open_ui_runtime(paks: &PakSet, width: i32, height: i32) -> Option<UiVmRuntime
         eprintln!("ioquake3: ui.qvm init: {error}");
         return None;
     }
-    if let Err(error) = runtime.set_active_menu(1) {
+    if let Err(error) = runtime.set_active_menu(UIMENU_MAIN) {
         eprintln!("ioquake3: ui.qvm main menu: {error}");
         return None;
     }
@@ -746,65 +998,6 @@ fn draw_ui_banner_3d<R: RefExport>(
         ..RefDef::default()
     };
     renderer.render_scene(&refdef);
-}
-
-fn draw_crosshair_and_hud<R: RefExport>(
-    renderer: &mut R,
-    white_shader: QHandle,
-    width: i32,
-    height: i32,
-    counts: [u32; 5],
-    flash: FireFlashState,
-) {
-    const BAR_COLORS: [[f32; 4]; 5] = [
-        [0.95, 0.25, 0.20, 0.85],
-        [0.95, 0.85, 0.20, 0.85],
-        [0.25, 0.55, 0.95, 0.85],
-        [0.25, 0.90, 0.35, 0.85],
-        [0.75, 0.35, 0.95, 0.85],
-    ];
-    let w = int_to_f32(width);
-    let h = int_to_f32(height);
-    let cx = w * 0.5;
-    let cy = h * 0.5;
-    let color = match flash {
-        FireFlashState::Active => [1.0, 0.9, 0.2, 0.95],
-        FireFlashState::Idle => [0.9, 1.0, 0.9, 0.85],
-    };
-    renderer.set_color(Some(color));
-    renderer.draw_stretch_pic(
-        cx - 10.0,
-        cy - 1.0,
-        20.0,
-        2.0,
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        white_shader,
-    );
-    renderer.draw_stretch_pic(
-        cx - 1.0,
-        cy - 10.0,
-        2.0,
-        20.0,
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        white_shader,
-    );
-
-    for (idx, (&count, &bar_color)) in counts.iter().zip(BAR_COLORS.iter()).enumerate() {
-        if count == 0 {
-            continue;
-        }
-        let bar_w = int_to_f32(i32::try_from(count.min(20)).unwrap_or(20)) * 12.0;
-        let bar_y = h - 24.0 - usize_to_f32(idx) * 14.0;
-        renderer.set_color(Some(bar_color));
-        renderer.draw_stretch_pic(16.0, bar_y, bar_w, 8.0, 0.0, 0.0, 1.0, 1.0, white_shader);
-    }
-    renderer.set_color(None);
 }
 
 #[expect(
@@ -1078,6 +1271,79 @@ fn viewmodel_handle(handles: &[QHandle], selected_slot: usize) -> QHandle {
         .unwrap_or(QHandle::INVALID)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, UI VM, and audio"
+)]
+fn apply_host_command(
+    raw_cmd: &str,
+    conn_state: &mut ClientConnState,
+    paks: &Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &mut ActiveMapWorld,
+    session: &mut GameplaySession,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    now_i32: i32,
+) -> bool {
+    let action = parse_ui_or_console_command(raw_cmd);
+    match conn_state.apply_command(action) {
+        ConnTransition::Unchanged => false,
+        ConnTransition::QuitClient => true,
+        ConnTransition::DisconnectedToMainMenu => {
+            audio.stop_all();
+            if let Some(runtime) = ui_runtime.as_mut() {
+                let _ = runtime.set_active_menu(UIMENU_MAIN);
+                *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
+            }
+            console.print("Disconnected to main menu.\n");
+            false
+        }
+        ConnTransition::StartMap { map_name } => {
+            let load_result = paks
+                .load_bsp(&map_name)
+                .map_err(|e| format!("load_bsp {map_name}: {e}"))
+                .and_then(|bsp| {
+                    let clip =
+                        ClipMap::load(&bsp).map_err(|e| format!("ClipMap {map_name}: {e}"))?;
+                    load_map_world(&map_name, &bsp, clip, renderer).map_err(|e| e.to_string())
+                });
+            match load_result {
+                Ok(new_world) => {
+                    *map_world = new_world;
+                    *session = create_gameplay_session(
+                        map_world,
+                        None,
+                        None,
+                        None,
+                        session.selected_weapon,
+                        now_i32,
+                    );
+                    audio.stop_all();
+                    console.close();
+                    if let Some(runtime) = ui_runtime.as_mut() {
+                        let _ = runtime.set_active_menu(UIMENU_NONE);
+                        *ui_fullscreen = false;
+                    }
+                    console.print(&format!(
+                        "Loaded map {} ({} surfs, {} items, {} jump pads)\n",
+                        map_world.map_name,
+                        map_world.surf_count,
+                        map_world.world_sim.items().len(),
+                        map_world.world_sim.jump_pads().len()
+                    ));
+                }
+                Err(err) => {
+                    console.print(&format!("^1Failed to load map {map_name}: {err}\n"));
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Open an SDL2 + OpenGL window and run the Quake III client backed by [`Q3Renderer<SystemGl>`].
 ///
 /// # Errors
@@ -1086,7 +1352,7 @@ fn viewmodel_handle(handles: &[QHandle], selected_slot: usize) -> QHandle {
 /// screenshot saving fails.
 #[expect(
     clippy::too_many_lines,
-    reason = "main SDL2 event + pmove + RefExport frame loop kept cohesive"
+    reason = "main SDL2 event + pmove + weapons + triggers + RefExport + HUD + audio frame loop"
 )]
 pub(crate) fn run_window(
     config: &WindowConfig<'_>,
@@ -1140,27 +1406,8 @@ pub(crate) fn run_window(
         Q3Renderer::from_pak_set(SystemGl::new(), Arc::clone(paks), width_i32, height_i32)
             .map_err(|e| PlatformError(format!("renderer init: {e}")))?;
     let _gl_cfg = renderer.begin_registration();
-    renderer
-        .load_world_bytes(config.bsp_bytes)
-        .map_err(|e| PlatformError(format!("load BSP {}: {e}", config.map_name)))?;
-
-    let (map_center, map_radius) = world_center_and_radius(&renderer);
-    let (surf_count, lm_count, fog_count, bmodel_count, entity_string) =
-        renderer.world().map_or((0, 0, 0, 0, String::new()), |w| {
-            (
-                w.surfaces().len(),
-                w.lightmaps().len(),
-                w.fogs().len().saturating_sub(1),
-                w.models().len().saturating_sub(1),
-                w.entity_string().to_owned(),
-            )
-        });
-    eprintln!(
-        "ioquake3: real-3D loaded {} ({surf_count} surfaces, {lm_count} lightmaps, {fog_count} fogs, {bmodel_count} brush submodels, radius {:.0})",
-        config.map_name, map_radius
-    );
-
-    let scene_entities = build_scene_entities(&entity_string, &mut renderer);
+    let mut map_world =
+        load_map_world(config.map_name, config.bsp_bytes, collision, &mut renderer)?;
     let white_shader = renderer.register_shader_no_mip("white");
     let console_shader = renderer.register_shader_no_mip("console");
     let font_shader = renderer.register_shader_no_mip("gfx/2d/bigchars");
@@ -1168,7 +1415,11 @@ pub(crate) fn run_window(
     let viewmodel_handles: Vec<QHandle> = (0..crate::weapon_select::WEAPON_SLOT_COUNT)
         .map(|slot| renderer.register_model(crate::weapon_select::model_for_slot(slot)))
         .collect();
+    let hud_assets = HudAssets::register(&mut renderer);
+    let weapon_assets = WeaponAssets::register(&mut renderer);
     renderer.end_registration();
+
+    let mut audio = ClientAudio::open(paks);
 
     let mut ui_runtime = if config.ui_enabled {
         open_ui_runtime(paks, width_i32, height_i32)
@@ -1176,24 +1427,49 @@ pub(crate) fn run_window(
         None
     };
     let mut ui_shaders: Vec<Option<QHandle>> = Vec::new();
+    let mut conn_state = ClientConnState::initial(if ui_runtime.is_some() {
+        UiStartupMode::Enabled
+    } else {
+        UiStartupMode::Disabled
+    });
+    let mut ui_fullscreen = ui_runtime
+        .as_mut()
+        .is_some_and(|rt| rt.is_fullscreen().is_ok_and(|v| v != 0));
 
     let mut console = ConsoleState::new();
     console.set_columns(console_columns(width_i32, console.cvar_float("con_scale")));
     console.print(&format!(
-        "ioquake3 (Rust real 3D) - {} loaded: {surf_count} surfaces, {lm_count} lightmaps, {fog_count} fogs, {} items\n",
-        config.map_name,
-        scene_entities.items.len()
+        "ioquake3 (Rust real 3D) - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
+        map_world.map_name,
+        map_world.surf_count,
+        map_world.lm_count,
+        map_world.fog_count,
+        map_world.world_sim.items().len(),
+        map_world.world_sim.jump_pads().len()
     ));
     console.print(
-        "Press ~ or ` to open the console. Commands: echo, set, toggle, print, cvarlist, cmdlist, quit\n",
+        "Press ~ or ` to open console. Commands: map <name>, disconnect, echo, set, toggle, quit\n",
     );
+
+    // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+    let initial_now_i32 = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
+    let mut session = create_gameplay_session(
+        &map_world,
+        config.start_pos,
+        config.start_yaw,
+        config.start_pitch,
+        config.initial_weapon,
+        initial_now_i32,
+    );
+
     if let Some(runtime) = ui_runtime.as_mut() {
         sync_host_cvars_to_console(&runtime.host, &mut console);
         for line in runtime.host.prints.drain(..) {
             console.print(&line);
         }
-        for command in runtime.host.commands.drain(..) {
-            console.exec_ui_command(&command);
+        let startup_cmds = std::mem::take(&mut runtime.host.commands);
+        for command in &startup_cmds {
+            console.exec_ui_command(command);
         }
         sync_console_cvars_to_host(&console, &mut runtime.host);
     }
@@ -1206,53 +1482,28 @@ pub(crate) fn run_window(
             sync_console_cvars_to_host(&console, &mut runtime.host);
         }
     }
+    for host_cmd in console.drain_host_commands() {
+        if apply_host_command(
+            &host_cmd,
+            &mut conn_state,
+            paks,
+            &mut renderer,
+            &mut map_world,
+            &mut session,
+            &mut ui_runtime,
+            &mut ui_fullscreen,
+            &mut console,
+            &mut audio,
+            initial_now_i32,
+        ) {
+            return Ok(());
+        }
+    }
     if console.take_quit() {
         return Ok(());
     }
 
-    let collider = Collider::new(collision);
-    eprintln!("ioquake3: collision BSP {} brushes", collider.brush_count());
-
-    let spawn_feet = scene_entities.spawn.map_or(
-        [
-            map_center[0] - map_radius * 0.5_f32,
-            map_center[1],
-            map_center[2] + 64.0_f32,
-        ],
-        |spawn| [spawn.origin[0], spawn.origin[1], spawn.origin[2] - 24.0_f32],
-    );
-    let mut player = config.start_pos.unwrap_or(spawn_feet);
-    let mut eye_height = PLAYER_EYE_HEIGHT;
-    let mut pm = Pmove {
-        ps: PlayerState {
-            origin: [player[0], player[1], player[2] + 24.0_f32],
-            gravity: 800,
-            speed: 320,
-            client_num: 0,
-            viewheight: 26,
-            ..PlayerState::default()
-        },
-        tracemask: PLAYER_MASK,
-        ..Pmove::default()
-    };
-    pm.ps.stats[STAT_HEALTH] = 100;
-    // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
-    pm.ps.command_time = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
-    let mut yaw = config
-        .start_yaw
-        .unwrap_or_else(|| scene_entities.spawn.map_or(0.0_f32, |spawn| spawn.yaw));
-    let mut pitch = config.start_pitch.unwrap_or(0.0_f32);
     let (fov_x, fov_y) = compute_fov_xy(config.fov, width_i32, height_i32);
-
-    let mut collected = vec![false; scene_entities.items.len()];
-    let mut fire_flash = 0_u32;
-    let mut was_firing = false;
-    let mut fire_age_s = 1.0_f32;
-    let mut selected_weapon = config
-        .initial_weapon
-        .min(crate::weapon_select::WEAPON_SLOT_COUNT - 1);
-    let mut score = 0_u32;
-    let mut counts = [0_u32; 5];
 
     let mut mouse = MouseGuard { enabled: false };
     if config.frames.is_none() {
@@ -1268,7 +1519,6 @@ pub(crate) fn run_window(
     let mut event = SdlEvent::default();
     let mut frame = 0_u32;
     let mut fps = 60.0_f32;
-    let mut ui_fullscreen = false;
     let mut swallow_text_input = false;
 
     loop {
@@ -1290,42 +1540,67 @@ pub(crate) fn run_window(
                         swallow_text_input = true;
                         continue;
                     }
-                    if console.is_open() {
-                        if down && sym == 27 {
-                            console.close();
-                            continue;
+                    if down && sym == Q3_KEY_ESCAPE {
+                        let con_vis = if console.is_open() {
+                            ConsoleVisibility::Open
+                        } else {
+                            ConsoleVisibility::Closed
+                        };
+                        let catcher = ui_runtime.as_ref().map_or(UiCatcherState::Inactive, |rt| {
+                            UiCatcherState::from_bits(rt.host.catcher)
+                        });
+                        match conn_state.handle_escape(con_vis, catcher) {
+                            EscMenuAction::CloseConsole => console.close(),
+                            EscMenuAction::PassEscapeToUi => {
+                                if let Some(runtime) = ui_runtime.as_mut()
+                                    && let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1)
+                                {
+                                    eprintln!("ioquake3: UI ESC event: {error}");
+                                }
+                            }
+                            EscMenuAction::OpenInGameMenu => {
+                                if let Some(runtime) = ui_runtime.as_mut()
+                                    && let Err(error) = runtime.set_active_menu(UIMENU_INGAME)
+                                {
+                                    eprintln!("ioquake3: UI in-game menu: {error}");
+                                }
+                            }
+                            EscMenuAction::IgnoreStayInMainMenu => {
+                                if let Some(runtime) = ui_runtime.as_mut() {
+                                    let _ = runtime.set_active_menu(UIMENU_MAIN);
+                                }
+                            }
                         }
+                        continue;
+                    }
+                    if console.is_open() {
                         if down && let Some(key) = console_key_from_sym(sym) {
                             console.handle_key(key, ctrl, shift);
                         }
                         continue;
                     }
                     if down
+                        && conn_state == ClientConnState::Active
                         && let Some(slot) = crate::weapon_select::slot_for_sym(sym)
                         && !ui_fullscreen
                         && ui_runtime
                             .as_ref()
                             .is_none_or(|runtime| runtime.host.catcher & KEYCATCH_UI == 0)
+                        && session.weapons.owns_slot(slot)
                     {
-                        selected_weapon = slot;
-                        fire_age_s = 1.0_f32;
+                        session.selected_weapon = slot;
+                        session.fire_age_s = 1.0_f32;
                         continue;
                     }
                     let Some(runtime) = ui_runtime.as_mut() else {
                         continue;
                     };
                     let ui_catcher = runtime.host.catcher & KEYCATCH_UI != 0;
-                    if let Some(key) = q3_key_from_sym(sym) {
-                        if ui_catcher {
-                            if let Err(error) = runtime.key_event(key, i32::from(down)) {
-                                eprintln!("ioquake3: UI key event: {error}");
-                            }
-                        } else if down
-                            && key == Q3_KEY_ESCAPE
-                            && let Err(error) = runtime.set_active_menu(2)
-                        {
-                            eprintln!("ioquake3: UI in-game menu: {error}");
-                        }
+                    if ui_catcher
+                        && let Some(key) = q3_key_from_sym(sym)
+                        && let Err(error) = runtime.key_event(key, i32::from(down))
+                    {
+                        eprintln!("ioquake3: UI key event: {error}");
                     }
                 }
                 SDL_TEXTINPUT => {
@@ -1379,6 +1654,27 @@ pub(crate) fn run_window(
                         eprintln!("ioquake3: UI mouse key: {error}");
                     }
                 }
+                SDL_MOUSEWHEEL => {
+                    let ui_captured = ui_runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
+                    if !console.is_open() && !ui_captured && conn_state == ClientConnState::Active {
+                        let scroll_y = event.data_i32(20);
+                        if scroll_y > 0 {
+                            session.selected_weapon = cycle_owned_weapon(
+                                &session.weapons,
+                                session.selected_weapon,
+                                WeaponScrollDir::Next,
+                            );
+                        } else if scroll_y < 0 {
+                            session.selected_weapon = cycle_owned_weapon(
+                                &session.weapons,
+                                session.selected_weapon,
+                                WeaponScrollDir::Prev,
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1399,6 +1695,7 @@ pub(crate) fn run_window(
         }
         let now_i32 = i32::try_from(now & 0x7fff_ffff).unwrap_or(0);
 
+        let mut pending_ui_cmds: Vec<String> = Vec::new();
         let mut refresh_error = None;
         if let Some(runtime) = ui_runtime.as_mut() {
             sync_console_cvars_to_host(&console, &mut runtime.host);
@@ -1412,6 +1709,7 @@ pub(crate) fn run_window(
                     }
                     for command in runtime.host.commands.drain(..) {
                         console.exec_ui_command(&command);
+                        pending_ui_cmds.push(command);
                     }
                     sync_console_cvars_to_host(&console, &mut runtime.host);
                 }
@@ -1424,37 +1722,48 @@ pub(crate) fn run_window(
             eprintln!("ioquake3: UI refresh: {error}");
             ui_runtime = None;
             ui_fullscreen = false;
+            conn_state = ClientConnState::Active;
         }
+
+        pending_ui_cmds.extend(console.drain_host_commands());
+        for cmd in &pending_ui_cmds {
+            if apply_host_command(
+                cmd,
+                &mut conn_state,
+                paks,
+                &mut renderer,
+                &mut map_world,
+                &mut session,
+                &mut ui_runtime,
+                &mut ui_fullscreen,
+                &mut console,
+                &mut audio,
+                now_i32,
+            ) {
+                return Ok(());
+            }
+        }
+
+        // Enforce real ioq3 `cl_scrn.c` invariant: while CA_DISCONNECTED, never drop into a map
+        // if ESC popped `UIMENU_MAIN`; immediately re-open `UIMENU_MAIN`.
+        let fs_state = UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen));
+        let catcher_state = ui_runtime.as_ref().map_or(UiCatcherState::Inactive, |rt| {
+            UiCatcherState::from_bits(rt.host.catcher)
+        });
+        if conn_state.reconcile_menu(fs_state, catcher_state) == MenuReconcile::ForceMainMenu
+            && let Some(runtime) = ui_runtime.as_mut()
+        {
+            let _ = runtime.set_active_menu(UIMENU_MAIN);
+            runtime.set_time_ms(now_i32);
+            let _ = runtime.refresh(now_i32);
+            ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
+        }
+
         if console.should_quit() {
             return Ok(());
         }
         if dt > 0.0_f32 {
             fps = fps * 0.9_f32 + (1.0_f32 / dt) * 0.1_f32;
-        }
-
-        // Proximity item pickup.
-        for (i, item) in scene_entities.items.iter().enumerate() {
-            if !collected[i] {
-                let dx = player[0] - item.origin[0];
-                let dy = player[1] - item.origin[1];
-                let dz = (player[2] + 24.0_f32) - item.origin[2];
-                if dx * dx + dy * dy + dz * dz < 40.0_f32 * 40.0_f32 {
-                    collected[i] = true;
-                    score = score.saturating_add(1);
-                    record_pickup(&mut counts, item.kind);
-                }
-            }
-        }
-
-        if frame.is_multiple_of(15) {
-            let stats = renderer.last_frame_stats();
-            let title = CString::new(format!(
-                "ioquake3 (Rust real 3D) - {:.0} {:.0} {:.0} - {:.0} fps - {} surfs / {} tris - items {score}",
-                player[0], player[1], player[2], fps, stats.draw_surfs_rendered, stats.triangles_drawn
-            ))
-            .unwrap_or_default();
-            // SAFETY: window_ptr live; title NUL-terminated for the call.
-            unsafe { SDL_SetWindowTitle(window_ptr, title.as_ptr()) };
         }
 
         let mut numkeys = 0_i32;
@@ -1467,118 +1776,222 @@ pub(crate) fn run_window(
             unsafe { std::slice::from_raw_parts(keys_ptr, usize::try_from(numkeys).unwrap_or(512)) }
         };
         let console_open = console.is_open();
-        let input_captured = console_open
-            || ui_runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
+        let ui_captures_input = ui_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
+        let input_captured =
+            console_open || ui_captures_input || conn_state != ClientConnState::Active;
         let game_key = |scancode: usize| !input_captured && key_down(keys, scancode);
+
         if mouse.enabled && !input_captured {
             let mut dx = 0_i32;
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
             let _ = unsafe { SDL_GetRelativeMouseState(&raw mut dx, &raw mut dy) };
             let look = 0.12_f32 * config.sensitivity;
-            yaw -= int_to_f32(dx) * look;
-            pitch = (pitch + int_to_f32(dy) * look).clamp(-89.0_f32, 89.0_f32);
+            session.yaw -= int_to_f32(dx) * look;
+            session.pitch = (session.pitch + int_to_f32(dy) * look).clamp(-89.0_f32, 89.0_f32);
         }
         let mut mouse_x = 0_i32;
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
         let mouse_buttons = unsafe { SDL_GetMouseState(&raw mut mouse_x, &raw mut mouse_y) };
-        let firing = game_key(SDL_SCANCODE_F) || (!input_captured && mouse_buttons & 1 != 0);
-        if firing {
-            let (aim, _, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
-            let eye = [player[0], player[1], player[2] + 26.0_f32];
-            let mut best: Option<(usize, f32)> = None;
-            for (i, item) in scene_entities.items.iter().enumerate() {
-                if collected[i] {
-                    continue;
-                }
-                let delta = [
-                    item.origin[0] - eye[0],
-                    item.origin[1] - eye[1],
-                    item.origin[2] - eye[2],
-                ];
-                let dist = vector_length(&delta);
-                if dist <= 1.0_f32 || dist > 4000.0_f32 {
-                    continue;
-                }
-                let mut dir = delta;
-                let _ = vector_normalize(&mut dir);
-                let align = dot_product(&aim, &dir);
-                if align > 0.995_f32 && best.is_none_or(|(_, d)| dist < d) {
-                    best = Some((i, dist));
-                }
-            }
-            if let Some((i, _)) = best {
-                collected[i] = true;
-                score = score.saturating_add(1);
-                record_pickup(&mut counts, scene_entities.items[i].kind);
-            }
-        }
-        if firing {
-            fire_flash = 4;
-        } else {
-            fire_flash = fire_flash.saturating_sub(1);
-        }
-        if firing && !was_firing {
-            fire_age_s = 0.0_f32;
-        } else {
-            fire_age_s += dt;
-        }
-        was_firing = firing;
-        let fire_kick = crate::view_bob::fire_kick(fire_age_s);
+        let firing = (!input_captured && config.auto_fire == AutoFireMode::Enabled)
+            || game_key(SDL_SCANCODE_F)
+            || (!input_captured && mouse_buttons & 1 != 0);
 
-        let command = UserCmd {
-            server_time: now_i32,
-            angles: [pitch.clamp(-87.8_f32, 87.8_f32), yaw, 0.0_f32].map(angle_to_short),
-            buttons: if firing { BUTTON_ATTACK } else { 0 },
-            forward_move: i8::from(game_key(SDL_SCANCODE_W)) * 127
-                - i8::from(game_key(SDL_SCANCODE_S)) * 127,
-            right_move: i8::from(game_key(SDL_SCANCODE_D)) * 127
-                - i8::from(game_key(SDL_SCANCODE_A)) * 127,
-            up_move: i8::from(game_key(SDL_SCANCODE_SPACE)) * 127
-                - i8::from(game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C)) * 127,
-            ..UserCmd::default()
-        };
-        pm.ps.pm_type = if config.noclip { PM_NOCLIP } else { PM_NORMAL };
-        pm.ps.speed = if game_key(SDL_SCANCODE_LSHIFT) {
-            550
-        } else {
-            320
-        };
-        pm.cmd = command;
-        pmove(
-            &mut pm,
-            &mut ClientPmoveHost {
-                collider: &collider,
-            },
-        );
-        player = [pm.ps.origin[0], pm.ps.origin[1], pm.ps.origin[2] - 24.0_f32];
-        let target_eye = 24.0_f32 + int_to_f32(pm.ps.viewheight);
-        let eye_step = CROUCH_EYE_SPEED * dt;
-        eye_height += (target_eye - eye_height).clamp(-eye_step, eye_step);
-        let horizontal_speed = pm.ps.velocity[0].hypot(pm.ps.velocity[1]);
-        let move_fraction = (horizontal_speed / 320.0_f32).clamp(0.0_f32, 1.0_f32);
-        if player[2] < map_center[2] - map_radius * 2.0_f32 {
-            player = config.start_pos.unwrap_or(spawn_feet);
-            pm.ps.origin = [player[0], player[1], player[2] + 24.0_f32];
-            pm.ps.velocity = [0.0; 3];
-            pm.ps.ground_entity_num = ENTITYNUM_NONE;
+        let mut move_fraction = 0.0_f32;
+        if conn_state == ClientConnState::Active {
+            let command = UserCmd {
+                server_time: now_i32,
+                angles: [
+                    session.pitch.clamp(-87.8_f32, 87.8_f32),
+                    session.yaw,
+                    0.0_f32,
+                ]
+                .map(angle_to_short),
+                buttons: if firing { BUTTON_ATTACK } else { 0 },
+                forward_move: i8::from(game_key(SDL_SCANCODE_W)) * 127
+                    - i8::from(game_key(SDL_SCANCODE_S)) * 127,
+                right_move: i8::from(game_key(SDL_SCANCODE_D)) * 127
+                    - i8::from(game_key(SDL_SCANCODE_A)) * 127,
+                up_move: i8::from(game_key(SDL_SCANCODE_SPACE)) * 127
+                    - i8::from(game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C)) * 127,
+                ..UserCmd::default()
+            };
+            session.pm.ps.pm_type = if config.noclip { PM_NOCLIP } else { PM_NORMAL };
+            session.pm.ps.speed = if game_key(SDL_SCANCODE_LSHIFT) {
+                550
+            } else {
+                320
+            };
+            session.pm.cmd = command;
+            pmove(
+                &mut session.pm,
+                &mut ClientPmoveHost {
+                    collider: &map_world.collider,
+                },
+            );
+
+            // Real map triggers: jump pads (`trigger_push`), teleporters (`trigger_teleport`),
+            // hurt volumes (`trigger_hurt`), and timed item pickups/respawns.
+            let trig = map_world
+                .world_sim
+                .step_player_triggers(&mut session.pm.ps, now_i32);
+            if trig.jumppad_triggered.is_some() {
+                audio.play_jumppad(session.pm.ps.origin);
+            }
+            if let Some(dest_yaw) = trig.teleported {
+                session.yaw = dest_yaw;
+                session.pitch = 0.0_f32;
+                audio.play_teleport(session.pm.ps.origin);
+            }
+            if trig.hurt_damage > 0 {
+                session.damage_flash_alpha = (session.damage_flash_alpha + 0.75_f32).min(1.0_f32);
+                if let Some(hurt_snd) = trig.hurt_sound {
+                    audio.play_sound_path(paks, hurt_snd);
+                }
+            }
+            for picked in &trig.picked_up {
+                session.items_collected = session.items_collected.saturating_add(1);
+                sync_pickup_into_weapons(picked, &session.pm.ps, &mut session.weapons);
+                session.pickup_name = Some(picked.pickup_name.to_owned());
+                session.pickup_icon_slot = hud_icon_slot_for_pickup(picked);
+                session.pickup_time_ms = now_i32;
+                if picked.pickup_sound.is_empty() {
+                    audio.play_pickup(picked.classname);
+                } else {
+                    audio.play_sound_path(paks, picked.pickup_sound);
+                }
+            }
+            for respawn_snd in &trig.respawn_sounds {
+                if !respawn_snd.is_empty() {
+                    audio.play_sound_path(paks, respawn_snd);
+                }
+            }
+
+            session.player = [
+                session.pm.ps.origin[0],
+                session.pm.ps.origin[1],
+                session.pm.ps.origin[2] - 24.0_f32,
+            ];
+            let target_eye = 24.0_f32 + int_to_f32(session.pm.ps.viewheight);
+            let eye_step = CROUCH_EYE_SPEED * dt;
+            session.eye_height += (target_eye - session.eye_height).clamp(-eye_step, eye_step);
+
+            let eye = [
+                session.player[0],
+                session.player[1],
+                session.player[2] + session.eye_height,
+            ];
+            let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, 0.0_f32]);
+
+            // Real 9-weapon firing (hitscan beams/pellets + ballistic projectiles + wall decals).
+            session.fire_age_s += dt;
+            if firing
+                && let Some(fire_ev) = session.weapons.try_fire(
+                    session.selected_weapon,
+                    eye,
+                    forward,
+                    right,
+                    up,
+                    now_i32,
+                    map_world.collider.map(),
+                    &renderer,
+                )
+            {
+                session.fire_age_s = 0.0_f32;
+                audio.play_weapon_fire(fire_ev.slot.index());
+                sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+                if !fire_ev.hit_positions.is_empty() {
+                    session.hit_confirm_alpha = 0.75_f32;
+                }
+            }
+
+            let (player_mins, player_maxs) = current_player_bounds(&session.pm.ps);
+            let weapon_step = session.weapons.step(
+                now_i32,
+                session.pm.ps.origin,
+                player_mins,
+                player_maxs,
+                map_world.collider.map(),
+                &renderer,
+            );
+            for exp in &weapon_step.explosions {
+                audio.play_explosion(exp.origin);
+            }
+            for &bounce_pos in &weapon_step.bounce_positions {
+                audio.play_sound_path_at(paks, bounce_pos, GRENADE_BOUNCE_SOUND_PATH);
+            }
+            if vector_length(&weapon_step.knockback_velocity) > 0.01_f32 {
+                session.pm.ps.velocity[0] += weapon_step.knockback_velocity[0];
+                session.pm.ps.velocity[1] += weapon_step.knockback_velocity[1];
+                session.pm.ps.velocity[2] += weapon_step.knockback_velocity[2];
+                if weapon_step.knockback_velocity[2] > 50.0_f32 {
+                    session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
+                }
+            }
+            if weapon_step.self_damage > 0 {
+                apply_self_damage(&mut session.pm.ps, weapon_step.self_damage);
+                session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
+            }
+
+            let horizontal_speed = session.pm.ps.velocity[0].hypot(session.pm.ps.velocity[1]);
+            move_fraction = (horizontal_speed / 320.0_f32).clamp(0.0_f32, 1.0_f32);
+
+            if session.pm.ps.stats[STAT_HEALTH] <= 0
+                || session.player[2] < map_world.map_center[2] - map_world.map_radius * 2.0_f32
+            {
+                respawn_player_in_place(&mut session, &map_world, now_i32);
+            }
+
+            session.damage_flash_alpha = (session.damage_flash_alpha - dt * 1.8_f32).max(0.0_f32);
+            session.hit_confirm_alpha = (session.hit_confirm_alpha - dt * 4.5_f32).max(0.0_f32);
+            if session.center_print.is_some() && now_i32 >= session.center_print_until_ms {
+                session.center_print = None;
+            }
+        }
+
+        let listener_eye = [
+            session.player[0],
+            session.player[1],
+            session.player[2] + session.eye_height,
+        ];
+        let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, 0.0_f32]);
+        let view_axis = [forward, [-right[0], -right[1], -right[2]], up];
+        audio.update(listener_eye, view_axis, dt);
+
+        if frame.is_multiple_of(15) {
+            let stats = renderer.last_frame_stats();
+            let title_text = if conn_state == ClientConnState::Active {
+                format!(
+                    "ioquake3 (Rust real 3D) - {} - {:.0} fps - HP {} AP {} - {} surfs / {} tris",
+                    map_world.map_name,
+                    fps,
+                    session.pm.ps.stats[STAT_HEALTH],
+                    session.pm.ps.stats[STAT_ARMOR],
+                    stats.draw_surfs_rendered,
+                    stats.triangles_drawn
+                )
+            } else {
+                format!("ioquake3 (Rust real 3D) - Main Menu - {fps:.0} fps")
+            };
+            let title = CString::new(title_text).unwrap_or_default();
+            // SAFETY: window_ptr live; title NUL-terminated for the call.
+            unsafe { SDL_SetWindowTitle(window_ptr, title.as_ptr()) };
         }
 
         // ---- Render Frame via Real ioq3-renderer (`RefExport`) ----
         renderer.begin_frame(StereoFrame::Center);
 
-        if !ui_fullscreen {
-            let eye = [player[0], player[1], player[2] + eye_height];
-            let (forward, right, up) = angle_vectors(&[pitch, yaw, 0.0_f32]);
-            let view_axis = [forward, [-right[0], -right[1], -right[2]], up];
-
+        let should_render_world = conn_state
+            .should_render_world(UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen)));
+        if should_render_world {
+            let fire_kick = crate::view_bob::fire_kick(session.fire_age_s);
             renderer.clear_scene();
 
             // 1. Inline visible brush submodels (`*1..*N`: doors, plats, bobbing/rotating movers).
-            for brush in &scene_entities.brushes {
+            for brush in &map_world.scene.brushes {
                 let origin = bg_evaluate_trajectory(&brush.entity.s.pos, now_i32)
                     .unwrap_or(brush.entity.origin);
                 let angles = bg_evaluate_trajectory(&brush.entity.s.apos, now_i32)
@@ -1593,7 +2006,7 @@ pub(crate) fn run_window(
             }
 
             // 2. Portal / mirror camera entities (`misc_portal_surface`).
-            for portal in &scene_entities.portals {
+            for portal in &map_world.scene.portals {
                 renderer.add_ref_entity_to_scene(&RefEntity {
                     re_type: RefEntityType::PortalSurface,
                     origin: portal.origin,
@@ -1605,41 +2018,44 @@ pub(crate) fn run_window(
                 });
             }
 
-            // 3. Spinning MD3 pickup models lit via real LightGrid + DLight.
+            // 3. Active spinning MD3 pickup models driven by `WorldTriggerSim` (respecting respawns).
             let spin_seconds = ticks_to_seconds(now % 8000);
             let spin = (spin_seconds * 45.0_f32) % 360.0_f32;
-            for (i, item) in scene_entities.items.iter().enumerate() {
-                if collected[i] || !item.model.is_valid() {
+            for (idx, item) in map_world.world_sim.active_items() {
+                let Some(&model) = map_world.item_models.get(idx) else {
+                    continue;
+                };
+                if !model.is_valid() {
                     continue;
                 }
                 renderer.add_ref_entity_to_scene(&RefEntity {
                     re_type: RefEntityType::Model,
-                    h_model: item.model,
-                    origin: item.origin,
-                    axis: q3_axis_from_angles(0.0, spin + item.yaw, 0.0),
+                    h_model: model,
+                    origin: item.origin(),
+                    axis: q3_axis_from_angles(0.0, spin + item.yaw(), 0.0),
                     renderfx: RF_MINLIGHT,
                     ..RefEntity::default()
                 });
             }
 
             // 4. First-person weapon viewmodel with `RF_DEPTHHACK`, bob, and fire kick.
-            let vm_handle = viewmodel_handle(&viewmodel_handles, selected_weapon);
+            let vm_handle = viewmodel_handle(&viewmodel_handles, session.selected_weapon);
+            let time_s = ticks_to_seconds(now % 600_000);
+            let bob = crate::view_bob::weapon_bob(time_s, move_fraction);
+            let fwd_off = 20.0_f32 - fire_kick * 2.5_f32;
+            let right_off = 8.5_f32 + bob[0];
+            let up_off = -8.5_f32 + bob[1];
+            let vm_org = [
+                listener_eye[0] + forward[0] * fwd_off + right[0] * right_off + up[0] * up_off,
+                listener_eye[1] + forward[1] * fwd_off + right[1] * right_off + up[1] * up_off,
+                listener_eye[2] + forward[2] * fwd_off + right[2] * right_off + up[2] * up_off,
+            ];
+            let vm_axis = q3_axis_from_angles(
+                session.pitch - 3.0_f32 - fire_kick * 7.0_f32,
+                session.yaw + 5.0_f32,
+                bob[2],
+            );
             if vm_handle.is_valid() {
-                let time_s = ticks_to_seconds(now % 600_000);
-                let bob = crate::view_bob::weapon_bob(time_s, move_fraction);
-                let fwd_off = 20.0_f32 - fire_kick * 2.5_f32;
-                let right_off = 8.5_f32 + bob[0];
-                let up_off = -8.5_f32 + bob[1];
-                let vm_org = [
-                    eye[0] + forward[0] * fwd_off + right[0] * right_off + up[0] * up_off,
-                    eye[1] + forward[1] * fwd_off + right[1] * right_off + up[1] * up_off,
-                    eye[2] + forward[2] * fwd_off + right[2] * right_off + up[2] * up_off,
-                ];
-                let vm_axis = q3_axis_from_angles(
-                    pitch - 3.0_f32 - fire_kick * 7.0_f32,
-                    yaw + 5.0_f32,
-                    bob[2],
-                );
                 renderer.add_ref_entity_to_scene(&RefEntity {
                     re_type: RefEntityType::Model,
                     h_model: vm_handle,
@@ -1650,15 +2066,15 @@ pub(crate) fn run_window(
                 });
             }
 
-            // 5. Dynamic muzzle flash light when firing.
-            if fire_flash > 0 {
-                let flash_org = [
-                    eye[0] + forward[0] * 32.0,
-                    eye[1] + forward[1] * 32.0,
-                    eye[2] + forward[2] * 32.0,
-                ];
-                renderer.add_light_to_scene(flash_org, 300.0, [1.0, 0.75, 0.25]);
-            }
+            // 5. Real projectiles, railgun trails, lightning bolt, explosions, wall decals, and `tag_flash`.
+            session.weapons.submit_to_renderer(
+                &mut renderer,
+                &weapon_assets,
+                now_i32,
+                vm_handle,
+                vm_org,
+                vm_axis,
+            );
 
             let refdef = RefDef {
                 x: 0,
@@ -1667,7 +2083,7 @@ pub(crate) fn run_window(
                 height: height_i32,
                 fov_x,
                 fov_y,
-                vieworg: eye,
+                vieworg: listener_eye,
                 viewaxis: view_axis,
                 time: now_i32,
                 rdflags: 0,
@@ -1675,17 +2091,32 @@ pub(crate) fn run_window(
             };
             renderer.render_scene(&refdef);
 
-            draw_crosshair_and_hud(
+            // 6. Authentic Quake III Arena 2D HUD (`gfx/2d/numbers/*`, weapon bar, crosshair, pickups).
+            let hud_snap = HudSnapshot {
+                health: session.pm.ps.stats[STAT_HEALTH],
+                armor: session.pm.ps.stats[STAT_ARMOR],
+                ammo: session.weapons.ammo_for_slot(session.selected_weapon),
+                selected_weapon: session.selected_weapon,
+                owned_weapons_mask: build_hud_owned_mask(&session.weapons),
+                weapon_ammo: build_hud_weapon_ammo(&session.weapons),
+                score: session.score,
+                match_time_ms: now_i32.saturating_sub(session.match_start_ms),
+                fps,
+                pickup_name: session.pickup_name.clone(),
+                pickup_icon_slot: session.pickup_icon_slot,
+                pickup_time_ms: session.pickup_time_ms,
+                damage_flash_alpha: session.damage_flash_alpha,
+                hit_confirm_alpha: session.hit_confirm_alpha,
+                center_print: session.center_print.clone(),
+                crosshair_index: session.crosshair_index,
+            };
+            draw_hud(
                 &mut renderer,
-                white_shader,
+                &hud_assets,
+                &hud_snap,
                 width_i32,
                 height_i32,
-                counts,
-                if fire_flash > 0 {
-                    FireFlashState::Active
-                } else {
-                    FireFlashState::Idle
-                },
+                now_i32,
             );
         }
 
@@ -1716,7 +2147,7 @@ pub(crate) fn run_window(
             width_i32,
             height_i32,
             now,
-            if ui_fullscreen {
+            if ui_fullscreen || conn_state == ClientConnState::Disconnected {
                 NotifyVisibility::Hide
             } else {
                 NotifyVisibility::Show
@@ -1743,17 +2174,6 @@ pub(crate) fn run_window(
         // SAFETY: SDL_Delay accepts milliseconds.
         unsafe { SDL_Delay(FRAME_DELAY_MS) };
     }
-}
-
-fn record_pickup(counts: &mut [u32; 5], kind: &str) {
-    let slot = match kind {
-        "weapon" => 0,
-        "ammo" => 1,
-        "armor" => 2,
-        "health" => 3,
-        _ => 4,
-    };
-    counts[slot] = counts[slot].saturating_add(1);
 }
 
 #[cfg(test)]
@@ -1844,7 +2264,6 @@ mod tests {
             { "classname" "func_bobbing" "model" "*1" "height" "16" }
             { "classname" "trigger_push" "model" "*2" }
             { "classname" "misc_portal_surface" "origin" "0 0 0" }
-            { "classname" "item_health" "origin" "100 0 20" }
             "#,
             &mut renderer,
         );
@@ -1853,6 +2272,13 @@ mod tests {
         assert!((spawn.yaw - 90.0).abs() < 1e-5);
         assert_eq!(entities.brushes.len(), 1);
         assert_eq!(entities.portals.len(), 1);
-        assert_eq!(entities.items.len(), 1);
+    }
+
+    #[test]
+    fn weapon_wheel_cycles_through_owned_slots_only() {
+        let weapons = WeaponSystem::starter_loadout();
+        assert_eq!(cycle_owned_weapon(&weapons, 0, WeaponScrollDir::Next), 1);
+        assert_eq!(cycle_owned_weapon(&weapons, 1, WeaponScrollDir::Next), 0);
+        assert_eq!(cycle_owned_weapon(&weapons, 0, WeaponScrollDir::Prev), 1);
     }
 }
