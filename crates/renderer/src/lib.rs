@@ -10,6 +10,7 @@ pub mod light;
 pub mod marks;
 pub mod model;
 pub mod noise;
+pub mod renderer;
 pub mod scene;
 pub mod shade_calc;
 pub mod shader;
@@ -19,4 +20,5 @@ pub mod tess;
 pub mod types;
 pub mod world;
 
+pub use renderer::{AssetSource, EmptyAssets, MemoryAssets, Q3Renderer, RenderFrameStats};
 pub use types::*;

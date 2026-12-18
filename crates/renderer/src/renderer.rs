@@ -1,0 +1,2398 @@
+//! Complete Quake III Arena renderer (`Q3Renderer<G: GlApi>`) implementing [`RefExport`]
+//! (`tr_init.c`, `tr_cmds.c`, `tr_main.c`, `tr_backend.c`, `tr_shade.c`, `tr_sky.c`, `tr_model.c`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use ioq3_qcommon::files::FileSystem;
+use ioq3_qcommon::pak::PakSet;
+use ioq3_qcommon::q_math::{dot_product, vector_length, vector_subtract};
+
+use crate::curve::{DEFAULT_LOD_CURVE_ERROR, lod_error_for_volume};
+use crate::flares::{FlareManager, IqmModel};
+use crate::frustum::{
+    CullResult, ViewParms, cull_local_box, rotate_for_entity, rotate_for_viewer, setup_projection,
+};
+use crate::gl_state::{
+    DepthRangeMode, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GlApi, GlStateTracker, MipmapFilter,
+    PolygonOffsetMode, TextureWrapMode, WindingMode,
+};
+use crate::image_proc::{
+    RgbaImageData, create_default_image, create_dlight_image, create_fog_image, create_white_image,
+    decode_rgba_image,
+};
+use crate::light::{self, DLight, EntityLight as LightSample, LightingParams, transform_dlights};
+use crate::marks::{self, MarkSurface, MarkVert};
+use crate::model::{Md3Model, Skin, resolve_frame_index};
+use crate::noise::NoiseTable;
+use crate::scene::{Draw2dCmd, DrawSurf, DrawSurfKey, DrawSurfKind, SceneState};
+use crate::shade_calc::{
+    WaveTables, calc_modulate_alphas_by_fog, calc_modulate_colors_by_fog,
+    calc_modulate_rgbas_by_fog,
+};
+use crate::shader::{
+    Acff, AlphaGen, CONTENTS_FOG, CullType, FogPass, GLS_DEPTHFUNC_EQUAL, GLS_DEPTHMASK_TRUE,
+    GLS_DEPTHTEST_DISABLE, GLS_DSTBLEND_BITS, GLS_DSTBLEND_ONE, GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA,
+    GLS_DSTBLEND_SRC_COLOR, GLS_DSTBLEND_ZERO, GLS_SRCBLEND_BITS, GLS_SRCBLEND_DST_COLOR,
+    GLS_SRCBLEND_ONE, GLS_SRCBLEND_SRC_ALPHA, GLS_SRCBLEND_ZERO, LIGHTMAP_2D, LIGHTMAP_NONE,
+    MipMode, RgbGen, SURF_NODLIGHT, SURF_NODRAW, Shader, ShaderError, ShaderRegistry, ShaderSort,
+    ShaderStage, TextureBundle,
+};
+use crate::sky::{SkyBoxFace, SkyCloudMesh};
+use crate::tess::{DlightBackfaceMode, FogEyePosition, ShaderCommands};
+use crate::types::{
+    EntityLight, GlConfig, MAX_DLIGHTS, MarkFragment, Orientation, PolyVert, QHandle,
+    RDF_HYPERSPACE, RDF_NOWORLDMODEL, REFENTITYNUM_WORLD, RF_DEPTHHACK, RF_FIRST_PERSON,
+    RF_THIRD_PERSON, RefDef, RefEntity, RefEntityType, RefExport, StereoFrame,
+};
+use crate::world::{RenderWorld, VisibleSurface, WorldError, WorldSurface};
+
+const DEFAULT_ZNEAR: f32 = 4.0;
+const MIN_ZFAR: f32 = 2048.0;
+const DEFAULT_NO_WORLD_ZFAR: f32 = 8192.0;
+const DEFAULT_MAP_OVERBRIGHT_BITS: u8 = 2;
+const DEFAULT_WINDOWED_OVERBRIGHT_BITS: u8 = 0;
+const Q3_IMAGE_EXTENSIONS: [&str; 4] = [".tga", ".jpg", ".png", ".jpeg"];
+
+/// Asset lookup abstraction used by [`Q3Renderer`] to load BSP maps, MD3/IQM models,
+/// skins, and texture image bytes without tying the renderer to a single filesystem type.
+pub trait AssetSource: fmt::Debug {
+    /// Read raw file bytes by virtual Quake III path (case-insensitive).
+    fn read_file(&self, path: &str) -> Option<Vec<u8>>;
+
+    /// Load texture image bytes using Quake III's extension fallback (`.tga`, `.jpg`, `.png`, `.jpeg`).
+    fn load_texture(&self, name: &str) -> Option<Vec<u8>> {
+        let trimmed = strip_image_extension(name);
+        if let Some(bytes) = self.read_file(name) {
+            return Some(bytes);
+        }
+        for ext in Q3_IMAGE_EXTENSIONS {
+            let candidate = format!("{trimmed}{ext}");
+            if let Some(bytes) = self.read_file(&candidate) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// Return whether a texture image exists for `name` (used for implicit BSP/model shaders).
+    fn has_texture(&self, name: &str) -> bool {
+        self.load_texture(name).is_some()
+    }
+}
+
+impl AssetSource for PakSet {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.read_file(path).ok().flatten()
+    }
+
+    fn load_texture(&self, name: &str) -> Option<Vec<u8>> {
+        self.load_texture(name).ok().flatten()
+    }
+}
+
+impl AssetSource for Arc<PakSet> {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        (**self).read_file(path).ok().flatten()
+    }
+
+    fn load_texture(&self, name: &str) -> Option<Vec<u8>> {
+        (**self).load_texture(name).ok().flatten()
+    }
+}
+
+impl AssetSource for FileSystem {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.read_file(path).ok().flatten()
+    }
+}
+
+/// Empty [`AssetSource`] returning `None` for all queries (useful for synthetic headless tests).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmptyAssets;
+
+impl AssetSource for EmptyAssets {
+    fn read_file(&self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// In-memory case-insensitive [`AssetSource`] for unit and integration tests.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryAssets {
+    files: HashMap<String, Vec<u8>>,
+}
+
+impl MemoryAssets {
+    /// Create an empty in-memory asset store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a virtual file path and its bytes.
+    pub fn insert(&mut self, path: &str, bytes: Vec<u8>) {
+        self.files.insert(normalize_asset_path(path), bytes);
+    }
+}
+
+impl AssetSource for MemoryAssets {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.files.get(&normalize_asset_path(path)).cloned()
+    }
+}
+
+/// Frame statistics reported by [`Q3Renderer::last_frame_stats`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RenderFrameStats {
+    pub draw_surfs_rendered: usize,
+    pub stages_drawn: usize,
+    pub triangles_drawn: usize,
+    pub portals_rendered: usize,
+    pub cmds_2d_drawn: usize,
+    pub sky_drawn: bool,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TextureCacheKey {
+    name: String,
+    mip: MipmapFilter,
+    wrap: TextureWrapMode,
+}
+
+#[derive(Clone, Debug)]
+enum RegisteredModel {
+    Brush(usize),
+    Md3 {
+        model: Md3Model,
+        surface_shaders: Vec<QHandle>,
+    },
+    Iqm(IqmModel),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ClearBehavior {
+    ColorAndDepth([f32; 4]),
+    DepthOnly,
+}
+
+/// Complete Quake III Arena OpenGL 1.x renderer implementing [`RefExport`].
+///
+/// Generic over [`GlApi`], allowing production rendering with [`crate::gl_state::SystemGl`]
+/// and headless verification with [`crate::gl_state::MockGl`].
+pub struct Q3Renderer<G: GlApi> {
+    gl: GlStateTracker<G>,
+    gl_config: GlConfig,
+    assets: Box<dyn AssetSource>,
+    shaders: ShaderRegistry,
+    world: Option<RenderWorld>,
+    scene: SceneState,
+    tess: ShaderCommands,
+    wave_tables: WaveTables,
+    noise: NoiseTable,
+    flares: FlareManager,
+    models: Vec<RegisteredModel>,
+    model_by_name: HashMap<String, QHandle>,
+    skins: Vec<Skin>,
+    skin_by_name: HashMap<String, QHandle>,
+    textures: HashMap<TextureCacheKey, u32>,
+    lightmap_tex_ids: Vec<u32>,
+    white_tex_id: u32,
+    default_tex_id: u32,
+    dlight_tex_id: u32,
+    fog_tex_id: u32,
+    draw_color_2d: [f32; 4],
+    map_overbright_bits: u8,
+    overbright_bits: u8,
+    lod_curve_error: f32,
+    frame_count: i32,
+    last_time_ms: i32,
+    stats: RenderFrameStats,
+}
+
+impl<G: GlApi + fmt::Debug> fmt::Debug for Q3Renderer<G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Q3Renderer")
+            .field("gl_config", &self.gl_config)
+            .field("shader_count", &self.shaders.shader_count())
+            .field("world_loaded", &self.world.is_some())
+            .field("models", &self.models.len())
+            .field("skins", &self.skins.len())
+            .field("textures", &self.textures.len())
+            .field("lightmaps", &self.lightmap_tex_ids.len())
+            .field("frame_count", &self.frame_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G: GlApi> Q3Renderer<G> {
+    /// Construct a renderer backed by a Quake III [`PakSet`], preloading all `scripts/*.shader`
+    /// definitions and initializing default OpenGL state and built-in procedural textures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShaderError`] if reading `.shader` scripts from `paks` fails.
+    pub fn from_pak_set(
+        gl: G,
+        paks: Arc<PakSet>,
+        width: i32,
+        height: i32,
+    ) -> Result<Self, ShaderError> {
+        let shaders = ShaderRegistry::from_pak_set(&paks)?;
+        Ok(Self::with_assets(
+            gl,
+            shaders,
+            Box::new(paks),
+            width,
+            height,
+        ))
+    }
+
+    /// Construct a renderer with an explicit [`ShaderRegistry`] and [`AssetSource`].
+    #[must_use]
+    pub fn with_assets(
+        gl: G,
+        shaders: ShaderRegistry,
+        assets: Box<dyn AssetSource>,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let mut tracker = GlStateTracker::new(gl);
+        tracker.set_default_state();
+
+        let white_tex_id = tracker.upload_rgba_texture(
+            &create_white_image(),
+            MipmapFilter::NoMipmap,
+            TextureWrapMode::Repeat,
+        );
+        let default_tex_id = tracker.upload_rgba_texture(
+            &create_default_image(),
+            MipmapFilter::Mipmapped,
+            TextureWrapMode::Repeat,
+        );
+        let dlight_tex_id = tracker.upload_rgba_texture(
+            &create_dlight_image(),
+            MipmapFilter::NoMipmap,
+            TextureWrapMode::ClampToEdge,
+        );
+        let fog_tex_id = tracker.upload_rgba_texture(
+            &create_fog_image(),
+            MipmapFilter::NoMipmap,
+            TextureWrapMode::ClampToEdge,
+        );
+
+        let gl_config = GlConfig {
+            renderer_string: "ioq3-renderer (Rust GL1)".to_owned(),
+            vendor_string: "ioquake3-rs".to_owned(),
+            version_string: "1.3".to_owned(),
+            max_texture_size: 2048,
+            num_texture_units: 2,
+            color_bits: 32,
+            depth_bits: 24,
+            stencil_bits: 8,
+            vid_width: width,
+            vid_height: height,
+            window_aspect: i32_to_f32(width) / i32_to_f32(height),
+            display_frequency: 60,
+            is_fullscreen: false,
+            stereo_enabled: false,
+        };
+
+        Self {
+            gl: tracker,
+            gl_config,
+            assets,
+            shaders,
+            world: None,
+            scene: SceneState::new(),
+            tess: ShaderCommands::new(),
+            wave_tables: WaveTables::new(),
+            noise: NoiseTable::new(1001),
+            flares: FlareManager::new(),
+            models: Vec::new(),
+            model_by_name: HashMap::new(),
+            skins: Vec::new(),
+            skin_by_name: HashMap::new(),
+            textures: HashMap::new(),
+            lightmap_tex_ids: Vec::new(),
+            white_tex_id,
+            default_tex_id,
+            dlight_tex_id,
+            fog_tex_id,
+            draw_color_2d: [1.0, 1.0, 1.0, 1.0],
+            map_overbright_bits: DEFAULT_MAP_OVERBRIGHT_BITS,
+            overbright_bits: DEFAULT_WINDOWED_OVERBRIGHT_BITS,
+            lod_curve_error: DEFAULT_LOD_CURVE_ERROR,
+            frame_count: 0,
+            last_time_ms: 0,
+            stats: RenderFrameStats::default(),
+        }
+    }
+
+    /// Construct a minimal headless renderer with empty assets and default shaders.
+    #[must_use]
+    pub fn headless(gl: G, width: i32, height: i32) -> Self {
+        Self::with_assets(
+            gl,
+            ShaderRegistry::new(),
+            Box::new(EmptyAssets),
+            width,
+            height,
+        )
+    }
+
+    /// Update viewport dimensions stored in [`GlConfig`].
+    pub fn set_viewport(&mut self, width: i32, height: i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.gl_config.vid_width = w;
+        self.gl_config.vid_height = h;
+        self.gl_config.window_aspect = i32_to_f32(w) / i32_to_f32(h);
+    }
+
+    /// Configure BSP lightmap shift (`map_overbright_bits`) and multitexture combine scale
+    /// (`overbright_bits`).
+    pub const fn set_overbright(&mut self, map_overbright_bits: u8, overbright_bits: u8) {
+        self.map_overbright_bits = map_overbright_bits;
+        self.overbright_bits = overbright_bits;
+    }
+
+    /// Upload and cache a raw RGBA texture under `name`, returning its GL texture ID.
+    pub fn register_rgba_texture(
+        &mut self,
+        name: &str,
+        img: &RgbaImageData,
+        mip: MipmapFilter,
+        wrap: TextureWrapMode,
+    ) -> u32 {
+        let tex_id = self.gl.upload_rgba_texture(img, mip, wrap);
+        let key = TextureCacheKey {
+            name: normalize_texture_name(name),
+            mip,
+            wrap,
+        };
+        self.textures.insert(key, tex_id);
+        tex_id
+    }
+
+    /// Load a BSP map directly from raw IBSP v46 bytes, uploading lightmaps and registering
+    /// inline brush submodels `*1..*N`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorldError`] if the BSP buffer is malformed.
+    pub fn load_world_bytes(&mut self, bsp_bytes: &[u8]) -> Result<(), WorldError> {
+        // Release previous lightmap textures from GL.
+        for tex_id in self.lightmap_tex_ids.drain(..) {
+            if tex_id != 0 {
+                self.gl.delete_texture(tex_id);
+            }
+        }
+
+        let exists_cache: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+        let assets = self.assets.as_ref();
+        let image_exists = |name: &str| -> bool {
+            let key = normalize_texture_name(name);
+            if let Some(&cached) = exists_cache.borrow().get(&key) {
+                return cached;
+            }
+            let found = assets.has_texture(name);
+            exists_cache.borrow_mut().insert(key, found);
+            found
+        };
+
+        let world = RenderWorld::load_with_images(
+            bsp_bytes,
+            &mut self.shaders,
+            self.map_overbright_bits,
+            &image_exists,
+        )?;
+
+        self.lightmap_tex_ids.reserve(world.lightmaps().len());
+        for lm in world.lightmaps() {
+            let tex_id = self.gl.upload_rgba_texture(
+                lm,
+                MipmapFilter::NoMipmap,
+                TextureWrapMode::ClampToEdge,
+            );
+            self.lightmap_tex_ids.push(tex_id);
+        }
+
+        // Register inline brush submodels `*1..*N`.
+        for idx in 1..world.models().len() {
+            let name = format!("*{idx}");
+            let handle = self.push_model_entry(&name, RegisteredModel::Brush(idx));
+            let _ = handle;
+        }
+
+        self.world = Some(world);
+        self.flares.clear();
+        Ok(())
+    }
+
+    /// Read back an RGBA8 rectangle from the framebuffer (for screenshots / verification).
+    pub fn read_pixels_rgba(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
+        self.gl.read_pixels_rgba(x, y, width, height)
+    }
+
+    /// Access the currently loaded [`RenderWorld`], if any.
+    #[must_use]
+    pub const fn world(&self) -> Option<&RenderWorld> {
+        self.world.as_ref()
+    }
+
+    /// Access the active [`ShaderRegistry`].
+    #[must_use]
+    pub const fn shaders(&self) -> &ShaderRegistry {
+        &self.shaders
+    }
+
+    /// Access the underlying [`GlStateTracker`].
+    #[must_use]
+    pub const fn gl_state(&self) -> &GlStateTracker<G> {
+        &self.gl
+    }
+
+    /// Mutably access the underlying [`GlStateTracker`].
+    pub const fn gl_state_mut(&mut self) -> &mut GlStateTracker<G> {
+        &mut self.gl
+    }
+
+    /// Statistics from the most recently rendered frame.
+    #[must_use]
+    pub const fn last_frame_stats(&self) -> RenderFrameStats {
+        self.stats
+    }
+
+    /// Built-in white texture GL ID.
+    #[must_use]
+    pub const fn white_tex_id(&self) -> u32 {
+        self.white_tex_id
+    }
+
+    /// Built-in default checkerboard texture GL ID.
+    #[must_use]
+    pub const fn default_tex_id(&self) -> u32 {
+        self.default_tex_id
+    }
+
+    /// Built-in dynamic light texture GL ID.
+    #[must_use]
+    pub const fn dlight_tex_id(&self) -> u32 {
+        self.dlight_tex_id
+    }
+
+    /// Built-in fog attenuation table texture GL ID.
+    #[must_use]
+    pub const fn fog_tex_id(&self) -> u32 {
+        self.fog_tex_id
+    }
+
+    /// Flush any queued 2D commands immediately in painter's order.
+    pub fn flush_2d(&mut self) {
+        let cmds = self.scene.take_2d_cmds();
+        if cmds.is_empty() {
+            return;
+        }
+        let width = self.gl_config.vid_width;
+        let height = self.gl_config.vid_height;
+        self.gl.set_2d_view(width, height);
+        let shader_time = i32_to_f32(self.last_time_ms) * 0.001;
+
+        for cmd in cmds {
+            match cmd {
+                Draw2dCmd::SetColor(rgba) => {
+                    self.draw_color_2d = rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                }
+                Draw2dCmd::StretchPic {
+                    x,
+                    y,
+                    w,
+                    h,
+                    s1,
+                    t1,
+                    s2,
+                    t2,
+                    shader,
+                } => {
+                    self.draw_stretch_pic_cmd(shader, [x, y, w, h], [s1, t1, s2, t2], shader_time);
+                    self.stats.cmds_2d_drawn = self.stats.cmds_2d_drawn.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn push_model_entry(&mut self, name: &str, entry: RegisteredModel) -> QHandle {
+        let key = normalize_asset_path(name);
+        if let Some(&existing) = self.model_by_name.get(&key) {
+            if let Some(idx) = handle_to_zero_index(existing)
+                && let Some(slot) = self.models.get_mut(idx)
+            {
+                *slot = entry;
+            }
+            return existing;
+        }
+        self.models.push(entry);
+        let handle = i32::try_from(self.models.len()).map_or(QHandle::INVALID, QHandle::new);
+        self.model_by_name.insert(key, handle);
+        handle
+    }
+
+    fn resolve_shader_by_handle(&self, handle: QHandle) -> &Shader {
+        let idx = usize::try_from(handle.raw()).unwrap_or(0);
+        self.shaders.resolve(idx)
+    }
+
+    fn resolve_texture_id(
+        &mut self,
+        image_name: &str,
+        mip: MipmapFilter,
+        wrap: TextureWrapMode,
+    ) -> u32 {
+        let normalized = normalize_texture_name(image_name);
+        if normalized.is_empty()
+            || normalized == "*white"
+            || normalized == "white"
+            || normalized == "$whiteimage"
+        {
+            return self.white_tex_id;
+        }
+        if normalized == "*default" {
+            return self.default_tex_id;
+        }
+        if normalized == "*dlight" {
+            return self.dlight_tex_id;
+        }
+        if normalized == "*fog" {
+            return self.fog_tex_id;
+        }
+
+        let key = TextureCacheKey {
+            name: normalized,
+            mip,
+            wrap,
+        };
+        if let Some(&cached) = self.textures.get(&key) {
+            return cached;
+        }
+
+        let tex_id = self
+            .assets
+            .load_texture(image_name)
+            .and_then(|bytes| decode_rgba_image(&bytes).ok())
+            .map_or(self.default_tex_id, |img| {
+                self.gl.upload_rgba_texture(&img, mip, wrap)
+            });
+
+        self.textures.insert(key, tex_id);
+        tex_id
+    }
+
+    fn resolve_bundle_texture_id(
+        &mut self,
+        bundle: &TextureBundle,
+        lightmap_index: i32,
+        shader_time: f32,
+        mip: MipmapFilter,
+    ) -> u32 {
+        if bundle.is_lightmap {
+            return self.lightmap_tex_id(lightmap_index);
+        }
+        let image_name = select_bundle_image_name(bundle, shader_time);
+        if image_name.is_empty() {
+            return self.default_tex_id;
+        }
+        let wrap = if bundle.is_clamp {
+            TextureWrapMode::ClampToEdge
+        } else {
+            TextureWrapMode::Repeat
+        };
+        self.resolve_texture_id(image_name, mip, wrap)
+    }
+
+    fn lightmap_tex_id(&self, lightmap_index: i32) -> u32 {
+        usize::try_from(lightmap_index)
+            .ok()
+            .and_then(|idx| self.lightmap_tex_ids.get(idx).copied())
+            .filter(|&id| id != 0)
+            .unwrap_or(self.white_tex_id)
+    }
+
+    fn draw_stretch_pic_cmd(
+        &mut self,
+        shader_handle: QHandle,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        shader_time: f32,
+    ) {
+        let shader = self.resolve_shader_by_handle(shader_handle).clone();
+        if shader.stages.is_empty() {
+            self.gl
+                .draw_stretch_pic_2d(self.white_tex_id, self.draw_color_2d, rect, uv);
+            return;
+        }
+
+        let [x, y, w, h] = rect;
+        let [s1, t1, s2, t2] = uv;
+        let color_u8 = [
+            float_color_to_u8(self.draw_color_2d[0]),
+            float_color_to_u8(self.draw_color_2d[1]),
+            float_color_to_u8(self.draw_color_2d[2]),
+            float_color_to_u8(self.draw_color_2d[3]),
+        ];
+
+        self.tess.clear();
+        self.tess.shader_time = shader_time - f64_to_f32(shader.time_offset);
+        self.tess.xyz.extend_from_slice(&[
+            [x, y, 0.0],
+            [x + w, y, 0.0],
+            [x + w, y + h, 0.0],
+            [x, y + h, 0.0],
+        ]);
+        self.tess.normal.resize(4, [0.0, 0.0, 1.0]);
+        self.tess
+            .tex_coords
+            .extend_from_slice(&[[s1, t1], [s2, t1], [s2, t2], [s1, t2]]);
+        self.tess
+            .lightmap_coords
+            .extend_from_slice(&[[s1, t1], [s2, t1], [s2, t2], [s1, t2]]);
+        self.tess.vertex_colors.resize(4, color_u8);
+        self.tess.indices.extend_from_slice(&[3, 0, 2, 2, 0, 1]);
+
+        let default_light = LightSample::default();
+        for stage in &shader.stages {
+            if !stage.active {
+                continue;
+            }
+            let tex_id = self.resolve_bundle_texture_id(
+                &stage.bundle[0],
+                LIGHTMAP_2D,
+                self.tess.shader_time,
+                MipmapFilter::NoMipmap,
+            );
+            self.tess.evaluate_stage(
+                stage,
+                &self.wave_tables,
+                &self.noise,
+                [0.0; 3],
+                color_u8,
+                [0.0, 0.0],
+                &default_light,
+            );
+            // Modulate identity 2D stages by `RE_SetColor` unless vertex/entity color already applied.
+            if matches!(stage.rgb_gen, RgbGen::Identity | RgbGen::IdentityLighting) {
+                for px in &mut self.tess.stage_colors {
+                    px[0] = color_u8[0];
+                    px[1] = color_u8[1];
+                    px[2] = color_u8[2];
+                }
+            }
+            if matches!(stage.alpha_gen, AlphaGen::Identity | AlphaGen::Skip) {
+                for px in &mut self.tess.stage_colors {
+                    px[3] = color_u8[3];
+                }
+            }
+            let state_bits = (stage.state_bits | GLS_DEPTHTEST_DISABLE) & !GLS_DEPTHMASK_TRUE;
+            let state_bits = if (state_bits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS)) == 0 {
+                state_bits | GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA
+            } else {
+                state_bits
+            };
+            self.gl.draw_single_stage(
+                state_bits,
+                CullType::TwoSided,
+                tex_id,
+                &self.tess.xyz,
+                &self.tess.stage_tex_coords,
+                &self.tess.stage_colors,
+                &self.tess.indices,
+            );
+        }
+    }
+
+    fn build_main_view_parms(&self, refdef: &RefDef) -> ViewParms {
+        let vid_h = self.gl_config.vid_height.max(1);
+        let gl_y = vid_h - (refdef.y + refdef.height);
+        let mut view = ViewParms {
+            viewport_x: refdef.x,
+            viewport_y: gl_y,
+            viewport_width: refdef.width.max(1),
+            viewport_height: refdef.height.max(1),
+            fov_x: refdef.fov_x.clamp(1.0, 179.0),
+            fov_y: refdef.fov_y.clamp(1.0, 179.0),
+            pvs_origin: refdef.vieworg,
+            ..ViewParms::default()
+        };
+        view.or.origin = refdef.vieworg;
+        view.or.axis = refdef.viewaxis;
+
+        rotate_for_viewer(&mut view);
+        view.z_far = self.compute_z_far(&view, refdef.rdflags);
+        setup_projection(&mut view, DEFAULT_ZNEAR);
+        view
+    }
+
+    fn compute_z_far(&self, view: &ViewParms, rdflags: i32) -> f32 {
+        if (rdflags & RDF_NOWORLDMODEL) != 0 {
+            return DEFAULT_NO_WORLD_ZFAR;
+        }
+        let Some(world) = &self.world else {
+            return DEFAULT_NO_WORLD_ZFAR;
+        };
+        let bounds = world.world_bounds();
+        let mut max_dist_sq = 0.0_f32;
+        for corner_idx in 0..8 {
+            let corner = [
+                bounds[corner_idx & 1][0],
+                bounds[(corner_idx >> 1) & 1][1],
+                bounds[(corner_idx >> 2) & 1][2],
+            ];
+            let delta = vector_subtract(&corner, &view.or.origin);
+            let dist_sq = dot_product(&delta, &delta);
+            if dist_sq > max_dist_sq {
+                max_dist_sq = dist_sq;
+            }
+        }
+        max_dist_sq.sqrt().max(MIN_ZFAR)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "full 3D view pass coordinates world culling, entities, portal pre-pass, sky, and sorted draw surfaces"
+    )]
+    fn render_view(
+        &mut self,
+        refdef: &RefDef,
+        view: &ViewParms,
+        clip_plane: Option<[f64; 4]>,
+        clear_mode: ClearBehavior,
+    ) {
+        let world_dlights: Vec<DLight> = self
+            .scene
+            .lights
+            .iter()
+            .take(MAX_DLIGHTS)
+            .map(|l| l.to_dlight())
+            .collect();
+
+        // Collect visible world + entity + poly draw surfaces for this view.
+        let mut view_draw_surfs: Vec<DrawSurf> = Vec::new();
+        let mut surf_dlight_bits: HashMap<(usize, usize), u32> = HashMap::new();
+        let mut sky_shader: Option<QHandle> = None;
+        let mut portal_plane: Option<([f32; 3], f32)> = None;
+
+        if (refdef.rdflags & RDF_NOWORLDMODEL) == 0
+            && let Some(world) = &self.world
+        {
+            let visible = world.collect_visible_surfaces(view, &refdef.areamask, &world_dlights);
+            view_draw_surfs.reserve(visible.len());
+            for vis in visible {
+                self.push_world_visible_surf(
+                    world,
+                    vis,
+                    &mut view_draw_surfs,
+                    &mut surf_dlight_bits,
+                    &mut sky_shader,
+                    &mut portal_plane,
+                );
+            }
+        }
+
+        // Collect scene entities and compute per-entity LightGrid + DLight lighting.
+        let mut entity_lights: HashMap<usize, LightSample> = HashMap::new();
+        let entity_count = self.scene.entities.len();
+        for ent_idx in 0..entity_count {
+            let ent = self.scene.entities[ent_idx];
+            if !view.is_portal && (ent.renderfx & RF_THIRD_PERSON) != 0 {
+                continue;
+            }
+            if view.is_portal && (ent.renderfx & RF_FIRST_PERSON) != 0 {
+                continue;
+            }
+            self.collect_entity_draw_surfs(
+                ent_idx,
+                &ent,
+                view,
+                refdef.rdflags,
+                &world_dlights,
+                &mut view_draw_surfs,
+                &mut surf_dlight_bits,
+                &mut entity_lights,
+            );
+        }
+
+        // Collect discrete scene polygons (`RE_AddPolyToScene`).
+        for (poly_idx, poly) in self.scene.polys.iter().enumerate() {
+            if poly.verts.len() < 3 || !poly.shader.is_valid() {
+                continue;
+            }
+            let shader = self.resolve_shader_by_handle(poly.shader);
+            if (shader.surface_flags & SURF_NODRAW) != 0 {
+                continue;
+            }
+            let key = DrawSurfKey {
+                sort: sort_tier_from_f32(shader.sort),
+                shader_index: usize_to_u16_sat(shader.sorted_index),
+                entity_num: usize_to_u16_sat(REFENTITYNUM_WORLD),
+                fog_index: 0,
+                dlight_map: 0,
+            };
+            view_draw_surfs.push(DrawSurf {
+                key,
+                shader_handle: poly.shader,
+                kind: DrawSurfKind::Poly(poly_idx),
+            });
+        }
+
+        view_draw_surfs.sort_by_key(|s| s.key);
+
+        // Portal / mirror pre-pass (`R_MirrorViewBySurface`).
+        let mut portal_rendered = false;
+        if !view.is_portal
+            && let Some(plane) = portal_plane
+        {
+            self.scene.draw_surfs.clear();
+            self.scene.draw_surfs.extend_from_slice(&view_draw_surfs);
+            if let Some(mut portal_view) = self.scene.find_portal_view(view, plane, refdef.time) {
+                let saved_pvs = portal_view.pvs_origin;
+                rotate_for_viewer(&mut portal_view);
+                portal_view.pvs_origin = saved_pvs;
+                portal_view.z_far = self.compute_z_far(&portal_view, refdef.rdflags);
+                setup_projection(&mut portal_view, DEFAULT_ZNEAR);
+
+                let portal_clip = compute_portal_clip_plane(&portal_view, plane, &self.scene);
+                self.gl.set_mirror_winding(if portal_view.is_mirror {
+                    WindingMode::Mirrored
+                } else {
+                    WindingMode::Normal
+                });
+                self.render_view(refdef, &portal_view, Some(portal_clip), clear_mode);
+                self.gl.set_mirror_winding(WindingMode::Normal);
+                self.stats.portals_rendered = self.stats.portals_rendered.saturating_add(1);
+                portal_rendered = true;
+            }
+        }
+
+        // Configure viewport, projection, modelview, clip plane, and clear buffers.
+        let viewport = [
+            view.viewport_x,
+            view.viewport_y,
+            view.viewport_width,
+            view.viewport_height,
+        ];
+        self.gl.set_3d_view(
+            viewport,
+            &view.projection_matrix,
+            &view.world.model_matrix,
+            clip_plane,
+        );
+
+        match (clear_mode, portal_rendered) {
+            (ClearBehavior::ColorAndDepth(color), false) => {
+                self.gl
+                    .clear_buffers(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, Some(color));
+            }
+            (ClearBehavior::ColorAndDepth(_), true) | (ClearBehavior::DepthOnly, _) => {
+                self.gl.clear_buffers(GL_DEPTH_BUFFER_BIT, None);
+            }
+        }
+
+        // Draw skybox + animated cloud dome first (behind world geometry).
+        if let Some(sky_handle) = sky_shader {
+            self.render_sky(sky_handle, view, refdef.time);
+            self.stats.sky_drawn = true;
+            // Restore main world modelview matrix after sky pass.
+            self.gl.set_3d_view(
+                viewport,
+                &view.projection_matrix,
+                &view.world.model_matrix,
+                clip_plane,
+            );
+        }
+
+        // Execute sorted draw surfaces.
+        let mut active_entity: Option<usize> = Some(REFENTITYNUM_WORLD);
+        let mut current_view_org = view.or.origin;
+        let mut current_view_axis = view.or.axis;
+        let mut current_dlights = world_dlights.clone();
+
+        for ds in &view_draw_surfs {
+            let shader = self.resolve_shader_by_handle(ds.shader_handle).clone();
+            if shader.is_sky {
+                continue;
+            }
+            let fog_pass = effective_fog_pass(&shader);
+            if shader.stages.is_empty() && fog_pass == FogPass::None {
+                continue;
+            }
+
+            let ent_num = usize::from(ds.key.entity_num);
+            if active_entity != Some(ent_num) {
+                active_entity = Some(ent_num);
+                if ent_num == REFENTITYNUM_WORLD {
+                    self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
+                    self.gl.set_depth_range(DepthRangeMode::Normal);
+                    current_view_org = view.or.origin;
+                    current_view_axis = view.or.axis;
+                    current_dlights.clone_from(&world_dlights);
+                } else if let Some(&ent) = self.scene.entities.get(ent_num) {
+                    let ent_or = rotate_for_entity(ent.origin, ent.axis, view);
+                    self.gl.gl_mut().load_matrix_f(&ent_or.model_matrix);
+                    self.gl
+                        .set_depth_range(if (ent.renderfx & RF_DEPTHHACK) != 0 {
+                            DepthRangeMode::DepthHack
+                        } else {
+                            DepthRangeMode::Normal
+                        });
+                    current_view_org = ent_or.view_origin;
+                    current_view_axis = view.or.axis;
+                    current_dlights.clone_from(&world_dlights);
+                    transform_dlights(&mut current_dlights, ent.origin, &ent.axis);
+                }
+            }
+
+            self.gl.set_polygon_offset(if shader.polygon_offset {
+                PolygonOffsetMode::Enabled {
+                    factor: -1.0,
+                    units: -2.0,
+                }
+            } else {
+                PolygonOffsetMode::Disabled
+            });
+
+            let dlight_bits = match ds.kind {
+                DrawSurfKind::WorldSurface(idx)
+                | DrawSurfKind::BrushModelSurface {
+                    surface_index: idx, ..
+                } => surf_dlight_bits.get(&(ent_num, idx)).copied().unwrap_or(0),
+                _ => 0,
+            };
+
+            let (lightmap_index, entity_rgba, entity_tc, entity_light) = self
+                .prepare_surface_geometry(
+                    ds,
+                    &shader,
+                    refdef.time,
+                    current_view_org,
+                    current_view_axis,
+                    dlight_bits,
+                    &entity_lights,
+                );
+
+            if self.tess.xyz.is_empty() || self.tess.indices.is_empty() {
+                continue;
+            }
+
+            self.stats.draw_surfs_rendered = self.stats.draw_surfs_rendered.saturating_add(1);
+            self.render_tess_stages(
+                &shader,
+                lightmap_index,
+                usize::from(ds.key.fog_index),
+                current_view_org,
+                current_view_axis,
+                entity_rgba,
+                entity_tc,
+                &entity_light,
+                &current_dlights,
+            );
+        }
+
+        // Restore world transform, depth range, and polygon offset cleanly.
+        self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
+        self.gl.set_depth_range(DepthRangeMode::Normal);
+        self.gl.set_polygon_offset(PolygonOffsetMode::Disabled);
+    }
+
+    fn push_world_visible_surf(
+        &self,
+        world: &RenderWorld,
+        vis: VisibleSurface,
+        draw_surfs: &mut Vec<DrawSurf>,
+        dlight_bits: &mut HashMap<(usize, usize), u32>,
+        sky_shader: &mut Option<QHandle>,
+        portal_plane: &mut Option<([f32; 3], f32)>,
+    ) {
+        let Some(surf) = world.surfaces().get(vis.surface_index) else {
+            return;
+        };
+        let handle = surf.shader_handle();
+        let shader = self.resolve_shader_by_handle(handle);
+        if (shader.surface_flags & SURF_NODRAW) != 0 || shader.name.eq_ignore_ascii_case("noshader")
+        {
+            return;
+        }
+        if shader.is_sky {
+            if sky_shader.is_none() {
+                *sky_shader = Some(handle);
+            }
+            return;
+        }
+        if matches!(surf, WorldSurface::Flare { .. }) {
+            return;
+        }
+        let sort_tier = sort_tier_from_f32(shader.sort);
+        if sort_tier == DrawSurfKey::sort_tier(ShaderSort::Portal)
+            && portal_plane.is_none()
+            && let WorldSurface::Face {
+                plane_normal,
+                plane_dist,
+                ..
+            } = *surf
+        {
+            *portal_plane = Some((plane_normal, plane_dist));
+        }
+
+        if vis.dlight_bits != 0 {
+            dlight_bits.insert((vis.entity_num, vis.surface_index), vis.dlight_bits);
+        }
+        let key = DrawSurfKey {
+            sort: sort_tier,
+            shader_index: usize_to_u16_sat(shader.sorted_index),
+            entity_num: usize_to_u16_sat(vis.entity_num),
+            fog_index: usize_to_u8_sat(surf.fog_index()),
+            dlight_map: u8::from(vis.dlight_bits != 0),
+        };
+        draw_surfs.push(DrawSurf {
+            key,
+            shader_handle: handle,
+            kind: DrawSurfKind::WorldSurface(vis.surface_index),
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "entity surface collection dispatches all RefEntityType variants into scene draw lists and lighting cache"
+    )]
+    fn collect_entity_draw_surfs(
+        &mut self,
+        ent_idx: usize,
+        ent: &RefEntity,
+        view: &ViewParms,
+        rdflags: i32,
+        world_dlights: &[DLight],
+        draw_surfs: &mut Vec<DrawSurf>,
+        dlight_bits: &mut HashMap<(usize, usize), u32>,
+        entity_lights: &mut HashMap<usize, LightSample>,
+    ) {
+        match ent.re_type {
+            RefEntityType::Model => {
+                let Some(model_idx) = handle_to_zero_index(ent.h_model) else {
+                    return;
+                };
+                let Some(model_kind) = self.models.get(model_idx).cloned() else {
+                    return;
+                };
+                match model_kind {
+                    RegisteredModel::Brush(bmodel_idx) => {
+                        let Some(world) = &self.world else {
+                            return;
+                        };
+                        let mut local_dlights = world_dlights.to_vec();
+                        transform_dlights(&mut local_dlights, ent.origin, &ent.axis);
+                        let visible =
+                            world.collect_brush_model_surfaces(bmodel_idx, ent_idx, &local_dlights);
+                        for vis in visible {
+                            let Some(surf) = world.surfaces().get(vis.surface_index) else {
+                                continue;
+                            };
+                            let handle = if ent.custom_shader.is_valid() {
+                                ent.custom_shader
+                            } else {
+                                surf.shader_handle()
+                            };
+                            let shader = self.resolve_shader_by_handle(handle);
+                            if (shader.surface_flags & SURF_NODRAW) != 0 {
+                                continue;
+                            }
+                            if vis.dlight_bits != 0 {
+                                dlight_bits.insert((ent_idx, vis.surface_index), vis.dlight_bits);
+                            }
+                            let key = DrawSurfKey {
+                                sort: sort_tier_from_f32(shader.sort),
+                                shader_index: usize_to_u16_sat(shader.sorted_index),
+                                entity_num: usize_to_u16_sat(ent_idx),
+                                fog_index: usize_to_u8_sat(surf.fog_index()),
+                                dlight_map: u8::from(vis.dlight_bits != 0),
+                            };
+                            draw_surfs.push(DrawSurf {
+                                key,
+                                shader_handle: handle,
+                                kind: DrawSurfKind::BrushModelSurface {
+                                    model_index: bmodel_idx,
+                                    surface_index: vis.surface_index,
+                                },
+                            });
+                        }
+                    }
+                    RegisteredModel::Md3 {
+                        model,
+                        surface_shaders,
+                    } => {
+                        if (ent.renderfx & RF_DEPTHHACK) == 0 {
+                            let (mins, maxs) = model.model_bounds(ent.frame);
+                            let mut ent_view = *view;
+                            ent_view.or = rotate_for_entity(ent.origin, ent.axis, view);
+                            if cull_local_box(&ent_view, [mins, maxs]) == CullResult::Out {
+                                return;
+                            }
+                        }
+
+                        let light_grid = self.world.as_ref().and_then(RenderWorld::light_grid);
+                        let lighting_params = LightingParams::default();
+                        let ent_light = light::setup_entity_lighting(
+                            ent,
+                            rdflags,
+                            light_grid,
+                            world_dlights,
+                            &lighting_params,
+                        );
+                        entity_lights.insert(ent_idx, ent_light);
+
+                        let skin = handle_to_zero_index(ent.custom_skin)
+                            .and_then(|idx| self.skins.get(idx))
+                            .cloned();
+
+                        for (surf_idx, surf) in model.surfaces.iter().enumerate() {
+                            let shader_handle = if ent.custom_shader.is_valid() {
+                                ent.custom_shader
+                            } else if let Some(skin_shader) = skin
+                                .as_ref()
+                                .and_then(|sk| sk.shader_for_surface(&surf.name))
+                            {
+                                self.register_shader(skin_shader)
+                            } else {
+                                surface_shaders
+                                    .get(surf_idx)
+                                    .copied()
+                                    .unwrap_or(QHandle::INVALID)
+                            };
+                            let shader = self.resolve_shader_by_handle(shader_handle);
+                            if (shader.surface_flags & SURF_NODRAW) != 0 {
+                                continue;
+                            }
+                            let key = DrawSurfKey {
+                                sort: sort_tier_from_f32(shader.sort),
+                                shader_index: usize_to_u16_sat(shader.sorted_index),
+                                entity_num: usize_to_u16_sat(ent_idx),
+                                fog_index: 0,
+                                dlight_map: 0,
+                            };
+                            draw_surfs.push(DrawSurf {
+                                key,
+                                shader_handle,
+                                kind: DrawSurfKind::Md3Surface {
+                                    model_handle: ent.h_model,
+                                    surface_index: surf_idx,
+                                },
+                            });
+                        }
+                    }
+                    RegisteredModel::Iqm(_) => {}
+                }
+            }
+            RefEntityType::Sprite => {
+                self.push_fx_entity(ent_idx, ent, DrawSurfKind::Sprite, draw_surfs);
+            }
+            RefEntityType::Beam => {
+                self.push_fx_entity(ent_idx, ent, DrawSurfKind::Beam, draw_surfs);
+            }
+            RefEntityType::RailCore => {
+                self.push_fx_entity(ent_idx, ent, DrawSurfKind::RailCore, draw_surfs);
+            }
+            RefEntityType::RailRings => {
+                self.push_fx_entity(ent_idx, ent, DrawSurfKind::RailRings, draw_surfs);
+            }
+            RefEntityType::Lightning => {
+                self.push_fx_entity(ent_idx, ent, DrawSurfKind::Lightning, draw_surfs);
+            }
+            RefEntityType::Poly | RefEntityType::PortalSurface => {}
+        }
+    }
+
+    fn push_fx_entity(
+        &self,
+        ent_idx: usize,
+        ent: &RefEntity,
+        kind: DrawSurfKind,
+        draw_surfs: &mut Vec<DrawSurf>,
+    ) {
+        if !ent.custom_shader.is_valid() {
+            return;
+        }
+        let shader = self.resolve_shader_by_handle(ent.custom_shader);
+        let key = DrawSurfKey {
+            sort: sort_tier_from_f32(shader.sort),
+            shader_index: usize_to_u16_sat(shader.sorted_index),
+            entity_num: usize_to_u16_sat(ent_idx),
+            fog_index: 0,
+            dlight_map: 0,
+        };
+        draw_surfs.push(DrawSurf {
+            key,
+            shader_handle: ent.custom_shader,
+            kind,
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "geometry tessellation dispatches every DrawSurfKind variant into ShaderCommands"
+    )]
+    fn prepare_surface_geometry(
+        &mut self,
+        ds: &DrawSurf,
+        shader: &Shader,
+        time_ms: i32,
+        view_org: [f32; 3],
+        view_axis: [[f32; 3]; 3],
+        dlight_bits: u32,
+        entity_lights: &HashMap<usize, LightSample>,
+    ) -> (i32, [u8; 4], [f32; 2], LightSample) {
+        self.tess.clear();
+        self.tess.shader_time = i32_to_f32(time_ms) * 0.001 - f64_to_f32(shader.time_offset);
+        self.tess.fog_num = usize::from(ds.key.fog_index);
+        self.tess.dlight_bits = dlight_bits;
+
+        let ent_num = usize::from(ds.key.entity_num);
+        let ent = if ent_num == REFENTITYNUM_WORLD {
+            None
+        } else {
+            self.scene.entities.get(ent_num).copied()
+        };
+        let entity_rgba = ent.map_or([255, 255, 255, 255], |e| e.shader_rgba);
+        let entity_tc = ent.map_or([0.0, 0.0], |e| e.shader_tex_coord);
+        let entity_light = entity_lights.get(&ent_num).copied().unwrap_or_default();
+        let mut lightmap_index = LIGHTMAP_NONE;
+
+        match ds.kind {
+            DrawSurfKind::WorldSurface(surf_idx)
+            | DrawSurfKind::BrushModelSurface {
+                surface_index: surf_idx,
+                ..
+            } => {
+                if let Some(world) = &self.world
+                    && let Some(surf) = world.surfaces().get(surf_idx)
+                {
+                    match surf {
+                        WorldSurface::Face {
+                            verts,
+                            indices,
+                            lightmap_index: lm,
+                            ..
+                        }
+                        | WorldSurface::Triangles {
+                            verts,
+                            indices,
+                            lightmap_index: lm,
+                            ..
+                        } => {
+                            lightmap_index = *lm;
+                            self.tess.add_draw_verts(verts, indices);
+                        }
+                        WorldSurface::Grid {
+                            mesh,
+                            lightmap_index: lm,
+                            ..
+                        } => {
+                            lightmap_index = *lm;
+                            let lod_error = lod_error_for_volume(
+                                mesh.lod_origin,
+                                mesh.lod_radius,
+                                view_org,
+                                view_axis[0],
+                                self.lod_curve_error,
+                            );
+                            self.tess.add_grid_mesh(mesh, lod_error);
+                        }
+                        WorldSurface::Flare { .. } => {}
+                    }
+                }
+            }
+            DrawSurfKind::Md3Surface {
+                model_handle,
+                surface_index,
+            } => {
+                if let (Some(e), Some(model_idx)) = (ent, handle_to_zero_index(model_handle))
+                    && let Some(RegisteredModel::Md3 { model, .. }) = self.models.get(model_idx)
+                    && let Some(surf) = model.surfaces.get(surface_index)
+                {
+                    let num_frames = model.frames.len().max(1);
+                    let cur_frame =
+                        resolve_frame_index(e.frame, num_frames, e.renderfx).unwrap_or(0);
+                    let old_frame = resolve_frame_index(e.oldframe, num_frames, e.renderfx)
+                        .unwrap_or(cur_frame);
+                    let cur_frame_i32 = i32::try_from(cur_frame).unwrap_or(0);
+                    let old_frame_i32 = i32::try_from(old_frame).unwrap_or(cur_frame_i32);
+                    self.tess
+                        .add_md3_surface(surf, cur_frame_i32, old_frame_i32, e.backlerp);
+                }
+            }
+            DrawSurfKind::Poly(poly_idx) => {
+                if let Some(poly) = self.scene.polys.get(poly_idx) {
+                    self.tess.add_poly(&poly.verts);
+                }
+            }
+            DrawSurfKind::Sprite => {
+                if let Some(e) = ent {
+                    self.tess
+                        .add_sprite(e.origin, e.radius, e.rotation, view_axis, e.shader_rgba);
+                }
+            }
+            DrawSurfKind::Beam => {
+                if let Some(e) = ent {
+                    self.tess.add_beam(
+                        e.origin,
+                        e.oldorigin,
+                        e.radius.max(4.0),
+                        view_org,
+                        e.shader_rgba,
+                    );
+                }
+            }
+            DrawSurfKind::RailCore => {
+                if let Some(e) = ent {
+                    self.tess.add_rail_core(
+                        e.origin,
+                        e.oldorigin,
+                        view_org,
+                        e.radius.max(4.0),
+                        e.shader_rgba,
+                    );
+                }
+            }
+            DrawSurfKind::RailRings => {
+                if let Some(e) = ent {
+                    self.tess.add_rail_rings(
+                        e.origin,
+                        e.oldorigin,
+                        e.radius.max(8.0),
+                        e.shader_rgba,
+                    );
+                }
+            }
+            DrawSurfKind::Lightning => {
+                if let Some(e) = ent {
+                    self.tess
+                        .add_lightning(e.origin, e.oldorigin, view_org, e.shader_rgba);
+                }
+            }
+            DrawSurfKind::Flare(_) => {}
+        }
+
+        if !shader.deforms.is_empty() && !self.tess.xyz.is_empty() {
+            self.tess.apply_deforms(
+                &shader.deforms,
+                &self.wave_tables,
+                &self.noise,
+                view_org,
+                view_axis,
+            );
+        }
+
+        (lightmap_index, entity_rgba, entity_tc, entity_light)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "stage iterator mirrors RB_IterateStagesGeneric with multitexture collapse, dlight, and volumetric fog passes"
+    )]
+    fn render_tess_stages(
+        &mut self,
+        shader: &Shader,
+        lightmap_index: i32,
+        fog_index: usize,
+        view_org: [f32; 3],
+        view_axis: [[f32; 3]; 3],
+        entity_rgba: [u8; 4],
+        entity_tc: [f32; 2],
+        entity_light: &LightSample,
+        dlights: &[DLight],
+    ) {
+        let fog_factors = if fog_index > 0 {
+            self.compute_fog_factors_for_tess(fog_index, view_org, view_axis[0])
+        } else {
+            None
+        };
+        let stage_mip = if shader.no_mip_maps {
+            MipmapFilter::NoMipmap
+        } else {
+            MipmapFilter::Mipmapped
+        };
+
+        let stages = &shader.stages;
+        let mut stage_idx = 0_usize;
+        while stage_idx < stages.len() {
+            let stage = &stages[stage_idx];
+            if !stage.active {
+                stage_idx += 1;
+                continue;
+            }
+
+            // Collapse adjacent opaque diffuse + lightmap filter pairs into one multitexture pass.
+            if let Some((diffuse_stage, lm_stage)) =
+                can_collapse_multitexture(stages, stage_idx, lightmap_index)
+            {
+                let tex0 = self.resolve_bundle_texture_id(
+                    &diffuse_stage.bundle[0],
+                    lightmap_index,
+                    self.tess.shader_time,
+                    stage_mip,
+                );
+                let tex1 = self.lightmap_tex_id(lightmap_index);
+                self.tess.evaluate_stage(
+                    diffuse_stage,
+                    &self.wave_tables,
+                    &self.noise,
+                    view_org,
+                    entity_rgba,
+                    entity_tc,
+                    entity_light,
+                );
+                let state_bits = stage.state_bits;
+                let _ = lm_stage;
+                self.gl.draw_multitexture_stage(
+                    state_bits,
+                    shader.cull_type,
+                    tex0,
+                    tex1,
+                    self.overbright_bits,
+                    &self.tess.xyz,
+                    &self.tess.stage_tex_coords,
+                    &self.tess.lightmap_coords,
+                    &self.tess.stage_colors,
+                    &self.tess.indices,
+                );
+                self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+                self.stats.triangles_drawn = self
+                    .stats
+                    .triangles_drawn
+                    .saturating_add(self.tess.indices.len() / 3);
+                stage_idx += 2;
+                continue;
+            }
+
+            let tex_id = self.resolve_bundle_texture_id(
+                &stage.bundle[0],
+                lightmap_index,
+                self.tess.shader_time,
+                stage_mip,
+            );
+            self.tess.evaluate_stage(
+                stage,
+                &self.wave_tables,
+                &self.noise,
+                view_org,
+                entity_rgba,
+                entity_tc,
+                entity_light,
+            );
+            if stage.alpha_gen == AlphaGen::Portal {
+                self.tess.calc_portal_alpha(view_org, shader.portal_range);
+            }
+            if let Some(factors) = fog_factors.as_deref() {
+                match stage.adjust_colors_for_fog {
+                    Acff::None => {}
+                    Acff::ModulateRgb => {
+                        calc_modulate_colors_by_fog(factors, &mut self.tess.stage_colors);
+                    }
+                    Acff::ModulateAlpha => {
+                        calc_modulate_alphas_by_fog(factors, &mut self.tess.stage_colors);
+                    }
+                    Acff::ModulateRgba => {
+                        calc_modulate_rgbas_by_fog(factors, &mut self.tess.stage_colors);
+                    }
+                }
+            }
+
+            self.gl.draw_single_stage(
+                stage.state_bits,
+                shader.cull_type,
+                tex_id,
+                &self.tess.xyz,
+                &self.tess.stage_tex_coords,
+                &self.tess.stage_colors,
+                &self.tess.indices,
+            );
+            self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+            self.stats.triangles_drawn = self
+                .stats
+                .triangles_drawn
+                .saturating_add(self.tess.indices.len() / 3);
+            stage_idx += 1;
+        }
+
+        // Dynamic light projection pass (`ProjectDlightTexture`).
+        if self.tess.dlight_bits != 0
+            && (shader.surface_flags & SURF_NODLIGHT) == 0
+            && !shader.stages.is_empty()
+        {
+            for (dl_idx, dlight) in dlights.iter().enumerate() {
+                if dl_idx >= MAX_DLIGHTS {
+                    break;
+                }
+                if (self.tess.dlight_bits & (1_u32 << dl_idx)) == 0 {
+                    continue;
+                }
+                let (dl_uv, dl_colors, dl_indices) = self
+                    .tess
+                    .compute_dlight_pass_with_mode(dlight, DlightBackfaceMode::Cull);
+                if dl_indices.is_empty() {
+                    continue;
+                }
+                let state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
+                self.gl.draw_single_stage(
+                    state_bits,
+                    shader.cull_type,
+                    self.dlight_tex_id,
+                    &self.tess.xyz,
+                    &dl_uv,
+                    &dl_colors,
+                    &dl_indices,
+                );
+                self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+                self.stats.triangles_drawn = self
+                    .stats
+                    .triangles_drawn
+                    .saturating_add(dl_indices.len() / 3);
+            }
+        }
+
+        // Volumetric fog pass (`RB_FogPass`).
+        let fog_pass = effective_fog_pass(shader);
+        if fog_index > 0
+            && fog_pass != FogPass::None
+            && let Some((fog_uv, fog_color)) =
+                self.compute_fog_pass_arrays(fog_index, view_org, view_axis[0])
+        {
+            let fog_colors = vec![fog_color; self.tess.xyz.len()];
+            let depth_bit = if fog_pass == FogPass::Equal {
+                GLS_DEPTHFUNC_EQUAL
+            } else {
+                0
+            };
+            let state_bits = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | depth_bit;
+            self.gl.draw_single_stage(
+                state_bits,
+                shader.cull_type,
+                self.fog_tex_id,
+                &self.tess.xyz,
+                &fog_uv,
+                &fog_colors,
+                &self.tess.indices,
+            );
+            self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+            self.stats.triangles_drawn = self
+                .stats
+                .triangles_drawn
+                .saturating_add(self.tess.indices.len() / 3);
+        }
+    }
+
+    fn compute_fog_pass_arrays(
+        &self,
+        fog_index: usize,
+        view_org: [f32; 3],
+        view_forward: [f32; 3],
+    ) -> Option<(Vec<[f32; 2]>, [u8; 4])> {
+        let world = self.world.as_ref()?;
+        let fog = world.fogs().get(fog_index)?;
+        let inside = point_inside_bounds(view_org, fog.bounds);
+        let eye_pos = if inside {
+            FogEyePosition::Inside
+        } else {
+            FogEyePosition::Outside
+        };
+        let uv = self.tess.compute_fog_pass(
+            fog.surface_plane,
+            fog.tc_scale,
+            view_org,
+            view_forward,
+            eye_pos,
+        );
+        let color = [
+            float_color_to_u8(fog.color[0]),
+            float_color_to_u8(fog.color[1]),
+            float_color_to_u8(fog.color[2]),
+            255,
+        ];
+        Some((uv, color))
+    }
+
+    fn compute_fog_factors_for_tess(
+        &self,
+        fog_index: usize,
+        view_org: [f32; 3],
+        view_forward: [f32; 3],
+    ) -> Option<Vec<f32>> {
+        let (uv, _) = self.compute_fog_pass_arrays(fog_index, view_org, view_forward)?;
+        let factors = uv
+            .into_iter()
+            .map(|[s, t]| {
+                let f = (s.clamp(0.0, 1.0) * t.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                1.0 - f
+            })
+            .collect();
+        Some(factors)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "skybox cube pass and subdivided cloud dome stage pass share viewer-centered sky setup"
+    )]
+    fn render_sky(&mut self, sky_handle: QHandle, view: &ViewParms, time_ms: i32) {
+        let shader = self.resolve_shader_by_handle(sky_handle).clone();
+        let box_size = (view.z_far / 1.75).max(512.0);
+
+        // Build viewer-centered sky modelview matrix (rotation only, zero translation).
+        let mut sky_view = *view;
+        sky_view.or.origin = [0.0, 0.0, 0.0];
+        rotate_for_viewer(&mut sky_view);
+        self.gl.gl_mut().load_matrix_f(&sky_view.world.model_matrix);
+
+        // 1. Draw outer skybox cube faces (`DrawSkyBox`).
+        let faces = SkyBoxFace::build_all(box_size);
+        let white_colors = [[255_u8, 255, 255, 255]; 4];
+        let quad_indices = [0_u32, 1, 2, 0, 2, 3];
+        for face in &faces {
+            let Some(tex_name) = shader.sky.outerbox[face.tex_index].as_deref() else {
+                continue;
+            };
+            let tex_id = self.resolve_texture_id(
+                tex_name,
+                MipmapFilter::NoMipmap,
+                TextureWrapMode::ClampToEdge,
+            );
+            let xyz = [
+                face.corners[0].xyz,
+                face.corners[1].xyz,
+                face.corners[2].xyz,
+                face.corners[3].xyz,
+            ];
+            let uv = [
+                face.corners[0].st,
+                face.corners[1].st,
+                face.corners[2].st,
+                face.corners[3].st,
+            ];
+            self.gl.draw_single_stage(
+                GLS_DEPTHTEST_DISABLE,
+                CullType::TwoSided,
+                tex_id,
+                &xyz,
+                &uv,
+                &white_colors,
+                &quad_indices,
+            );
+            self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+            self.stats.triangles_drawn = self.stats.triangles_drawn.saturating_add(2);
+        }
+
+        // 2. Draw scrolling cloud dome stages (`FillCloudBox` + `RB_IterateStagesGeneric`).
+        if !shader.stages.is_empty() {
+            let cloud_height = if shader.sky.cloud_height > 0.0 {
+                shader.sky.cloud_height
+            } else {
+                512.0
+            };
+            let cloud_mesh = SkyCloudMesh::build_cloud_mesh(
+                cloud_height,
+                box_size,
+                [-1.0; 6],
+                [1.0; 6],
+                [-1.0; 6],
+                [1.0; 6],
+            );
+            if !cloud_mesh.vertices.is_empty() && !cloud_mesh.indices.is_empty() {
+                self.tess.clear();
+                self.tess.shader_time =
+                    i32_to_f32(time_ms) * 0.001 - f64_to_f32(shader.time_offset);
+                for v in &cloud_mesh.vertices {
+                    self.tess.xyz.push(v.xyz);
+                    self.tess.normal.push([0.0, 0.0, -1.0]);
+                    self.tess.tex_coords.push(v.st);
+                    self.tess.lightmap_coords.push(v.st);
+                    self.tess.vertex_colors.push([255, 255, 255, 255]);
+                }
+                self.tess.indices.extend_from_slice(&cloud_mesh.indices);
+
+                let default_light = LightSample::default();
+                for stage in &shader.stages {
+                    if !stage.active {
+                        continue;
+                    }
+                    let sky_mip = if shader.no_mip_maps {
+                        MipmapFilter::NoMipmap
+                    } else {
+                        MipmapFilter::Mipmapped
+                    };
+                    let tex_id = self.resolve_bundle_texture_id(
+                        &stage.bundle[0],
+                        LIGHTMAP_NONE,
+                        self.tess.shader_time,
+                        sky_mip,
+                    );
+                    self.tess.evaluate_stage(
+                        stage,
+                        &self.wave_tables,
+                        &self.noise,
+                        [0.0; 3],
+                        [255, 255, 255, 255],
+                        [0.0, 0.0],
+                        &default_light,
+                    );
+                    let state_bits =
+                        (stage.state_bits | GLS_DEPTHTEST_DISABLE) & !GLS_DEPTHMASK_TRUE;
+                    self.gl.draw_single_stage(
+                        state_bits,
+                        CullType::TwoSided,
+                        tex_id,
+                        &self.tess.xyz,
+                        &self.tess.stage_tex_coords,
+                        &self.tess.stage_colors,
+                        &self.tess.indices,
+                    );
+                    self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+                    self.stats.triangles_drawn = self
+                        .stats
+                        .triangles_drawn
+                        .saturating_add(self.tess.indices.len() / 3);
+                }
+            }
+        }
+    }
+
+    fn register_shader_internal(
+        &mut self,
+        name: &str,
+        lightmap_index: i32,
+        mip_mode: MipMode,
+    ) -> QHandle {
+        if name.is_empty() {
+            return QHandle::INVALID;
+        }
+        let assets = self.assets.as_ref();
+        let idx = self
+            .shaders
+            .find_shader_with_images(name, lightmap_index, mip_mode, |img| {
+                assets.has_texture(img)
+            });
+        i32::try_from(idx).map_or(QHandle::INVALID, QHandle::new)
+    }
+}
+
+impl<G: GlApi> RefExport for Q3Renderer<G> {
+    fn begin_registration(&mut self) -> GlConfig {
+        self.scene.clear_scene();
+        let _ = self.scene.take_2d_cmds();
+        self.gl_config.clone()
+    }
+
+    fn register_model(&mut self, name: &str) -> QHandle {
+        if name.is_empty() {
+            return QHandle::INVALID;
+        }
+        let key = normalize_asset_path(name);
+        if let Some(&existing) = self.model_by_name.get(&key) {
+            return existing;
+        }
+
+        // Inline brush submodel (`*1`, `*2`, ...).
+        if let Some(rest) = name.strip_prefix('*')
+            && let Ok(bmodel_idx) = rest.parse::<usize>()
+        {
+            return self.push_model_entry(name, RegisteredModel::Brush(bmodel_idx));
+        }
+
+        let Some(bytes) = self.assets.read_file(name) else {
+            return QHandle::INVALID;
+        };
+
+        if has_extension_ignore_case(&key, "iqm") {
+            let Ok(iqm) = IqmModel::parse(&bytes) else {
+                return QHandle::INVALID;
+            };
+            return self.push_model_entry(name, RegisteredModel::Iqm(iqm));
+        }
+
+        let Ok(md3) = Md3Model::parse(&bytes) else {
+            return QHandle::INVALID;
+        };
+        let mut surface_shaders = Vec::with_capacity(md3.surfaces.len());
+        for surf in &md3.surfaces {
+            let shader_name = surf.shaders.first().map_or("", |s| s.name.as_str());
+            let handle = if shader_name.is_empty() {
+                QHandle::INVALID
+            } else {
+                self.register_shader_internal(shader_name, LIGHTMAP_NONE, MipMode::MipMap)
+            };
+            surface_shaders.push(handle);
+        }
+        self.push_model_entry(
+            name,
+            RegisteredModel::Md3 {
+                model: md3,
+                surface_shaders,
+            },
+        )
+    }
+
+    fn register_skin(&mut self, name: &str) -> QHandle {
+        if name.is_empty() {
+            return QHandle::INVALID;
+        }
+        let key = normalize_asset_path(name);
+        if let Some(&existing) = self.skin_by_name.get(&key) {
+            return existing;
+        }
+        let Some(bytes) = self.assets.read_file(name) else {
+            return QHandle::INVALID;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let skin = Skin::parse(&text);
+        self.skins.push(skin);
+        let handle = i32::try_from(self.skins.len()).map_or(QHandle::INVALID, QHandle::new);
+        self.skin_by_name.insert(key, handle);
+        handle
+    }
+
+    fn register_shader(&mut self, name: &str) -> QHandle {
+        self.register_shader_internal(name, LIGHTMAP_NONE, MipMode::MipMap)
+    }
+
+    fn register_shader_no_mip(&mut self, name: &str) -> QHandle {
+        self.register_shader_internal(name, LIGHTMAP_2D, MipMode::NoMipClamp)
+    }
+
+    fn load_world(&mut self, name: &str) {
+        let bytes = self.assets.read_file(name).or_else(|| {
+            let candidate = if has_extension_ignore_case(name, "bsp") {
+                format!("maps/{name}")
+            } else {
+                format!("maps/{name}.bsp")
+            };
+            self.assets.read_file(&candidate)
+        });
+        if let Some(bsp_bytes) = bytes {
+            let _ = self.load_world_bytes(&bsp_bytes);
+        }
+    }
+
+    fn end_registration(&mut self) {}
+
+    fn clear_scene(&mut self) {
+        self.scene.clear_scene();
+    }
+
+    fn add_ref_entity_to_scene(&mut self, entity: &RefEntity) {
+        self.scene.add_ref_entity(entity);
+    }
+
+    fn add_poly_to_scene(&mut self, shader: QHandle, verts: &[PolyVert]) {
+        self.scene.add_poly(shader, verts);
+    }
+
+    fn light_for_point(&self, point: [f32; 3]) -> Option<EntityLight> {
+        self.world.as_ref()?.light_for_point(point)
+    }
+
+    fn add_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+        self.scene.add_light(org, intensity, rgb);
+    }
+
+    fn add_additive_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+        self.scene.add_additive_light(org, intensity, rgb);
+    }
+
+    fn render_scene(&mut self, refdef: &RefDef) {
+        // Flush any previously queued 2D commands first so 2D -> 3D -> 2D interleaving
+        // (such as `ui.qvm` menu background + 3D `banner5` + console) preserves exact order.
+        self.flush_2d();
+        self.last_time_ms = refdef.time;
+
+        let view = self.build_main_view_parms(refdef);
+        let clear_mode = if (refdef.rdflags & RDF_NOWORLDMODEL) != 0 {
+            ClearBehavior::DepthOnly
+        } else if (refdef.rdflags & RDF_HYPERSPACE) != 0 {
+            let c = f32::from(u8::try_from((refdef.time / 4) & 255).unwrap_or(0)) / 255.0;
+            ClearBehavior::ColorAndDepth([c, c, c, 1.0])
+        } else {
+            ClearBehavior::ColorAndDepth([0.05, 0.05, 0.08, 1.0])
+        };
+
+        self.render_view(refdef, &view, None, clear_mode);
+    }
+
+    fn set_color(&mut self, rgba: Option<[f32; 4]>) {
+        self.scene.push_2d(Draw2dCmd::SetColor(rgba));
+    }
+
+    fn draw_stretch_pic(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        s1: f32,
+        t1: f32,
+        s2: f32,
+        t2: f32,
+        shader: QHandle,
+    ) {
+        self.scene.push_2d(Draw2dCmd::StretchPic {
+            x,
+            y,
+            w,
+            h,
+            s1,
+            t1,
+            s2,
+            t2,
+            shader,
+        });
+    }
+
+    fn begin_frame(&mut self, _stereo_frame: StereoFrame) {
+        self.frame_count = self.frame_count.saturating_add(1);
+        self.stats = RenderFrameStats::default();
+        self.gl.set_default_state();
+        self.gl.clear_buffers(
+            GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT,
+            Some([0.0, 0.0, 0.0, 1.0]),
+        );
+    }
+
+    fn end_frame(&mut self) -> (i32, i32) {
+        self.flush_2d();
+        self.flares.prune_stale(self.frame_count);
+        (self.frame_count, self.last_time_ms)
+    }
+
+    fn mark_fragments(
+        &self,
+        points: &[[f32; 3]],
+        projection: [f32; 3],
+        max_points: usize,
+        max_fragments: usize,
+    ) -> (Vec<[f32; 3]>, Vec<MarkFragment>) {
+        let Some(world) = &self.world else {
+            return (Vec::new(), Vec::new());
+        };
+        let owned = collect_owned_mark_surfaces(world);
+        let mark_surfaces: Vec<MarkSurface<'_>> =
+            owned.iter().map(OwnedMarkData::as_mark_surface).collect();
+        marks::mark_fragments(
+            points,
+            projection,
+            &mark_surfaces,
+            max_points,
+            max_fragments,
+        )
+    }
+
+    fn lerp_tag(
+        &self,
+        model: QHandle,
+        start_frame: i32,
+        end_frame: i32,
+        frac: f32,
+        tag_name: &str,
+    ) -> Option<Orientation> {
+        let idx = handle_to_zero_index(model)?;
+        let RegisteredModel::Md3 { model: md3, .. } = self.models.get(idx)? else {
+            return None;
+        };
+        md3.lerp_tag(start_frame, end_frame, frac, tag_name)
+    }
+
+    fn model_bounds(&self, model: QHandle) -> Option<([f32; 3], [f32; 3])> {
+        let idx = handle_to_zero_index(model)?;
+        match self.models.get(idx)? {
+            RegisteredModel::Brush(bmodel_idx) => {
+                let bmodel = self.world.as_ref()?.models().get(*bmodel_idx)?;
+                Some((bmodel.bounds[0], bmodel.bounds[1]))
+            }
+            RegisteredModel::Md3 { model: md3, .. } => Some(md3.model_bounds(0)),
+            RegisteredModel::Iqm(iqm) => bounds_from_points(&iqm.positions),
+        }
+    }
+
+    fn remap_shader(&mut self, old_shader: &str, new_shader: &str, time_offset: &str) {
+        let parsed_offset = time_offset.trim().parse::<f64>().ok();
+        self.shaders
+            .remap_shader(old_shader, new_shader, parsed_offset);
+    }
+
+    fn in_pvs(&self, p1: [f32; 3], p2: [f32; 3]) -> bool {
+        self.world
+            .as_ref()
+            .is_some_and(|world| world.in_pvs(p1, p2))
+    }
+}
+
+enum OwnedMarkData<'a> {
+    Face {
+        plane_normal: [f32; 3],
+        plane_dist: f32,
+        verts: Vec<[f32; 3]>,
+        indices: &'a [u32],
+    },
+    Triangles {
+        verts: Vec<MarkVert>,
+        indices: &'a [u32],
+    },
+    Grid {
+        width: usize,
+        height: usize,
+        verts: Vec<MarkVert>,
+    },
+}
+
+impl OwnedMarkData<'_> {
+    fn as_mark_surface(&self) -> MarkSurface<'_> {
+        match self {
+            Self::Face {
+                plane_normal,
+                plane_dist,
+                verts,
+                indices,
+            } => MarkSurface::Face {
+                plane_normal: *plane_normal,
+                plane_dist: *plane_dist,
+                verts,
+                indices,
+            },
+            Self::Triangles { verts, indices } => MarkSurface::Triangles { verts, indices },
+            Self::Grid {
+                width,
+                height,
+                verts,
+            } => MarkSurface::Grid {
+                width: *width,
+                height: *height,
+                verts,
+            },
+        }
+    }
+}
+
+fn collect_owned_mark_surfaces(world: &RenderWorld) -> Vec<OwnedMarkData<'_>> {
+    let mut owned = Vec::with_capacity(world.surfaces().len());
+    for surf in world.surfaces() {
+        match surf {
+            WorldSurface::Face {
+                plane_normal,
+                plane_dist,
+                verts,
+                indices,
+                ..
+            } => {
+                owned.push(OwnedMarkData::Face {
+                    plane_normal: *plane_normal,
+                    plane_dist: *plane_dist,
+                    verts: verts.iter().map(|v| v.xyz).collect(),
+                    indices,
+                });
+            }
+            WorldSurface::Triangles { verts, indices, .. } => {
+                owned.push(OwnedMarkData::Triangles {
+                    verts: verts
+                        .iter()
+                        .map(|v| MarkVert {
+                            xyz: v.xyz,
+                            normal: v.normal,
+                        })
+                        .collect(),
+                    indices,
+                });
+            }
+            WorldSurface::Grid { mesh, .. } => {
+                owned.push(OwnedMarkData::Grid {
+                    width: mesh.width,
+                    height: mesh.height,
+                    verts: mesh
+                        .verts
+                        .iter()
+                        .map(|v| MarkVert {
+                            xyz: v.xyz,
+                            normal: v.normal,
+                        })
+                        .collect(),
+                });
+            }
+            WorldSurface::Flare { .. } => {}
+        }
+    }
+    owned
+}
+
+fn bounds_from_points(points: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
+    let &first = points.first()?;
+    let mut mins = first;
+    let mut maxs = first;
+    for &p in &points[1..] {
+        for i in 0..3 {
+            mins[i] = mins[i].min(p[i]);
+            maxs[i] = maxs[i].max(p[i]);
+        }
+    }
+    Some((mins, maxs))
+}
+
+fn has_extension_ignore_case(path: &str, ext: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn handle_to_zero_index(handle: QHandle) -> Option<usize> {
+    if !handle.is_valid() {
+        return None;
+    }
+    usize::try_from(handle.raw()).ok()?.checked_sub(1)
+}
+
+fn normalize_asset_path(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn strip_image_extension(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for ext in Q3_IMAGE_EXTENSIONS {
+        if lower.ends_with(ext) {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+fn normalize_texture_name(name: &str) -> String {
+    normalize_asset_path(strip_image_extension(name))
+}
+
+fn select_bundle_image_name(bundle: &TextureBundle, shader_time: f32) -> &str {
+    if bundle.image_names.is_empty() {
+        return "";
+    }
+    if bundle.image_names.len() == 1 || bundle.image_animation_speed <= 0.0 {
+        return bundle.image_names[0].as_str();
+    }
+    let raw_index = f32_to_usize_floor(shader_time * bundle.image_animation_speed);
+    let idx = raw_index % bundle.image_names.len();
+    bundle.image_names[idx].as_str()
+}
+
+fn is_filter_blend(state_bits: u32) -> bool {
+    let src = state_bits & GLS_SRCBLEND_BITS;
+    let dst = state_bits & GLS_DSTBLEND_BITS;
+    (src == GLS_SRCBLEND_DST_COLOR && dst == GLS_DSTBLEND_ZERO)
+        || (src == GLS_SRCBLEND_ZERO && dst == GLS_DSTBLEND_SRC_COLOR)
+}
+
+fn is_identity_rgb(rgb_gen: RgbGen) -> bool {
+    matches!(
+        rgb_gen,
+        RgbGen::Identity | RgbGen::IdentityLighting | RgbGen::Bad
+    )
+}
+
+fn can_collapse_multitexture(
+    stages: &[ShaderStage],
+    idx: usize,
+    lightmap_index: i32,
+) -> Option<(&ShaderStage, &ShaderStage)> {
+    if lightmap_index < 0 || idx + 1 >= stages.len() {
+        return None;
+    }
+    let s0 = &stages[idx];
+    let s1 = &stages[idx + 1];
+    if !s0.active || !s1.active {
+        return None;
+    }
+    if (s0.state_bits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS)) != 0 {
+        return None;
+    }
+    if !is_filter_blend(s1.state_bits) {
+        return None;
+    }
+    if !is_identity_rgb(s0.rgb_gen) || !is_identity_rgb(s1.rgb_gen) {
+        return None;
+    }
+    if s0.adjust_colors_for_fog != Acff::None || s1.adjust_colors_for_fog != Acff::None {
+        return None;
+    }
+    if s0.bundle[0].is_lightmap && !s1.bundle[0].is_lightmap {
+        Some((s1, s0))
+    } else if !s0.bundle[0].is_lightmap && s1.bundle[0].is_lightmap {
+        Some((s0, s1))
+    } else {
+        None
+    }
+}
+
+fn effective_fog_pass(shader: &Shader) -> FogPass {
+    if shader.fog_pass != FogPass::None {
+        return shader.fog_pass;
+    }
+    if shader.stages.is_empty() {
+        if (shader.content_flags & CONTENTS_FOG) != 0 {
+            return FogPass::Le;
+        }
+        return FogPass::None;
+    }
+    let writes_depth = shader
+        .stages
+        .iter()
+        .any(|s| s.active && (s.state_bits & GLS_DEPTHMASK_TRUE) != 0);
+    if writes_depth {
+        FogPass::Equal
+    } else if shader
+        .stages
+        .iter()
+        .all(|s| s.adjust_colors_for_fog != Acff::None)
+    {
+        FogPass::None
+    } else {
+        FogPass::Le
+    }
+}
+
+fn point_inside_bounds(pt: [f32; 3], bounds: [[f32; 3]; 2]) -> bool {
+    pt[0] >= bounds[0][0]
+        && pt[0] <= bounds[1][0]
+        && pt[1] >= bounds[0][1]
+        && pt[1] <= bounds[1][1]
+        && pt[2] >= bounds[0][2]
+        && pt[2] <= bounds[1][2]
+}
+
+fn compute_portal_clip_plane(
+    portal_view: &ViewParms,
+    surface_plane: ([f32; 3], f32),
+    scene: &SceneState,
+) -> [f64; 4] {
+    if portal_view.is_mirror {
+        let (n, d) = surface_plane;
+        return [
+            f64::from(n[0]),
+            f64::from(n[1]),
+            f64::from(n[2]),
+            -f64::from(d),
+        ];
+    }
+    // Remote portal camera: clip everything behind the portal camera plane facing `ent.axis[0]`.
+    for ent in &scene.entities {
+        if ent.re_type == RefEntityType::PortalSurface
+            && vector_length(&vector_subtract(&ent.oldorigin, &portal_view.pvs_origin)) < 1.0
+        {
+            let n = ent.axis[0];
+            let d = dot_product(&ent.oldorigin, &n);
+            return [
+                f64::from(n[0]),
+                f64::from(n[1]),
+                f64::from(n[2]),
+                -f64::from(d),
+            ];
+        }
+    }
+    let n = portal_view.or.axis[0];
+    let d = dot_product(&portal_view.pvs_origin, &n);
+    [
+        f64::from(n[0]),
+        f64::from(n[1]),
+        f64::from(n[2]),
+        -f64::from(d),
+    ]
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "viewport dimensions and millisecond clocks converted to f32 for projection and shader time"
+)]
+fn i32_to_f32(value: i32) -> f32 {
+    value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "shader time_offset f64 narrowed to f32 matching Q3 tr_shade.c"
+)]
+fn f64_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped [0.0, 255.0] sort tier converted to u8"
+)]
+fn sort_tier_from_f32(sort: f32) -> u8 {
+    if !sort.is_finite() {
+        return DrawSurfKey::sort_tier(ShaderSort::Opaque);
+    }
+    sort.round().clamp(0.0, 255.0) as u8
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped [0.0, 1.0] color channel scaled to u8"
+)]
+fn float_color_to_u8(channel: f32) -> u8 {
+    if !channel.is_finite() {
+        return 255;
+    }
+    (channel.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "non-negative shader animation frame index clamped before usize conversion"
+)]
+fn f32_to_usize_floor(value: f32) -> usize {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    value.floor().min(1_000_000.0) as usize
+}
+
+fn usize_to_u16_sat(value: usize) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+fn usize_to_u8_sat(value: usize) -> u8 {
+    u8::try_from(value).unwrap_or(u8::MAX)
+}
+
+/// Ensure default GL state matches [`GLS_DEFAULT`] constant expectations in unit tests.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::GLS_DEFAULT;
+
+    #[test]
+    fn helpers_normalize_paths_and_clamps() {
+        assert_eq!(
+            normalize_texture_name(r"Textures\Base_Wall\Metal.TGA"),
+            "textures/base_wall/metal"
+        );
+        assert_eq!(sort_tier_from_f32(ShaderSort::Opaque.as_f32()), 3);
+        assert_eq!(sort_tier_from_f32(f32::NAN), 3);
+        assert_eq!(float_color_to_u8(-1.0), 0);
+        assert_eq!(float_color_to_u8(0.5), 128);
+        assert_eq!(float_color_to_u8(2.0), 255);
+        assert_eq!(GLS_DEFAULT, GLS_DEPTHMASK_TRUE);
+    }
+}
