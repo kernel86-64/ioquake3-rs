@@ -11,6 +11,7 @@ pub mod light;
 pub mod marks;
 pub mod model;
 pub mod noise;
+pub mod r_cmds;
 pub mod renderer;
 pub mod scene;
 pub mod shade_calc;
