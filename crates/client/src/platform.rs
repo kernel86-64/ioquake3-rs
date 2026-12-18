@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use image::{ColorType, ImageFormat};
+use ioq3_cgame::cg_runtime::CgRuntimeConfig;
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
@@ -19,7 +20,6 @@ use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
-use ioq3_qcommon::config_io::ConfigSnapshot;
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
@@ -37,11 +37,15 @@ use crate::console::ConsoleState;
 use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
 };
+use crate::crossplay::{default_localhost_lan_targets, scan_lan_servers};
+use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
 use crate::hud::{
     HudAssets, HudSnapshot, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, WEAPON_COUNT, draw_hud,
 };
 use crate::item_models::model_for_classname;
-use crate::net_client::{ClientUserInfo, NetServerEvent, NetSessionState, UdpClientSession};
+use crate::keybinds::ClientKeyBinds;
+use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
+use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::weapons::{WeaponAssets, WeaponSlot, WeaponSystem};
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
@@ -127,7 +131,7 @@ impl fmt::Display for PlatformError {
 impl std::error::Error for PlatformError {}
 
 struct ClientPmoveHost<'a> {
-    collider: &'a Collider,
+    map: &'a ClipMap,
 }
 
 impl PmoveHost for ClientPmoveHost<'_> {
@@ -140,7 +144,7 @@ impl PmoveHost for ClientPmoveHost<'_> {
         _pass: i32,
         mask: i32,
     ) -> (TraceResult, i32) {
-        let trace = box_trace(self.collider.map(), start, end, mins, maxs, 0, mask, false);
+        let trace = box_trace(self.map, start, end, mins, maxs, 0, mask, false);
         let entity = if trace.fraction < 1.0 || trace.startsolid {
             ENTITYNUM_WORLD
         } else {
@@ -150,7 +154,7 @@ impl PmoveHost for ClientPmoveHost<'_> {
     }
 
     fn point_contents(&mut self, point: [f32; 3], _pass: i32) -> i32 {
-        self.collider.map().point_contents(point, 0)
+        self.map.point_contents(point, 0)
     }
 }
 
@@ -348,6 +352,31 @@ struct GameplaySession {
     center_print: Option<String>,
     center_print_until_ms: i32,
     crosshair_index: usize,
+}
+
+struct ClientSubsystems {
+    mp_client: Option<MpWorldClient>,
+    demo_player: Option<ClientDemoPlayer>,
+    keybinds: ClientKeyBinds,
+    last_usercmd: UserCmd,
+}
+
+impl ClientSubsystems {
+    fn new() -> Self {
+        Self {
+            mp_client: None,
+            demo_player: None,
+            keybinds: ClientKeyBinds::with_q3_defaults(),
+            last_usercmd: UserCmd::default(),
+        }
+    }
+
+    fn disconnect_all(&mut self) {
+        if let Some(mut mp) = self.mp_client.take() {
+            mp.disconnect();
+        }
+        self.demo_player = None;
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1486,16 +1515,25 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
 fn print_status_report(
     map_world: &ActiveMapWorld,
     session: &GameplaySession,
-    net_session: Option<&UdpClientSession>,
+    sub: &ClientSubsystems,
     console: &mut ConsoleState,
 ) {
-    let net_desc = net_session.map_or("offline/local", |s| match s.state() {
-        NetSessionState::Disconnected => "disconnected",
-        NetSessionState::Challenging => "challenging",
-        NetSessionState::Connecting => "connecting",
-        NetSessionState::Connected => "connected",
-        NetSessionState::Active => "active",
-    });
+    let net_desc = sub.mp_client.as_ref().map_or_else(
+        || {
+            if let Some(demo) = sub.demo_player.as_ref() {
+                format!("demo:{}", demo.map_name())
+            } else {
+                "offline/local".to_owned()
+            }
+        },
+        |mp| match mp.state() {
+            NetSessionState::Disconnected => "disconnected".to_owned(),
+            NetSessionState::Challenging => "challenging".to_owned(),
+            NetSessionState::Connecting => "connecting".to_owned(),
+            NetSessionState::Connected => "connected".to_owned(),
+            NetSessionState::Active => format!("active({})", mp.server_map().unwrap_or("?")),
+        },
+    );
     console.print(&format!(
         "map: {} | protocol: {} | net: {} | HP {} AP {} | score {} | bots: {}/{}\n",
         map_world.map_name,
@@ -1596,15 +1634,107 @@ fn apply_bot_or_cheat_command(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "handles extended console commands across renderer, map world, session, bots, UDP net, and audio"
+    reason = "dispatches demo playback and LAN browser commands across renderer, paks, UI VM, and subsystems"
+)]
+fn apply_demo_or_browser_command(
+    lowered: &str,
+    rest: &str,
+    conn_state: &mut ClientConnState,
+    paks: &Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    width_i32: i32,
+    height_i32: i32,
+) -> bool {
+    match lowered {
+        "demo" => {
+            if rest.is_empty() {
+                console.print("usage: demo <demoname>\n");
+                return true;
+            }
+            sub.disconnect_all();
+            let mode = if console.cvar_int("timedemo") != 0 {
+                DemoMode::TimeDemo
+            } else {
+                DemoMode::RealTime
+            };
+            let fov = console.cvar_float("cg_fov").clamp(30.0, 140.0);
+            let cfg = CgRuntimeConfig {
+                screen_width: width_i32,
+                screen_height: height_i32,
+                fov,
+                ..CgRuntimeConfig::default()
+            };
+            match ClientDemoPlayer::open_from_paks_or_disk(rest, mode, paks, cfg, renderer) {
+                Ok(player) => {
+                    let map = player.map_name().to_owned();
+                    let path = player.resolved_path().to_owned();
+                    sub.demo_player = Some(player);
+                    *conn_state = ClientConnState::Active;
+                    console.close();
+                    if let Some(runtime) = ui_runtime.as_mut() {
+                        let _ = runtime.set_active_menu(UIMENU_NONE);
+                        *ui_fullscreen = false;
+                    }
+                    console.print(&format!("Playing demo {path} (map: {map})\n"));
+                }
+                Err(err) => console.print(&format!("^1demo {rest} failed: {err}\n")),
+            }
+            true
+        }
+        "stopdemo" => {
+            if sub.demo_player.take().is_some() {
+                console.print("Stopped demo playback.\n");
+            } else {
+                console.print("No demo currently playing.\n");
+            }
+            true
+        }
+        "localservers" => {
+            console.print("Scanning local LAN servers (ports 27960..27963)...\n");
+            match scan_lan_servers(&default_localhost_lan_targets(), 150) {
+                Ok(servers) if servers.is_empty() => {
+                    console.print("No local servers found.\n");
+                }
+                Ok(servers) => {
+                    for srv in servers {
+                        console.print(&format!(
+                            "  {} | {} | map={} | {}/{} | proto={} | {}ms\n",
+                            srv.addr,
+                            srv.hostname,
+                            srv.mapname,
+                            srv.clients,
+                            srv.max_clients,
+                            srv.protocol,
+                            srv.ping_ms
+                        ));
+                    }
+                }
+                Err(err) => console.print(&format!("^1localservers scan failed: {err}\n")),
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles extended console commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
 fn apply_extended_host_command(
     raw_cmd: &str,
+    conn_state: &mut ClientConnState,
     paks: &Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &ActiveMapWorld,
     session: &mut GameplaySession,
-    net_session: &mut Option<UdpClientSession>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
     width_i32: i32,
@@ -1619,11 +1749,31 @@ fn apply_extended_host_command(
     if apply_bot_or_cheat_command(&lowered, rest, session, console, now_i32) {
         return;
     }
+    if apply_demo_or_browser_command(
+        &lowered,
+        rest,
+        conn_state,
+        paks,
+        renderer,
+        sub,
+        ui_runtime,
+        ui_fullscreen,
+        console,
+        width_i32,
+        height_i32,
+    ) {
+        return;
+    }
     match lowered.as_str() {
-        "connect" => {
-            if let Some(mut old) = net_session.take() {
-                old.disconnect();
+        "bind" | "unbind" | "unbindall" | "bindlist" => {
+            match sub.keybinds.exec_bind_command(trimmed) {
+                Ok(out) if !out.is_empty() => console.print(&out),
+                Ok(_) => {}
+                Err(err) => console.print(&format!("{err}\n")),
             }
+        }
+        "connect" => {
+            sub.disconnect_all();
             let userinfo = ClientUserInfo {
                 name: console.cvar_string("name"),
                 model: console.cvar_string("model"),
@@ -1631,10 +1781,17 @@ fn apply_extended_host_command(
             };
             match UdpClientSession::connect(rest, userinfo, now_i32) {
                 Ok(client) => {
+                    let fov = console.cvar_float("cg_fov").clamp(30.0, 140.0);
+                    let mp_cfg = MpWorldConfig {
+                        screen_width: width_i32,
+                        screen_height: height_i32,
+                        fov,
+                        ..MpWorldConfig::default()
+                    };
+                    sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
                     console.print(&format!(
                         "Connecting to {rest} (auto-negotiating Q3 protocol 68/71)...\n"
                     ));
-                    *net_session = Some(client);
                 }
                 Err(err) => console.print(&format!("^1connect {rest} failed: {err}\n")),
             }
@@ -1652,7 +1809,7 @@ fn apply_extended_host_command(
                 Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
             }
         }
-        "status" => print_status_report(map_world, session, net_session.as_ref(), console),
+        "status" => print_status_report(map_world, session, sub, console),
         "exec" => {
             if rest.is_empty() {
                 console.print("usage: exec <filename>\n");
@@ -1666,16 +1823,15 @@ fn apply_extended_host_command(
             } else {
                 rest
             };
-            let snap = ConfigSnapshot::from_state(console.cvars(), &[]);
-            match snap.write_to_file(Path::new(path)) {
-                Ok(()) => console.print(&format!(
-                    "Wrote {path} ({} archived cvars)\n",
-                    snap.archived_cvars.len()
-                )),
+            match sub.keybinds.save_q3config(console.cvars(), Path::new(path)) {
+                Ok(bytes) => console.print(&format!("Wrote {path} ({bytes} bytes)\n")),
                 Err(err) => console.print(&format!("^1writeconfig {path} failed: {err}\n")),
             }
         }
         "say" if !rest.is_empty() => {
+            if let Some(mp) = sub.mp_client.as_mut() {
+                mp.send_reliable_command(&format!("say {rest}"));
+            }
             let player_name = console.cvar_string("name");
             console.print(&format!("^2{player_name}^7: {rest}\n"));
         }
@@ -1683,53 +1839,39 @@ fn apply_extended_host_command(
     }
 }
 
-fn poll_udp_session(
-    net_session: &mut Option<UdpClientSession>,
+fn handle_mp_events(
+    events: &[MpFrameEvent],
     session: &mut GameplaySession,
     console: &mut ConsoleState,
     now_i32: i32,
-) {
-    let mut should_clear = false;
-    if let Some(client) = net_session.as_mut() {
-        for event in client.poll(now_i32) {
-            match event {
-                NetServerEvent::Challenged { challenge } => {
-                    console.print(&format!(
-                        "Received challenge {challenge}, sending connect...\n"
-                    ));
-                }
-                NetServerEvent::Connected => {
-                    console.print("Server accepted connection; awaiting gamestate...\n");
-                }
-                NetServerEvent::GamestateReceived {
-                    server_message_sequence,
-                    ..
-                } => {
-                    let map_label = client.server_map_name().unwrap_or("unknown");
-                    let msg = format!("CONNECTED: {map_label} (seq {server_message_sequence})");
-                    session.center_print = Some(msg.clone());
-                    session.center_print_until_ms = now_i32.saturating_add(2500);
-                    console.print(&format!("^2{msg}\n"));
-                }
-                NetServerEvent::SnapshotPacket { .. } => {}
-                NetServerEvent::Print(text) => {
-                    console.print(&format!("server: {text}\n"));
-                }
-                NetServerEvent::Disconnected(reason) => {
-                    console.print(&format!("^1Disconnected from server: {reason}\n"));
-                    should_clear = true;
-                }
+) -> bool {
+    let mut disconnected = false;
+    for ev in events {
+        match ev {
+            MpFrameEvent::MapChanged(map) => {
+                let msg = format!("CONNECTED: {map}");
+                session.center_print = Some(msg.clone());
+                session.center_print_until_ms = now_i32.saturating_add(2500);
+                console.print(&format!("^2{msg}\n"));
+            }
+            MpFrameEvent::ServerPrint(text) => console.print(&format!("server: {text}\n")),
+            MpFrameEvent::CenterPrint(text) => {
+                session.center_print = Some(text.clone());
+                session.center_print_until_ms = now_i32.saturating_add(2500);
+            }
+            MpFrameEvent::Chat(text) => console.print(&format!("{text}\n")),
+            MpFrameEvent::Disconnected(reason) => {
+                console.print(&format!("^1Disconnected from server: {reason}\n"));
+                disconnected = true;
             }
         }
     }
-    if should_clear {
-        *net_session = None;
-    }
+    disconnected
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, bots, UDP net, UI VM, and audio"
+    reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
 fn apply_host_command(
     raw_cmd: &str,
@@ -1738,7 +1880,7 @@ fn apply_host_command(
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
-    net_session: &mut Option<UdpClientSession>,
+    sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'_>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
@@ -1753,11 +1895,14 @@ fn apply_host_command(
         ConnTransition::Unchanged => {
             apply_extended_host_command(
                 raw_cmd,
+                conn_state,
                 paks,
                 renderer,
                 map_world,
                 session,
-                net_session,
+                sub,
+                ui_runtime,
+                ui_fullscreen,
                 console,
                 audio,
                 width_i32,
@@ -1767,15 +1912,11 @@ fn apply_host_command(
             false
         }
         ConnTransition::QuitClient => {
-            if let Some(mut client) = net_session.take() {
-                client.disconnect();
-            }
+            sub.disconnect_all();
             true
         }
         ConnTransition::DisconnectedToMainMenu => {
-            if let Some(mut client) = net_session.take() {
-                client.disconnect();
-            }
+            sub.disconnect_all();
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
@@ -1785,9 +1926,7 @@ fn apply_host_command(
             false
         }
         ConnTransition::StartMap { map_name } => {
-            if let Some(mut client) = net_session.take() {
-                client.disconnect();
-            }
+            sub.disconnect_all();
             let bot_count = session.bots.bots().len();
             let noclip = session.noclip;
             let load_result = paks
@@ -1913,7 +2052,7 @@ pub(crate) fn run_window(
     renderer.end_registration();
 
     let mut audio = ClientAudio::open(paks);
-    let mut net_session: Option<UdpClientSession> = None;
+    let mut sub = ClientSubsystems::new();
 
     let mut ui_runtime = if config.ui_enabled {
         open_ui_runtime(paks, width_i32, height_i32)
@@ -1946,7 +2085,7 @@ pub(crate) fn run_window(
         map_world.world_sim.jump_pads().len()
     ));
     console.print(
-        "Press ~ or ` to open console. Commands: map, connect, addbot, kick, god, noclip, give, r_picmip, cg_fov, vid_restart, writeconfig, exec\n",
+        "Press ~ or ` to open console. Commands: map, demo, connect, localservers, bind, addbot, god, noclip, give, r_picmip, cg_fov, vid_restart, writeconfig, exec\n",
     );
 
     // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
@@ -1998,7 +2137,7 @@ pub(crate) fn run_window(
             &mut renderer,
             &mut map_world,
             &mut session,
-            &mut net_session,
+            &mut sub,
             &mut ui_runtime,
             &mut ui_fullscreen,
             &mut console,
@@ -2246,7 +2385,7 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &mut map_world,
                 &mut session,
-                &mut net_session,
+                &mut sub,
                 &mut ui_runtime,
                 &mut ui_fullscreen,
                 &mut console,
@@ -2261,7 +2400,6 @@ pub(crate) fn run_window(
         }
         let (fov_x, fov_y, sensitivity) =
             sync_live_cvars(&console, &mut renderer, &mut audio, width_i32, height_i32);
-        poll_udp_session(&mut net_session, &mut session, &mut console, now_i32);
 
         // Enforce real ioq3 `cl_scrn.c` invariant: while CA_DISCONNECTED, never drop into a map
         // if ESC popped `UIMENU_MAIN`; immediately re-open `UIMENU_MAIN`.
@@ -2352,7 +2490,7 @@ pub(crate) fn run_window(
             pmove(
                 &mut session.pm,
                 &mut ClientPmoveHost {
-                    collider: &map_world.collider,
+                    map: map_world.collider.map(),
                 },
             );
 
@@ -2527,14 +2665,7 @@ pub(crate) fn run_window(
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
                 audio.play_sound_path(paks, PLAYER_PAIN_SOUND_PATH);
             }
-            if let Some(client) = net_session.as_mut()
-                && client.state() == NetSessionState::Active
-            {
-                let server_id = client.server_id();
-                let msg_ack = client.incoming_sequence();
-                let reliable_ack = client.server_command_sequence();
-                let _ = client.send_usercmds(server_id, msg_ack, reliable_ack, &[command], &[]);
-            }
+            sub.last_usercmd = command;
 
             let horizontal_speed = session.pm.ps.velocity[0].hypot(session.pm.ps.velocity[1]);
             move_fraction = (horizontal_speed / 320.0_f32).clamp(0.0_f32, 1.0_f32);
@@ -2586,7 +2717,51 @@ pub(crate) fn run_window(
 
         let should_render_world = conn_state
             .should_render_world(UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen)));
+        let mut external_world_rendered = false;
         if should_render_world {
+            if let Some(demo) = sub.demo_player.as_mut() {
+                let dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
+                match demo.step_and_render(dt_ms, &mut renderer) {
+                    DemoStepOutcome::Playing { .. } => {
+                        external_world_rendered = true;
+                    }
+                    DemoStepOutcome::Finished { summary, .. } => {
+                        console.print(&format!("Demo finished: {summary}\n"));
+                        sub.demo_player = None;
+                    }
+                }
+            } else if let Some(mp) = sub.mp_client.as_mut() {
+                let mut predictor =
+                    |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
+                        if let Some(cm) = clip {
+                            let mut pm = Pmove {
+                                ps: *ps,
+                                cmd: *cmd,
+                                tracemask: PLAYER_MASK,
+                                ..Pmove::default()
+                            };
+                            pmove(&mut pm, &mut ClientPmoveHost { map: cm });
+                            *ps = pm.ps;
+                        }
+                    };
+                let summary = mp.poll_and_render(
+                    now_i32,
+                    &[sub.last_usercmd],
+                    map_world.collider.map(),
+                    &mut predictor,
+                    &mut renderer,
+                );
+                let disconnected =
+                    handle_mp_events(&summary.events, &mut session, &mut console, now_i32);
+                if mp.state() == NetSessionState::Active && summary.snapshots_received > 0 {
+                    external_world_rendered = true;
+                }
+                if disconnected {
+                    sub.mp_client = None;
+                }
+            }
+        }
+        if should_render_world && !external_world_rendered {
             let fire_kick = crate::view_bob::fire_kick(session.fire_age_s);
             renderer.clear_scene();
 
