@@ -25,6 +25,7 @@ pub mod player_state;
 pub mod q_math;
 mod q_math_tables;
 pub mod q_shared;
+pub mod vfs;
 pub mod vm;
 
 /// Compute the ioq3 block checksum (MD4 digest XOR-reduced to 32 bits).
