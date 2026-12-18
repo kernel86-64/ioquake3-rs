@@ -40,11 +40,14 @@ const KEY_P: i32 = 112; // 'p'
 
 const BUILTIN_COMMANDS: &[&str] = &[
     "addbot",
+    "bind",
+    "bindlist",
     "clear",
     "cmdlist",
     "connect",
     "cvarlist",
     "d1",
+    "demo",
     "devmap",
     "disconnect",
     "echo",
@@ -72,9 +75,12 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "spdevmap",
     "spmap",
     "status",
+    "stopdemo",
     "toggle",
     "toggleconsole",
     "togglemenu",
+    "unbind",
+    "unbindall",
     "vid_restart",
     "writeconfig",
 ];
@@ -97,6 +103,7 @@ const DEFAULT_CVARS: &[(&str, &str)] = &[
     ("name", "UnnamedPlayer"),
     ("model", "sarge"),
     ("sv_cheats", "1"),
+    ("timedemo", "0"),
 ];
 
 /// One line of console scrollback.
@@ -815,11 +822,13 @@ impl ConsoleState {
                 }
                 true
             }
-            "disconnect" | "vid_restart" | "god" | "noclip" | "kill" | "status" => {
+            "disconnect" | "vid_restart" | "god" | "noclip" | "kill" | "status" | "stopdemo"
+            | "localservers" | "bindlist" | "unbindall" => {
                 self.host_commands.push(name.to_owned());
                 true
             }
-            "addbot" | "kick" | "give" | "exec" | "writeconfig" | "say" => {
+            "addbot" | "kick" | "give" | "exec" | "writeconfig" | "say" | "demo" | "bind"
+            | "unbind" => {
                 let args = tokens[1..].join(" ");
                 if args.is_empty() {
                     self.host_commands.push(name.to_owned());
@@ -828,8 +837,8 @@ impl ConsoleState {
                 }
                 true
             }
-            "togglemenu" | "localservers" | "globalservers" | "d1" | "nextdemo" | "say_team"
-            | "messagemode" | "messagemode2" => true,
+            "togglemenu" | "globalservers" | "d1" | "nextdemo" | "say_team" | "messagemode"
+            | "messagemode2" => true,
             _ => false,
         }
     }
