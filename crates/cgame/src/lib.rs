@@ -1,6 +1,7 @@
 //! Client-game (`cgame`) QVM host and syscall bridge (`code/client/cl_cgame.c`).
 
 pub mod cg_draw;
+pub mod cg_localents;
 pub mod cg_public;
 pub mod cg_vm;
 pub mod cin;
