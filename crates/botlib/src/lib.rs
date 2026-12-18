@@ -4,6 +4,10 @@ pub mod aas_data;
 pub mod aas_file;
 mod aas_validate;
 pub use aas_validate::AasValidationError;
+pub mod aas_world;
+pub use aas_world::{
+    AasAreaInfo, AasWorld, AasWorldError, AreaId, BspChecksumCheck, MapChecksumMode,
+};
 pub mod crc;
 mod crc_table;
 pub mod genetic;

@@ -43,8 +43,11 @@ Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
 1. **Leaf:** `q_shared.h` constants/types, `q_math.c`, `q_shared.c` string/info
    helpers, `md4.c`, `md5.c`, `huffman.c`, `msg.c` primitives, `botlib` leaf
    utilities (`l_crc`, `l_libvar`, `l_memory`, `l_precomp`, `l_script`,
-   `l_struct`, `l_utils`), plus the AAS v4/v5 header/table reader and typed
-   record decoder (`aas_file.rs`, `aas_data.rs`); AAS routing remains deferred.
+   `l_struct`, `l_utils`), the AAS v4/v5 header/table reader, typed record
+   decoder and validator (`aas_file.rs`, `aas_data.rs`, `aas_validate.rs`),
+   and the queryable `AasWorld` with BSP checksum verification and
+   spatial/face/reachability/flag queries (`aas_world.rs`); AAS routing and
+   entity linking remain deferred.
 2. **Engine utilities:** `cmd.c`, `cvar.c`, `common.c`, `files.c`, `cm_*`
    collision, `net_*`, `vm*`, `qcommon` codecs (`unzip`/`ioapi` via crates).
 3. **Game modules:** shared `bg_*` + `game`/`cgame`/`q3_ui`/`ui` behind the
@@ -139,7 +142,7 @@ slice, and broader gameplay parity. The movement differential evidence is a
 small fixture corpus: its C reference is compiled at test time using Linux
 `cc`/GNU linker tools; asset-backed q3dm1 client movement checks require
 local assets described in `docs/porting/ASSETS.md` and skip when unavailable.
-Other module follow-ups remain: AAS filesystem and `aasworld` loader routing,
+Other module follow-ups remain: AAS routing (`be_aas_route.c`), entity linking,
 `MSG_Copy` convenience, `files.c` full
 search-path/pak VFS and writer functions, `net_ip` socket and hostname
 resolution, remaining `botlib` AI modules, renderer/server/client modules.

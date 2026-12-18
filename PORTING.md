@@ -680,3 +680,59 @@ enabled, with leak detection disabled for the legacy C harness.
 HW21 verification: targeted botlib tests, Clippy, workspace build, and format
 checks pass. Full debug and release workspace suites each report 278 passed,
 zero failed, and zero ignored.
+
+## HW22 — queryable AasWorld and map loading
+
+`crates/botlib/src/aas_world.rs` wraps validated [`AasData`] in [`AasWorld`]
+with `AreaId` (`NonZeroU32` non-zero positive area handle), `AasAreaInfo`,
+`BspChecksumCheck`, `MapChecksumMode`, and `AasWorldError`. Map loading
+(`load_map_from_pak` / `load_map_from_fs`) normalizes map names to
+`maps/<stem>.aas` and verifies the header `bsp_checksum` against
+`Com_BlockChecksum` (`ioq3_qcommon::block_checksum`) of `maps/<stem>.bsp` when
+`MapChecksumMode::VerifyAgainstBsp` is selected.
+
+Ported queries correspond to `be_aas_file.c`, `be_aas_main.c`,
+`be_aas_sample.c`, `be_aas_reach.c`, and `be_aas_route.c`:
+- Point & spatial: `point_area_num` (`AAS_PointAreaNum`), `point_presence_type`
+  (`AAS_PointPresenceType`), `bbox_areas` (`AAS_BBoxAreas` /
+  `AAS_BoxOnPlaneSide2` with C's reverse-of-discovery list order), `trace_areas`
+  (`AAS_TraceAreas`), `presence_type_bounding_box`
+  (`AAS_PresenceTypeBoundingBox`).
+- Area & face metadata: `area`, `area_settings`, `area_cluster`,
+  `area_presence_type`, `area_info` (`AAS_AreaInfo`), `plane`
+  (`AAS_PlaneFromNum`), `face_plane` (`AAS_FacePlane`), `point_inside_face`
+  (`AAS_PointInsideFace`), `area_ground_face` (`AAS_AreaGroundFace`),
+  `area_ground_face_area` (`AAS_AreaGroundFaceArea` + `AAS_FaceArea`).
+- Reachabilities, clusters & flags: `area_reachabilities` (borrowed slice),
+  `area_reachability_count` (`AAS_AreaReachability`), `reachability`,
+  `cluster_portals` (borrowed slice), all 11 area flag/content predicates
+  (`area_crouch`, `area_swim`, `area_liquid`, `area_lava`, `area_slime`,
+  `area_grounded`, `area_ladder`, `area_jump_pad`, `area_teleporter`,
+  `area_cluster_portal`, `area_do_not_enter`), `travel_flag_for_type`
+  (`AAS_TravelFlagForType`), and `project_point_onto_vector`
+  (`AAS_ProjectPointOntoVector`).
+
+Recorded divergences & C quirks:
+- `presence_type_bounding_box` returns `Option` instead of C's `PRT_FATAL` log +
+  crouch fallback for unknown presence types.
+- `bbox_areas` and `trace_areas` return an empty `Vec` when `max_areas == 0`
+  instead of C's unconditional write to `areas[0]`.
+- `area_ground_face_area` safely skips faces with `< 3` edges (`0.0`) and
+  accumulates in `f32`.
+- `AAS_PointReachabilityAreaIndex` remains deferred; note the C source bug in
+  `be_aas_sample.c:287-291` where overwriting `cluster = portals[-cluster].frontcluster`
+  causes a negative-index read `portals[-cluster]` on the following line for
+  portal areas.
+
+HW22 verification:
+- `cargo fmt --all -- --check`: clean; `cargo clippy --offline --all-targets --all-features`: 0 warnings.
+- Full debug and release workspace suites each passed **285 passed, 0 failed, 0 ignored**.
+- Differential C probe (`crates/botlib/tests/aas_world_diff.rs` against
+  `be_aas_sample.c`, `be_aas_file.c`, `be_aas_reach.c`, `be_aas_route.c`,
+  `be_aas_main.c`, `q_math.c`): **244** synthetic + **1,562** real `q3dm1.aas` =
+  **1,806 comparisons, 0 differences**.
+- Local PK3 corpus: **38** maps verified against companion `.bsp`
+  `Com_BlockChecksum` (`MapChecksumMode::VerifyAgainstBsp`); `q3ctf5.aas`
+  verified `MissingBsp` and `MapChecksumMode::Ignore` load.
+- C reference probe (`aas_world_ref.c`) compiled and executed against `q3dm1.aas`
+  under ASan + UBSan + LSan with exit code 0.
