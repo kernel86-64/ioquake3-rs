@@ -568,7 +568,12 @@ pub fn load_image_from_fs(
     Ok(None)
 }
 
-fn decode_rgba_image(bytes: &[u8]) -> Result<RgbaImageData, ImageLoadError> {
+/// Decode raw `.tga`, `.jpg`, `.jpeg`, or `.png` image bytes into [`RgbaImageData`].
+///
+/// # Errors
+///
+/// Returns [`ImageLoadError::Decode`] if the bytes cannot be decoded.
+pub fn decode_rgba_image(bytes: &[u8]) -> Result<RgbaImageData, ImageLoadError> {
     let format = image::guess_format(bytes).unwrap_or(image::ImageFormat::Tga);
     let dynamic = image::load_from_memory_with_format(bytes, format)?;
     let rgba8 = dynamic.to_rgba8();
