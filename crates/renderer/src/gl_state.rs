@@ -1,7 +1,7 @@
 //! OpenGL 1.x state machine, texture uploader, and backend draw executor
 //! (`code/renderergl1/tr_backend.c`, `tr_shade.c`, `tr_image.c`, `tr_init.c`).
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 
 use crate::image_proc::{RgbaImageData, build_mip_chain};
 use crate::shader::{
@@ -116,6 +116,14 @@ pub const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
 // Multitexture unit identifiers
 pub const GL_TEXTURE0: u32 = 0x84c0;
 pub const GL_TEXTURE1: u32 = 0x84c1;
+
+// Driver string and capability query enums (`glGetString` / `glGetIntegerv`)
+pub const GL_MAX_TEXTURE_SIZE: u32 = 0x0d33;
+pub const GL_VENDOR: u32 = 0x1f00;
+pub const GL_RENDERER: u32 = 0x1f01;
+pub const GL_VERSION: u32 = 0x1f02;
+pub const GL_EXTENSIONS: u32 = 0x1f03;
+pub const GL_MAX_TEXTURE_UNITS: u32 = 0x84e2;
 
 /// Initial cached `GLS_*` state bits matching `GL_SetDefaultState` in `tr_init.c`.
 pub const INITIAL_GL_STATE_BITS: u32 = GLS_DEPTHTEST_DISABLE | GLS_DEPTHMASK_TRUE;
@@ -283,6 +291,8 @@ unsafe extern "C" {
         type_: u32,
         pixels: *mut c_void,
     );
+    fn glGetString(name: u32) -> *const u8;
+    fn glGetIntegerv(pname: u32, params: *mut c_int);
 }
 
 const fn texture_unit_enum(unit: u32) -> u32 {
@@ -305,6 +315,17 @@ fn gl_enum_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(0)
 }
 
+/// Queried OpenGL driver strings and hardware limits from an active context.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GlDriverInfo {
+    pub vendor: String,
+    pub renderer: String,
+    pub version: String,
+    pub extensions: String,
+    pub max_texture_size: i32,
+    pub max_texture_units: i32,
+}
+
 /// Real OpenGL 1.x backend forwarding [`GlApi`] calls to the linked system `libGL`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemGl;
@@ -313,6 +334,90 @@ impl SystemGl {
     /// Create a handle to the system OpenGL entry points.
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Query a NUL-terminated OpenGL string (`GL_VENDOR`, `GL_RENDERER`,
+    /// `GL_VERSION`, `GL_EXTENSIONS`) from the current OpenGL context.
+    ///
+    /// Returns an empty string if `glGetString` returns null (for example when
+    /// no OpenGL context is current).
+    #[must_use]
+    pub fn get_string(&self, name: u32) -> String {
+        // SAFETY: `glGetString` takes a scalar GLenum and returns either NULL or a
+        // static, NUL-terminated string owned by the GL implementation.
+        let ptr = unsafe { glGetString(name) };
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: `ptr` is non-null and points to a valid NUL-terminated string
+        // returned by `glGetString` for the active GL context.
+        let cstr = unsafe { CStr::from_ptr(ptr.cast::<c_char>()) };
+        cstr.to_string_lossy().into_owned()
+    }
+
+    /// Query a single scalar integer parameter via `glGetIntegerv`
+    /// (`GL_MAX_TEXTURE_SIZE`, `GL_MAX_TEXTURE_UNITS`, etc.).
+    #[must_use]
+    pub fn get_integer(&self, pname: u32) -> i32 {
+        let mut value: c_int = 0;
+        // SAFETY: `value` is a valid writable `c_int` pointer for single-value
+        // `glGetIntegerv` queries (`GL_MAX_TEXTURE_SIZE`, `GL_MAX_TEXTURE_UNITS`).
+        unsafe {
+            glGetIntegerv(pname, &raw mut value);
+        }
+        value
+    }
+
+    /// Query `GL_VENDOR` from the current OpenGL context.
+    #[must_use]
+    pub fn vendor_string(&self) -> String {
+        self.get_string(GL_VENDOR)
+    }
+
+    /// Query `GL_RENDERER` from the current OpenGL context (trimming any trailing
+    /// newline, matching `GLimp_Init` in `code/sdl/sdl_glimp.c`).
+    #[must_use]
+    pub fn renderer_string(&self) -> String {
+        self.get_string(GL_RENDERER)
+            .trim_end_matches('\n')
+            .to_owned()
+    }
+
+    /// Query `GL_VERSION` from the current OpenGL context.
+    #[must_use]
+    pub fn version_string(&self) -> String {
+        self.get_string(GL_VERSION)
+    }
+
+    /// Query `GL_EXTENSIONS` from the current OpenGL context.
+    #[must_use]
+    pub fn extensions_string(&self) -> String {
+        self.get_string(GL_EXTENSIONS)
+    }
+
+    /// Query `GL_MAX_TEXTURE_SIZE` from the current OpenGL context (clamped to `>= 0`).
+    #[must_use]
+    pub fn max_texture_size(&self) -> i32 {
+        self.get_integer(GL_MAX_TEXTURE_SIZE).max(0)
+    }
+
+    /// Query `GL_MAX_TEXTURE_UNITS` from the current OpenGL context (clamped to `>= 0`).
+    #[must_use]
+    pub fn max_texture_units(&self) -> i32 {
+        self.get_integer(GL_MAX_TEXTURE_UNITS).max(0)
+    }
+
+    /// Query all standard OpenGL driver strings and texture limits in one call.
+    #[must_use]
+    pub fn query_driver_info(&self) -> GlDriverInfo {
+        GlDriverInfo {
+            vendor: self.vendor_string(),
+            renderer: self.renderer_string(),
+            version: self.version_string(),
+            extensions: self.extensions_string(),
+            max_texture_size: self.max_texture_size(),
+            max_texture_units: self.max_texture_units(),
+        }
     }
 }
 

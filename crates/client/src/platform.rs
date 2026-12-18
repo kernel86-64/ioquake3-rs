@@ -21,7 +21,7 @@ use ioq3_game::bg_public::{
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::server_browser::ServerBrowserState;
-use ioq3_q3ui::ui_vm::{UiBackgroundTrackEvent, UiVmHost, UiVmRuntime};
+use ioq3_q3ui::ui_vm::{UiBackgroundTrackEvent, UiGlConfig, UiVmHost, UiVmRuntime};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 use ioq3_qcommon::msg::UserCmd;
@@ -29,7 +29,7 @@ use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
-use ioq3_renderer::gl_state::SystemGl;
+use ioq3_renderer::gl_state::{GlDriverInfo, SystemGl};
 use ioq3_renderer::{
     Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity, RefEntityType,
     RefExport, SkyRenderMode, StereoFrame,
@@ -67,9 +67,17 @@ use crate::world_sim::{
 
 const SDL_INIT_VIDEO: u32 = 0x20;
 const SDL_INIT_EVENTS: u32 = 0x4000;
+const SDL_WINDOW_FULLSCREEN: u32 = 0x1;
 const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
+const SDL_GL_RED_SIZE: c_int = 0;
+const SDL_GL_GREEN_SIZE: c_int = 1;
+const SDL_GL_BLUE_SIZE: c_int = 2;
+const SDL_GL_ALPHA_SIZE: c_int = 3;
+const SDL_GL_DEPTH_SIZE: c_int = 6;
+const SDL_GL_STENCIL_SIZE: c_int = 7;
+const SDL_GL_STEREO: c_int = 12;
 const SDL_QUIT: u32 = 0x100;
 const SDL_KEYDOWN: u32 = 0x300;
 const SDL_KEYUP: u32 = 0x301;
@@ -237,7 +245,9 @@ unsafe extern "C" {
     fn SDL_GL_DeleteContext(context: *mut c_void);
     fn SDL_GL_MakeCurrent(window: *mut c_void, context: *mut c_void) -> c_int;
     fn SDL_GL_SetSwapInterval(interval: c_int) -> c_int;
+    fn SDL_GL_GetAttribute(attr: c_int, value: *mut c_int) -> c_int;
     fn SDL_GL_SwapWindow(window: *mut c_void);
+    fn SDL_GetWindowFlags(window: *mut c_void) -> u32;
     fn SDL_PollEvent(event: *mut SdlEvent) -> c_int;
     fn SDL_Delay(ms: u32);
     fn SDL_GetKeyboardState(numkeys: *mut c_int) -> *const u8;
@@ -376,6 +386,7 @@ struct ClientSubsystems {
     last_usercmd: UserCmd,
     server_browser: ServerBrowserNet,
     fallback_browser_state: ServerBrowserState,
+    gl_config: UiGlConfig,
 }
 
 impl ClientSubsystems {
@@ -387,6 +398,7 @@ impl ClientSubsystems {
             last_usercmd: UserCmd::default(),
             server_browser: ServerBrowserNet::new(),
             fallback_browser_state: ServerBrowserState::new(),
+            gl_config: UiGlConfig::default(),
         }
     }
 
@@ -1167,7 +1179,141 @@ fn scale_ui_mouse_delta(delta_x: i32, delta_y: i32, width: i32, height: i32) -> 
     )
 }
 
-fn open_ui_runtime(paks: &PakSet, width: i32, height: i32) -> Option<UiVmRuntime<'_>> {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SdlPixelFormat {
+    red_bits: i32,
+    green_bits: i32,
+    blue_bits: i32,
+    alpha_bits: i32,
+    depth_bits: i32,
+    stencil_bits: i32,
+    stereo_enabled: bool,
+}
+
+fn sdl_gl_attribute(attr: c_int) -> i32 {
+    let mut value: c_int = 0;
+    // SAFETY: `value` is a valid writable `c_int` pointer for `SDL_GL_GetAttribute`.
+    let rc = unsafe { SDL_GL_GetAttribute(attr, &raw mut value) };
+    if rc == 0 { value.max(0) } else { 0 }
+}
+
+fn query_sdl_pixel_format() -> SdlPixelFormat {
+    SdlPixelFormat {
+        red_bits: sdl_gl_attribute(SDL_GL_RED_SIZE),
+        green_bits: sdl_gl_attribute(SDL_GL_GREEN_SIZE),
+        blue_bits: sdl_gl_attribute(SDL_GL_BLUE_SIZE),
+        alpha_bits: sdl_gl_attribute(SDL_GL_ALPHA_SIZE),
+        depth_bits: sdl_gl_attribute(SDL_GL_DEPTH_SIZE),
+        stencil_bits: sdl_gl_attribute(SDL_GL_STENCIL_SIZE),
+        stereo_enabled: sdl_gl_attribute(SDL_GL_STEREO) != 0,
+    }
+}
+
+fn has_gl_extension(extensions: &str, name: &str) -> bool {
+    extensions.split_whitespace().any(|ext| ext == name)
+}
+
+fn window_aspect_ratio(width: i32, height: i32) -> f32 {
+    let w = f32::from(u16::try_from(width.max(1)).unwrap_or(u16::MAX));
+    let h = f32::from(u16::try_from(height.max(1)).unwrap_or(u16::MAX));
+    w / h
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowDisplayMode {
+    Windowed,
+    Fullscreen,
+}
+
+fn build_ui_gl_config(
+    driver: GlDriverInfo,
+    pixel_format: SdlPixelFormat,
+    width: i32,
+    height: i32,
+    display_mode: WindowDisplayMode,
+) -> UiGlConfig {
+    let color_bits = pixel_format
+        .red_bits
+        .saturating_add(pixel_format.green_bits)
+        .saturating_add(pixel_format.blue_bits)
+        .saturating_add(pixel_format.alpha_bits);
+    let texture_compression = if has_gl_extension(&driver.extensions, "GL_ARB_texture_compression")
+        && has_gl_extension(&driver.extensions, "GL_EXT_texture_compression_s3tc")
+    {
+        2
+    } else {
+        i32::from(has_gl_extension(&driver.extensions, "GL_S3_s3tc"))
+    };
+    let texture_env_add_available = has_gl_extension(&driver.extensions, "GL_EXT_texture_env_add");
+
+    UiGlConfig {
+        renderer_string: driver.renderer,
+        vendor_string: driver.vendor,
+        version_string: driver.version,
+        extensions_string: driver.extensions,
+        max_texture_size: driver.max_texture_size,
+        num_texture_units: driver.max_texture_units,
+        color_bits,
+        depth_bits: pixel_format.depth_bits,
+        stencil_bits: pixel_format.stencil_bits,
+        driver_type: 0,
+        hardware_type: 0,
+        device_supports_gamma: true,
+        texture_compression,
+        texture_env_add_available,
+        vid_width: width,
+        vid_height: height,
+        window_aspect: window_aspect_ratio(width, height),
+        display_frequency: 0,
+        is_fullscreen: display_mode == WindowDisplayMode::Fullscreen,
+        stereo_enabled: pixel_format.stereo_enabled,
+        smp_active: false,
+    }
+}
+
+fn query_gl_config(window_ptr: *mut c_void, width: i32, height: i32) -> UiGlConfig {
+    let driver = SystemGl::new().query_driver_info();
+    let pixel_format = query_sdl_pixel_format();
+    // SAFETY: `window_ptr` is a live SDL_Window returned by `SDL_CreateWindow`.
+    let flags = unsafe { SDL_GetWindowFlags(window_ptr) };
+    let display_mode = if flags & SDL_WINDOW_FULLSCREEN != 0 {
+        WindowDisplayMode::Fullscreen
+    } else {
+        WindowDisplayMode::Windowed
+    };
+    build_ui_gl_config(driver, pixel_format, width, height, display_mode)
+}
+
+fn format_gfxinfo(cfg: &UiGlConfig) -> String {
+    let mode_str = if cfg.is_fullscreen {
+        "fullscreen"
+    } else {
+        "windowed"
+    };
+    let hz_str = if cfg.display_frequency > 0 {
+        cfg.display_frequency.to_string()
+    } else {
+        "N/A".to_owned()
+    };
+    format!(
+        "GL_VENDOR: {}\nGL_RENDERER: {}\nGL_VERSION: {}\nGL_EXTENSIONS: {}\nGL_MAX_TEXTURE_SIZE: {}\nGL_MAX_TEXTURE_UNITS_ARB: {}\nPIXELFORMAT: color({}-bits) Z({}-bit) stencil({}-bits)\nMODE: {} x {} {} hz:{}\n",
+        cfg.vendor_string,
+        cfg.renderer_string,
+        cfg.version_string,
+        cfg.extensions_string,
+        cfg.max_texture_size,
+        cfg.num_texture_units,
+        cfg.color_bits,
+        cfg.depth_bits,
+        cfg.stencil_bits,
+        cfg.vid_width,
+        cfg.vid_height,
+        mode_str,
+        hz_str,
+    )
+}
+
+fn open_ui_runtime(paks: &PakSet, gl_config: UiGlConfig) -> Option<UiVmRuntime<'_>> {
     let qvm = match paks.read_file("vm/ui.qvm") {
         Ok(Some(qvm)) => qvm,
         Ok(None) => {
@@ -1186,7 +1332,7 @@ fn open_ui_runtime(paks: &PakSet, width: i32, height: i32) -> Option<UiVmRuntime
             return None;
         }
     };
-    runtime.set_vid_size(width, height);
+    runtime.set_gl_config(gl_config);
     runtime.set_time_ms(1000);
     match runtime.api_version() {
         Ok(version) => eprintln!("ioquake3: ui.qvm API version {version}"),
@@ -2017,8 +2163,14 @@ fn apply_extended_host_command(
             if renderer.picmip() == prev_picmip {
                 let _ = renderer.reload_picmip_textures();
             }
+            let is_fullscreen = console.cvar_int("r_fullscreen") != 0;
+            sub.gl_config.vid_width = width_i32;
+            sub.gl_config.vid_height = height_i32;
+            sub.gl_config.window_aspect = window_aspect_ratio(width_i32, height_i32);
+            sub.gl_config.is_fullscreen = is_fullscreen;
             if let Some(runtime) = ui_runtime.as_mut() {
                 sync_console_cvars_to_host(console, &mut runtime.host);
+                runtime.set_gl_config(sub.gl_config.clone());
             }
             match renderer.load_world_bytes(&map_world.bsp_bytes) {
                 Ok(()) => console.print(&format!(
@@ -2031,6 +2183,7 @@ fn apply_extended_host_command(
                 Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
             }
         }
+        "gfxinfo" => console.print(&format_gfxinfo(&sub.gl_config)),
         "status" => print_status_report(map_world, session, sub, console),
         "exec" => {
             if rest.is_empty() {
@@ -2279,9 +2432,11 @@ pub(crate) fn run_window(
 
     let mut audio = ClientAudio::open(paks);
     let mut sub = ClientSubsystems::new();
+    let gl_config = query_gl_config(window_ptr, width_i32, height_i32);
+    sub.gl_config = gl_config.clone();
 
     let mut ui_runtime = if config.ui_enabled {
-        open_ui_runtime(paks, width_i32, height_i32)
+        open_ui_runtime(paks, gl_config)
     } else {
         None
     };
@@ -3799,7 +3954,13 @@ mod tests {
             return;
         }
         let paks = PakSet::open(basedir).expect("open baseq3 pak set");
-        let mut runtime = open_ui_runtime(&paks, 1280, 720).expect("open vm/ui.qvm runtime");
+        let gl_config = UiGlConfig {
+            vid_width: 1280,
+            vid_height: 720,
+            window_aspect: 1280.0 / 720.0,
+            ..UiGlConfig::default()
+        };
+        let mut runtime = open_ui_runtime(&paks, gl_config).expect("open vm/ui.qvm runtime");
         let mut audio = ClientAudio::open_headless(Some(&paks));
         let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
@@ -3906,5 +4067,71 @@ mod tests {
         // Subsequent console -> host sync pushes `r_picmip = 5` into the UI host cleanly.
         sync_console_cvars_to_host(&console, &mut host);
         assert_eq!(host.cvars.get("r_picmip").map(|c| c.integer), Some(5));
+    }
+
+    #[test]
+    fn build_ui_gl_config_and_format_gfxinfo_populate_all_driver_fields() {
+        let driver = GlDriverInfo {
+            vendor: "Mesa".to_owned(),
+            renderer: "llvmpipe (LLVM 18.1, 256 bits)".to_owned(),
+            version: "4.5 (Compatibility Profile) Mesa 24.2".to_owned(),
+            extensions: "GL_ARB_multitexture GL_ARB_texture_compression GL_EXT_texture_compression_s3tc GL_EXT_texture_env_add"
+                .to_owned(),
+            max_texture_size: 16_384,
+            max_texture_units: 8,
+        };
+        let pixel_format = SdlPixelFormat {
+            red_bits: 8,
+            green_bits: 8,
+            blue_bits: 8,
+            alpha_bits: 8,
+            depth_bits: 24,
+            stencil_bits: 8,
+            stereo_enabled: false,
+        };
+
+        let cfg = build_ui_gl_config(driver, pixel_format, 1280, 720, WindowDisplayMode::Windowed);
+        assert_eq!(cfg.vendor_string, "Mesa");
+        assert_eq!(cfg.renderer_string, "llvmpipe (LLVM 18.1, 256 bits)");
+        assert_eq!(cfg.version_string, "4.5 (Compatibility Profile) Mesa 24.2");
+        assert_eq!(cfg.max_texture_size, 16_384);
+        assert_eq!(cfg.num_texture_units, 8);
+        assert_eq!(cfg.color_bits, 32);
+        assert_eq!(cfg.depth_bits, 24);
+        assert_eq!(cfg.stencil_bits, 8);
+        assert_eq!(cfg.driver_type, 0);
+        assert_eq!(cfg.hardware_type, 0);
+        assert!(cfg.device_supports_gamma, "gamma support enabled");
+        assert_eq!(cfg.texture_compression, 2, "TC_S3TC_ARB detected");
+        assert!(
+            cfg.texture_env_add_available,
+            "GL_EXT_texture_env_add detected"
+        );
+        assert_eq!(cfg.vid_width, 1280);
+        assert_eq!(cfg.vid_height, 720);
+        assert!((cfg.window_aspect - (1280.0 / 720.0)).abs() < 1e-6);
+        assert!(!cfg.is_fullscreen, "windowed flag preserved");
+
+        let report = format_gfxinfo(&cfg);
+        assert!(
+            report.contains("GL_VENDOR: Mesa\n"),
+            "gfxinfo includes vendor: {report}"
+        );
+        assert!(
+            report.contains("GL_RENDERER: llvmpipe (LLVM 18.1, 256 bits)\n"),
+            "gfxinfo includes renderer: {report}"
+        );
+        assert!(
+            report.contains("GL_MAX_TEXTURE_SIZE: 16384\n"),
+            "gfxinfo includes max texture size: {report}"
+        );
+        assert!(
+            report.contains("PIXELFORMAT: color(32-bits) Z(24-bit) stencil(8-bits)\n"),
+            "gfxinfo includes pixelformat: {report}"
+        );
+        assert!(
+            report.contains("MODE: 1280 x 720 windowed hz:N/A\n"),
+            "gfxinfo includes mode: {report}"
+        );
     }
 }

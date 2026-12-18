@@ -4,17 +4,17 @@
 use ioq3_renderer::gl_state::{
     DEPTH_HACK_FAR, DepthRangeMode, DepthWrite, GL_ALPHA_TEST, GL_BACK, GL_BLEND, GL_CLAMP_TO_EDGE,
     GL_CLIP_PLANE0, GL_COLOR_BUFFER_BIT, GL_COMBINE, GL_COMBINE_RGB, GL_CULL_FACE,
-    GL_DEPTH_BUFFER_BIT, GL_DEPTH_TEST, GL_DST_ALPHA, GL_DST_COLOR, GL_EQUAL, GL_FILL, GL_FRONT,
-    GL_FRONT_AND_BACK, GL_GEQUAL, GL_GREATER, GL_LEQUAL, GL_LESS, GL_LINE, GL_LINEAR,
-    GL_LINEAR_MIPMAP_LINEAR, GL_MODELVIEW, GL_MODULATE, GL_ONE, GL_ONE_MINUS_DST_ALPHA,
-    GL_ONE_MINUS_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_OPERAND0_RGB,
-    GL_OPERAND1_RGB, GL_POLYGON_OFFSET_FILL, GL_PREVIOUS, GL_PROJECTION, GL_REPEAT, GL_RGB_SCALE,
-    GL_SCISSOR_TEST, GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SRC_ALPHA, GL_SRC_ALPHA_SATURATE,
-    GL_SRC_COLOR, GL_TEXTURE, GL_TEXTURE_2D, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
-    GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
-    GL_UNPACK_ALIGNMENT, GL_ZERO, GLS_2D_STATE_BITS, GlApi, GlCall, GlStateTracker,
-    INITIAL_GL_STATE_BITS, MipmapFilter, MockGl, PolygonOffsetMode, SystemGl, TextureWrapMode,
-    WindingMode,
+    GL_DEPTH_BUFFER_BIT, GL_DEPTH_TEST, GL_DST_ALPHA, GL_DST_COLOR, GL_EQUAL, GL_EXTENSIONS,
+    GL_FILL, GL_FRONT, GL_FRONT_AND_BACK, GL_GEQUAL, GL_GREATER, GL_LEQUAL, GL_LESS, GL_LINE,
+    GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_UNITS, GL_MODELVIEW,
+    GL_MODULATE, GL_ONE, GL_ONE_MINUS_DST_ALPHA, GL_ONE_MINUS_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA,
+    GL_ONE_MINUS_SRC_COLOR, GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_POLYGON_OFFSET_FILL, GL_PREVIOUS,
+    GL_PROJECTION, GL_RENDERER, GL_REPEAT, GL_RGB_SCALE, GL_SCISSOR_TEST, GL_SOURCE0_RGB,
+    GL_SOURCE1_RGB, GL_SRC_ALPHA, GL_SRC_ALPHA_SATURATE, GL_SRC_COLOR, GL_TEXTURE, GL_TEXTURE_2D,
+    GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
+    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_UNPACK_ALIGNMENT, GL_VENDOR, GL_VERSION, GL_ZERO,
+    GLS_2D_STATE_BITS, GlApi, GlCall, GlStateTracker, INITIAL_GL_STATE_BITS, MipmapFilter, MockGl,
+    PolygonOffsetMode, SystemGl, TextureWrapMode, WindingMode,
 };
 use ioq3_renderer::image_proc::{RgbaImageData, build_mip_chain};
 use ioq3_renderer::shader::{
@@ -1212,5 +1212,42 @@ fn system_gl_safe_guards_reject_invalid_inputs_without_gl_context() {
     assert!(
         gl.read_pixels_rgba(0, 0, i32::MAX, i32::MAX).is_empty(),
         "overflowing read_pixels_rgba dimensions must return empty Vec safely"
+    );
+}
+
+#[test]
+fn system_gl_driver_info_constants_and_no_context_fallback() {
+    assert_eq!(GL_VENDOR, 0x1f00, "GL_VENDOR enum matches OpenGL spec");
+    assert_eq!(GL_RENDERER, 0x1f01, "GL_RENDERER enum matches OpenGL spec");
+    assert_eq!(GL_VERSION, 0x1f02, "GL_VERSION enum matches OpenGL spec");
+    assert_eq!(
+        GL_EXTENSIONS, 0x1f03,
+        "GL_EXTENSIONS enum matches OpenGL spec"
+    );
+    assert_eq!(
+        GL_MAX_TEXTURE_SIZE, 0x0d33,
+        "GL_MAX_TEXTURE_SIZE enum matches OpenGL spec"
+    );
+    assert_eq!(
+        GL_MAX_TEXTURE_UNITS, 0x84e2,
+        "GL_MAX_TEXTURE_UNITS enum matches OpenGL spec"
+    );
+
+    // Without a current GL context, glGetString returns NULL and glGetIntegerv leaves 0.
+    let info = SystemGl::new().query_driver_info();
+    assert_eq!(info.vendor, "", "vendor is empty without GL context");
+    assert_eq!(info.renderer, "", "renderer is empty without GL context");
+    assert_eq!(info.version, "", "version is empty without GL context");
+    assert_eq!(
+        info.extensions, "",
+        "extensions is empty without GL context"
+    );
+    assert!(
+        info.max_texture_size >= 0,
+        "max_texture_size is clamped non-negative"
+    );
+    assert!(
+        info.max_texture_units >= 0,
+        "max_texture_units is clamped non-negative"
     );
 }

@@ -53,6 +53,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "echo",
     "exec",
     "exit",
+    "gfxinfo",
     "give",
     "globalservers",
     "god",
@@ -858,8 +859,8 @@ impl ConsoleState {
                 }
                 true
             }
-            "disconnect" | "vid_restart" | "god" | "noclip" | "kill" | "status" | "stopdemo"
-            | "stopmusic" | "localservers" | "bindlist" | "unbindall" => {
+            "disconnect" | "vid_restart" | "gfxinfo" | "god" | "noclip" | "kill" | "status"
+            | "stopdemo" | "stopmusic" | "localservers" | "bindlist" | "unbindall" => {
                 self.host_commands.push(name.to_owned());
                 true
             }
@@ -1416,6 +1417,7 @@ mod tests {
         console.execute_line("/noclip");
         console.execute_line("/give all");
         console.execute_line("/vid_restart");
+        console.execute_line("/gfxinfo");
         console.execute_line("/writeconfig q3config.cfg");
         console.execute_line("/exec autoexec.cfg");
         let queued = console.drain_host_commands();
@@ -1428,6 +1430,7 @@ mod tests {
                 "noclip",
                 "give all",
                 "vid_restart",
+                "gfxinfo",
                 "writeconfig q3config.cfg",
                 "exec autoexec.cfg",
             ]

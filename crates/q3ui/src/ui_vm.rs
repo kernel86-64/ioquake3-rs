@@ -37,6 +37,94 @@ pub struct CvarValue {
     pub integer: i32,
 }
 
+/// Byte size of authentic ioquake3 `glconfig_t` (`code/renderercommon/tr_types.h`).
+pub const GLCONFIG_STRUCT_SIZE: usize = 11_332;
+/// `MAX_STRING_CHARS` (`code/qcommon/q_shared.h`).
+const GLCONFIG_STRING_LEN: usize = 1_024;
+/// `BIG_INFO_STRING` (`code/qcommon/q_shared.h`).
+const GLCONFIG_EXTENSIONS_LEN: usize = 8_192;
+
+const GLCONFIG_OFF_RENDERER: usize = 0;
+const GLCONFIG_OFF_VENDOR: usize = 1_024;
+const GLCONFIG_OFF_VERSION: usize = 2_048;
+const GLCONFIG_OFF_EXTENSIONS: usize = 3_072;
+const GLCONFIG_OFF_MAX_TEXTURE_SIZE: usize = 11_264;
+const GLCONFIG_OFF_NUM_TEXTURE_UNITS: usize = 11_268;
+const GLCONFIG_OFF_COLOR_BITS: usize = 11_272;
+const GLCONFIG_OFF_DEPTH_BITS: usize = 11_276;
+const GLCONFIG_OFF_STENCIL_BITS: usize = 11_280;
+const GLCONFIG_OFF_DRIVER_TYPE: usize = 11_284;
+const GLCONFIG_OFF_HARDWARE_TYPE: usize = 11_288;
+const GLCONFIG_OFF_DEVICE_SUPPORTS_GAMMA: usize = 11_292;
+const GLCONFIG_OFF_TEXTURE_COMPRESSION: usize = 11_296;
+const GLCONFIG_OFF_TEXTURE_ENV_ADD_AVAILABLE: usize = 11_300;
+const GLCONFIG_OFF_VID_WIDTH: usize = 11_304;
+const GLCONFIG_OFF_VID_HEIGHT: usize = 11_308;
+const GLCONFIG_OFF_WINDOW_ASPECT: usize = 11_312;
+const GLCONFIG_OFF_DISPLAY_FREQUENCY: usize = 11_316;
+const GLCONFIG_OFF_IS_FULLSCREEN: usize = 11_320;
+const GLCONFIG_OFF_STEREO_ENABLED: usize = 11_324;
+const GLCONFIG_OFF_SMP_ACTIVE: usize = 11_328;
+
+/// OpenGL driver configuration serialized for `UI_GETGLCONFIG` (syscall 43),
+/// matching authentic ioquake3 `glconfig_t` (`code/renderercommon/tr_types.h`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors authentic ioquake3 glconfig_t qboolean fields"
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiGlConfig {
+    pub renderer_string: String,
+    pub vendor_string: String,
+    pub version_string: String,
+    pub extensions_string: String,
+    pub max_texture_size: i32,
+    pub num_texture_units: i32,
+    pub color_bits: i32,
+    pub depth_bits: i32,
+    pub stencil_bits: i32,
+    pub driver_type: i32,
+    pub hardware_type: i32,
+    pub device_supports_gamma: bool,
+    pub texture_compression: i32,
+    pub texture_env_add_available: bool,
+    pub vid_width: i32,
+    pub vid_height: i32,
+    pub window_aspect: f32,
+    pub display_frequency: i32,
+    pub is_fullscreen: bool,
+    pub stereo_enabled: bool,
+    pub smp_active: bool,
+}
+
+impl Default for UiGlConfig {
+    fn default() -> Self {
+        Self {
+            renderer_string: String::new(),
+            vendor_string: String::new(),
+            version_string: String::new(),
+            extensions_string: String::new(),
+            max_texture_size: 0,
+            num_texture_units: 0,
+            color_bits: 0,
+            depth_bits: 0,
+            stencil_bits: 0,
+            driver_type: 0,
+            hardware_type: 0,
+            device_supports_gamma: false,
+            texture_compression: 0,
+            texture_env_add_available: false,
+            vid_width: 640,
+            vid_height: 480,
+            window_aspect: 640.0 / 480.0,
+            display_frequency: 0,
+            is_fullscreen: false,
+            stereo_enabled: false,
+            smp_active: false,
+        }
+    }
+}
+
 /// Captured `UI_S_STARTBACKGROUNDTRACK` / `UI_S_STOPBACKGROUNDTRACK` syscall event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiBackgroundTrackEvent {
@@ -62,8 +150,7 @@ pub struct UiVmHost {
     pub catcher: i32,
     pub overstrike: i32,
     pub time_ms: i32,
-    pub vid_width: i32,
-    pub vid_height: i32,
+    pub gl_config: UiGlConfig,
     pub argv: Vec<Vec<u8>>,
     pub unhandled: Vec<i32>,
     pub keys_down: HashSet<i32>,
@@ -193,6 +280,94 @@ fn write_str(image: &mut [u8], ptr: i32, mask: u32, cap: i32, text: &str) {
     write_bytes(image, ptr, mask, &bytes);
 }
 
+fn write_cstr_slot(dst: &mut [u8], text: &str) {
+    if dst.is_empty() {
+        return;
+    }
+    let max_len = dst.len() - 1;
+    let bytes = text.as_bytes();
+    let copy_len = bytes.len().min(max_len);
+    dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    dst[copy_len] = 0;
+}
+
+fn aspect_ratio(width: i32, height: i32) -> f32 {
+    let w = f32::from(u16::try_from(width.max(1)).unwrap_or(u16::MAX));
+    let h = f32::from(u16::try_from(height.max(1)).unwrap_or(u16::MAX));
+    w / h
+}
+
+fn write_glconfig(image: &mut [u8], ptr: i32, mask: u32, cfg: &UiGlConfig) {
+    if ptr == 0 {
+        return;
+    }
+    let base = masked(ptr, mask);
+    let Some(slot) = image.get_mut(base..base.saturating_add(GLCONFIG_STRUCT_SIZE)) else {
+        return;
+    };
+    slot.fill(0);
+
+    write_cstr_slot(
+        &mut slot[GLCONFIG_OFF_RENDERER..GLCONFIG_OFF_RENDERER + GLCONFIG_STRING_LEN],
+        &cfg.renderer_string,
+    );
+    write_cstr_slot(
+        &mut slot[GLCONFIG_OFF_VENDOR..GLCONFIG_OFF_VENDOR + GLCONFIG_STRING_LEN],
+        &cfg.vendor_string,
+    );
+    write_cstr_slot(
+        &mut slot[GLCONFIG_OFF_VERSION..GLCONFIG_OFF_VERSION + GLCONFIG_STRING_LEN],
+        &cfg.version_string,
+    );
+    write_cstr_slot(
+        &mut slot[GLCONFIG_OFF_EXTENSIONS..GLCONFIG_OFF_EXTENSIONS + GLCONFIG_EXTENSIONS_LEN],
+        &cfg.extensions_string,
+    );
+
+    let put_i32 = |buf: &mut [u8], off: usize, val: i32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+
+    put_i32(slot, GLCONFIG_OFF_MAX_TEXTURE_SIZE, cfg.max_texture_size);
+    put_i32(slot, GLCONFIG_OFF_NUM_TEXTURE_UNITS, cfg.num_texture_units);
+    put_i32(slot, GLCONFIG_OFF_COLOR_BITS, cfg.color_bits);
+    put_i32(slot, GLCONFIG_OFF_DEPTH_BITS, cfg.depth_bits);
+    put_i32(slot, GLCONFIG_OFF_STENCIL_BITS, cfg.stencil_bits);
+    put_i32(slot, GLCONFIG_OFF_DRIVER_TYPE, cfg.driver_type);
+    put_i32(slot, GLCONFIG_OFF_HARDWARE_TYPE, cfg.hardware_type);
+    put_i32(
+        slot,
+        GLCONFIG_OFF_DEVICE_SUPPORTS_GAMMA,
+        i32::from(cfg.device_supports_gamma),
+    );
+    put_i32(
+        slot,
+        GLCONFIG_OFF_TEXTURE_COMPRESSION,
+        cfg.texture_compression,
+    );
+    put_i32(
+        slot,
+        GLCONFIG_OFF_TEXTURE_ENV_ADD_AVAILABLE,
+        i32::from(cfg.texture_env_add_available),
+    );
+    put_i32(slot, GLCONFIG_OFF_VID_WIDTH, cfg.vid_width);
+    put_i32(slot, GLCONFIG_OFF_VID_HEIGHT, cfg.vid_height);
+    slot[GLCONFIG_OFF_WINDOW_ASPECT..GLCONFIG_OFF_WINDOW_ASPECT + 4]
+        .copy_from_slice(&cfg.window_aspect.to_le_bytes());
+    put_i32(slot, GLCONFIG_OFF_DISPLAY_FREQUENCY, cfg.display_frequency);
+    put_i32(
+        slot,
+        GLCONFIG_OFF_IS_FULLSCREEN,
+        i32::from(cfg.is_fullscreen),
+    );
+    put_i32(
+        slot,
+        GLCONFIG_OFF_STEREO_ENABLED,
+        i32::from(cfg.stereo_enabled),
+    );
+    put_i32(slot, GLCONFIG_OFF_SMP_ACTIVE, i32::from(cfg.smp_active));
+}
+
 fn key_to_string(key: i32) -> String {
     match key {
         9 => "TAB".to_string(),
@@ -279,8 +454,7 @@ impl UiVmHost {
     pub fn new() -> Self {
         let mut host = Self {
             time_ms: 1000,
-            vid_width: 640,
-            vid_height: 480,
+            gl_config: UiGlConfig::default(),
             next_cvar_handle: 1,
             next_file_handle: 1,
             next_shader: 1,
@@ -753,18 +927,7 @@ impl UiVmHost {
                 0
             }
             43 => {
-                if parms[1] == 0 {
-                    return 0;
-                }
-                let base = masked(parms[1], mask);
-                if base + 11_332 <= image.len() {
-                    image[base..base + 11_332].fill(0);
-                    image[base + 11_288..base + 11_292].copy_from_slice(&0_i32.to_ne_bytes());
-                    image[base + 11_304..base + 11_308]
-                        .copy_from_slice(&self.vid_width.to_ne_bytes());
-                    image[base + 11_308..base + 11_312]
-                        .copy_from_slice(&self.vid_height.to_ne_bytes());
-                }
+                write_glconfig(image, parms[1], mask, &self.gl_config);
                 0
             }
             44 => {
@@ -1000,10 +1163,22 @@ impl<'a> UiVmRuntime<'a> {
         self.host.time_ms = time_ms;
     }
 
-    /// Update the GL config dimensions used by `UI_GetGlconfig`.
+    /// Replace the OpenGL configuration exposed via `UI_GETGLCONFIG`.
+    pub fn set_gl_config(&mut self, gl_config: UiGlConfig) {
+        self.host.gl_config = gl_config;
+    }
+
+    /// Borrow the OpenGL configuration exposed via `UI_GETGLCONFIG`.
+    #[must_use]
+    pub const fn gl_config(&self) -> &UiGlConfig {
+        &self.host.gl_config
+    }
+
+    /// Update the GL config dimensions used by `UI_GETGLCONFIG`.
     pub fn set_vid_size(&mut self, width: i32, height: i32) {
-        self.host.vid_width = width;
-        self.host.vid_height = height;
+        self.host.gl_config.vid_width = width;
+        self.host.gl_config.vid_height = height;
+        self.host.gl_config.window_aspect = aspect_ratio(width, height);
     }
 
     /// `UI_IS_FULLSCREEN` (nonzero when the active menu is fullscreen).
@@ -1560,5 +1735,312 @@ mod tests {
         assert_eq!(host.cvars.get("r_picmip").map(|c| c.integer), Some(3));
         assert_eq!(parse_cvar_int("2.5"), 2);
         assert_eq!(parse_cvar_int("-3.7"), -3);
+    }
+
+    fn read_le_i32(image: &[u8], off: usize) -> i32 {
+        i32::from_le_bytes([image[off], image[off + 1], image[off + 2], image[off + 3]])
+    }
+
+    fn read_le_f32(image: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes([image[off], image[off + 1], image[off + 2], image[off + 3]])
+    }
+
+    #[test]
+    fn ui_getglconfig_serializes_every_field_at_exact_c_offsets() {
+        let mut host = UiVmHost::new();
+        host.gl_config = UiGlConfig {
+            renderer_string: "Mesa Intel(R) UHD Graphics".to_owned(),
+            vendor_string: "Intel".to_owned(),
+            version_string: "4.6 (Compatibility Profile) Mesa 24.1".to_owned(),
+            extensions_string:
+                "GL_ARB_multitexture GL_EXT_texture_env_add GL_EXT_compiled_vertex_array".to_owned(),
+            max_texture_size: 16_384,
+            num_texture_units: 8,
+            color_bits: 32,
+            depth_bits: 24,
+            stencil_bits: 8,
+            driver_type: 1,
+            hardware_type: 2,
+            device_supports_gamma: true,
+            texture_compression: 2,
+            texture_env_add_available: true,
+            vid_width: 1920,
+            vid_height: 1080,
+            window_aspect: 16.0 / 9.0,
+            display_frequency: 144,
+            is_fullscreen: true,
+            stereo_enabled: true,
+            smp_active: true,
+        };
+
+        let mut image = vec![0xA5_u8; 16_384];
+        let mask = 0x3fff_u32;
+        let base = 64_usize;
+        let ptr = i32::try_from(base).unwrap_or(0);
+
+        // Null pointer is a safe no-op.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[43, 0]),
+            0,
+            "UI_GETGLCONFIG with NULL pointer must return 0"
+        );
+        assert_eq!(
+            image[base], 0xA5,
+            "UI_GETGLCONFIG with NULL pointer must not modify memory"
+        );
+
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[43, ptr]),
+            0,
+            "UI_GETGLCONFIG returns 0"
+        );
+
+        // Strings at exact C struct offsets (0, 1024, 2048, 3072).
+        assert_eq!(
+            read_cstr(&image, ptr, mask),
+            "Mesa Intel(R) UHD Graphics",
+            "renderer_string at offset 0"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 1_024, mask),
+            "Intel",
+            "vendor_string at offset 1024"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 2_048, mask),
+            "4.6 (Compatibility Profile) Mesa 24.1",
+            "version_string at offset 2048"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 3_072, mask),
+            "GL_ARB_multitexture GL_EXT_texture_env_add GL_EXT_compiled_vertex_array",
+            "extensions_string at offset 3072"
+        );
+        // Zero-padding inside string slots (no stale 0xA5 bytes).
+        assert_eq!(image[base + 1_023], 0, "renderer_string slot NUL-padded");
+        assert_eq!(image[base + 2_047], 0, "vendor_string slot NUL-padded");
+        assert_eq!(image[base + 3_071], 0, "version_string slot NUL-padded");
+        assert_eq!(image[base + 11_263], 0, "extensions_string slot NUL-padded");
+
+        // Scalar fields at exact C struct offsets (11264..11332).
+        for (offset, expected, label) in [
+            (11_264, 16_384, "maxTextureSize"),
+            (11_268, 8, "numTextureUnits"),
+            (11_272, 32, "colorBits"),
+            (11_276, 24, "depthBits"),
+            (11_280, 8, "stencilBits"),
+            (11_284, 1, "driverType"),
+            (11_288, 2, "hardwareType"),
+            (11_292, 1, "deviceSupportsGamma"),
+            (11_296, 2, "textureCompression"),
+            (11_300, 1, "textureEnvAddAvailable"),
+            (11_304, 1920, "vidWidth"),
+            (11_308, 1080, "vidHeight"),
+            (11_316, 144, "displayFrequency"),
+            (11_320, 1, "isFullscreen"),
+            (11_324, 1, "stereoEnabled"),
+            (11_328, 1, "smpActive"),
+        ] {
+            assert_eq!(
+                read_le_i32(&image, base + offset),
+                expected,
+                "{label} at offset {offset}"
+            );
+        }
+        assert!(
+            (read_le_f32(&image, base + 11_312) - (16.0_f32 / 9.0_f32)).abs() < 1e-6,
+            "windowAspect at offset 11312"
+        );
+        assert_eq!(
+            image[base + 11_332],
+            0xA5,
+            "bytes past glconfig_t (11332 bytes) must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn ui_getglconfig_clamps_overlong_strings_with_nul_terminator() {
+        let mut host = UiVmHost::new();
+        host.gl_config.renderer_string = "R".repeat(1_500);
+        host.gl_config.vendor_string = "V".repeat(1_500);
+        host.gl_config.version_string = "N".repeat(1_500);
+        host.gl_config.extensions_string = "E".repeat(9_000);
+        host.gl_config.max_texture_size = 16_384;
+
+        let mut image = vec![0xA5_u8; 16_384];
+        let mask = 0x3fff_u32;
+        let base = 64_usize;
+        let ptr = i32::try_from(base).unwrap_or(0);
+
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[43, ptr]),
+            0,
+            "UI_GETGLCONFIG with overlong strings returns 0"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr, mask).len(),
+            1_023,
+            "renderer_string clamped to MAX_STRING_CHARS - 1"
+        );
+        assert_eq!(image[base + 1_023], 0, "renderer_string NUL-terminated");
+        assert_eq!(
+            read_cstr(&image, ptr + 1_024, mask).len(),
+            1_023,
+            "vendor_string clamped to MAX_STRING_CHARS - 1"
+        );
+        assert_eq!(image[base + 2_047], 0, "vendor_string NUL-terminated");
+        assert_eq!(
+            read_cstr(&image, ptr + 2_048, mask).len(),
+            1_023,
+            "version_string clamped to MAX_STRING_CHARS - 1"
+        );
+        assert_eq!(image[base + 3_071], 0, "version_string NUL-terminated");
+        assert_eq!(
+            read_cstr(&image, ptr + 3_072, mask).len(),
+            8_191,
+            "extensions_string clamped to BIG_INFO_STRING - 1"
+        );
+        assert_eq!(image[base + 11_263], 0, "extensions_string NUL-terminated");
+        assert_eq!(
+            read_le_i32(&image, base + 11_264),
+            16_384,
+            "extensions_string clamping must not corrupt maxTextureSize"
+        );
+    }
+
+    fn decode_bigchars_text(host: &UiVmHost) -> String {
+        let font_handles: Vec<i32> = host
+            .shaders
+            .iter()
+            .enumerate()
+            .filter(|&(_, name)| name.eq_ignore_ascii_case("gfx/2d/bigchars"))
+            .map(|(idx, _)| i32::try_from(idx + 1).unwrap_or(0))
+            .collect();
+        if font_handles.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut prev_pos: Option<(f32, f32)> = None;
+        for draw in &host.draws {
+            if !font_handles.contains(&draw.shader) {
+                continue;
+            }
+            if let Some((last_x, last_y)) = prev_pos {
+                if (draw.y - last_y).abs() > 1.0 {
+                    out.push('\n');
+                } else if draw.x - last_x > draw.w * 1.5 {
+                    out.push(' ');
+                }
+            }
+            prev_pos = Some((draw.x, draw.y));
+            let col_f = (draw.s0 * 16.0).round();
+            let row_f = (draw.t0 * 16.0).round();
+            if (0.0..16.0).contains(&col_f) && (0.0..16.0).contains(&row_f) {
+                let mut col_idx = 0_u8;
+                while f32::from(col_idx) + 0.5 < col_f && col_idx < 15 {
+                    col_idx += 1;
+                }
+                let mut row_idx = 0_u8;
+                while f32::from(row_idx) + 0.5 < row_f && row_idx < 15 {
+                    row_idx += 1;
+                }
+                let code = (row_idx << 4) | col_idx;
+                if (32..=126).contains(&code) {
+                    out.push(char::from(code));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn real_ui_qvm_driver_info_displays_glconfig_fields() {
+        use std::path::Path;
+
+        use ioq3_qcommon::pak::DEFAULT_BASEDIR;
+
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real ui.qvm Driver Info test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 pak set");
+        let qvm = paks
+            .read_file("vm/ui.qvm")
+            .expect("read vm/ui.qvm")
+            .expect("vm/ui.qvm missing");
+
+        let mut runtime = UiVmRuntime::new(&qvm, &paks).expect("load vm/ui.qvm");
+        runtime.set_gl_config(UiGlConfig {
+            renderer_string: "TestGPU RTX 4090".to_owned(),
+            vendor_string: "TestVendor Corp".to_owned(),
+            version_string: "4.6.0 TestDriver".to_owned(),
+            extensions_string: "GL_ARB_multitexture GL_EXT_texture_env_add GL_ARB_texture_cube_map"
+                .to_owned(),
+            max_texture_size: 16_384,
+            num_texture_units: 8,
+            color_bits: 32,
+            depth_bits: 24,
+            stencil_bits: 8,
+            driver_type: 0,
+            hardware_type: 0,
+            device_supports_gamma: true,
+            texture_compression: 2,
+            texture_env_add_available: true,
+            vid_width: 1280,
+            vid_height: 720,
+            window_aspect: 1280.0 / 720.0,
+            display_frequency: 60,
+            is_fullscreen: false,
+            stereo_enabled: false,
+            smp_active: false,
+        });
+        assert_eq!(runtime.init(0), Ok(0));
+        assert_eq!(runtime.set_active_menu(1), Ok(0));
+        assert_eq!(runtime.refresh(1000), Ok(0));
+
+        let tap_key = |rt: &mut UiVmRuntime<'_>, key: i32, time_ms: i32| {
+            rt.set_time_ms(time_ms);
+            assert_eq!(rt.key_event(key, 1), Ok(0));
+            assert_eq!(rt.key_event(key, 0), Ok(0));
+            assert_eq!(rt.refresh(time_ms), Ok(0));
+        };
+
+        // Main Menu -> SETUP (DOWN x2, ENTER).
+        tap_key(&mut runtime, 133, 1050);
+        tap_key(&mut runtime, 133, 1100);
+        tap_key(&mut runtime, 13, 1150);
+
+        // Setup Menu -> SYSTEM (DOWN x2, ENTER).
+        tap_key(&mut runtime, 133, 1200);
+        tap_key(&mut runtime, 133, 1250);
+        tap_key(&mut runtime, 13, 1300);
+
+        // Graphics Options Menu -> DRIVER INFO (UP x3 wraps past GRAPHICS & BACK to Driver Info, then ENTER).
+        tap_key(&mut runtime, 132, 1350);
+        tap_key(&mut runtime, 132, 1400);
+        tap_key(&mut runtime, 132, 1450);
+        tap_key(&mut runtime, 13, 1500);
+
+        let rendered = decode_bigchars_text(&runtime.host);
+        for expected in [
+            "VENDOR",
+            "PIXELFORMAT",
+            "EXTENSIONS",
+            "TestVendor Corp",
+            "4.6.0 TestDriver",
+            "TestGPU RTX 4090",
+            "color(32-bits) Z(24-bits) stencil(8-bits)",
+            "GL_ARB_multitexture",
+            "GL_EXT_texture_env_add",
+            "GL_ARB_texture_cube_map",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected Driver Info screen to render {expected:?}, shaders={:?}, draw_count={}, decoded text:\n{rendered}",
+                runtime.host.shaders,
+                runtime.host.draws.len(),
+            );
+        }
     }
 }
