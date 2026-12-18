@@ -19,6 +19,7 @@ pub mod ai_weight;
 pub use aas_world::{
     AasAreaInfo, AasWorld, AasWorldError, AreaId, BspChecksumCheck, MapChecksumMode,
 };
+pub mod aas_reach;
 pub mod crc;
 mod crc_table;
 pub mod genetic;
