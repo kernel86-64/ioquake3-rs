@@ -43,7 +43,8 @@ Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
 1. **Leaf:** `q_shared.h` constants/types, `q_math.c`, `q_shared.c` string/info
    helpers, `md4.c`, `md5.c`, `huffman.c`, `msg.c` primitives, `botlib` leaf
    utilities (`l_crc`, `l_libvar`, `l_memory`, `l_precomp`, `l_script`,
-   `l_struct`, `l_utils`).
+   `l_struct`, `l_utils`), plus the AAS v4/v5 header and lump-directory reader
+   (`aas_file.rs`); AAS record decoding and bot routing remain deferred.
 2. **Engine utilities:** `cmd.c`, `cvar.c`, `common.c`, `files.c`, `cm_*`
    collision, `net_*`, `vm*`, `qcommon` codecs (`unzip`/`ioapi` via crates).
 3. **Game modules:** shared `bg_*` + `game`/`cgame`/`q3_ui`/`ui` behind the
@@ -139,9 +140,10 @@ slice, and broader gameplay parity. The movement differential evidence is a
 small fixture corpus: its C reference is compiled at test time using Linux
 `cc`/GNU linker tools; asset-backed q3dm1 client movement checks require
 local assets described in `docs/porting/ASSETS.md` and skip when unavailable.
-Other module follow-ups remain: `MSG_Copy` convenience, `files.c` full
+Other module follow-ups remain: AAS record decoding/endian conversion,
+filesystem and `aasworld` loader routing, `MSG_Copy` convenience, `files.c` full
 search-path/pak VFS and writer functions, `net_ip` socket and hostname
-resolution, `vm*`, remaining `botlib` AI modules, renderer/server/client modules.
+resolution, remaining `botlib` AI modules, renderer/server/client modules.
 
 ## Known source quirks and contract notes
 

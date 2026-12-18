@@ -92,6 +92,7 @@ after the window is proven on real assets.
 | `code/qcommon/q_shared.c` `Com_SkipCharset`/`Com_SkipTokens` | `crates/qcommon/src/q_shared.rs` `com_skip_charset`, `com_skip_tokens` | ported (offsets; C string terminates at NUL) |
 | `code/botlib/be_ai_gen.c` (`GeneticSelection`, `GeneticParentsAndChildSelection`) | `crates/botlib/src/genetic.rs` | ported deterministic weighted selection; C's `random() * numranks` fallback is UB, Rust uses a caller-supplied fallback seed |
 | `code/botlib/l_crc.c`, `l_libvar.c` (CCITT CRC + bot library variable list) | `crates/botlib/src/crc.rs`, `libvar.rs` (`crc_*`, `LibVarSystem`, `lib_var_string_value`) | ported; `l_memory`/`l_precomp`/`l_script`/`l_struct` ported in `memory.rs`, `precomp.rs`, `script.rs`, `structs.rs` |
+| `code/botlib/aasfile.h` header/lump structs and header portion of `be_aas_file.c` `AAS_LoadAASFile` | `crates/botlib/src/aas_file.rs` (`AasFile`, `LumpKind`, checked descriptors and borrowed lump slices) | AAS v4/v5 header, checksum, XOR handling and 14-lump directory only; C-sized record alignment checked. Record decoding, checksum policy, filesystem loading and `aasworld` remain deferred. |
 | `code/qcommon/net_chan.c` (netchan setup/transmit/fragment assembly/checksum/out-of-order + compat) | `crates/qcommon/src/net.rs` `NetChan`, `NetAdr`, `NetChanStats`, `gen_checksum` | ported; Udp loopback/queue/string-to-adr deferred with net_ip |
 | `code/qcommon/cvar.c` core (store/hash flags, Get/Set2, validation/range, latch/ROM/INIT/CHEAT, restart/unset, info strings, descriptions) | `crates/qcommon/src/cvar.rs` `CvarSystem`, `Cvar`, `CvarError`, `cvar_validate_string` | core ported; console command callbacks and VM handle Register/Update deferred |
 | `code/qcommon/vm_interpreted.c` (`VM_PrepareInterpreter`, `VM_CallInterpreted`, 60 opcodes) | `crates/qcommon/src/vm.rs` (`Vm`, `prepare_interpreter`, `call_interpreted`) | ported portable QVM interpreter (bytecode expansion/jump translation, integer/float ops, branches, calls, syscalls, stack frames, block copy); native JIT path in `vm.c` remains deferred |
@@ -149,6 +150,7 @@ after the window is proven on real assets.
   | `netchan`: tx/fragments client/server compat both, rx fragment assembly, out-of-order/duplicate/bad-checksum, msg state & stats | 2,914 comparisons | 0 |
   | `md5_file`: files 0..5000 bytes, length limits, prefixes (incl NUL) | 140 comparisons | 0 |
   | `botlib` leaf: CRC init/byte/string/continue, libvar parser/CRUD, deterministic genetic selection/parents | 61 comparisons | 0 |
+  | AAS header/lump reader: v4/v5 and XOR, 14 lump descriptors, record size alignment and malformed extents | Three asset-independent unit tests; separate q3dm1 C probe compares version/checksum/14 descriptors | 0 differences |
   | `q_shared` skip charset/tokens (inputs/seps incl NUL, token counts -1..4; 47 C-UB past-NUL cases skipped) | 443 comparisons | 0 |
   | `cm_polylib`: base windings, clip/chop across planes/eps, plane/area/bounds/center/reverse/side/hull/colinear | 2,863 comparisons | 0 |
   | `net_ip`: 8 address types squared, IPv4/IPv6 bytes, masks -5..200, ports, local/string/LAN/numeric-parse checks | 25,131 comparisons | 0 |
@@ -227,8 +229,8 @@ after the window is proven on real assets.
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features` — 264 passed (debug).
-- `cargo test --offline --release --all-targets --all-features` — 264 passed.
+- `cargo test --offline --all-targets --all-features` — 267 passed (debug).
+- `cargo test --offline --release --all-targets --all-features` — 267 passed.
 - Differential corpora recorded above: 0 differences on compared cases; 210
   Huffman cases, 47 `Com_SkipTokens` cases, and 190 `Com_Filter` cases skipped
   because the C source has out-of-bounds/uninitialized behavior for those inputs.
@@ -606,3 +608,32 @@ HW19 verification: `cargo build --offline --all-targets --all-features`,
 pass. Both suites report 264 passing tests (0 failed, 0 ignored). The movement
 differential reports 720 frame/state comparisons across 9 fixtures with 0
 differences.
+
+### HW20 — AAS v4/v5 header and lump directory
+
+Added `crates/botlib/src/aas_file.rs`, a borrowed byte-slice reader for the
+AAS header, BSP checksum, and fourteen lump descriptors. It accepts versions
+4 and 5, applies version 5 header XOR decoding, exposes checked raw lump slices
+and record counts, and uses record sizes checked offline against the corresponding
+C `sizeof` values. Record decoding, endian conversion of records, checksum policy,
+filesystem loading, and the global `aasworld` loader remain deferred; this is
+not a port of `AAS_LoadAASFile` beyond its header/directory handling.
+
+Three asset-independent unit tests cover v4/v5 checksums, lump mapping, and
+malformed headers/ranges: `reads_v4_and_v5_headers_and_checksum`,
+`parses_real_lump_record_mapping`, and `rejects_bad_headers_and_lump_ranges`. A
+separate C probe compared the q3dm1 AAS v5 version, checksum, and all fourteen
+header descriptors with zero differences. It compares the C `aas_header_t`
+layout and uses the `AAS_DData` XOR algorithm; it is not part of Cargo's test
+suite.
+
+For C behavior parity, overlapping nonempty lumps are accepted and zero-length
+lump offsets are ignored; negative offsets on empty lumps are represented as
+zero in Rust. Malformed nonempty out-of-file extents and partial records are
+rejected instead of being read or silently truncated. This slice validates the
+header and byte ranges only; it does not establish parity for AAS graph
+interpretation or bot routing.
+
+HW20 verification: workspace build, debug/release suites (267 passed each),
+Clippy and formatting checks pass. The separate q3dm1 C probe compares 14
+descriptors with 0 differences.
