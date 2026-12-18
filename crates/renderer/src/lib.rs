@@ -1,6 +1,7 @@
 //! Ported Quake III Arena renderer (`code/renderercommon`, `code/renderergl1`).
 
 pub mod curve;
+pub mod effects;
 pub mod flares;
 pub mod font;
 pub mod frustum;
