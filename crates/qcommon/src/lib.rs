@@ -23,6 +23,7 @@ mod msg_hdata;
 pub mod net;
 pub mod net_ip;
 pub mod pak;
+pub mod paks_download;
 pub mod player_state;
 pub mod q_math;
 mod q_math_tables;
