@@ -4,6 +4,7 @@ pub mod aas_data;
 pub mod aas_entity;
 pub mod aas_file;
 pub mod aas_route;
+pub mod aas_routealt;
 pub use aas_route::{
     AasPredictRoute, AasRouting, DISTANCEFACTOR_CROUCH, DISTANCEFACTOR_SWIM, DISTANCEFACTOR_WALK,
     RSE_ENTERAREA, RSE_ENTERCONTENTS, RSE_NONE, RSE_NOROUTE, RSE_USETRAVELTYPE, RoutingAreaState,
