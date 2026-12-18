@@ -1,0 +1,4 @@
+//! Dedicated/local server world collision and snapshot engine (`code/server`).
+
+pub mod sv_snapshot;
+pub mod sv_world;
