@@ -1,0 +1,2066 @@
+//! Integration, real-BSP, and live-UDP Protocol 68/71 cross-play tests for
+//! `ioq3_server::sv_native_game` (100%-native Rust game backend, zero QVM).
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::Path;
+use std::time::Duration;
+
+use ioq3_game::bg_pmove::BUTTON_ATTACK;
+use ioq3_game::bg_public::{
+    CONTENTS_SOLID, EF_NODRAW, ET_MISSILE, ET_PLAYER, GT_FFA, GT_TEAM, PERS_SCORE, PM_DEAD,
+    PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH, STAT_WEAPONS, WP_GAUNTLET,
+    WP_MACHINEGUN, WP_ROCKET_LAUNCHER,
+};
+use ioq3_game::g_client::angle_to_short;
+use ioq3_game::g_main::ExitReason;
+use ioq3_game::g_team::Team;
+use ioq3_qcommon::entity_state::{ENTITYNUM_NONE, EntityState, GENTITYNUM_BITS, MAX_GENTITIES};
+use ioq3_qcommon::msg::{Msg, UserCmd, hash_key};
+use ioq3_qcommon::net::{MAX_MSGLEN, NetAdr, NetChan, NetSrc};
+use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+use ioq3_qcommon::q_math::{vectoangles, vector_subtract};
+use ioq3_qcommon::q_shared::info_value_for_key;
+use ioq3_server::dedicated::socket_addr_to_net_adr;
+use ioq3_server::sv_client::{
+    CLC_CLIENTCOMMAND, CLC_EOF, CLC_MOVE, CLC_MOVENODELTA, ClientState, MAX_RELIABLE_COMMANDS,
+    MoveDeltaMode, ProtocolCompat, SVC_BASELINE, SVC_CONFIGSTRING, SVC_EOF, SVC_GAMESTATE,
+    SVC_SERVERCOMMAND, SVC_SNAPSHOT,
+};
+use ioq3_server::sv_game::{ClientType, ConnectTiming};
+use ioq3_server::sv_init::{CS_INTERMISSION, CS_ITEMS, CS_PLAYERS, CS_SERVERINFO, CS_SYSTEMINFO};
+use ioq3_server::sv_loopback::{CheatPolicy, LocalServerConfig};
+use ioq3_server::sv_main::{
+    OOB_HEADER, format_oob_connect_packet, format_oob_packet, is_oob_packet, sv_netchan_decode,
+    sv_netchan_encode,
+};
+use ioq3_server::sv_native_game::{
+    NativeDedicatedRunner, NativeGameBackend, NativeGameConfig, NativeGameEvent,
+    PROTOCOL_LEGACY_68, PROTOCOL_MODERN_71, ServerGameBackend, spawn_native_local_server,
+};
+use ioq3_server::sv_snapshot::{ClientSnapshot, read_snapshot_from_msg, write_snapshot_to_msg};
+
+// ============================================================================
+// Synthetic IBSP v46 Enclosed Arena Builder & Helpers
+// ============================================================================
+
+const BSP_IDENT: u32 = 0x5053_4249; // "IBSP"
+const BSP_VERSION: i32 = 46;
+const HEADER_LUMPS: usize = 17;
+const HEADER_SIZE: usize = 8 + HEADER_LUMPS * 8;
+const SHADER_SIZE: usize = 72;
+
+const LUMP_ENTITIES: usize = 0;
+const LUMP_SHADERS: usize = 1;
+const LUMP_PLANES: usize = 2;
+const LUMP_NODES: usize = 3;
+const LUMP_LEAFS: usize = 4;
+const LUMP_LEAFBRUSHES: usize = 6;
+const LUMP_MODELS: usize = 7;
+const LUMP_BRUSHES: usize = 8;
+const LUMP_BRUSHSIDES: usize = 9;
+const LUMP_VISIBILITY: usize = 16;
+
+fn must_ok<T, E: std::fmt::Debug>(res: Result<T, E>, context: &str) -> T {
+    match res {
+        Ok(val) => val,
+        Err(err) => panic!("{context}: {err:?}"),
+    }
+}
+
+fn must_some<T>(opt: Option<T>, context: &str) -> T {
+    match opt {
+        Some(val) => val,
+        None => panic!("{context}: expected Some, got None"),
+    }
+}
+
+fn usize_to_i32(value: usize) -> i32 {
+    must_ok(i32::try_from(value), "usize should fit in i32")
+}
+
+fn put_i32(out: &mut Vec<u8>, value: i32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_f32(out: &mut Vec<u8>, value: f32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_shader(
+    lumps: &mut [Vec<u8>; HEADER_LUMPS],
+    name: &str,
+    surface_flags: i32,
+    content_flags: i32,
+) {
+    let mut record = [0_u8; SHADER_SIZE];
+    let bytes = name.as_bytes();
+    let copy_len = bytes.len().min(63);
+    record[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    record[64..68].copy_from_slice(&surface_flags.to_le_bytes());
+    record[68..72].copy_from_slice(&content_flags.to_le_bytes());
+    lumps[LUMP_SHADERS].extend_from_slice(&record);
+}
+
+fn push_plane(lumps: &mut [Vec<u8>; HEADER_LUMPS], normal: [f32; 3], dist: f32) -> i32 {
+    let idx = usize_to_i32(lumps[LUMP_PLANES].len() / 16);
+    for c in normal {
+        put_f32(&mut lumps[LUMP_PLANES], c);
+    }
+    put_f32(&mut lumps[LUMP_PLANES], dist);
+    idx
+}
+
+fn push_box_brush(lumps: &mut [Vec<u8>; HEADER_LUMPS], mins: [f32; 3], maxs: [f32; 3]) -> i32 {
+    let brush_idx = usize_to_i32(lumps[LUMP_BRUSHES].len() / 12);
+    let first_side = usize_to_i32(lumps[LUMP_BRUSHSIDES].len() / 8);
+
+    let planes = [
+        push_plane(lumps, [-1.0, 0.0, 0.0], -mins[0]),
+        push_plane(lumps, [1.0, 0.0, 0.0], maxs[0]),
+        push_plane(lumps, [0.0, -1.0, 0.0], -mins[1]),
+        push_plane(lumps, [0.0, 1.0, 0.0], maxs[1]),
+        push_plane(lumps, [0.0, 0.0, -1.0], -mins[2]),
+        push_plane(lumps, [0.0, 0.0, 1.0], maxs[2]),
+    ];
+
+    for plane_num in planes {
+        put_i32(&mut lumps[LUMP_BRUSHSIDES], plane_num);
+        put_i32(&mut lumps[LUMP_BRUSHSIDES], 0);
+    }
+
+    put_i32(&mut lumps[LUMP_BRUSHES], first_side);
+    put_i32(&mut lumps[LUMP_BRUSHES], 6);
+    put_i32(&mut lumps[LUMP_BRUSHES], 0);
+    brush_idx
+}
+
+fn push_model(
+    lumps: &mut [Vec<u8>; HEADER_LUMPS],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    first_brush: i32,
+    num_brushes: i32,
+) {
+    for c in mins {
+        put_f32(&mut lumps[LUMP_MODELS], c);
+    }
+    for c in maxs {
+        put_f32(&mut lumps[LUMP_MODELS], c);
+    }
+    put_i32(&mut lumps[LUMP_MODELS], 0);
+    put_i32(&mut lumps[LUMP_MODELS], 0);
+    put_i32(&mut lumps[LUMP_MODELS], first_brush);
+    put_i32(&mut lumps[LUMP_MODELS], num_brushes);
+}
+
+fn build_synthetic_arena_bsp(
+    entity_string: &str,
+    inline_models: &[([f32; 3], [f32; 3])],
+) -> Vec<u8> {
+    let mut lumps: [Vec<u8>; HEADER_LUMPS] = std::array::from_fn(|_| Vec::new());
+    push_shader(&mut lumps, "textures/arena/solid", 0, CONTENTS_SOLID);
+
+    let brushes = [
+        push_box_brush(&mut lumps, [-576.0, -576.0, -64.0], [576.0, 576.0, 0.0]),
+        push_box_brush(&mut lumps, [-576.0, -576.0, 384.0], [576.0, 576.0, 448.0]),
+        push_box_brush(&mut lumps, [-576.0, -576.0, 0.0], [-512.0, 576.0, 384.0]),
+        push_box_brush(&mut lumps, [512.0, -576.0, 0.0], [576.0, 576.0, 384.0]),
+        push_box_brush(&mut lumps, [-512.0, -576.0, 0.0], [512.0, -512.0, 384.0]),
+        push_box_brush(&mut lumps, [-512.0, 512.0, 0.0], [512.0, 576.0, 384.0]),
+    ];
+
+    let split_plane = push_plane(&mut lumps, [0.0, 0.0, 1.0], -1024.0);
+    put_i32(&mut lumps[LUMP_NODES], split_plane);
+    put_i32(&mut lumps[LUMP_NODES], -1);
+    put_i32(&mut lumps[LUMP_NODES], -1);
+    for c in [-576, -576, -64, 576, 576, 448] {
+        put_i32(&mut lumps[LUMP_NODES], c);
+    }
+
+    put_i32(&mut lumps[LUMP_LEAFS], 0);
+    put_i32(&mut lumps[LUMP_LEAFS], 0);
+    for c in [-576, -576, -64, 576, 576, 448] {
+        put_i32(&mut lumps[LUMP_LEAFS], c);
+    }
+    put_i32(&mut lumps[LUMP_LEAFS], 0);
+    put_i32(&mut lumps[LUMP_LEAFS], 0);
+    put_i32(&mut lumps[LUMP_LEAFS], 0);
+    put_i32(&mut lumps[LUMP_LEAFS], usize_to_i32(brushes.len()));
+
+    for b in brushes {
+        put_i32(&mut lumps[LUMP_LEAFBRUSHES], b);
+    }
+
+    push_model(
+        &mut lumps,
+        [-576.0, -576.0, -64.0],
+        [576.0, 576.0, 448.0],
+        0,
+        usize_to_i32(brushes.len()),
+    );
+    for &(mins, maxs) in inline_models {
+        push_model(&mut lumps, mins, maxs, 0, 0);
+    }
+
+    lumps[LUMP_ENTITIES].extend_from_slice(entity_string.as_bytes());
+    lumps[LUMP_ENTITIES].push(0);
+
+    put_i32(&mut lumps[LUMP_VISIBILITY], 1);
+    put_i32(&mut lumps[LUMP_VISIBILITY], 1);
+    lumps[LUMP_VISIBILITY].push(0x01);
+
+    let mut offsets = [0_usize; HEADER_LUMPS];
+    let mut cursor = HEADER_SIZE;
+    for (idx, lump) in lumps.iter().enumerate() {
+        offsets[idx] = cursor;
+        cursor += lump.len();
+        cursor = (cursor + 3) & !3;
+    }
+
+    let mut out = Vec::with_capacity(cursor);
+    out.extend_from_slice(&BSP_IDENT.to_le_bytes());
+    put_i32(&mut out, BSP_VERSION);
+    for (idx, lump) in lumps.iter().enumerate() {
+        put_i32(&mut out, usize_to_i32(offsets[idx]));
+        put_i32(&mut out, usize_to_i32(lump.len()));
+    }
+    for (idx, lump) in lumps.iter().enumerate() {
+        while out.len() < offsets[idx] {
+            out.push(0);
+        }
+        out.extend_from_slice(lump);
+    }
+    out
+}
+
+fn synthetic_ffa_bsp() -> Vec<u8> {
+    let ents = concat!(
+        "{\n\"classname\" \"worldspawn\"\n\"message\" \"Native Rust Arena\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"-160 0 24\"\n\"angle\" \"0\"\n\"spawnflags\" \"1\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"160 0 24\"\n\"angle\" \"180\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"0 192 24\"\n\"angle\" \"270\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"0 -192 24\"\n\"angle\" \"90\"\n}\n",
+        "{\n\"classname\" \"item_armor_combat\"\n\"origin\" \"0 0 24\"\n}\n",
+        "{\n\"classname\" \"weapon_rocketlauncher\"\n\"origin\" \"96 128 24\"\n}\n",
+        "{\n\"classname\" \"item_health_large\"\n\"origin\" \"-96 -128 24\"\n}\n",
+    );
+    build_synthetic_arena_bsp(ents, &[])
+}
+
+fn load_real_bsp(map_name: &str) -> Option<Vec<u8>> {
+    let basedir = Path::new(DEFAULT_BASEDIR);
+    if !basedir.is_dir() {
+        return None;
+    }
+    let paks = PakSet::open(basedir).ok()?;
+    paks.load_bsp(map_name).ok()
+}
+
+fn aim_cmd_toward(
+    shooter_origin: [f32; 3],
+    shooter_viewheight: i32,
+    shooter_delta_angles: [i32; 3],
+    target_origin: [f32; 3],
+    weapon: usize,
+    buttons: i32,
+    server_time: i32,
+) -> UserCmd {
+    let eye = [
+        shooter_origin[0],
+        shooter_origin[1],
+        shooter_origin[2] + f32::from(i16::try_from(shooter_viewheight).unwrap_or(26)),
+    ];
+    let dir = vector_subtract(&target_origin, &eye);
+    let desired = vectoangles(&dir);
+    let angles = [
+        angle_to_short(desired[0]).wrapping_sub(shooter_delta_angles[0]),
+        angle_to_short(desired[1]).wrapping_sub(shooter_delta_angles[1]),
+        0_i32.wrapping_sub(shooter_delta_angles[2]),
+    ];
+    UserCmd {
+        server_time,
+        angles,
+        buttons,
+        weapon: u8::try_from(weapon).unwrap_or(2),
+        forward_move: 0,
+        right_move: 0,
+        up_move: 0,
+    }
+}
+
+fn info_key(bytes: &[u8], key: &[u8]) -> Option<String> {
+    info_value_for_key(bytes, key)
+        .ok()
+        .map(|val| String::from_utf8_lossy(&val).into_owned())
+}
+
+// ============================================================================
+// Live Localhost UDP Quake III Client Harness (Protocol 68 & Protocol 71)
+// ============================================================================
+
+fn bind_ephemeral_udp() -> UdpSocket {
+    let sock = must_ok(
+        UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))),
+        "ephemeral localhost UDP bind should succeed",
+    );
+    must_ok(
+        sock.set_read_timeout(Some(Duration::from_millis(500))),
+        "UDP read timeout should configure",
+    );
+    sock
+}
+
+fn recv_udp_blocking(sock: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut buf = vec![0_u8; MAX_MSGLEN];
+    loop {
+        match sock.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                buf.truncate(len);
+                return (buf, from);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => panic!("expected UDP datagram within timeout, got error: {err}"),
+        }
+    }
+}
+
+fn try_recv_udp_nonblocking(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+    must_ok(sock.set_nonblocking(true), "set nonblocking");
+    let mut buf = vec![0_u8; MAX_MSGLEN];
+    let result = loop {
+        match sock.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                buf.truncate(len);
+                break Some((buf, from));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break None;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => panic!("unexpected UDP recv error during drain: {err}"),
+        }
+    };
+    must_ok(sock.set_nonblocking(false), "restore blocking");
+    must_ok(
+        sock.set_read_timeout(Some(Duration::from_millis(500))),
+        "restore timeout",
+    );
+    result
+}
+
+fn oob_body(packet: &[u8]) -> String {
+    assert!(
+        is_oob_packet(packet),
+        "expected 0xffffffff OOB prefix, got {packet:?}"
+    );
+    String::from_utf8_lossy(&packet[OOB_HEADER.len()..]).into_owned()
+}
+
+#[derive(Debug)]
+struct ReceivedSnapshot {
+    message_num: i32,
+    last_frame: i32,
+    snapshot: ClientSnapshot,
+}
+
+#[derive(Debug)]
+struct UdpTestClient {
+    socket: UdpSocket,
+    server_addr: SocketAddr,
+    qport: i32,
+    name: String,
+    protocol: i32,
+    compat: ProtocolCompat,
+    challenge: i32,
+    server_id: i32,
+    client_num: i32,
+    checksum_feed: i32,
+    netchan: NetChan,
+    configstrings: Vec<(usize, String)>,
+    baselines: Vec<EntityState>,
+    server_commands: Vec<(i32, String)>,
+    server_command_seq: i32,
+    reliable_commands: Vec<String>,
+    last_sent_client_cmd_seq: i32,
+    last_sent_client_cmd_str: String,
+    gamestate_count: usize,
+    snapshots: Vec<ReceivedSnapshot>,
+}
+
+impl UdpTestClient {
+    fn new(server_addr: SocketAddr, qport: i32, name: &str, protocol: i32) -> Self {
+        let socket = bind_ephemeral_udp();
+        let compat = if protocol == PROTOCOL_LEGACY_68 {
+            ProtocolCompat::Legacy
+        } else {
+            ProtocolCompat::Modern
+        };
+        Self {
+            socket,
+            server_addr,
+            qport,
+            name: name.to_owned(),
+            protocol,
+            compat,
+            challenge: 0,
+            server_id: 0,
+            client_num: -1,
+            checksum_feed: 0,
+            netchan: NetChan::new(),
+            configstrings: Vec::new(),
+            baselines: vec![EntityState::default(); 1024],
+            server_commands: Vec::new(),
+            server_command_seq: 0,
+            reliable_commands: vec![String::new(); MAX_RELIABLE_COMMANDS],
+            last_sent_client_cmd_seq: 0,
+            last_sent_client_cmd_str: String::new(),
+            gamestate_count: 0,
+            snapshots: Vec::new(),
+        }
+    }
+
+    fn send_raw_udp(&self, payload: &[u8]) {
+        let sent = must_ok(
+            self.socket.send_to(payload, self.server_addr),
+            "client UDP send_to should succeed",
+        );
+        assert_eq!(sent, payload.len(), "UDP send_to must transmit full packet");
+    }
+
+    fn query_oob(&self, runner: &mut NativeDedicatedRunner, cmd: &str, now_ms: i32) -> String {
+        let req = format_oob_packet(cmd);
+        self.send_raw_udp(&req);
+        let stats = must_ok(
+            runner.poll_and_step(now_ms, 0),
+            "server poll_and_step for OOB query should succeed",
+        );
+        assert!(
+            stats.packets_received >= 1 && stats.packets_sent >= 1,
+            "server must receive OOB query and emit reply"
+        );
+        let (reply, from) = recv_udp_blocking(&self.socket);
+        assert_eq!(
+            from, self.server_addr,
+            "OOB reply must originate from dedicated server socket"
+        );
+        oob_body(&reply)
+    }
+
+    fn connect_handshake(&mut self, runner: &mut NativeDedicatedRunner, now_ms: i32, snaps: i32) {
+        let chal_reply = self.query_oob(runner, "getchallenge 1337 Quake3Arena", now_ms);
+        let parts: Vec<&str> = chal_reply.split_whitespace().collect();
+        assert_eq!(
+            parts.first().copied(),
+            Some("challengeResponse"),
+            "expected challengeResponse, got {chal_reply:?}"
+        );
+        self.challenge = must_ok(
+            must_some(parts.get(1), "challenge token").parse::<i32>(),
+            "challenge token should parse as i32",
+        );
+
+        let userinfo = format!(
+            "\\protocol\\{}\\challenge\\{}\\qport\\{}\\name\\{}\\rate\\25000\\snaps\\{snaps}",
+            self.protocol, self.challenge, self.qport, self.name
+        );
+        let connect_pkt = match self.compat {
+            ProtocolCompat::Modern => format_oob_packet(&format!("connect \"{userinfo}\"")),
+            ProtocolCompat::Legacy => format_oob_connect_packet(&userinfo),
+        };
+        self.send_raw_udp(&connect_pkt);
+        let stats = must_ok(
+            runner.poll_and_step(now_ms + 10, 0),
+            "poll_and_step for connect should succeed",
+        );
+        assert!(
+            stats.packets_received >= 1 && stats.packets_sent >= 2,
+            "connect should emit connectResponse plus NetChan gamestate"
+        );
+
+        let (first_pkt, from) = recv_udp_blocking(&self.socket);
+        assert_eq!(
+            from, self.server_addr,
+            "connectResponse must come from server socket"
+        );
+        let first_text = oob_body(&first_pkt);
+        assert!(
+            first_text.starts_with("connectResponse"),
+            "expected connectResponse, got {first_text:?}"
+        );
+
+        self.netchan.setup(
+            NetSrc::Client,
+            socket_addr_to_net_adr(self.server_addr),
+            self.qport,
+            self.challenge,
+            self.compat == ProtocolCompat::Legacy,
+        );
+
+        let (gs_first, gs_from) = recv_udp_blocking(&self.socket);
+        assert_eq!(
+            gs_from, self.server_addr,
+            "gamestate must come from server socket"
+        );
+        self.process_netchan_packet(&gs_first);
+        self.drain_udp();
+    }
+
+    fn send_client_packet(
+        &mut self,
+        now_ms: i32,
+        client_cmds: &[&str],
+        move_spec: Option<(MoveDeltaMode, &[UserCmd])>,
+    ) {
+        let mut msg = Msg::new(MAX_MSGLEN);
+        msg.bitstream();
+
+        let message_ack = self.netchan.incoming_sequence;
+        let reliable_ack = self.server_command_seq;
+
+        msg.write_long(self.server_id);
+        msg.write_long(message_ack);
+        msg.write_long(reliable_ack);
+
+        for &cmd_text in client_cmds {
+            self.last_sent_client_cmd_seq += 1;
+            cmd_text.clone_into(&mut self.last_sent_client_cmd_str);
+            msg.write_byte(CLC_CLIENTCOMMAND);
+            msg.write_long(self.last_sent_client_cmd_seq);
+            msg.write_string(cmd_text);
+        }
+
+        if let Some((mode, cmds)) = move_spec {
+            let opcode = match mode {
+                MoveDeltaMode::Delta => CLC_MOVE,
+                MoveDeltaMode::NoDelta => CLC_MOVENODELTA,
+            };
+            msg.write_byte(opcode);
+            msg.write_byte(usize_to_i32(cmds.len()));
+
+            let ack_cmd = self.ack_server_cmd(reliable_ack);
+            let key = self.checksum_feed ^ message_ack ^ hash_key(ack_cmd.as_bytes(), 32);
+            let mut old_cmd = UserCmd::default();
+            for cmd in cmds {
+                msg.write_delta_usercmd_key(key, &old_cmd, cmd);
+                old_cmd = *cmd;
+            }
+        }
+
+        msg.write_byte(CLC_EOF);
+        let len = usize::try_from(msg.cursize().max(0)).unwrap_or(0);
+        let mut payload = msg.data()[..len].to_vec();
+
+        if self.compat == ProtocolCompat::Legacy {
+            let ack_cmd = self.ack_server_cmd(reliable_ack);
+            sv_netchan_decode(
+                &mut payload,
+                self.challenge,
+                self.server_id,
+                message_ack,
+                &ack_cmd,
+            );
+        }
+
+        let mut wire_packets = Vec::new();
+        let mut sink = |_sock: NetSrc, data: &[u8], _to: NetAdr| {
+            wire_packets.push(data.to_vec());
+        };
+        must_ok(
+            self.netchan
+                .transmit(payload.len(), &payload, now_ms, &mut sink),
+            "client NetChan transmit should succeed",
+        );
+        while self.netchan.unsent_fragments {
+            self.netchan.transmit_next_fragment(now_ms, &mut sink);
+        }
+        for pkt in wire_packets {
+            self.send_raw_udp(&pkt);
+        }
+    }
+
+    fn recv_at_least_one_and_drain(&mut self) {
+        let (first, from) = recv_udp_blocking(&self.socket);
+        assert_eq!(
+            from, self.server_addr,
+            "connected UDP packet must come from server"
+        );
+        self.process_netchan_packet(&first);
+        self.drain_udp();
+    }
+
+    fn drain_udp(&mut self) {
+        while let Some((pkt, from)) = try_recv_udp_nonblocking(&self.socket) {
+            assert_eq!(
+                from, self.server_addr,
+                "drained UDP packet must come from server"
+            );
+            if !is_oob_packet(&pkt) {
+                self.process_netchan_packet(&pkt);
+            }
+        }
+    }
+
+    fn process_netchan_packet(&mut self, payload: &[u8]) {
+        let mut msg = Msg::from_packet(payload, MAX_MSGLEN);
+        if !self.netchan.process(&mut msg) {
+            return;
+        }
+        let seq = self.netchan.incoming_sequence;
+        let readcount = usize::try_from(msg.readcount().max(0)).unwrap_or(0);
+        let cursize = usize::try_from(msg.cursize().max(0))
+            .unwrap_or(0)
+            .min(msg.data().len());
+        let Some(slice) = msg.data().get(readcount..cursize) else {
+            return;
+        };
+        let mut body = slice.to_vec();
+        if self.compat == ProtocolCompat::Legacy {
+            sv_netchan_encode(
+                &mut body,
+                self.challenge,
+                seq,
+                &self.last_sent_client_cmd_str,
+            );
+        }
+        let mut reader = Msg::from_bytes(&body);
+        reader.begin_reading();
+        self.parse_server_message(&mut reader, seq);
+    }
+
+    fn parse_server_message(&mut self, msg: &mut Msg, server_seq: i32) {
+        let _ack_client_cmd = msg.read_long();
+        loop {
+            let cmd = msg.read_byte();
+            if cmd == SVC_EOF || cmd < 0 {
+                break;
+            }
+            match cmd {
+                SVC_GAMESTATE => self.parse_gamestate(msg),
+                SVC_SERVERCOMMAND => {
+                    let seq = msg.read_long();
+                    let text = msg.read_string();
+                    if seq > self.server_command_seq {
+                        self.server_command_seq = seq;
+                    }
+                    let idx = usize::try_from(seq & 63).unwrap_or(0);
+                    if let Some(slot) = self.reliable_commands.get_mut(idx) {
+                        text.clone_into(slot);
+                    }
+                    self.server_commands.push((seq, text));
+                }
+                SVC_SNAPSHOT => self.parse_snapshot(msg, server_seq),
+                other => panic!("unexpected server opcode {other}"),
+            }
+        }
+    }
+
+    fn parse_snapshot(&mut self, msg: &mut Msg, server_seq: i32) {
+        let server_time = msg.read_long();
+        let last_frame = msg.read_byte();
+        let snap_flags = msg.read_byte();
+        let area_bytes = must_ok(usize::try_from(msg.read_byte()), "valid area_bytes");
+        let mut areamask = [0_u8; 32];
+        msg.read_data(&mut areamask[..area_bytes]);
+
+        let delta_base = if last_frame == 0 {
+            None
+        } else {
+            let delta_seq = server_seq.wrapping_sub(last_frame);
+            self.snapshots
+                .iter()
+                .rev()
+                .find(|entry| entry.message_num == delta_seq)
+                .map(|entry| &entry.snapshot)
+        };
+
+        let ps = msg.read_delta_playerstate(delta_base.map(|s| &s.ps));
+        let entities = decode_packet_entities(msg, delta_base, &self.baselines);
+        let snapshot = ClientSnapshot {
+            server_time,
+            snap_flags,
+            areamask,
+            ps,
+            entities,
+        };
+
+        let mut verify_msg = Msg::new(MAX_MSGLEN);
+        verify_msg.bitstream();
+        write_snapshot_to_msg(
+            &mut verify_msg,
+            delta_base,
+            &snapshot,
+            last_frame,
+            &self.baselines,
+        );
+        let vlen = must_ok(usize::try_from(verify_msg.cursize()), "verify len");
+        let mut reader = Msg::from_bytes(&verify_msg.data()[..vlen]);
+        reader.begin_reading();
+        let verified = must_some(
+            read_snapshot_from_msg(&mut reader, delta_base, &self.baselines),
+            "read_snapshot_from_msg should round-trip snapshot",
+        );
+        assert_eq!(
+            verified, snapshot,
+            "decoded UDP snapshot must round-trip cleanly"
+        );
+
+        self.snapshots.push(ReceivedSnapshot {
+            message_num: server_seq,
+            last_frame,
+            snapshot,
+        });
+    }
+
+    fn parse_gamestate(&mut self, msg: &mut Msg) {
+        self.server_command_seq = msg.read_long();
+        self.configstrings.clear();
+        self.baselines.fill(EntityState::default());
+        let null_ent = EntityState::default();
+        loop {
+            let cmd = msg.read_byte();
+            if cmd == SVC_EOF {
+                break;
+            }
+            match cmd {
+                SVC_CONFIGSTRING => {
+                    let idx = usize::try_from(msg.read_short().max(0)).unwrap_or(0);
+                    let val = msg.read_big_string();
+                    if idx == CS_SYSTEMINFO
+                        && let Some(id_str) = info_key(val.as_bytes(), b"sv_serverid")
+                        && let Ok(parsed) = id_str.parse::<i32>()
+                    {
+                        self.server_id = parsed;
+                    }
+                    self.configstrings.push((idx, val));
+                }
+                SVC_BASELINE => {
+                    let ent_num = must_ok(msg.read_bits(GENTITYNUM_BITS), "baseline entity bits");
+                    if (0..MAX_GENTITIES).contains(&ent_num) {
+                        let ent = msg.read_delta_entity(&null_ent, ent_num);
+                        if ent.number != ENTITYNUM_NONE
+                            && let Ok(slot) = usize::try_from(ent_num)
+                            && let Some(base) = self.baselines.get_mut(slot)
+                        {
+                            *base = ent;
+                        }
+                    }
+                }
+                other => panic!("unexpected gamestate subcommand {other}"),
+            }
+        }
+        self.client_num = msg.read_long();
+        self.checksum_feed = msg.read_long();
+        self.gamestate_count += 1;
+    }
+
+    fn ack_server_cmd(&self, seq: i32) -> String {
+        let idx = usize::try_from(seq & 63).unwrap_or(0);
+        self.reliable_commands.get(idx).cloned().unwrap_or_default()
+    }
+
+    fn configstring(&self, index: usize) -> Option<&str> {
+        self.configstrings
+            .iter()
+            .rev()
+            .find(|(idx, _)| *idx == index)
+            .map(|(_, val)| val.as_str())
+    }
+}
+
+fn decode_packet_entities(
+    msg: &mut Msg,
+    from: Option<&ClientSnapshot>,
+    baselines: &[EntityState],
+) -> Vec<EntityState> {
+    const SENTINEL: i32 = 9999;
+    let from_ents = from.map_or(&[][..], |snap| snap.entities.as_slice());
+    let default_base = EntityState::default();
+    let mut out = Vec::new();
+    let mut old_idx = 0_usize;
+    let mut old_num = from_ents.get(old_idx).map_or(SENTINEL, |e| e.number);
+
+    loop {
+        let new_num = must_ok(
+            msg.read_bits(GENTITYNUM_BITS),
+            "entity number bits should decode",
+        );
+        if new_num == MAX_GENTITIES - 1 {
+            break;
+        }
+        while old_num < new_num {
+            if let Some(old_ent) = from_ents.get(old_idx) {
+                out.push(*old_ent);
+            }
+            old_idx += 1;
+            old_num = from_ents.get(old_idx).map_or(SENTINEL, |e| e.number);
+        }
+        if old_num == new_num {
+            if let Some(old_ent) = from_ents.get(old_idx) {
+                let ent = msg.read_delta_entity(old_ent, new_num);
+                if ent.number != ENTITYNUM_NONE {
+                    out.push(ent);
+                }
+            }
+            old_idx += 1;
+            old_num = from_ents.get(old_idx).map_or(SENTINEL, |e| e.number);
+        } else {
+            let base = usize::try_from(new_num)
+                .ok()
+                .and_then(|idx| baselines.get(idx))
+                .unwrap_or(&default_base);
+            let ent = msg.read_delta_entity(base, new_num);
+            if ent.number != ENTITYNUM_NONE {
+                out.push(ent);
+            }
+        }
+    }
+
+    while old_num != SENTINEL {
+        if let Some(old_ent) = from_ents.get(old_idx) {
+            out.push(*old_ent);
+        }
+        old_idx += 1;
+        old_num = from_ents.get(old_idx).map_or(SENTINEL, |e| e.number);
+    }
+
+    out
+}
+
+// ============================================================================
+// 1. NativeGameBackend Core Lifecycle & Real bg_pmove Movement
+// ============================================================================
+
+#[test]
+fn synthetic_bsp_client_connect_begin_and_pmove_movement() {
+    let bsp = synthetic_ffa_bsp();
+    let cfg = NativeGameConfig {
+        map_name: "synth_ffa".to_owned(),
+        gametype: GT_FFA,
+        frag_limit: 20,
+        time_limit_minutes: 0,
+        max_clients: 8,
+        bot_count: 0,
+        bot_skill: 3.0,
+    };
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, cfg),
+        "NativeGameBackend should load synthetic BSP",
+    );
+    assert_eq!(
+        game.spawn_points().len(),
+        4,
+        "synthetic BSP should parse 4 deathmatch spawns"
+    );
+    assert_eq!(
+        game.item_count(),
+        3,
+        "synthetic BSP should parse 3 map pickup items"
+    );
+
+    let connect_fx = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Ranger\\model\\sarge",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "client_connect slot 0 should succeed",
+    );
+    assert!(
+        connect_fx
+            .changed_configstrings
+            .iter()
+            .any(|(idx, val)| *idx == CS_PLAYERS && val.contains("n\\Ranger")),
+        "client_connect must emit CS_PLAYERS configstring for Ranger"
+    );
+
+    let begin_fx = game.client_begin(0);
+    assert!(
+        begin_fx
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.contains("entered the game")),
+        "client_begin must announce player entry"
+    );
+
+    let ps0 = must_some(game.player_state(0), "slot 0 PlayerState");
+    assert_eq!(ps0.stats[STAT_HEALTH], 100, "initial HP must be 100");
+    assert_ne!(
+        ps0.stats[STAT_WEAPONS] & (1 << WP_GAUNTLET),
+        0,
+        "player must spawn with Gauntlet"
+    );
+    assert_ne!(
+        ps0.stats[STAT_WEAPONS] & (1 << WP_MACHINEGUN),
+        0,
+        "player must spawn with Machinegun"
+    );
+    assert_eq!(
+        ps0.ammo[WP_MACHINEGUN], 100,
+        "player must spawn with 100 machinegun ammo"
+    );
+    assert_eq!(
+        ps0.ammo[WP_GAUNTLET], -1,
+        "gauntlet must have unlimited ammo (-1)"
+    );
+
+    let start_origin = ps0.origin;
+    let delta_yaw = ps0.delta_angles[1];
+    // Step 10 frames moving forward (+X) via real `bg_pmove`.
+    for tick in 1..=10 {
+        let t = tick * 50;
+        let cmd = UserCmd {
+            server_time: t,
+            angles: [0, 0_i32.wrapping_sub(delta_yaw), 0],
+            forward_move: 127,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        };
+        let _ = game.client_think(0, cmd);
+        let _ = game.run_frame(t);
+    }
+
+    let ps_after = must_some(game.player_state(0), "slot 0 PlayerState after pmove");
+    assert!(
+        ps_after.origin[0] > start_origin[0] + 40.0,
+        "bg_pmove forward UserCmd must advance player origin X ({} -> {})",
+        start_origin[0],
+        ps_after.origin[0]
+    );
+    assert!(
+        (ps_after.origin[2] - 24.0).abs() < 2.0,
+        "player must remain grounded on synthetic floor z=0 (origin Z = {})",
+        ps_after.origin[2]
+    );
+}
+
+// ============================================================================
+// 2. Weapon Firing Consumes Ammo, Damages & Frags Opposing Player + Respawn
+// ============================================================================
+
+#[test]
+fn weapon_fire_consumes_ammo_and_damages_and_frags_opponent() {
+    let bsp = synthetic_ffa_bsp();
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, NativeGameConfig::default()),
+        "backend load",
+    );
+
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Attacker",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect attacker",
+    );
+    let _ = game.client_begin(0);
+    let _ = must_ok(
+        game.client_connect(
+            1,
+            "\\name\\Target",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect target",
+    );
+    let _ = game.client_begin(1);
+
+    // Position both players facing each other at close range on the floor.
+    must_some(game.player_state_mut(0), "attacker ps").origin = [-64.0, 0.0, 24.0];
+    must_some(game.player_state_mut(1), "target ps").origin = [32.0, 0.0, 24.0];
+
+    let ammo_before = must_some(game.player_state(0), "attacker ps").ammo[WP_MACHINEGUN];
+    let hp_before = must_some(game.player_state(1), "target ps").stats[STAT_HEALTH];
+    assert_eq!(ammo_before, 100, "attacker starts with 100 MG rounds");
+    assert_eq!(hp_before, 100, "target starts with 100 HP");
+
+    // Fire machinegun bursts until Target is fragged.
+    let mut fragged_at = None;
+    for tick in 1..=60 {
+        let t = tick * 50;
+        let attacker_ps = *must_some(game.player_state(0), "attacker ps");
+        let target_ps = *must_some(game.player_state(1), "target ps");
+        let cmd = aim_cmd_toward(
+            attacker_ps.origin,
+            attacker_ps.viewheight,
+            attacker_ps.delta_angles,
+            [
+                target_ps.origin[0],
+                target_ps.origin[1],
+                target_ps.origin[2] + 16.0,
+            ],
+            WP_MACHINEGUN,
+            BUTTON_ATTACK,
+            t,
+        );
+        let _ = game.client_think(0, cmd);
+        let _ = game.run_frame(t);
+
+        if game.client_frags(0) >= 1 {
+            fragged_at = Some(t);
+            break;
+        }
+    }
+
+    let frag_time = must_some(
+        fragged_at,
+        "sustained machinegun fire must frag target within 60 ticks",
+    );
+    let ammo_after = must_some(game.player_state(0), "attacker ps").ammo[WP_MACHINEGUN];
+    assert!(
+        ammo_after < ammo_before,
+        "firing BUTTON_ATTACK must consume machinegun ammo ({ammo_before} -> {ammo_after})"
+    );
+    assert_eq!(game.client_frags(0), 1, "attacker must score 1 frag");
+    assert_eq!(
+        must_some(game.player_state(0), "attacker ps").persistant[PERS_SCORE],
+        1,
+        "attacker PERS_SCORE must equal 1"
+    );
+    assert_eq!(game.client_deaths(1), 1, "target must record 1 death");
+    assert_eq!(
+        must_some(game.player_state(1), "target ps").pm_type,
+        PM_DEAD,
+        "fragged target must enter PM_DEAD"
+    );
+    assert!(
+        game.events().iter().any(|ev| matches!(
+            ev,
+            NativeGameEvent::Frag {
+                killer: 0,
+                victim: 1,
+                weapon: WP_MACHINEGUN
+            }
+        )),
+        "events must include NativeGameEvent::Frag for killer 0 -> victim 1"
+    );
+
+    // Advance past RESPAWN_DELAY_MS (1000 ms) -> target automatically respawns.
+    let _ = game.run_frame(frag_time + 1_100);
+    let respawned = must_some(game.player_state(1), "respawned target ps");
+    assert_eq!(
+        respawned.pm_type, PM_NORMAL,
+        "dead player must respawn to PM_NORMAL after respawn delay"
+    );
+    assert_eq!(
+        respawned.stats[STAT_HEALTH], 100,
+        "respawned player must regain 100 HP"
+    );
+}
+
+// ============================================================================
+// 3. Rocket Launcher Projectile Flight, Snapshot Entity & Splash Frag
+// ============================================================================
+
+#[test]
+fn projectile_rocket_flight_and_splash_frag() {
+    let bsp = synthetic_ffa_bsp();
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, NativeGameConfig::default()),
+        "backend load",
+    );
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Rocketeer",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 0",
+    );
+    let _ = game.client_begin(0);
+    let _ = must_ok(
+        game.client_connect(
+            1,
+            "\\name\\Dummy",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 1",
+    );
+    let _ = game.client_begin(1);
+
+    // Grant Rocket Launcher via `give all` with cheats enabled.
+    let _ = game.client_command(0, "give all", CheatPolicy::Enabled);
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0");
+        ps0.origin = [-160.0, 0.0, 24.0];
+        ps0.weapon = usize_to_i32(WP_ROCKET_LAUNCHER);
+    }
+    must_some(game.player_state_mut(1), "ps1").origin = [80.0, 0.0, 24.0];
+
+    let ps0 = *must_some(game.player_state(0), "ps0");
+    let fire_cmd = aim_cmd_toward(
+        ps0.origin,
+        ps0.viewheight,
+        ps0.delta_angles,
+        [80.0, 0.0, 32.0],
+        WP_ROCKET_LAUNCHER,
+        BUTTON_ATTACK,
+        50,
+    );
+    let _ = game.client_think(0, fire_cmd);
+    assert_eq!(
+        game.active_missile_count(),
+        1,
+        "firing rocket launcher must spawn 1 active missile"
+    );
+    assert!(
+        game.snapshot_entities()
+            .iter()
+            .any(|ent| ent.state.e_type == ET_MISSILE
+                && ent.state.weapon == usize_to_i32(WP_ROCKET_LAUNCHER)),
+        "snapshot_entities must expose in-flight ET_MISSILE rocket"
+    );
+
+    // Step frames until the 900 u/s rocket reaches Target (~240 units away => ~6 ticks).
+    for tick in 2..=15 {
+        let _ = game.run_frame(tick * 50);
+    }
+
+    assert_eq!(
+        game.active_missile_count(),
+        0,
+        "rocket must detonate on impact"
+    );
+    assert_eq!(
+        game.client_frags(0),
+        1,
+        "direct rocket impact (100 dmg) must frag 100 HP opponent"
+    );
+}
+
+// ============================================================================
+// 4. Client Commands: say, kill, team, god, noclip, give
+// ============================================================================
+
+fn assert_cheat_and_give_commands(game: &mut NativeGameBackend) {
+    let god_denied = game.client_command(0, "god", CheatPolicy::Disabled);
+    assert!(
+        god_denied
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.contains("Cheats are not enabled")),
+        "god must fail when sv_cheats is disabled"
+    );
+    let god_on = game.client_command(0, "god", CheatPolicy::Enabled);
+    assert!(
+        god_on
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.contains("godmode ON")),
+        "god must enable godmode when sv_cheats is enabled"
+    );
+    assert!(
+        must_some(game.client_cheat_flags(0), "cheat flags").is_godmode(),
+        "FL_GODMODE must be set on client 0"
+    );
+
+    let noclip_on = game.client_command(0, "noclip", CheatPolicy::Enabled);
+    assert!(
+        noclip_on
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.contains("noclip ON")),
+        "noclip must toggle ON"
+    );
+    assert_eq!(
+        must_some(game.player_state(0), "ps0").pm_type,
+        PM_NOCLIP,
+        "noclip must switch pm_type to PM_NOCLIP"
+    );
+    let _ = game.client_command(0, "noclip", CheatPolicy::Enabled);
+    assert_eq!(
+        must_some(game.player_state(0), "ps0").pm_type,
+        PM_NORMAL,
+        "second noclip must restore PM_NORMAL"
+    );
+
+    let _ = game.client_command(0, "give all", CheatPolicy::Enabled);
+    let ps_after_give = must_some(game.player_state(0), "ps0 after give");
+    assert_eq!(
+        ps_after_give.stats[STAT_ARMOR], 200,
+        "give all must grant 200 armor"
+    );
+    assert_ne!(
+        ps_after_give.stats[STAT_WEAPONS] & (1 << WP_ROCKET_LAUNCHER),
+        0,
+        "give all must grant Rocket Launcher"
+    );
+}
+
+#[test]
+fn client_commands_say_kill_team_god_noclip_give() {
+    let bsp = synthetic_ffa_bsp();
+    let cfg = NativeGameConfig {
+        gametype: GT_TEAM,
+        ..NativeGameConfig::default()
+    };
+    let mut game = must_ok(NativeGameBackend::from_bsp_bytes(&bsp, cfg), "backend load");
+
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Alice",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect Alice",
+    );
+    let _ = game.client_begin(0);
+    let _ = must_ok(
+        game.client_connect(
+            1,
+            "\\name\\Bob",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect Bob",
+    );
+    let _ = game.client_begin(1);
+
+    let say_fx = game.client_command(0, "say hello arena", CheatPolicy::Disabled);
+    assert!(
+        say_fx
+            .server_commands
+            .iter()
+            .any(|(target, cmd)| *target == -1
+                && cmd.contains("chat \"")
+                && cmd.contains("hello arena")),
+        "say must broadcast formatted chat command, got {:?}",
+        say_fx.server_commands
+    );
+
+    assert_cheat_and_give_commands(&mut game);
+
+    let initial_team = must_some(game.client_team(0), "initial team");
+    let target_team_arg = if initial_team == Team::Red {
+        "blue"
+    } else {
+        "red"
+    };
+    let expected_team = if initial_team == Team::Red {
+        Team::Blue
+    } else {
+        Team::Red
+    };
+    let team_fx = game.client_command(0, &format!("team {target_team_arg}"), CheatPolicy::Disabled);
+    assert_eq!(
+        game.client_team(0),
+        Some(expected_team),
+        "team command must switch client 0 team"
+    );
+    assert!(
+        team_fx
+            .changed_configstrings
+            .iter()
+            .any(|(idx, _)| *idx == CS_PLAYERS),
+        "team switch must update CS_PLAYERS configstring"
+    );
+    assert!(
+        team_fx
+            .server_commands
+            .iter()
+            .any(|(target, cmd)| *target == -1 && cmd.contains("joined the")),
+        "team switch must broadcast center-print notification"
+    );
+
+    let _ = game.client_command(0, "god", CheatPolicy::Enabled);
+    let _ = game.client_command(0, "kill", CheatPolicy::Disabled);
+    assert_eq!(
+        must_some(game.player_state(0), "ps0 after kill").pm_type,
+        PM_DEAD,
+        "kill must put player into PM_DEAD"
+    );
+    assert!(
+        !must_some(game.client_cheat_flags(0), "flags after kill").is_godmode(),
+        "kill must clear FL_GODMODE"
+    );
+    assert_eq!(game.client_deaths(0), 1, "kill must increment deaths");
+    assert_eq!(game.client_frags(0), -1, "kill must decrement frags");
+}
+
+// ============================================================================
+// 5. Fraglimit & Timelimit Intermission Transitions
+// ============================================================================
+
+#[test]
+fn fraglimit_triggers_intermission() {
+    let bsp = synthetic_ffa_bsp();
+    let mut frag_game = must_ok(
+        NativeGameBackend::from_bsp_bytes(
+            &bsp,
+            NativeGameConfig {
+                frag_limit: 1,
+                time_limit_minutes: 0,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "fraglimit backend",
+    );
+    let _ = must_ok(
+        frag_game.client_connect(
+            0,
+            "\\name\\Champ",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 0",
+    );
+    let _ = frag_game.client_begin(0);
+    let _ = must_ok(
+        frag_game.client_connect(
+            1,
+            "\\name\\Foe",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 1",
+    );
+    let _ = frag_game.client_begin(1);
+    let _ = frag_game.client_command(0, "give all", CheatPolicy::Enabled);
+    must_some(frag_game.player_state_mut(0), "ps0").origin = [-64.0, 0.0, 24.0];
+    must_some(frag_game.player_state_mut(0), "ps0").weapon = usize_to_i32(WP_ROCKET_LAUNCHER);
+    must_some(frag_game.player_state_mut(1), "ps1").origin = [32.0, 0.0, 24.0];
+
+    let ps0 = *must_some(frag_game.player_state(0), "ps0");
+    let _ = frag_game.client_think(
+        0,
+        aim_cmd_toward(
+            ps0.origin,
+            ps0.viewheight,
+            ps0.delta_angles,
+            [32.0, 0.0, 32.0],
+            WP_ROCKET_LAUNCHER,
+            BUTTON_ATTACK,
+            50,
+        ),
+    );
+    let mut intermission_cs = false;
+    for tick in 2..=12 {
+        let fx = frag_game.run_frame(tick * 50);
+        if fx
+            .changed_configstrings
+            .iter()
+            .any(|(idx, val)| *idx == CS_INTERMISSION && val == "1")
+        {
+            intermission_cs = true;
+        }
+    }
+    assert_eq!(
+        frag_game.ended(),
+        Some(ExitReason::FragLimit),
+        "reaching frag_limit=1 must end match with FragLimit"
+    );
+    assert!(
+        intermission_cs,
+        "match end must set CS_INTERMISSION = \"1\""
+    );
+    assert_eq!(
+        must_some(frag_game.player_state(0), "ps0").pm_type,
+        PM_INTERMISSION,
+        "all players must transition to PM_INTERMISSION"
+    );
+}
+
+#[test]
+fn timelimit_triggers_intermission() {
+    let bsp = synthetic_ffa_bsp();
+    let mut time_game = must_ok(
+        NativeGameBackend::from_bsp_bytes(
+            &bsp,
+            NativeGameConfig {
+                frag_limit: 0,
+                time_limit_minutes: 1,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "timelimit backend",
+    );
+    let _ = must_ok(
+        time_game.client_connect(
+            0,
+            "\\name\\Runner",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 0",
+    );
+    let _ = time_game.client_begin(0);
+    let _ = time_game.run_frame(30_000);
+    assert_eq!(
+        time_game.ended(),
+        None,
+        "match must still be running at 30 seconds"
+    );
+    let fx_end = time_game.run_frame(60_050);
+    assert_eq!(
+        time_game.ended(),
+        Some(ExitReason::TimeLimit),
+        "exceeding 1-minute timelimit must end match with TimeLimit"
+    );
+    assert!(
+        fx_end
+            .changed_configstrings
+            .iter()
+            .any(|(idx, val)| *idx == CS_INTERMISSION && val == "1"),
+        "timelimit must set CS_INTERMISSION = \"1\""
+    );
+}
+
+// ============================================================================
+// 6. AI Bots Auto-Spawn, Navigate & Fight Inside NativeLocalServer
+// ============================================================================
+
+#[test]
+fn ai_bots_autospawn_move_and_fight_in_native_server() {
+    let bsp = synthetic_ffa_bsp();
+    let srv_cfg = LocalServerConfig {
+        max_clients: 8,
+        hostname: "Native Bot Arena".to_owned(),
+        ..LocalServerConfig::default()
+    };
+    let game_cfg = NativeGameConfig {
+        map_name: "synth_ffa".to_owned(),
+        gametype: GT_FFA,
+        frag_limit: 10,
+        time_limit_minutes: 0,
+        max_clients: 8,
+        bot_count: 2,
+        bot_skill: 4.0,
+    };
+
+    let mut server = must_ok(
+        spawn_native_local_server("synth_ffa", &bsp, srv_cfg, game_cfg),
+        "spawn_native_local_server with bots should succeed",
+    );
+    assert_eq!(
+        server.active_client_count(),
+        2,
+        "2 configured AI bots must be active immediately on startup"
+    );
+    assert!(server.game().is_bot(0), "slot 0 must be a bot");
+    assert!(server.game().is_bot(1), "slot 1 must be a bot");
+    assert!(
+        must_some(server.configstrings().get(CS_PLAYERS), "bot 0 CS_PLAYERS").contains("Sarge"),
+        "bot 0 CS_PLAYERS configstring must be populated"
+    );
+
+    let initial_pos_0 = must_some(server.game().player_state(0), "bot 0 ps").origin;
+    let initial_pos_1 = must_some(server.game().player_state(1), "bot 1 ps").origin;
+
+    for _ in 0..80 {
+        let _ = server.run_frame(50);
+    }
+
+    let after_pos_0 = must_some(server.game().player_state(0), "bot 0 ps").origin;
+    let after_pos_1 = must_some(server.game().player_state(1), "bot 1 ps").origin;
+    let moved_0 = (after_pos_0[0] - initial_pos_0[0]).hypot(after_pos_0[1] - initial_pos_0[1]);
+    let moved_1 = (after_pos_1[0] - initial_pos_1[0]).hypot(after_pos_1[1] - initial_pos_1[1]);
+    assert!(
+        moved_0 > 32.0 || moved_1 > 32.0,
+        "AI bots must navigate via bg_pmove (moved: bot0={moved_0:.1}, bot1={moved_1:.1})"
+    );
+    assert!(
+        server.game().total_shots() > 0,
+        "AI bots facing each other in open arena must open fire"
+    );
+    let player_ents = server
+        .game()
+        .snapshot_entities()
+        .into_iter()
+        .filter(|e| e.state.e_type == ET_PLAYER)
+        .count();
+    assert_eq!(
+        player_ents, 2,
+        "snapshot_entities must export both active bots as ET_PLAYER"
+    );
+}
+
+// ============================================================================
+// 7. Synthetic BSP Item Pickup & Timed Respawn
+// ============================================================================
+
+#[test]
+fn synthetic_bsp_item_pickup_and_respawn() {
+    let bsp = synthetic_ffa_bsp();
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, NativeGameConfig::default()),
+        "backend load",
+    );
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Looter",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 0",
+    );
+    let _ = game.client_begin(0);
+
+    // Move player directly onto the combat armor at (0, 0, 24).
+    let armor_idx = must_some(
+        game.items()
+            .iter()
+            .position(|it| it.classname == "item_armor_combat"),
+        "synthetic BSP should contain item_armor_combat",
+    );
+    let armor_origin = game.items()[armor_idx].current_origin;
+    must_some(game.player_state_mut(0), "ps0").origin = armor_origin;
+
+    let cmd = UserCmd {
+        server_time: 50,
+        weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+        ..UserCmd::default()
+    };
+    let _ = game.client_think(0, cmd);
+    let _ = game.run_frame(50);
+
+    assert_eq!(
+        must_some(game.player_state(0), "ps0").stats[STAT_ARMOR],
+        50,
+        "picking up item_armor_combat must grant 50 armor"
+    );
+    assert_ne!(
+        game.items()[armor_idx].s.e_flags & EF_NODRAW,
+        0,
+        "picked-up armor must be hidden with EF_NODRAW until respawn"
+    );
+    assert!(
+        game.events().iter().any(|ev| matches!(
+            ev,
+            NativeGameEvent::ItemPickup {
+                client_num: 0,
+                classname
+            } if classname == "item_armor_combat"
+        )),
+        "ItemPickup event must be recorded for item_armor_combat"
+    );
+
+    // Advance past RESPAWN_ARMOR (25s) and verify the armor respawns.
+    let _ = game.run_frame(26_000);
+    assert_eq!(
+        game.items()[armor_idx].s.e_flags & EF_NODRAW,
+        0,
+        "armor must respawn after 25 seconds"
+    );
+}
+
+// ============================================================================
+// 8. Real q3dm1.bsp Native Lifecycle, Movement & Item Pickup (Zero QVM!)
+// ============================================================================
+
+#[test]
+fn real_q3dm1_native_lifecycle_movement_and_item_pickup() {
+    let Some(bsp) = load_real_bsp("q3dm1") else {
+        return; // Gracefully skipped when Q3A assets are absent.
+    };
+
+    let cfg = NativeGameConfig {
+        map_name: "q3dm1".to_owned(),
+        gametype: GT_FFA,
+        frag_limit: 20,
+        time_limit_minutes: 0,
+        max_clients: 8,
+        bot_count: 1,
+        bot_skill: 3.0,
+    };
+    let mut server = must_ok(
+        spawn_native_local_server("q3dm1", &bsp, LocalServerConfig::default(), cfg),
+        "q3dm1 native server should spawn without qagame.qvm",
+    );
+    assert!(
+        !server.game().spawn_points().is_empty(),
+        "q3dm1 must have real info_player_deathmatch spawns"
+    );
+    assert!(
+        server.game().item_count() >= 5,
+        "q3dm1 must load real map pickups, got {}",
+        server.game().item_count()
+    );
+
+    // Connect a human directly at slot 1 (slot 0 is the auto-spawned bot).
+    let _ = must_ok(
+        server.game_mut().client_connect(
+            1,
+            "\\name\\ArenaPlayer\\model\\visor",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "human connect on q3dm1",
+    );
+    let _ = server.game_mut().client_begin(1);
+    let start_origin = must_some(server.game().player_state(1), "slot 1 ps").origin;
+    let delta_yaw = must_some(server.game().player_state(1), "slot 1 ps").delta_angles[1];
+
+    // Walk forward using real `bg_pmove` against real q3dm1 ClipMap geometry.
+    for tick in 1..=12 {
+        let t = tick * 50;
+        let cmd = UserCmd {
+            server_time: t,
+            angles: [0, 0_i32.wrapping_sub(delta_yaw), 0],
+            forward_move: 127,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        };
+        let _ = server.game_mut().client_think(1, cmd);
+        let _ = server.game_mut().run_frame(t);
+    }
+    let moved_origin = must_some(server.game().player_state(1), "slot 1 ps after walk").origin;
+    let disp = (moved_origin[0] - start_origin[0]).hypot(moved_origin[1] - start_origin[1]);
+    assert!(
+        disp > 20.0,
+        "real q3dm1 bg_pmove must displace player (disp={disp:.1})"
+    );
+
+    // Move onto a real q3dm1 pickup item (e.g. weapon or armor) and verify pickup fires.
+    let target_item = must_some(
+        server
+            .game()
+            .items()
+            .iter()
+            .find(|it| {
+                it.inuse
+                    && (it.s.e_flags & EF_NODRAW) == 0
+                    && (it.classname.starts_with("weapon_")
+                        || it.classname.starts_with("item_armor"))
+            })
+            .map(|it| (it.classname.clone(), it.current_origin)),
+        "q3dm1 must contain at least one weapon or armor pickup",
+    );
+    must_some(server.game_mut().player_state_mut(1), "ps1").origin = target_item.1;
+    let _ = server.game_mut().client_think(
+        1,
+        UserCmd {
+            server_time: 700,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    assert!(
+        server.game().events().iter().any(|ev| matches!(
+            ev,
+            NativeGameEvent::ItemPickup {
+                client_num: 1,
+                classname
+            } if classname == &target_item.0
+        )),
+        "touching real q3dm1 item {} must emit ItemPickup",
+        target_item.0
+    );
+}
+
+// ============================================================================
+// 9. Real q3dm17.bsp Jump Pad & Teleporter Execution (Zero QVM!)
+// ============================================================================
+
+#[test]
+fn real_q3dm17_jump_pad_and_teleporter_triggers() {
+    let Some(bsp) = load_real_bsp("q3dm17") else {
+        return; // Gracefully skipped when Q3A assets are absent.
+    };
+
+    let cfg = NativeGameConfig {
+        map_name: "q3dm17".to_owned(),
+        gametype: GT_FFA,
+        ..NativeGameConfig::default()
+    };
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, cfg),
+        "q3dm17 native backend should load without QVM",
+    );
+    assert!(
+        game.jump_pad_count() > 0,
+        "q3dm17 must parse real trigger_push jump pads"
+    );
+    assert!(
+        game.teleporter_count() > 0,
+        "q3dm17 must parse real trigger_teleport volumes"
+    );
+
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Jumper",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect jumper",
+    );
+    let _ = game.client_begin(0);
+
+    // 1. Place player inside the first real q3dm17 jump pad volume.
+    let (jp_min, jp_max, jp_vel) = must_some(game.jump_pad_info(0), "q3dm17 jump pad 0");
+    assert!(
+        jp_vel[2] > 100.0,
+        "q3dm17 jump pad must have upward launch velocity, got {jp_vel:?}"
+    );
+    let pad_center = [
+        f32::midpoint(jp_min[0], jp_max[0]),
+        f32::midpoint(jp_min[1], jp_max[1]),
+        f32::midpoint(jp_min[2], jp_max[2]),
+    ];
+    must_some(game.player_state_mut(0), "ps0").origin = pad_center;
+    must_some(game.player_state_mut(0), "ps0").velocity = [0.0; 3];
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 50,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    let after_jp_vel = must_some(game.player_state(0), "ps0 after jump pad").velocity;
+    assert!(
+        after_jp_vel[2] > 100.0,
+        "real q3dm17 jump pad must launch player upward, got vel={after_jp_vel:?}"
+    );
+    assert!(
+        game.events()
+            .iter()
+            .any(|ev| matches!(ev, NativeGameEvent::JumpPadLaunch { client_num: 0 })),
+        "q3dm17 jump pad must emit NativeGameEvent::JumpPadLaunch"
+    );
+
+    // 2. Place player inside the first real q3dm17 teleporter volume.
+    let (tp_min, tp_max) = must_some(game.teleporter_bounds(0), "q3dm17 teleporter 0");
+    let portal_center = [
+        f32::midpoint(tp_min[0], tp_max[0]),
+        f32::midpoint(tp_min[1], tp_max[1]),
+        f32::midpoint(tp_min[2], tp_max[2]),
+    ];
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0");
+        ps0.origin = portal_center;
+        ps0.velocity = [0.0; 3];
+    }
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 100,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    let after_tp_origin = must_some(game.player_state(0), "ps0 after teleport").origin;
+    let tp_delta = vector_subtract(&after_tp_origin, &portal_center);
+    let tp_dist_3d =
+        (tp_delta[0] * tp_delta[0] + tp_delta[1] * tp_delta[1] + tp_delta[2] * tp_delta[2]).sqrt();
+    assert!(
+        tp_dist_3d > 64.0,
+        "real q3dm17 teleporter must relocate player in 3D to misc_teleporter_dest (dist_3d={tp_dist_3d:.1}, from={portal_center:?}, to={after_tp_origin:?})"
+    );
+    assert!(
+        game.events()
+            .iter()
+            .any(|ev| matches!(ev, NativeGameEvent::Teleported { client_num: 0 })),
+        "q3dm17 teleporter must emit NativeGameEvent::Teleported"
+    );
+}
+
+// ============================================================================
+// 10. Live Localhost UDP Cross-Play: Simultaneous Protocol 68 & Protocol 71!
+// ============================================================================
+
+fn run_crossplay_movement_and_chat(
+    runner: &mut NativeDedicatedRunner,
+    p68_client: &mut UdpTestClient,
+    p71_client: &mut UdpTestClient,
+    now_ms: &mut i32,
+) {
+    let p68_start = p68_client.snapshots[0].snapshot.ps.origin;
+    let p71_start = p71_client.snapshots[0].snapshot.ps.origin;
+    let p68_delta_yaw = p68_client.snapshots[0].snapshot.ps.delta_angles[1];
+    let p71_delta_yaw = p71_client.snapshots[0].snapshot.ps.delta_angles[1];
+
+    for step in 1..=5 {
+        *now_ms += 50;
+        let cmd_time = 50 + step * 50;
+        let cmd68 = UserCmd {
+            server_time: cmd_time,
+            angles: [0, 0_i32.wrapping_sub(p68_delta_yaw), 0],
+            forward_move: 127,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        };
+        let cmd71 = UserCmd {
+            server_time: cmd_time,
+            angles: [0, 0_i32.wrapping_sub(p71_delta_yaw), 0],
+            forward_move: 127,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        };
+        let client_cmds_68: &[&str] = if step == 2 {
+            &["say crossplay works"]
+        } else {
+            &[]
+        };
+        p68_client.send_client_packet(
+            *now_ms,
+            client_cmds_68,
+            Some((MoveDeltaMode::Delta, &[cmd68])),
+        );
+        p71_client.send_client_packet(*now_ms, &[], Some((MoveDeltaMode::Delta, &[cmd71])));
+
+        let tick_stats = must_ok(runner.poll_and_step(*now_ms, 50), "crossplay move tick");
+        assert_eq!(tick_stats.frames_stepped, 1, "each 50 ms step runs 1 frame");
+        p68_client.recv_at_least_one_and_drain();
+        p71_client.recv_at_least_one_and_drain();
+    }
+
+    let p68_latest = must_some(p68_client.snapshots.last(), "p68 latest snap");
+    let p71_latest = must_some(p71_client.snapshots.last(), "p71 latest snap");
+    assert!(
+        p68_latest.last_frame > 0 && p71_latest.last_frame > 0,
+        "both Protocol 68 and Protocol 71 clients must receive delta-compressed snapshots"
+    );
+    let p68_disp = (p68_latest.snapshot.ps.origin[0] - p68_start[0])
+        .hypot(p68_latest.snapshot.ps.origin[1] - p68_start[1]);
+    let p71_disp = (p71_latest.snapshot.ps.origin[0] - p71_start[0])
+        .hypot(p71_latest.snapshot.ps.origin[1] - p71_start[1]);
+    assert!(
+        p68_disp > 10.0 && p71_disp > 10.0,
+        "both cross-play clients must visibly move via real bg_pmove (p68={p68_disp:.1}, p71={p71_disp:.1})"
+    );
+    assert!(
+        p68_latest
+            .snapshot
+            .entities
+            .iter()
+            .any(|e| e.number == p71_client.client_num && e.e_type == ET_PLAYER),
+        "Protocol 68 snapshot must see Protocol 71 player as ET_PLAYER"
+    );
+    assert!(
+        p71_latest
+            .snapshot
+            .entities
+            .iter()
+            .any(|e| e.number == p68_client.client_num && e.e_type == ET_PLAYER),
+        "Protocol 71 snapshot must see Protocol 68 player as ET_PLAYER"
+    );
+    assert!(
+        p71_client
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.contains("crossplay works")),
+        "Protocol 71 client must receive reliable `say` chat sent by Protocol 68 client"
+    );
+}
+
+fn assert_crossplay_gamestate(client: &UdpTestClient, label: &str) {
+    assert_eq!(
+        client.gamestate_count, 1,
+        "{label} client must receive real SVC_GAMESTATE"
+    );
+    assert!(
+        client.configstring(CS_SERVERINFO).is_some()
+            && client.configstring(CS_SYSTEMINFO).is_some()
+            && client.configstring(CS_ITEMS).is_some(),
+        "{label} gamestate must include CS_SERVERINFO, CS_SYSTEMINFO, and CS_ITEMS"
+    );
+}
+
+#[test]
+fn live_udp_crossplay_protocol_68_and_71_simultaneous() {
+    let bsp = synthetic_ffa_bsp();
+    let srv_cfg = LocalServerConfig {
+        max_clients: 8,
+        hostname: "Rust Native CrossPlay".to_owned(),
+        ..LocalServerConfig::default()
+    };
+    let game_cfg = NativeGameConfig {
+        map_name: "synth_ffa".to_owned(),
+        gametype: GT_FFA,
+        frag_limit: 20,
+        time_limit_minutes: 0,
+        max_clients: 8,
+        bot_count: 1,
+        bot_skill: 3.0,
+    };
+
+    let mut runner = must_ok(
+        NativeDedicatedRunner::bind_native(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            "synth_ffa",
+            &bsp,
+            srv_cfg,
+            game_cfg,
+        ),
+        "NativeDedicatedRunner bind_native should succeed",
+    );
+    let server_addr = must_ok(runner.local_addr(), "bound local_addr");
+
+    let mut p68_client = UdpTestClient::new(server_addr, 6801, "Legacy68", PROTOCOL_LEGACY_68);
+    let mut p71_client = UdpTestClient::new(server_addr, 7102, "Modern71", PROTOCOL_MODERN_71);
+
+    let info_reply = p71_client.query_oob(&mut runner, "getinfo crossCheck", 100);
+    let info_line = must_some(info_reply.lines().nth(1), "infoResponse line");
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"hostname").as_deref(),
+        Some("Rust Native CrossPlay"),
+        "infoResponse must advertise native server hostname"
+    );
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"clients").as_deref(),
+        Some("1"),
+        "infoResponse must count the 1 active bot"
+    );
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"g_humanplayers").as_deref(),
+        Some("0"),
+        "infoResponse must report 0 human players before clients connect"
+    );
+
+    p68_client.connect_handshake(&mut runner, 200, 20);
+    p71_client.connect_handshake(&mut runner, 250, 20);
+    assert_crossplay_gamestate(&p68_client, "Protocol 68");
+    assert_crossplay_gamestate(&p71_client, "Protocol 71");
+
+    let mut now_ms = 300;
+    let init_cmd = UserCmd {
+        server_time: 50,
+        weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+        ..UserCmd::default()
+    };
+    p68_client.send_client_packet(now_ms, &[], Some((MoveDeltaMode::NoDelta, &[init_cmd])));
+    p71_client.send_client_packet(now_ms, &[], Some((MoveDeltaMode::NoDelta, &[init_cmd])));
+    let stats = must_ok(runner.poll_and_step(now_ms, 50), "initial active tick");
+    assert_eq!(
+        stats.active_clients, 3,
+        "1 bot + Protocol 68 human + Protocol 71 human = 3 active clients"
+    );
+    p68_client.recv_at_least_one_and_drain();
+    p71_client.recv_at_least_one_and_drain();
+    assert!(
+        !p68_client.snapshots.is_empty() && !p71_client.snapshots.is_empty(),
+        "both Protocol 68 and Protocol 71 clients must receive initial SVC_SNAPSHOT"
+    );
+
+    run_crossplay_movement_and_chat(&mut runner, &mut p68_client, &mut p71_client, &mut now_ms);
+
+    p68_client.send_client_packet(now_ms + 50, &["disconnect"], None);
+    p71_client.send_client_packet(now_ms + 50, &["disconnect"], None);
+    let disc = must_ok(runner.poll_and_step(now_ms + 50, 50), "disconnect tick");
+    assert_eq!(
+        disc.active_clients, 1,
+        "only the 1 AI bot should remain active after both humans disconnect"
+    );
+    assert_eq!(
+        must_some(runner.server().client(1), "slot 1").state,
+        ClientState::Zombie,
+        "disconnected Protocol 68 slot must enter Zombie"
+    );
+    assert_eq!(
+        must_some(runner.server().client(2), "slot 2").state,
+        ClientState::Zombie,
+        "disconnected Protocol 71 slot must enter Zombie"
+    );
+}
+
+// ============================================================================
+// 11. Live Localhost UDP Protocol 68 & 71 on Real q3dm1.bsp (Zero QVM!)
+// ============================================================================
+
+#[test]
+fn live_udp_protocol_68_and_71_on_real_q3dm1() {
+    let Some(bsp) = load_real_bsp("q3dm1") else {
+        return; // Gracefully skipped when Q3A assets are absent.
+    };
+
+    let srv_cfg = LocalServerConfig {
+        max_clients: 8,
+        hostname: "Q3DM1 Native Live".to_owned(),
+        ..LocalServerConfig::default()
+    };
+    let game_cfg = NativeGameConfig {
+        map_name: "q3dm1".to_owned(),
+        gametype: GT_FFA,
+        frag_limit: 20,
+        time_limit_minutes: 0,
+        max_clients: 8,
+        bot_count: 1,
+        bot_skill: 3.0,
+    };
+
+    let mut runner = must_ok(
+        NativeDedicatedRunner::bind_native(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            "q3dm1",
+            &bsp,
+            srv_cfg,
+            game_cfg,
+        ),
+        "q3dm1 NativeDedicatedRunner should bind without QVM",
+    );
+    runner.set_rcon_password(Some("quake3".to_owned()));
+    let server_addr = must_ok(runner.local_addr(), "q3dm1 local_addr");
+
+    let mut client68 = UdpTestClient::new(server_addr, 6811, "Q3Classic", PROTOCOL_LEGACY_68);
+    let mut client71 = UdpTestClient::new(server_addr, 7122, "IoQ3Modern", PROTOCOL_MODERN_71);
+
+    client68.connect_handshake(&mut runner, 100, 20);
+    client71.connect_handshake(&mut runner, 150, 20);
+
+    let mut now_ms = 200;
+    let first = UserCmd {
+        server_time: 50,
+        weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+        ..UserCmd::default()
+    };
+    client68.send_client_packet(now_ms, &[], Some((MoveDeltaMode::NoDelta, &[first])));
+    client71.send_client_packet(now_ms, &[], Some((MoveDeltaMode::NoDelta, &[first])));
+    let _ = must_ok(runner.poll_and_step(now_ms, 50), "q3dm1 first tick");
+    client68.recv_at_least_one_and_drain();
+    client71.recv_at_least_one_and_drain();
+
+    let ammo_start = client68.snapshots[0].snapshot.ps.ammo[WP_MACHINEGUN];
+    assert_eq!(ammo_start, 100, "initial snapshot must show 100 MG ammo");
+
+    // Fire BUTTON_ATTACK + move forward over live UDP on real q3dm1!
+    for step in 1..=4 {
+        now_ms += 50;
+        let cmd = UserCmd {
+            server_time: 50 + step * 50,
+            forward_move: 127,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        };
+        client68.send_client_packet(now_ms, &[], Some((MoveDeltaMode::Delta, &[cmd])));
+        client71.send_client_packet(now_ms, &[], Some((MoveDeltaMode::Delta, &[cmd])));
+        let _ = must_ok(runner.poll_and_step(now_ms, 50), "q3dm1 combat tick");
+        client68.recv_at_least_one_and_drain();
+        client71.recv_at_least_one_and_drain();
+    }
+
+    let snap68 = must_some(client68.snapshots.last(), "client68 latest snap");
+    let snap71 = must_some(client71.snapshots.last(), "client71 latest snap");
+    assert!(
+        snap68.snapshot.ps.ammo[WP_MACHINEGUN] < ammo_start,
+        "live UDP BUTTON_ATTACK on q3dm1 must consume ammo in received SVC_SNAPSHOT ({} -> {})",
+        ammo_start,
+        snap68.snapshot.ps.ammo[WP_MACHINEGUN]
+    );
+    assert!(
+        snap71.snapshot.ps.ammo[WP_MACHINEGUN] < ammo_start,
+        "Protocol 71 client firing on q3dm1 must also consume ammo in SVC_SNAPSHOT"
+    );
+
+    // Verify remote rcon `status` works on live UDP native runner.
+    let rcon_reply = client71.query_oob(&mut runner, "rcon quake3 status", now_ms + 50);
+    assert!(
+        rcon_reply.contains("map: q3dm1")
+            && rcon_reply.contains("Q3Classic")
+            && rcon_reply.contains("IoQ3Modern"),
+        "rcon status must list q3dm1 and both cross-play clients, got {rcon_reply:?}"
+    );
+}
