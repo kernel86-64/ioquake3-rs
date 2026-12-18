@@ -24,6 +24,7 @@ pub mod aas_reach;
 pub mod ai_char;
 pub mod ai_chat_engine;
 pub mod ai_goal;
+pub mod ai_move;
 pub mod crc;
 mod crc_table;
 pub mod genetic;
