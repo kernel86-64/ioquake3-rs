@@ -13,6 +13,7 @@ path = "src/main.rs"
 ioq3-qcommon = { path = "../qcommon" }
 ioq3-q3ui = { path = "../q3ui" }
 ioq3-game = { path = "../game" }
+ioq3-renderer = { path = "../renderer" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tga"] }
 
 [lints]

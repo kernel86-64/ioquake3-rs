@@ -173,6 +173,7 @@ dependencies = [
  "ioq3-game",
  "ioq3-q3ui",
  "ioq3-qcommon",
+ "ioq3-renderer",
 ]
 
 [[package]]
