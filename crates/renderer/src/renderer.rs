@@ -202,6 +202,62 @@ pub enum SkyRenderMode {
     Fast,
 }
 
+/// Window presentation mode recorded in [`GlConfig::is_fullscreen`] (`r_fullscreen`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FullscreenMode {
+    /// Windowed display (`r_fullscreen 0`).
+    #[default]
+    Windowed,
+    /// Fullscreen display (`r_fullscreen 1`).
+    Fullscreen,
+}
+
+impl FullscreenMode {
+    /// Convert a Quake cvar integer (`0` = windowed, nonzero = fullscreen).
+    #[must_use]
+    pub const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Fullscreen
+        } else {
+            Self::Windowed
+        }
+    }
+
+    /// Whether this mode represents fullscreen presentation.
+    #[must_use]
+    pub const fn is_fullscreen(self) -> bool {
+        matches!(self, Self::Fullscreen)
+    }
+}
+
+/// World surface lighting mode (`r_vertexLight`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VertexLightMode {
+    /// Use BSP lightmaps (`r_vertexLight 0`).
+    #[default]
+    Lightmap,
+    /// Collapse lightmap stages into BSP vertex colors (`r_vertexLight 1`).
+    Vertex,
+}
+
+impl VertexLightMode {
+    /// Convert a Quake cvar integer (`0` = lightmap, nonzero = vertex lighting).
+    #[must_use]
+    pub const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Vertex
+        } else {
+            Self::Lightmap
+        }
+    }
+
+    /// Whether vertex lighting is active.
+    #[must_use]
+    pub const fn is_vertex(self) -> bool {
+        matches!(self, Self::Vertex)
+    }
+}
+
 /// Complete Quake III Arena OpenGL 1.x renderer implementing [`RefExport`].
 ///
 /// Generic over [`GlApi`], allowing production rendering with [`crate::gl_state::SystemGl`]
@@ -231,6 +287,7 @@ pub struct Q3Renderer<G: GlApi> {
     map_overbright_bits: u8,
     overbright_bits: u8,
     picmip: u32,
+    vertex_light: VertexLightMode,
     sky_mode: SkyRenderMode,
     lod_curve_error: f32,
     frame_count: i32,
@@ -353,6 +410,7 @@ impl<G: GlApi> Q3Renderer<G> {
             map_overbright_bits: DEFAULT_MAP_OVERBRIGHT_BITS,
             overbright_bits: DEFAULT_WINDOWED_OVERBRIGHT_BITS,
             picmip: 0,
+            vertex_light: VertexLightMode::Lightmap,
             sky_mode: SkyRenderMode::Normal,
             lod_curve_error: DEFAULT_LOD_CURVE_ERROR,
             frame_count: 0,
@@ -380,6 +438,38 @@ impl<G: GlApi> Q3Renderer<G> {
         self.gl_config.vid_width = w;
         self.gl_config.vid_height = h;
         self.gl_config.window_aspect = i32_to_f32(w) / i32_to_f32(h);
+    }
+
+    /// Update viewport dimensions in [`GlConfig`] and issue `glViewport` immediately.
+    pub fn set_vid_size(&mut self, width: i32, height: i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.gl_config.vid_width = w;
+        self.gl_config.vid_height = h;
+        self.gl_config.window_aspect = i32_to_f32(w) / i32_to_f32(h);
+        self.gl.set_2d_view(w, h);
+    }
+
+    /// Record whether the active video window is fullscreen in [`GlConfig`].
+    pub const fn set_fullscreen(&mut self, mode: FullscreenMode) {
+        self.gl_config.is_fullscreen = mode.is_fullscreen();
+    }
+
+    /// Current renderer [`GlConfig`].
+    #[must_use]
+    pub const fn gl_config(&self) -> &GlConfig {
+        &self.gl_config
+    }
+
+    /// Configure vertex lighting (`r_vertexLight`).
+    pub const fn set_vertex_light(&mut self, mode: VertexLightMode) {
+        self.vertex_light = mode;
+    }
+
+    /// Current vertex lighting mode (`r_vertexLight`).
+    #[must_use]
+    pub const fn vertex_light(&self) -> VertexLightMode {
+        self.vertex_light
     }
 
     /// Configure BSP lightmap shift (`map_overbright_bits`) and multitexture combine scale
@@ -1601,7 +1691,8 @@ impl<G: GlApi> Q3Renderer<G> {
                 continue;
             }
 
-            // Collapse adjacent opaque diffuse + lightmap filter pairs into one multitexture pass.
+            // Collapse adjacent opaque diffuse + lightmap filter pairs into one multitexture pass
+            // (or single vertex-lit pass when `r_vertexLight` is active).
             if let Some((diffuse_stage, lm_stage)) =
                 can_collapse_multitexture(stages, stage_idx, lightmap_index)
             {
@@ -1612,7 +1703,6 @@ impl<G: GlApi> Q3Renderer<G> {
                     stage_mip,
                     stage_picmip,
                 );
-                let tex1 = self.lightmap_tex_id(lightmap_index);
                 self.tess.evaluate_stage(
                     diffuse_stage,
                     &self.wave_tables,
@@ -1624,24 +1714,43 @@ impl<G: GlApi> Q3Renderer<G> {
                 );
                 let state_bits = stage.state_bits;
                 let _ = lm_stage;
-                self.gl.draw_multitexture_stage(
-                    state_bits,
-                    shader.cull_type,
-                    tex0,
-                    tex1,
-                    self.overbright_bits,
-                    &self.tess.xyz,
-                    &self.tess.stage_tex_coords,
-                    &self.tess.lightmap_coords,
-                    &self.tess.stage_colors,
-                    &self.tess.indices,
-                );
+                if self.vertex_light.is_vertex() {
+                    self.tess.stage_colors.clone_from(&self.tess.vertex_colors);
+                    self.gl.draw_single_stage(
+                        state_bits,
+                        shader.cull_type,
+                        tex0,
+                        &self.tess.xyz,
+                        &self.tess.stage_tex_coords,
+                        &self.tess.stage_colors,
+                        &self.tess.indices,
+                    );
+                } else {
+                    let tex1 = self.lightmap_tex_id(lightmap_index);
+                    self.gl.draw_multitexture_stage(
+                        state_bits,
+                        shader.cull_type,
+                        tex0,
+                        tex1,
+                        self.overbright_bits,
+                        &self.tess.xyz,
+                        &self.tess.stage_tex_coords,
+                        &self.tess.lightmap_coords,
+                        &self.tess.stage_colors,
+                        &self.tess.indices,
+                    );
+                }
                 self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
                 self.stats.triangles_drawn = self
                     .stats
                     .triangles_drawn
                     .saturating_add(self.tess.indices.len() / 3);
                 stage_idx += 2;
+                continue;
+            }
+
+            if self.vertex_light.is_vertex() && lightmap_index >= 0 && stage.bundle[0].is_lightmap {
+                stage_idx += 1;
                 continue;
             }
 
@@ -2581,7 +2690,7 @@ fn apply_picmip_downscale(mut img: RgbaImageData, mip: MipmapFilter, picmip: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gl_state::MockGl;
+    use crate::gl_state::{GlCall, MockGl};
     use crate::shader::GLS_DEFAULT;
 
     #[test]
@@ -2873,5 +2982,41 @@ mod tests {
         let _ = renderer.end_frame();
 
         assert_full_viewport_black_clear(renderer.gl_state().gl().calls(), 1280, 720);
+    }
+
+    #[test]
+    fn set_vid_size_updates_gl_config_and_issues_gl_viewport() {
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        assert_eq!(renderer.gl_config().vid_width, 640);
+        assert_eq!(renderer.gl_config().vid_height, 480);
+        assert!(!renderer.gl_config().is_fullscreen);
+        assert_eq!(renderer.vertex_light(), VertexLightMode::Lightmap);
+
+        renderer.set_vid_size(1024, 768);
+        renderer.set_fullscreen(FullscreenMode::Fullscreen);
+        renderer.set_vertex_light(VertexLightMode::Vertex);
+
+        assert_eq!(renderer.gl_config().vid_width, 1024);
+        assert_eq!(renderer.gl_config().vid_height, 768);
+        assert!((renderer.gl_config().window_aspect - (1024.0 / 768.0)).abs() < 1e-5);
+        assert!(renderer.gl_config().is_fullscreen);
+        assert_eq!(renderer.vertex_light(), VertexLightMode::Vertex);
+        assert!(
+            renderer
+                .gl_state()
+                .gl()
+                .calls()
+                .contains(&GlCall::Viewport {
+                    x: 0,
+                    y: 0,
+                    w: 1024,
+                    h: 768,
+                })
+        );
+
+        // Clamps non-positive dimensions to 1x1 safely.
+        renderer.set_vid_size(0, -10);
+        assert_eq!(renderer.gl_config().vid_width, 1);
+        assert_eq!(renderer.gl_config().vid_height, 1);
     }
 }

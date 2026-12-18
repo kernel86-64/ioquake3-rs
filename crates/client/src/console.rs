@@ -57,6 +57,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "give",
     "globalservers",
     "god",
+    "in_restart",
     "kick",
     "kill",
     "localservers",
@@ -75,6 +76,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "seta",
     "sets",
     "setu",
+    "snd_restart",
     "spdevmap",
     "spmap",
     "status",
@@ -109,15 +111,56 @@ const DEFAULT_CVARS: &[(&str, &str)] = &[
     ("cg_gunX", "0"),
     ("cg_gunY", "0"),
     ("cg_gunZ", "0"),
-    ("sensitivity", "1"),
+    ("cg_viewsize", "100"),
+    ("cg_autoswitch", "1"),
+    ("cg_simpleItems", "0"),
+    ("cg_marks", "1"),
+    ("cg_brassTime", "2500"),
+    ("cg_drawCrosshairNames", "1"),
+    ("cg_forceModel", "0"),
+    ("cg_drawTeamOverlay", "0"),
+    ("cg_shadows", "1"),
+    ("sensitivity", "5"),
+    ("m_pitch", "0.022"),
+    ("m_yaw", "0.022"),
+    ("m_filter", "0"),
+    ("in_mouse", "1"),
+    ("in_joystick", "0"),
+    ("joy_threshold", "0.15"),
+    ("cl_freelook", "1"),
     ("cl_run", "1"),
+    ("cl_allowDownload", "0"),
+    ("sv_allowDownload", "0"),
+    ("r_mode", "3"),
+    ("r_fullscreen", "0"),
+    ("r_customwidth", "1600"),
+    ("r_customheight", "1024"),
+    ("r_colorbits", "0"),
+    ("r_depthbits", "0"),
+    ("r_stencilbits", "0"),
+    ("r_texturebits", "0"),
+    ("r_allowExtensions", "1"),
+    ("r_ext_compressed_textures", "0"),
+    ("r_detailtextures", "1"),
     ("r_picmip", "0"),
+    ("r_vertexLight", "0"),
+    ("r_lodBias", "0"),
+    ("r_subdivisions", "4"),
+    ("r_textureMode", "GL_LINEAR_MIPMAP_NEAREST"),
+    ("r_dynamiclight", "1"),
+    ("r_finish", "0"),
+    ("r_swapInterval", "0"),
     ("r_overBrightBits", "0"),
     ("r_mapOverBrightBits", "2"),
     ("r_fastsky", "0"),
     ("r_gamma", "1"),
     ("s_volume", "0.8"),
     ("s_musicvolume", "0.25"),
+    ("s_khz", "22"),
+    ("s_sdlSpeed", "22050"),
+    ("s_useOpenAL", "0"),
+    ("s_doppler", "1"),
+    ("rate", "25000"),
     ("cl_protocol", "68"),
     ("protocol", "68"),
     ("cl_maxPing", "800"),
@@ -520,6 +563,14 @@ impl ConsoleState {
         String::from_utf8_lossy(&value).into_owned()
     }
 
+    /// Read a cvar's registered default/reset string, if any.
+    #[must_use]
+    pub fn cvar_default(&self, name: &str) -> Option<String> {
+        self.cvars
+            .reset_string(name.as_bytes())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// Read-only access to the underlying [`CvarSystem`] (used by `writeconfig`).
     #[must_use]
     pub const fn cvars(&self) -> &CvarSystem {
@@ -875,7 +926,7 @@ impl ConsoleState {
                 true
             }
             "togglemenu" | "d1" | "nextdemo" | "say_team" | "messagemode" | "messagemode2"
-            | "wait" => true,
+            | "wait" | "in_restart" | "snd_restart" => true,
             _ => false,
         }
     }

@@ -27,6 +27,7 @@ use std::sync::Arc;
 struct Options {
     width: u32,
     height: u32,
+    size_override: platform::CliOverride,
     frames: Option<u32>,
     basedir: PathBuf,
     map: String,
@@ -34,7 +35,9 @@ struct Options {
     yaw: Option<f32>,
     pitch: Option<f32>,
     fov: f32,
+    fov_override: platform::CliOverride,
     sensitivity: f32,
+    sensitivity_override: platform::CliOverride,
     noclip: bool,
     screenshot: Option<PathBuf>,
     console_open: bool,
@@ -56,6 +59,7 @@ fn parse_args() -> Result<Options, String> {
     let mut options = Options {
         width: 1280,
         height: 720,
+        size_override: platform::CliOverride::Default,
         frames: None,
         basedir: PathBuf::from(ioq3_qcommon::pak::DEFAULT_BASEDIR),
         map: "q3dm1".to_string(),
@@ -63,7 +67,9 @@ fn parse_args() -> Result<Options, String> {
         yaw: None,
         pitch: None,
         fov: 90.0,
-        sensitivity: 1.0,
+        fov_override: platform::CliOverride::Default,
+        sensitivity: 5.0,
+        sensitivity_override: platform::CliOverride::Default,
         noclip: false,
         screenshot: None,
         console_open: false,
@@ -88,12 +94,14 @@ fn parse_args() -> Result<Options, String> {
                 options.width = v
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --width {v:?}: {e}"))?;
+                options.size_override = platform::CliOverride::Explicit;
             }
             "--height" => {
                 let v = value("--height")?;
                 options.height = v
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --height {v:?}: {e}"))?;
+                options.size_override = platform::CliOverride::Explicit;
             }
             "--frames" => {
                 let v = value("--frames")?;
@@ -113,12 +121,14 @@ fn parse_args() -> Result<Options, String> {
                 options.fov = v
                     .parse::<f32>()
                     .map_err(|e| format!("invalid --fov {v:?}: {e}"))?;
+                options.fov_override = platform::CliOverride::Explicit;
             }
             "--sens" => {
                 let v = value("--sens")?;
                 options.sensitivity = v
                     .parse::<f32>()
                     .map_err(|e| format!("invalid --sens {v:?}: {e}"))?;
+                options.sensitivity_override = platform::CliOverride::Explicit;
             }
             "--noclip" => {
                 options.noclip = true;
@@ -224,9 +234,9 @@ fn parse_args() -> Result<Options, String> {
     if !(1.0..=160.0).contains(&options.fov) {
         return Err(format!("fov {} out of range 1..=160", options.fov));
     }
-    if !(0.05..=20.0).contains(&options.sensitivity) {
+    if !(0.05..=30.0).contains(&options.sensitivity) {
         return Err(format!(
-            "sensitivity {} out of range 0.05..20",
+            "sensitivity {} out of range 0.05..=30",
             options.sensitivity
         ));
     }
@@ -240,6 +250,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let config = platform::WindowConfig {
         width: options.width,
         height: options.height,
+        size_override: options.size_override,
         frames: options.frames,
         map_name: &options.map,
         bsp_bytes: &bsp_bytes,
@@ -247,7 +258,9 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         start_yaw: options.yaw,
         start_pitch: options.pitch,
         fov: options.fov,
+        fov_override: options.fov_override,
         sensitivity: options.sensitivity,
+        sensitivity_override: options.sensitivity_override,
         noclip: options.noclip,
         screenshot: options.screenshot.as_deref(),
         console_open: options.console_open,

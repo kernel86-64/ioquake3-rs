@@ -156,6 +156,7 @@ pub struct UiVmHost {
     pub keys_down: HashSet<i32>,
     pub entity_model: Option<i32>,
     pub server_browser: ServerBrowserState,
+    cvar_defaults: HashMap<String, String>,
     cvar_handles: HashMap<i32, String>,
     dirty_cvars: Vec<String>,
     next_cvar_handle: i32,
@@ -473,7 +474,7 @@ impl UiVmHost {
 
     fn max_ping_ms(&self) -> i32 {
         self.cvars
-            .get("cl_maxPing")
+            .get("cl_maxping")
             .map_or(DEFAULT_MAX_PING_MS, |c| {
                 if c.integer > 0 {
                     c.integer
@@ -485,7 +486,20 @@ impl UiVmHost {
 
     /// Set a cvar string value from the client console/sync path without marking it VM-dirty.
     pub fn set_cvar_from_string(&mut self, name: &str, value: &str) {
-        self.set_cvar_with_origin(name.to_string(), value.to_string(), CvarWriteOrigin::Host);
+        self.set_cvar_with_origin(name, value.to_string(), CvarWriteOrigin::Host);
+    }
+
+    /// Set a cvar string value as if written by `ui.qvm`, marking it VM-dirty for console sync.
+    pub fn set_cvar_from_vm(&mut self, name: &str, value: &str) {
+        self.set_cvar_with_origin(name, value.to_string(), CvarWriteOrigin::Vm);
+    }
+
+    /// Set a cvar string value and record its default/reset value for `UI_CVAR_RESET`
+    /// without marking it VM-dirty.
+    pub fn set_cvar_with_default(&mut self, name: &str, value: &str, default: &str) {
+        let key = name.to_ascii_lowercase();
+        self.cvar_defaults.insert(key, default.to_string());
+        self.set_cvar_with_origin(name, value.to_string(), CvarWriteOrigin::Host);
     }
 
     /// Drain cvars created or modified by the UI QVM since the previous call, returning
@@ -551,14 +565,18 @@ impl UiVmHost {
         handle
     }
 
-    fn set_cvar_with_origin(&mut self, name: String, value: String, origin: CvarWriteOrigin) {
+    fn set_cvar_with_origin(&mut self, name: &str, value: String, origin: CvarWriteOrigin) {
+        let key = name.to_ascii_lowercase();
         let parsed_float = value.trim().parse::<f32>().unwrap_or(0.0);
         let parsed_int = parse_cvar_int(&value);
+        self.cvar_defaults
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
         if origin == CvarWriteOrigin::Vm {
-            self.dirty_cvars.push(name.clone());
+            self.dirty_cvars.push(key.clone());
         }
         self.cvars.insert(
-            name,
+            key,
             CvarValue {
                 string: value,
                 value: parsed_float,
@@ -737,18 +755,18 @@ impl UiVmHost {
             3 => {
                 let name = read_cstr(image, parms[1], mask);
                 let value = read_cstr(image, parms[2], mask);
-                self.set_cvar_with_origin(name, value, CvarWriteOrigin::Vm);
+                self.set_cvar_with_origin(&name, value, CvarWriteOrigin::Vm);
                 0
             }
             4 => {
-                let name = read_cstr(image, parms[1], mask);
-                f32_bits(self.cvars.get(&name).map_or(0.0, |c| c.value))
+                let key = read_cstr(image, parms[1], mask).to_ascii_lowercase();
+                f32_bits(self.cvars.get(&key).map_or(0.0, |c| c.value))
             }
             5 => {
-                let name = read_cstr(image, parms[1], mask);
+                let key = read_cstr(image, parms[1], mask).to_ascii_lowercase();
                 let value = self
                     .cvars
-                    .get(&name)
+                    .get(&key)
                     .map_or(String::new(), |c| c.string.clone());
                 write_str(image, parms[2], mask, parms[3], &value);
                 0
@@ -757,19 +775,26 @@ impl UiVmHost {
                 let name = read_cstr(image, parms[1], mask);
                 let raw = bits_f32(parms[2]);
                 let normalized = if raw == 0.0 { 0.0 } else { raw };
-                self.set_cvar_with_origin(name, normalized.to_string(), CvarWriteOrigin::Vm);
+                self.set_cvar_with_origin(&name, normalized.to_string(), CvarWriteOrigin::Vm);
                 0
             }
             7 => {
-                let name = read_cstr(image, parms[1], mask);
-                self.cvars.remove(&name);
+                let key = read_cstr(image, parms[1], mask).to_ascii_lowercase();
+                if let Some(default) = self.cvar_defaults.get(&key).cloned() {
+                    self.set_cvar_with_origin(&key, default, CvarWriteOrigin::Vm);
+                } else {
+                    self.cvars.remove(&key);
+                }
                 0
             }
             8 => {
-                let name = read_cstr(image, parms[1], mask);
-                if !self.cvars.contains_key(&name) {
-                    let value = read_cstr(image, parms[2], mask);
-                    self.set_cvar_with_origin(name, value, CvarWriteOrigin::Vm);
+                let key = read_cstr(image, parms[1], mask).to_ascii_lowercase();
+                let value = read_cstr(image, parms[2], mask);
+                self.cvar_defaults
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+                if !self.cvars.contains_key(&key) {
+                    self.set_cvar_with_origin(&key, value, CvarWriteOrigin::Vm);
                 }
                 0
             }
@@ -941,22 +966,25 @@ impl UiVmHost {
                 0
             }
             50 => {
-                let name = read_cstr(image, parms[2], mask);
+                let key = read_cstr(image, parms[2], mask).to_ascii_lowercase();
                 let init = read_cstr(image, parms[3], mask);
-                if !self.cvars.contains_key(&name) {
-                    self.set_cvar_with_origin(name.clone(), init, CvarWriteOrigin::Vm);
+                self.cvar_defaults
+                    .entry(key.clone())
+                    .or_insert_with(|| init.clone());
+                if !self.cvars.contains_key(&key) {
+                    self.set_cvar_with_origin(&key, init, CvarWriteOrigin::Vm);
                 }
                 let handle =
-                    if let Some((h, _)) = self.cvar_handles.iter().find(|(_, n)| **n == name) {
+                    if let Some((h, _)) = self.cvar_handles.iter().find(|(_, n)| **n == key) {
                         *h
                     } else {
                         let h = self.next_cvar_handle;
                         self.next_cvar_handle = self.next_cvar_handle.saturating_add(1);
-                        self.cvar_handles.insert(h, name.clone());
+                        self.cvar_handles.insert(h, key.clone());
                         h
                     };
                 if parms[1] != 0
-                    && let Some(value) = self.cvars.get(&name)
+                    && let Some(value) = self.cvars.get(&key)
                 {
                     Self::write_vmcvar(image, parms[1], mask, handle, value);
                 }
@@ -1179,6 +1207,12 @@ impl<'a> UiVmRuntime<'a> {
         self.host.gl_config.vid_width = width;
         self.host.gl_config.vid_height = height;
         self.host.gl_config.window_aspect = aspect_ratio(width, height);
+    }
+
+    /// Update the GL config fullscreen state (`0` = windowed, nonzero = fullscreen) used by
+    /// `UI_GetGlconfig`.
+    pub fn set_fullscreen_flag(&mut self, is_fullscreen: i32) {
+        self.host.gl_config.is_fullscreen = is_fullscreen != 0;
     }
 
     /// `UI_IS_FULLSCREEN` (nonzero when the active menu is fullscreen).

@@ -31,8 +31,8 @@ use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
 use ioq3_renderer::gl_state::{GlDriverInfo, SystemGl};
 use ioq3_renderer::{
-    Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity, RefEntityType,
-    RefExport, SkyRenderMode, StereoFrame,
+    FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity,
+    RefEntityType, RefExport, SkyRenderMode, StereoFrame, VertexLightMode,
 };
 use ioq3_sound::dma::SoundChannelKind;
 
@@ -70,6 +70,7 @@ const SDL_INIT_EVENTS: u32 = 0x4000;
 const SDL_WINDOW_FULLSCREEN: u32 = 0x1;
 const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
+const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_GL_RED_SIZE: c_int = 0;
 const SDL_GL_GREEN_SIZE: c_int = 1;
@@ -79,6 +80,9 @@ const SDL_GL_DEPTH_SIZE: c_int = 6;
 const SDL_GL_STENCIL_SIZE: c_int = 7;
 const SDL_GL_STEREO: c_int = 12;
 const SDL_QUIT: u32 = 0x100;
+const SDL_WINDOWEVENT: u32 = 0x200;
+const SDL_WINDOWEVENT_RESIZED: u8 = 5;
+const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 const SDL_KEYDOWN: u32 = 0x300;
 const SDL_KEYUP: u32 = 0x301;
 const SDL_MOUSEMOTION: u32 = 0x400;
@@ -86,6 +90,25 @@ const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
 const SDL_MOUSEWHEEL: u32 = 0x403;
 const SDL_TEXTINPUT: u32 = 0x303;
+const DEFAULT_M_PITCH: f32 = 0.022;
+const DEFAULT_M_YAW: f32 = 0.022;
+const Q3CONFIG_PATH: &str = "q3config.cfg";
+
+/// Authentic ioquake3 builtin video mode table (`r_vidModes[]` in `code/renderergl1/tr_init.c`).
+const R_MODES: [(i32, i32); 12] = [
+    (320, 240),   // Mode  0
+    (400, 300),   // Mode  1
+    (512, 384),   // Mode  2
+    (640, 480),   // Mode  3
+    (800, 600),   // Mode  4
+    (960, 720),   // Mode  5
+    (1024, 768),  // Mode  6
+    (1152, 864),  // Mode  7
+    (1280, 1024), // Mode  8
+    (1600, 1200), // Mode  9
+    (2048, 1536), // Mode 10
+    (856, 480),   // Mode 11 (wide)
+];
 const FRAME_DELAY_MS: u32 = 16;
 const SDL_SCANCODE_A: usize = 4;
 const SDL_SCANCODE_C: usize = 6;
@@ -114,11 +137,25 @@ pub(crate) enum AutoFireMode {
     Enabled,
 }
 
+/// Whether a CLI flag explicitly overrode a `q3config.cfg` / default setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CliOverride {
+    Default,
+    Explicit,
+}
+
+impl CliOverride {
+    const fn is_explicit(self) -> bool {
+        matches!(self, Self::Explicit)
+    }
+}
+
 /// Client window & session configuration passed from CLI parsing.
 #[derive(Debug)]
 pub(crate) struct WindowConfig<'a> {
     pub width: u32,
     pub height: u32,
+    pub size_override: CliOverride,
     pub frames: Option<u32>,
     pub map_name: &'a str,
     pub bsp_bytes: &'a [u8],
@@ -126,7 +163,9 @@ pub(crate) struct WindowConfig<'a> {
     pub start_yaw: Option<f32>,
     pub start_pitch: Option<f32>,
     pub fov: f32,
+    pub fov_override: CliOverride,
     pub sensitivity: f32,
+    pub sensitivity_override: CliOverride,
     pub noclip: bool,
     pub screenshot: Option<&'a Path>,
     pub console_open: bool,
@@ -227,6 +266,15 @@ impl SdlEvent {
     }
 }
 
+#[repr(C)]
+struct SdlDisplayMode {
+    format: u32,
+    w: c_int,
+    h: c_int,
+    refresh_rate: c_int,
+    driverdata: *mut c_void,
+}
+
 #[link(name = "SDL2")]
 unsafe extern "C" {
     fn SDL_Init(flags: u32) -> c_int;
@@ -241,11 +289,18 @@ unsafe extern "C" {
         flags: u32,
     ) -> *mut c_void;
     fn SDL_DestroyWindow(window: *mut c_void);
+    fn SDL_SetWindowFullscreen(window: *mut c_void, flags: u32) -> c_int;
+    fn SDL_SetWindowSize(window: *mut c_void, w: c_int, h: c_int);
+    fn SDL_SetWindowPosition(window: *mut c_void, x: c_int, y: c_int);
+    fn SDL_SetWindowBrightness(window: *mut c_void, brightness: f32) -> c_int;
+    fn SDL_GetWindowDisplayIndex(window: *mut c_void) -> c_int;
+    fn SDL_GetCurrentDisplayMode(display_index: c_int, mode: *mut SdlDisplayMode) -> c_int;
     fn SDL_GL_CreateContext(window: *mut c_void) -> *mut c_void;
     fn SDL_GL_DeleteContext(context: *mut c_void);
     fn SDL_GL_MakeCurrent(window: *mut c_void, context: *mut c_void) -> c_int;
     fn SDL_GL_SetSwapInterval(interval: c_int) -> c_int;
     fn SDL_GL_GetAttribute(attr: c_int, value: *mut c_int) -> c_int;
+    fn SDL_GL_GetDrawableSize(window: *mut c_void, w: *mut c_int, h: *mut c_int);
     fn SDL_GL_SwapWindow(window: *mut c_void);
     fn SDL_GetWindowFlags(window: *mut c_void) -> u32;
     fn SDL_PollEvent(event: *mut SdlEvent) -> c_int;
@@ -257,6 +312,100 @@ unsafe extern "C" {
     fn SDL_GetTicks() -> u32;
     fn SDL_SetWindowTitle(window: *mut c_void, title: *const c_char);
     fn SDL_StartTextInput();
+}
+
+/// Resolve authentic ioquake3 `r_mode` into `(width, height)` pixel dimensions.
+///
+/// - `0..=11`: builtin `r_vidModes[]` table (`code/renderergl1/tr_init.c`).
+/// - `-1`: custom `r_customwidth x r_customheight` (fallback `640x480` if non-positive).
+/// - `-2`: desktop resolution `desktop_w x desktop_h` (fallback `640x480` if unavailable).
+/// - out-of-range: fallback `640x480` (`R_MODE_FALLBACK`).
+fn resolve_video_mode(
+    r_mode: i32,
+    custom_w: i32,
+    custom_h: i32,
+    desktop_w: i32,
+    desktop_h: i32,
+) -> (i32, i32) {
+    match r_mode {
+        -2 => {
+            if desktop_w > 0 && desktop_h > 0 {
+                (desktop_w, desktop_h)
+            } else {
+                (640, 480)
+            }
+        }
+        -1 => {
+            if custom_w > 0 && custom_h > 0 {
+                (custom_w.max(320), custom_h.max(240))
+            } else {
+                (640, 480)
+            }
+        }
+        0..=11 => usize::try_from(r_mode)
+            .ok()
+            .and_then(|idx| R_MODES.get(idx).copied())
+            .unwrap_or((640, 480)),
+        _ => (640, 480),
+    }
+}
+
+/// Find the builtin `r_mode` index matching `(width, height)`, or `-1` for custom sizes.
+fn video_mode_for_dimensions(width: i32, height: i32) -> i32 {
+    R_MODES
+        .iter()
+        .position(|&(mw, mh)| mw == width && mh == height)
+        .and_then(|idx| i32::try_from(idx).ok())
+        .unwrap_or(-1)
+}
+
+/// Query current desktop display mode `(width, height)` for `display_index`, or `(0, 0)`.
+fn query_desktop_mode(display_index: c_int) -> (i32, i32) {
+    let mut dm = SdlDisplayMode {
+        format: 0,
+        w: 0,
+        h: 0,
+        refresh_rate: 0,
+        driverdata: std::ptr::null_mut(),
+    };
+    // SAFETY: SDL is initialized and `dm` is a valid writable `SDL_DisplayMode`.
+    if unsafe { SDL_GetCurrentDisplayMode(display_index.max(0), &raw mut dm) } == 0
+        && dm.w > 0
+        && dm.h > 0
+    {
+        (dm.w, dm.h)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Live SDL2 window & drawable state shared across `vid_restart`, resize events, and gamma sync.
+struct VideoHostState {
+    window_ptr: *mut c_void,
+    width: i32,
+    height: i32,
+    fullscreen: FullscreenMode,
+    last_applied_gamma: f32,
+}
+
+impl VideoHostState {
+    fn query_drawable_size(&self) -> Option<(i32, i32)> {
+        let mut w = 0_i32;
+        let mut h = 0_i32;
+        // SAFETY: window_ptr is live and output pointers are valid writable ints.
+        unsafe { SDL_GL_GetDrawableSize(self.window_ptr, &raw mut w, &raw mut h) };
+        if w > 0 && h > 0 { Some((w, h)) } else { None }
+    }
+
+    fn apply_gamma(&mut self, gamma: f32) {
+        let clamped = gamma.clamp(0.5, 3.0);
+        if !self.last_applied_gamma.is_finite() || (self.last_applied_gamma - clamped).abs() > 0.001
+        {
+            // SAFETY: window_ptr is a live SDL window; clamped is finite in [0.5, 3.0].
+            let _ = unsafe { SDL_SetWindowBrightness(self.window_ptr, clamped) };
+            self.last_applied_gamma = clamped;
+        }
+    }
 }
 
 fn sdl_error(prefix: &str) -> PlatformError {
@@ -452,6 +601,38 @@ fn q3_axis_from_angles(pitch: f32, yaw: f32, roll: f32) -> [[f32; 3]; 3] {
     [forward, [-right[0], -right[1], -right[2]], up]
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreelookMode {
+    Disabled,
+    Enabled,
+}
+
+impl FreelookMode {
+    const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AutoswitchMode {
+    Disabled,
+    Enabled,
+}
+
+impl AutoswitchMode {
+    const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 /// Live console cvar snapshot refreshed once per frame.
 #[derive(Clone, Copy, Debug)]
 struct LiveCvarState {
@@ -459,6 +640,41 @@ struct LiveCvarState {
     draw_gun: DrawGunMode,
     gun_offset: [f32; 3],
     sensitivity: f32,
+    m_pitch: f32,
+    m_yaw: f32,
+    freelook: FreelookMode,
+    in_mouse: bool,
+    autoswitch: AutoswitchMode,
+    gamma: f32,
+}
+
+/// Apply authentic Quake III mouse look (`CL_MouseMove` in `code/client/cl_input.c`).
+///
+/// Positive `m_pitch` pitches downward on positive `dy`; negative `m_pitch` inverts vertical
+/// look (`Setup -> Controls -> Invert Mouse` in `code/q3_ui/ui_controls2.c`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure mouse-look helper takes current angles, deltas, sensitivity, axis scales, and freelook mode"
+)]
+fn apply_mouse_look(
+    yaw: f32,
+    pitch: f32,
+    dx: i32,
+    dy: i32,
+    sensitivity: f32,
+    m_yaw: f32,
+    m_pitch: f32,
+    freelook: FreelookMode,
+) -> (f32, f32) {
+    let mx = int_to_f32(dx) * sensitivity;
+    let my = int_to_f32(dy) * sensitivity;
+    let next_yaw = yaw - m_yaw * mx;
+    let next_pitch = if freelook == FreelookMode::Enabled {
+        (pitch + m_pitch * my).clamp(-89.0_f32, 89.0_f32)
+    } else {
+        pitch
+    };
+    (next_yaw, next_pitch)
 }
 
 fn read_gun_axis_cvar(console: &ConsoleState, canonical: &str, alias: &str) -> f32 {
@@ -492,12 +708,36 @@ fn sync_live_cvars(
     ];
     let sens_raw = console.cvar_float("sensitivity");
     let sensitivity = if sens_raw.is_finite() && sens_raw > 0.0 {
-        sens_raw.clamp(0.05, 20.0)
+        sens_raw.clamp(0.05, 30.0)
+    } else {
+        5.0
+    };
+    let m_pitch_raw = console.cvar_float("m_pitch");
+    let m_pitch = if m_pitch_raw.is_finite() && m_pitch_raw.abs() > 1e-6 {
+        m_pitch_raw.clamp(-1.0, 1.0)
+    } else {
+        DEFAULT_M_PITCH
+    };
+    let m_yaw_raw = console.cvar_float("m_yaw");
+    let m_yaw = if m_yaw_raw.is_finite() && m_yaw_raw.abs() > 1e-6 {
+        m_yaw_raw.clamp(-1.0, 1.0)
+    } else {
+        DEFAULT_M_YAW
+    };
+    let freelook = FreelookMode::from_cvar_int(console.cvar_int("cl_freelook"));
+    let in_mouse = console.cvar_int("in_mouse") != 0;
+    let autoswitch = AutoswitchMode::from_cvar_int(console.cvar_int("cg_autoswitch"));
+    let gamma_raw = console.cvar_float("r_gamma");
+    let gamma = if gamma_raw.is_finite() && gamma_raw > 0.0 {
+        gamma_raw.clamp(0.5, 3.0)
     } else {
         1.0
     };
     let picmip = u32::try_from(console.cvar_int("r_picmip").clamp(0, 16)).unwrap_or(0);
     renderer.set_picmip(picmip);
+    renderer.set_vertex_light(VertexLightMode::from_cvar_int(
+        console.cvar_int("r_vertexLight"),
+    ));
     let map_ob = u8::try_from(console.cvar_int("r_mapOverBrightBits").clamp(0, 3)).unwrap_or(2);
     let ob = u8::try_from(console.cvar_int("r_overBrightBits").clamp(0, 2)).unwrap_or(0);
     renderer.set_overbright(map_ob, ob);
@@ -520,6 +760,12 @@ fn sync_live_cvars(
         draw_gun,
         gun_offset,
         sensitivity,
+        m_pitch,
+        m_yaw,
+        freelook,
+        in_mouse,
+        autoswitch,
+        gamma,
     }
 }
 
@@ -840,6 +1086,25 @@ fn sync_pickup_into_weapons(picked: &PickedUpItem, ps: &PlayerState, weapons: &m
         }
         _ => {}
     }
+}
+
+/// Authentic Q3A `CG_ItemPickup` weapon autoswitch (`code/cgame/cg_event.c`):
+/// when `cg_autoswitch != 0` and the picked-up item is a weapon other than the machinegun,
+/// returns the weapon slot index to switch to.
+fn select_weapon_on_pickup(
+    picked: &PickedUpItem,
+    current_slot: usize,
+    autoswitch: AutoswitchMode,
+) -> Option<usize> {
+    if autoswitch != AutoswitchMode::Enabled || picked.category != ItemCategory::Weapon {
+        return None;
+    }
+    let wp_id = usize::try_from(picked.tag).ok()?;
+    let slot = WeaponSlot::from_wp_id(wp_id)?;
+    if slot == WeaponSlot::Machinegun || slot.index() == current_slot {
+        return None;
+    }
+    Some(slot.index())
 }
 
 fn hud_icon_slot_for_pickup(picked: &PickedUpItem) -> Option<usize> {
@@ -1313,7 +1578,17 @@ fn format_gfxinfo(cfg: &UiGlConfig) -> String {
     )
 }
 
+#[cfg(test)]
 fn open_ui_runtime(paks: &PakSet, gl_config: UiGlConfig) -> Option<UiVmRuntime<'_>> {
+    open_ui_runtime_with_console(paks, gl_config, None, UIMENU_MAIN)
+}
+
+fn open_ui_runtime_with_console<'a>(
+    paks: &'a PakSet,
+    gl_config: UiGlConfig,
+    console: Option<&ConsoleState>,
+    initial_menu: i32,
+) -> Option<UiVmRuntime<'a>> {
     let qvm = match paks.read_file("vm/ui.qvm") {
         Ok(Some(qvm)) => qvm,
         Ok(None) => {
@@ -1334,6 +1609,9 @@ fn open_ui_runtime(paks: &PakSet, gl_config: UiGlConfig) -> Option<UiVmRuntime<'
     };
     runtime.set_gl_config(gl_config);
     runtime.set_time_ms(1000);
+    if let Some(con) = console {
+        sync_console_cvars_to_host(con, &mut runtime.host);
+    }
     match runtime.api_version() {
         Ok(version) => eprintln!("ioquake3: ui.qvm API version {version}"),
         Err(error) => {
@@ -1345,8 +1623,8 @@ fn open_ui_runtime(paks: &PakSet, gl_config: UiGlConfig) -> Option<UiVmRuntime<'
         eprintln!("ioquake3: ui.qvm init: {error}");
         return None;
     }
-    if let Err(error) = runtime.set_active_menu(UIMENU_MAIN) {
-        eprintln!("ioquake3: ui.qvm main menu: {error}");
+    if let Err(error) = runtime.set_active_menu(initial_menu) {
+        eprintln!("ioquake3: ui.qvm menu {initial_menu}: {error}");
         return None;
     }
     if let Err(error) = runtime.mouse_event(320, 240) {
@@ -1364,7 +1642,11 @@ fn sync_host_cvars_to_console(host: &mut UiVmHost, console: &mut ConsoleState) {
 fn sync_console_cvars_to_host(console: &ConsoleState, host: &mut UiVmHost) {
     for name in console.cvar_names() {
         let value = console.cvar_string(&name);
-        host.set_cvar_from_string(&name, &value);
+        if let Some(default) = console.cvar_default(&name) {
+            host.set_cvar_with_default(&name, &value, &default);
+        } else {
+            host.set_cvar_from_string(&name, &value);
+        }
     }
 }
 
@@ -2092,22 +2374,179 @@ fn apply_connect_command(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "synchronizes video dimensions across renderer, console, and UI VM runtime"
+)]
+fn sync_video_size_to_subsystems<'a>(
+    new_width: i32,
+    new_height: i32,
+    fullscreen: FullscreenMode,
+    video: &mut VideoHostState,
+    renderer: &mut Q3Renderer<SystemGl>,
+    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_fullscreen: &mut bool,
+    conn_state: ClientConnState,
+    paks: &'a PakSet,
+    console: &mut ConsoleState,
+) {
+    let w = new_width.max(1);
+    let h = new_height.max(1);
+    video.width = w;
+    video.height = h;
+    video.fullscreen = fullscreen;
+    renderer.set_vid_size(w, h);
+    renderer.set_fullscreen(fullscreen);
+    console.set_columns(console_columns(w, console.cvar_float("con_scale")));
+
+    if let Some(prev_runtime) = ui_runtime.as_mut() {
+        let was_captured = prev_runtime.host.catcher & KEYCATCH_UI != 0;
+        prev_runtime.set_vid_size(w, h);
+        prev_runtime.set_fullscreen_flag(i32::from(fullscreen.is_fullscreen()));
+        let target_menu = if conn_state == ClientConnState::Disconnected {
+            UIMENU_MAIN
+        } else if was_captured {
+            UIMENU_INGAME
+        } else {
+            UIMENU_NONE
+        };
+        let saved_browser = std::mem::take(&mut prev_runtime.host.server_browser);
+        let mut updated_gl_config = prev_runtime.host.gl_config.clone();
+        updated_gl_config.vid_width = w;
+        updated_gl_config.vid_height = h;
+        updated_gl_config.window_aspect = window_aspect_ratio(w, h);
+        updated_gl_config.is_fullscreen = fullscreen.is_fullscreen();
+        if let Some(mut restarted) =
+            open_ui_runtime_with_console(paks, updated_gl_config, Some(console), target_menu)
+        {
+            restarted.host.server_browser = saved_browser;
+            *ui_fullscreen = restarted.is_fullscreen().is_ok_and(|v| v != 0);
+            *ui_runtime = Some(restarted);
+            ui_shaders.clear();
+        } else {
+            prev_runtime.host.server_browser = saved_browser;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies full vid_restart across SDL2 window, renderer, world BSP, audio, UI VM, and console"
+)]
+fn apply_vid_restart<'a>(
+    video: &mut VideoHostState,
+    conn_state: ClientConnState,
+    paks: &'a PakSet,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &ActiveMapWorld,
+    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+) {
+    let prev_picmip = renderer.picmip();
+    let live = sync_live_cvars(console, renderer, audio);
+    if renderer.picmip() == prev_picmip {
+        let _ = renderer.reload_picmip_textures();
+    }
+    // SAFETY: video.window_ptr is a live SDL window.
+    let display_index = unsafe { SDL_GetWindowDisplayIndex(video.window_ptr) };
+    let (desktop_w, desktop_h) = query_desktop_mode(display_index);
+    let r_mode = console.cvar_int("r_mode");
+    let custom_w = console.cvar_int("r_customwidth");
+    let custom_h = console.cvar_int("r_customheight");
+    let fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
+    let (target_w, target_h) = resolve_video_mode(r_mode, custom_w, custom_h, desktop_w, desktop_h);
+
+    let fs_flags = if fullscreen.is_fullscreen() {
+        SDL_WINDOW_FULLSCREEN_DESKTOP
+    } else {
+        0
+    };
+    // SAFETY: video.window_ptr is a live SDL window; fs_flags is 0 or SDL_WINDOW_FULLSCREEN_DESKTOP.
+    let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, fs_flags) };
+    if !fullscreen.is_fullscreen() {
+        // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
+        unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
+        // SAFETY: video.window_ptr is a live SDL window; SDL_WINDOWPOS_CENTERED centers on display.
+        unsafe {
+            SDL_SetWindowPosition(
+                video.window_ptr,
+                SDL_WINDOWPOS_CENTERED,
+                SDL_WINDOWPOS_CENTERED,
+            );
+        }
+    }
+    let fallback_size = if fullscreen.is_fullscreen() && desktop_w > 0 && desktop_h > 0 {
+        (desktop_w, desktop_h)
+    } else {
+        (target_w, target_h)
+    };
+    let (actual_w, actual_h) = video.query_drawable_size().unwrap_or(fallback_size);
+
+    sync_video_size_to_subsystems(
+        actual_w,
+        actual_h,
+        fullscreen,
+        video,
+        renderer,
+        ui_runtime,
+        ui_shaders,
+        ui_fullscreen,
+        conn_state,
+        paks,
+        console,
+    );
+    video.last_applied_gamma = f32::NAN;
+    video.apply_gamma(live.gamma);
+
+    match renderer.load_world_bytes(&map_world.bsp_bytes) {
+        Ok(()) => console.print(&format!(
+            "vid_restart: {}x{} fullscreen={} reloaded {} (r_mode={}, r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
+            video.width,
+            video.height,
+            i32::from(video.fullscreen.is_fullscreen()),
+            map_world.map_name,
+            r_mode,
+            renderer.picmip(),
+            i32::from(renderer.vertex_light().is_vertex()),
+            console.cvar_int("r_overBrightBits"),
+            console.cvar_int("r_fastsky")
+        )),
+        Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
+    }
+}
+
+fn save_q3config_on_exit(
+    config: &WindowConfig<'_>,
+    sub: &ClientSubsystems,
+    console: &ConsoleState,
+) {
+    if config.frames.is_none() {
+        let _ = sub
+            .keybinds
+            .save_q3config(console.cvars(), Path::new(Q3CONFIG_PATH));
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "handles extended console commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
-fn apply_extended_host_command(
+fn apply_extended_host_command<'a>(
     raw_cmd: &str,
     conn_state: &mut ClientConnState,
-    paks: &Arc<PakSet>,
+    paks: &'a Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &ActiveMapWorld,
     session: &mut GameplaySession,
     sub: &mut ClientSubsystems,
-    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
-    width_i32: i32,
-    height_i32: i32,
+    video: &mut VideoHostState,
     now_i32: i32,
 ) {
     let trimmed = raw_cmd.trim();
@@ -2131,8 +2570,8 @@ fn apply_extended_host_command(
         ui_runtime,
         ui_fullscreen,
         console,
-        width_i32,
-        height_i32,
+        video.width,
+        video.height,
         now_i32,
     ) {
         return;
@@ -2153,35 +2592,27 @@ fn apply_extended_host_command(
             ui_runtime,
             ui_fullscreen,
             console,
-            width_i32,
-            height_i32,
+            video.width,
+            video.height,
             now_i32,
         ),
         "vid_restart" => {
-            let prev_picmip = renderer.picmip();
-            let _ = sync_live_cvars(console, renderer, audio);
-            if renderer.picmip() == prev_picmip {
-                let _ = renderer.reload_picmip_textures();
-            }
-            let is_fullscreen = console.cvar_int("r_fullscreen") != 0;
-            sub.gl_config.vid_width = width_i32;
-            sub.gl_config.vid_height = height_i32;
-            sub.gl_config.window_aspect = window_aspect_ratio(width_i32, height_i32);
-            sub.gl_config.is_fullscreen = is_fullscreen;
-            if let Some(runtime) = ui_runtime.as_mut() {
-                sync_console_cvars_to_host(console, &mut runtime.host);
-                runtime.set_gl_config(sub.gl_config.clone());
-            }
-            match renderer.load_world_bytes(&map_world.bsp_bytes) {
-                Ok(()) => console.print(&format!(
-                    "vid_restart: reloaded {} (r_picmip={}, r_overBrightBits={}, r_fastsky={})\n",
-                    map_world.map_name,
-                    renderer.picmip(),
-                    console.cvar_int("r_overBrightBits"),
-                    console.cvar_int("r_fastsky")
-                )),
-                Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
-            }
+            apply_vid_restart(
+                video,
+                *conn_state,
+                paks,
+                renderer,
+                map_world,
+                ui_runtime,
+                ui_shaders,
+                ui_fullscreen,
+                console,
+                audio,
+            );
+            sub.gl_config.vid_width = video.width;
+            sub.gl_config.vid_height = video.height;
+            sub.gl_config.window_aspect = window_aspect_ratio(video.width, video.height);
+            sub.gl_config.is_fullscreen = video.fullscreen.is_fullscreen();
         }
         "gfxinfo" => console.print(&format_gfxinfo(&sub.gl_config)),
         "status" => print_status_report(map_world, session, sub, console),
@@ -2193,11 +2624,7 @@ fn apply_extended_host_command(
             }
         }
         "writeconfig" => {
-            let path = if rest.is_empty() {
-                "q3config.cfg"
-            } else {
-                rest
-            };
+            let path = if rest.is_empty() { Q3CONFIG_PATH } else { rest };
             match sub.keybinds.save_q3config(console.cvars(), Path::new(path)) {
                 Ok(bytes) => console.print(&format!("Wrote {path} ({bytes} bytes)\n")),
                 Err(err) => console.print(&format!("^1writeconfig {path} failed: {err}\n")),
@@ -2248,20 +2675,20 @@ fn handle_mp_events(
     clippy::too_many_arguments,
     reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
-fn apply_host_command(
+fn apply_host_command<'a>(
     raw_cmd: &str,
     conn_state: &mut ClientConnState,
-    paks: &Arc<PakSet>,
+    paks: &'a Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
     sub: &mut ClientSubsystems,
-    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
-    width_i32: i32,
-    height_i32: i32,
+    video: &mut VideoHostState,
     bot_skill: f32,
     now_i32: i32,
 ) -> bool {
@@ -2277,11 +2704,11 @@ fn apply_host_command(
                 session,
                 sub,
                 ui_runtime,
+                ui_shaders,
                 ui_fullscreen,
                 console,
                 audio,
-                width_i32,
-                height_i32,
+                video,
                 now_i32,
             );
             false
@@ -2371,8 +2798,36 @@ pub(crate) fn run_window(
     collision: ClipMap,
     paks: &Arc<PakSet>,
 ) -> Result<(), PlatformError> {
-    let width_i32 = c_int::try_from(config.width).unwrap_or(1280);
-    let height_i32 = c_int::try_from(config.height).unwrap_or(720);
+    let mut console = ConsoleState::new();
+    let mut sub = ClientSubsystems::new();
+    let mut loaded_q3config = false;
+    let q3config_path = Path::new(Q3CONFIG_PATH);
+    if q3config_path.exists() {
+        match sub.keybinds.load_q3config(q3config_path) {
+            Ok(snapshot) => {
+                for (name, value) in &snapshot.archived_cvars {
+                    console.set_cvar_external(name, value);
+                }
+                loaded_q3config = true;
+            }
+            Err(err) => {
+                eprintln!("ioquake3: failed to load {Q3CONFIG_PATH}: {err}");
+            }
+        }
+    }
+
+    if config.fov_override.is_explicit() || !loaded_q3config {
+        console.set_cvar_external(
+            "cg_fov",
+            &format!("{:.1}", config.fov.clamp(MIN_FOV, MAX_FOV)),
+        );
+    }
+    if config.sensitivity_override.is_explicit() || !loaded_q3config {
+        console.set_cvar_external("sensitivity", &format!("{}", config.sensitivity));
+    }
+    console.set_cvar_external("cl_protocol", &config.protocol_version.to_string());
+    console.set_cvar_external("protocol", &config.protocol_version.to_string());
+
     let title =
         CString::new("ioquake3 (Rust real 3D)").map_err(|e| PlatformError(e.to_string()))?;
 
@@ -2382,15 +2837,49 @@ pub(crate) fn run_window(
     }
     let _sdl = SdlGuard;
 
+    let (desktop_w, desktop_h) = query_desktop_mode(0);
+    let (initial_w, initial_h, initial_fullscreen) = if config.size_override.is_explicit()
+        || !loaded_q3config
+        || config.frames.is_some()
+    {
+        let w = c_int::try_from(config.width).unwrap_or(1280);
+        let h = c_int::try_from(config.height).unwrap_or(720);
+        console.set_cvar_external("r_mode", &video_mode_for_dimensions(w, h).to_string());
+        console.set_cvar_external("r_customwidth", &w.to_string());
+        console.set_cvar_external("r_customheight", &h.to_string());
+        let fs =
+            if loaded_q3config && !config.size_override.is_explicit() && config.frames.is_none() {
+                FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"))
+            } else {
+                FullscreenMode::Windowed
+            };
+        (w, h, fs)
+    } else {
+        let (w, h) = resolve_video_mode(
+            console.cvar_int("r_mode"),
+            console.cvar_int("r_customwidth"),
+            console.cvar_int("r_customheight"),
+            desktop_w,
+            desktop_h,
+        );
+        let fs = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
+        (w, h, fs)
+    };
+
+    let mut window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
+    if initial_fullscreen.is_fullscreen() {
+        window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    }
+
     // SAFETY: title is a valid CString and dimensions are valid ints.
     let window_ptr = unsafe {
         SDL_CreateWindow(
             title.as_ptr(),
             SDL_WINDOWPOS_CENTERED,
             SDL_WINDOWPOS_CENTERED,
-            width_i32,
-            height_i32,
-            SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN,
+            initial_w,
+            initial_h,
+            window_flags,
         )
     };
     if window_ptr.is_null() {
@@ -2414,9 +2903,26 @@ pub(crate) fn run_window(
     // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing.
     unsafe { SDL_StartTextInput() };
 
+    let mut video = VideoHostState {
+        window_ptr,
+        width: initial_w,
+        height: initial_h,
+        fullscreen: initial_fullscreen,
+        last_applied_gamma: f32::NAN,
+    };
+    if let Some((draw_w, draw_h)) = video.query_drawable_size() {
+        video.width = draw_w;
+        video.height = draw_h;
+    }
+
     let mut renderer =
-        Q3Renderer::from_pak_set(SystemGl::new(), Arc::clone(paks), width_i32, height_i32)
+        Q3Renderer::from_pak_set(SystemGl::new(), Arc::clone(paks), video.width, video.height)
             .map_err(|e| PlatformError(format!("renderer init: {e}")))?;
+    renderer.set_fullscreen(video.fullscreen);
+    let mut audio = ClientAudio::open(paks);
+    let initial_live = sync_live_cvars(&console, &mut renderer, &mut audio);
+    video.apply_gamma(initial_live.gamma);
+
     let _gl_cfg = renderer.begin_registration();
     let mut map_world =
         load_map_world(config.map_name, config.bsp_bytes, collision, &mut renderer)?;
@@ -2430,13 +2936,13 @@ pub(crate) fn run_window(
     let bot_assets = BotModelAssets::register(&mut renderer);
     renderer.end_registration();
 
-    let mut audio = ClientAudio::open(paks);
     let mut sub = ClientSubsystems::new();
-    let gl_config = query_gl_config(window_ptr, width_i32, height_i32);
+    let mut gl_config = query_gl_config(window_ptr, video.width, video.height);
+    gl_config.is_fullscreen = video.fullscreen.is_fullscreen();
     sub.gl_config = gl_config.clone();
 
     let mut ui_runtime = if config.ui_enabled {
-        open_ui_runtime(paks, gl_config)
+        open_ui_runtime_with_console(paks, gl_config, Some(&console), UIMENU_MAIN)
     } else {
         None
     };
@@ -2450,15 +2956,13 @@ pub(crate) fn run_window(
         .as_mut()
         .is_some_and(|rt| rt.is_fullscreen().is_ok_and(|v| v != 0));
 
-    let mut console = ConsoleState::new();
-    console.set_cvar_external(
-        "cg_fov",
-        &format!("{:.1}", config.fov.clamp(MIN_FOV, MAX_FOV)),
-    );
-    console.set_cvar_external("sensitivity", &format!("{}", config.sensitivity));
-    console.set_cvar_external("cl_protocol", &config.protocol_version.to_string());
-    console.set_cvar_external("protocol", &config.protocol_version.to_string());
-    console.set_columns(console_columns(width_i32, console.cvar_float("con_scale")));
+    console.set_columns(console_columns(
+        video.width,
+        console.cvar_float("con_scale"),
+    ));
+    if loaded_q3config {
+        console.print(&format!("Loaded {Q3CONFIG_PATH}\n"));
+    }
     console.print(&format!(
         "ioquake3 (Rust real 3D) - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
         map_world.map_name,
@@ -2527,22 +3031,25 @@ pub(crate) fn run_window(
             &mut session,
             &mut sub,
             &mut ui_runtime,
+            &mut ui_shaders,
             &mut ui_fullscreen,
             &mut console,
             &mut audio,
-            width_i32,
-            height_i32,
+            &mut video,
             config.bot_skill,
             initial_now_i32,
         ) {
+            save_q3config_on_exit(config, &sub, &console);
             return Ok(());
         }
     }
     if console.take_quit() {
+        save_q3config_on_exit(config, &sub, &console);
         return Ok(());
     }
 
-    let _ = sync_live_cvars(&console, &mut renderer, &mut audio);
+    let startup_live = sync_live_cvars(&console, &mut renderer, &mut audio);
+    video.apply_gamma(startup_live.gamma);
     if let Some(runtime) = ui_runtime.as_mut() {
         if conn_state == ClientConnState::Active {
             discard_ui_sounds(runtime);
@@ -2572,9 +3079,36 @@ pub(crate) fn run_window(
         // SAFETY: event is a valid writable SDL_Event-sized buffer.
         while unsafe { SDL_PollEvent(&raw mut event) } != 0 {
             if event.kind == SDL_QUIT {
+                save_q3config_on_exit(config, &sub, &console);
                 return Ok(());
             }
             match event.kind {
+                SDL_WINDOWEVENT => {
+                    let sub_event = event.data_u8(12);
+                    if sub_event == SDL_WINDOWEVENT_SIZE_CHANGED
+                        || sub_event == SDL_WINDOWEVENT_RESIZED
+                    {
+                        let (new_w, new_h) = video
+                            .query_drawable_size()
+                            .unwrap_or((event.data_i32(16), event.data_i32(20)));
+                        if new_w > 0 && new_h > 0 && (new_w != video.width || new_h != video.height)
+                        {
+                            sync_video_size_to_subsystems(
+                                new_w,
+                                new_h,
+                                FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen")),
+                                &mut video,
+                                &mut renderer,
+                                &mut ui_runtime,
+                                &mut ui_shaders,
+                                &mut ui_fullscreen,
+                                conn_state,
+                                paks,
+                                &mut console,
+                            );
+                        }
+                    }
+                }
                 SDL_KEYDOWN | SDL_KEYUP => {
                     let down = event.kind == SDL_KEYDOWN;
                     let scancode = event.data_i32(16);
@@ -2702,8 +3236,8 @@ pub(crate) fn run_window(
                     let (dx, dy) = scale_ui_mouse_delta(
                         event.data_i32(28),
                         event.data_i32(32),
-                        width_i32,
-                        height_i32,
+                        video.width,
+                        video.height,
                     );
                     if dx != 0 || dy != 0 {
                         if let Err(error) = runtime.mouse_event(dx, dy) {
@@ -2776,7 +3310,7 @@ pub(crate) fn run_window(
         prev_ticks = now;
         console.update(now, dt * 1000.0_f32);
         let console_scale = console.cvar_float("con_scale").clamp(1.0, 4.0);
-        let columns = console_columns(width_i32, console_scale);
+        let columns = console_columns(video.width, console_scale);
         if console.columns() != columns {
             console.set_columns(columns);
         }
@@ -2808,14 +3342,15 @@ pub(crate) fn run_window(
                 &mut session,
                 &mut sub,
                 &mut ui_runtime,
+                &mut ui_shaders,
                 &mut ui_fullscreen,
                 &mut console,
                 &mut audio,
-                width_i32,
-                height_i32,
+                &mut video,
                 config.bot_skill,
                 now_i32,
             ) {
+                save_q3config_on_exit(config, &sub, &console);
                 return Ok(());
             }
         }
@@ -2873,14 +3408,15 @@ pub(crate) fn run_window(
                 &mut session,
                 &mut sub,
                 &mut ui_runtime,
+                &mut ui_shaders,
                 &mut ui_fullscreen,
                 &mut console,
                 &mut audio,
-                width_i32,
-                height_i32,
+                &mut video,
                 config.bot_skill,
                 now_i32,
             ) {
+                save_q3config_on_exit(config, &sub, &console);
                 return Ok(());
             }
         }
@@ -2889,8 +3425,23 @@ pub(crate) fn run_window(
                 active_browser_state(&mut ui_runtime, &mut sub.fallback_browser_state);
             sub.server_browser.flush_outbox(browser_state);
         }
+        let want_fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
+        if want_fullscreen != video.fullscreen {
+            apply_vid_restart(
+                &mut video,
+                conn_state,
+                paks,
+                &mut renderer,
+                &map_world,
+                &mut ui_runtime,
+                &mut ui_shaders,
+                &mut ui_fullscreen,
+                &mut console,
+                &mut audio,
+            );
+        }
         let live_cvars = sync_live_cvars(&console, &mut renderer, &mut audio);
-        let sensitivity = live_cvars.sensitivity;
+        video.apply_gamma(live_cvars.gamma);
 
         // Enforce real ioq3 `cl_scrn.c` invariant: while CA_DISCONNECTED, never drop into a map
         // if ESC popped `UIMENU_MAIN`; immediately re-open `UIMENU_MAIN`.
@@ -2910,6 +3461,7 @@ pub(crate) fn run_window(
         }
 
         if console.should_quit() {
+            save_q3config_on_exit(config, &sub, &console);
             return Ok(());
         }
         if dt > 0.0_f32 {
@@ -2936,14 +3488,23 @@ pub(crate) fn run_window(
         }
         let game_key = |scancode: usize| !input_captured && key_down(keys, scancode);
 
-        if mouse.enabled && !input_captured {
+        if mouse.enabled && live_cvars.in_mouse && !input_captured {
             let mut dx = 0_i32;
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
             let _ = unsafe { SDL_GetRelativeMouseState(&raw mut dx, &raw mut dy) };
-            let look = 0.12_f32 * sensitivity;
-            session.yaw -= int_to_f32(dx) * look;
-            session.pitch = (session.pitch + int_to_f32(dy) * look).clamp(-89.0_f32, 89.0_f32);
+            let (next_yaw, next_pitch) = apply_mouse_look(
+                session.yaw,
+                session.pitch,
+                dx,
+                dy,
+                live_cvars.sensitivity,
+                live_cvars.m_yaw,
+                live_cvars.m_pitch,
+                live_cvars.freelook,
+            );
+            session.yaw = next_yaw;
+            session.pitch = next_pitch;
         }
         let mut mouse_x = 0_i32;
         let mut mouse_y = 0_i32;
@@ -3002,6 +3563,13 @@ pub(crate) fn run_window(
             for picked in &trig.picked_up {
                 session.items_collected = session.items_collected.saturating_add(1);
                 sync_pickup_into_weapons(picked, &session.pm.ps, &mut session.weapons);
+                if let Some(new_slot) =
+                    select_weapon_on_pickup(picked, session.selected_weapon, live_cvars.autoswitch)
+                {
+                    session.selected_weapon = new_slot;
+                    session.weapon_select_time_ms = now_i32.max(1);
+                    session.weapon_anim.record_weapon_switch(now_i32);
+                }
                 session.pickup_name = Some(picked.pickup_name.to_owned());
                 session.pickup_icon_slot = hud_icon_slot_for_pickup(picked);
                 session.pickup_time_ms = now_i32.max(1);
@@ -3411,8 +3979,8 @@ pub(crate) fn run_window(
 
             let fov_result = calc_fov_in_world(
                 live_cvars.cg_fov,
-                width_i32,
-                height_i32,
+                video.width,
+                video.height,
                 Some(map_world.collider.map()),
                 listener_eye,
                 now_i32,
@@ -3420,8 +3988,8 @@ pub(crate) fn run_window(
             let refdef = RefDef {
                 x: 0,
                 y: 0,
-                width: width_i32,
-                height: height_i32,
+                width: video.width,
+                height: video.height,
                 fov_x: fov_result.fov_x,
                 fov_y: fov_result.fov_y,
                 vieworg: listener_eye,
@@ -3488,21 +4056,21 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &hud_assets,
                 &hud_snap,
-                width_i32,
-                height_i32,
+                video.width,
+                video.height,
                 now_i32,
             );
         }
 
         // Authentic `SCR_DrawScreenField` (`cl_scrn.c`): wide aspect ratio screens clear
         // pillarbox sides to solid black whenever no 3D world is rendered behind the 4:3 UI.
-        if !should_render_world && i64::from(width_i32) * 480 > i64::from(height_i32) * 640 {
+        if !should_render_world && i64::from(video.width) * 480 > i64::from(video.height) * 640 {
             renderer.set_color(Some([0.0, 0.0, 0.0, 1.0]));
             renderer.draw_stretch_pic(
                 0.0,
                 0.0,
-                int_to_f32(width_i32),
-                int_to_f32(height_i32),
+                int_to_f32(video.width),
+                int_to_f32(video.height),
                 0.0,
                 0.0,
                 0.0,
@@ -3526,7 +4094,13 @@ pub(crate) fn run_window(
                 })
                 .is_some_and(|name| name.contains("banner5"));
             if entity_is_banner {
-                draw_ui_banner_3d(banner_model, width_i32, height_i32, now_i32, &mut renderer);
+                draw_ui_banner_3d(
+                    banner_model,
+                    video.width,
+                    video.height,
+                    now_i32,
+                    &mut renderer,
+                );
             }
         }
 
@@ -3536,8 +4110,8 @@ pub(crate) fn run_window(
             console_shader,
             font_shader,
             white_shader,
-            width_i32,
-            height_i32,
+            video.width,
+            video.height,
             now,
             if ui_fullscreen || conn_state == ClientConnState::Disconnected {
                 NotifyVisibility::Hide
@@ -3551,7 +4125,9 @@ pub(crate) fn run_window(
         if let Some(path) = config.screenshot
             && frame + 1 == config.frames.unwrap_or(1)
         {
-            capture_screenshot(&mut renderer, config.width, config.height, path)?;
+            let shot_w = u32::try_from(video.width).unwrap_or(config.width);
+            let shot_h = u32::try_from(video.height).unwrap_or(config.height);
+            capture_screenshot(&mut renderer, shot_w, shot_h, path)?;
         }
 
         // SAFETY: window_ptr is live and owns the current GL context.
@@ -4133,5 +4709,182 @@ mod tests {
             report.contains("MODE: 1280 x 720 windowed hz:N/A\n"),
             "gfxinfo includes mode: {report}"
         );
+    }
+
+    #[test]
+    fn resolve_video_mode_matches_authentic_ioq3_table_and_special_modes() {
+        let expected: [(i32, (i32, i32)); 12] = [
+            (0, (320, 240)),
+            (1, (400, 300)),
+            (2, (512, 384)),
+            (3, (640, 480)),
+            (4, (800, 600)),
+            (5, (960, 720)),
+            (6, (1024, 768)),
+            (7, (1152, 864)),
+            (8, (1280, 1024)),
+            (9, (1600, 1200)),
+            (10, (2048, 1536)),
+            (11, (856, 480)),
+        ];
+        for (mode, (w, h)) in expected {
+            assert_eq!(
+                resolve_video_mode(mode, 1280, 720, 1920, 1080),
+                (w, h),
+                "r_mode {mode} must resolve to {w}x{h}"
+            );
+            assert_eq!(
+                video_mode_for_dimensions(w, h),
+                mode,
+                "{w}x{h} must map back to builtin r_mode {mode}"
+            );
+        }
+
+        // Custom mode (-1) uses r_customwidth x r_customheight, with minimum 320x240 / fallback 640x480.
+        assert_eq!(resolve_video_mode(-1, 1280, 720, 1920, 1080), (1280, 720));
+        assert_eq!(resolve_video_mode(-1, 100, 100, 1920, 1080), (320, 240));
+        assert_eq!(resolve_video_mode(-1, 0, 720, 1920, 1080), (640, 480));
+        assert_eq!(video_mode_for_dimensions(1280, 720), -1);
+
+        // Desktop mode (-2) uses desktop dimensions or 640x480 fallback when unavailable.
+        assert_eq!(resolve_video_mode(-2, 1280, 720, 2560, 1440), (2560, 1440));
+        assert_eq!(resolve_video_mode(-2, 1280, 720, 0, 0), (640, 480));
+
+        // Out-of-range modes fall back to R_MODE_FALLBACK (640x480).
+        assert_eq!(resolve_video_mode(-3, 1280, 720, 1920, 1080), (640, 480));
+        assert_eq!(resolve_video_mode(12, 1280, 720, 1920, 1080), (640, 480));
+    }
+
+    #[test]
+    fn mouse_look_honors_m_pitch_inversion_m_yaw_and_freelook() {
+        // Normal vertical mouse look (positive m_pitch = +0.022): positive dy pitches down (+).
+        let (yaw, pitch) =
+            apply_mouse_look(90.0, 0.0, 10, 20, 5.0, 0.022, 0.022, FreelookMode::Enabled);
+        assert!((yaw - (90.0 - 10.0 * 5.0 * 0.022)).abs() < 1e-4);
+        assert!((pitch - (20.0 * 5.0 * 0.022)).abs() < 1e-4);
+
+        // Inverted mouse (negative m_pitch = -0.022 from Setup -> Controls -> Invert Mouse):
+        // positive dy pitches up (-).
+        let (inv_yaw, inv_pitch) =
+            apply_mouse_look(90.0, 0.0, 10, 20, 5.0, 0.022, -0.022, FreelookMode::Enabled);
+        assert!((inv_yaw - yaw).abs() < 1e-4);
+        assert!((inv_pitch + pitch).abs() < 1e-4);
+
+        // Pitch clamps cleanly to [-89, 89].
+        let (_, max_pitch) =
+            apply_mouse_look(0.0, 80.0, 0, 500, 5.0, 0.022, 0.022, FreelookMode::Enabled);
+        assert!((max_pitch - 89.0).abs() < 1e-4);
+        let (_, min_pitch) = apply_mouse_look(
+            0.0,
+            -80.0,
+            0,
+            500,
+            5.0,
+            0.022,
+            -0.022,
+            FreelookMode::Enabled,
+        );
+        assert!((min_pitch + 89.0).abs() < 1e-4);
+
+        // cl_freelook = 0 keeps pitch fixed while still turning yaw.
+        let (no_fl_yaw, no_fl_pitch) = apply_mouse_look(
+            45.0,
+            12.0,
+            10,
+            50,
+            5.0,
+            0.044,
+            0.022,
+            FreelookMode::Disabled,
+        );
+        assert!((no_fl_yaw - (45.0 - 10.0 * 5.0 * 0.044)).abs() < 1e-4);
+        assert!((no_fl_pitch - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cg_autoswitch_controls_weapon_selection_on_pickup() {
+        let rocket_pickup = PickedUpItem {
+            world_item_index: 0,
+            item_index: 0,
+            classname: "weapon_rocketlauncher",
+            pickup_name: "Rocket Launcher",
+            icon: "icons/iconw_rocket",
+            category: ItemCategory::Weapon,
+            tag: i32::try_from(WeaponSlot::RocketLauncher.wp_id()).unwrap_or(5),
+            pickup_sound: "sound/misc/w_pkup.wav",
+            respawn_seconds: 5,
+        };
+        let mg_pickup = PickedUpItem {
+            classname: "weapon_machinegun",
+            pickup_name: "Machinegun",
+            tag: i32::try_from(WeaponSlot::Machinegun.wp_id()).unwrap_or(2),
+            ..rocket_pickup
+        };
+        let ammo_pickup = PickedUpItem {
+            classname: "ammo_rockets",
+            pickup_name: "Rockets",
+            category: ItemCategory::Ammo,
+            ..rocket_pickup
+        };
+
+        let start_slot = WeaponSlot::Machinegun.index();
+        // cg_autoswitch = 1 switches immediately to non-machinegun weapons.
+        assert_eq!(
+            select_weapon_on_pickup(&rocket_pickup, start_slot, AutoswitchMode::Enabled),
+            Some(WeaponSlot::RocketLauncher.index())
+        );
+        // cg_autoswitch = 0 never switches weapons on pickup.
+        assert_eq!(
+            select_weapon_on_pickup(&rocket_pickup, start_slot, AutoswitchMode::Disabled),
+            None
+        );
+        // Machinegun pickups never autoswitch (authentic Q3A CG_ItemPickup).
+        assert_eq!(
+            select_weapon_on_pickup(
+                &mg_pickup,
+                WeaponSlot::Shotgun.index(),
+                AutoswitchMode::Enabled
+            ),
+            None
+        );
+        // Ammo pickups never autoswitch.
+        assert_eq!(
+            select_weapon_on_pickup(&ammo_pickup, start_slot, AutoswitchMode::Enabled),
+            None
+        );
+
+        // Even with cg_autoswitch = 0, sync_pickup_into_weapons still grants the weapon & ammo.
+        let mut weapons = WeaponSystem::new();
+        let mut ps = PlayerState::default();
+        ps.ammo[WeaponSlot::RocketLauncher.wp_id()] = 10;
+        sync_pickup_into_weapons(&rocket_pickup, &ps, &mut weapons);
+        assert!(weapons.owns_slot(WeaponSlot::RocketLauncher.index()));
+        assert_eq!(
+            weapons.ammo_for_slot(WeaponSlot::RocketLauncher.index()),
+            10
+        );
+    }
+
+    #[test]
+    fn setup_menu_cvars_sync_case_insensitively_between_console_and_ui_host() {
+        let mut console = ConsoleState::new();
+        let mut host = UiVmHost::new();
+        sync_console_cvars_to_host(&console, &mut host);
+
+        // Simulate ui.qvm writing mixed-case cvars (`r_vertexLight`, `r_lodBias`, `m_pitch`, `r_mode`, `r_fullscreen`).
+        host.set_cvar_from_vm("r_vertexLight", "1");
+        host.set_cvar_from_vm("r_mode", "6");
+        host.set_cvar_from_vm("r_fullscreen", "1");
+        host.set_cvar_from_vm("m_pitch", "-0.022");
+        host.set_cvar_from_vm("cg_autoswitch", "0");
+        host.set_cvar_from_vm("r_gamma", "1.5");
+
+        sync_host_cvars_to_console(&mut host, &mut console);
+        assert_eq!(console.cvar_int("r_vertexlight"), 1);
+        assert_eq!(console.cvar_int("r_mode"), 6);
+        assert_eq!(console.cvar_int("r_fullscreen"), 1);
+        assert!((console.cvar_float("m_pitch") + 0.022).abs() < 1e-5);
+        assert_eq!(console.cvar_int("cg_autoswitch"), 0);
+        assert!((console.cvar_float("r_gamma") - 1.5).abs() < 1e-5);
     }
 }
