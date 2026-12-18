@@ -703,7 +703,7 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("g_quadfactor", "3", 0),
     ("g_weaponrespawn", "5", 0),
     ("g_weaponTeamRespawn", "30", 0),
-    ("g_forcerespawn", "20", 0),
+    ("g_forcerespawn", "20", CVAR_ARCHIVE),
     ("g_inactivity", "0", 0),
     ("g_debugMove", "0", 0),
     ("g_debugDamage", "0", 0),
@@ -3015,5 +3015,30 @@ mod tests {
                 "kick allbots",
             ]
         );
+    }
+
+    #[test]
+    fn g_forcerespawn_defaults_to_20_archived_and_updates_in_console() {
+        let mut console = ConsoleState::new();
+        assert_eq!(console.cvar_int("g_forcerespawn"), 20);
+        assert_eq!(console.cvar_string("g_forcerespawn"), "20");
+        assert!(
+            console
+                .cvar_names()
+                .iter()
+                .any(|name| name == "g_forcerespawn")
+        );
+
+        let snap = ioq3_qcommon::config_io::ConfigSnapshot::from_state(console.cvars(), &[]);
+        assert!(
+            snap.archived_cvars
+                .contains(&("g_forcerespawn".to_owned(), "20".to_owned())),
+            "g_forcerespawn must be registered with CVAR_ARCHIVE"
+        );
+
+        console.execute_line("/g_forcerespawn 0");
+        assert_eq!(console.cvar_int("g_forcerespawn"), 0);
+        console.execute_line("/g_forcerespawn 5");
+        assert_eq!(console.cvar_int("g_forcerespawn"), 5);
     }
 }

@@ -656,7 +656,6 @@ impl WeaponSystem {
     }
 
     /// Construct a classic FFA spawn loadout (Gauntlet + Machinegun with 100 bullets).
-    #[cfg(test)]
     pub(crate) fn starter_loadout() -> Self {
         let mut ammo = [0_i32; WEAPON_SLOT_COUNT];
         ammo[WeaponSlot::Gauntlet.index()] = INFINITE_AMMO;

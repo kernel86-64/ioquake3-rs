@@ -579,9 +579,11 @@ impl ClientAudio {
             .clear_looping_sounds(LoopClearMode::TransientOnly);
     }
 
-    /// Reset transient weapon trigger state (e.g., when leaving active gameplay into menu).
+    /// Reset transient weapon trigger state and stop active listener weapon loops
+    /// (e.g., when dying or leaving active gameplay into menu).
     pub(crate) fn reset_weapon_trigger_state(&mut self) {
         self.lightning_firing = false;
+        self.sound.stop_looping_sound(LISTENER_ENTITY_NUM);
     }
 
     /// Add a per-frame transient 3D looping sound on `entity_num` (`trap_S_AddLoopingSound`).

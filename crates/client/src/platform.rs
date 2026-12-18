@@ -15,9 +15,9 @@ use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
-    CROUCH_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP,
-    PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
-    STAT_WEAPONS,
+    CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION,
+    PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED, Pmove, STAT_ARMOR,
+    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
 };
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
@@ -142,6 +142,22 @@ const Q3_MOUSE1: i32 = 178;
 const PROJECTILE_LOOP_ENTITY_BASE: i32 = 256;
 const HIT_BEEP_SOUND_PATH: &str = "sound/feedback/hit.wav";
 const PLAYER_PAIN_SOUND_PATH: &str = "sound/player/sarge/pain50_1.wav";
+const PLAYER_DEATH_SOUND_PATHS: [&str; 3] = [
+    "sound/player/sarge/death1.wav",
+    "sound/player/sarge/death2.wav",
+    "sound/player/sarge/death3.wav",
+];
+/// Minimum death duration in milliseconds before manual respawn is accepted
+/// (`player_die` in `code/game/g_combat.c`: `respawnTime = level.time + 1700`).
+pub(crate) const RESPAWN_DELAY_MS: i32 = 1700;
+/// Authentic Q3A dead first-person camera roll (`CG_OffsetFirstPersonView` in `cg_view.c`).
+const DEAD_CAMERA_ROLL_DEG: f32 = 40.0;
+/// Authentic Q3A dead first-person camera pitch (`CG_OffsetFirstPersonView` in `cg_view.c`).
+const DEAD_CAMERA_PITCH_DEG: f32 = -15.0;
+/// Authentic Q3A `DEAD_VIEWHEIGHT` integer value (`bg_public.h` / `bg_pmove.c`).
+const DEAD_VIEWHEIGHT_I32: i32 = -16;
+/// Authentic Q3A `DEFAULT_VIEWHEIGHT` integer value (`bg_public.h` / `bg_pmove.c`).
+const DEFAULT_VIEWHEIGHT_I32: i32 = 26;
 
 /// Whether CLI requested continuous automatic weapon firing (for verification/screenshots).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -522,12 +538,163 @@ struct ActiveMapWorld {
     fog_count: usize,
 }
 
+/// Whether a respawn trigger button (fire or jump) is currently pressed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RespawnInput {
+    Released,
+    Pressed,
+}
+
+/// Decision returned by [`PlayerDeathState::evaluate_respawn`] each frame while dead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RespawnDecision {
+    /// Remain dead (`PM_DEAD`) until the delay expires and either a respawn button is pressed
+    /// or `g_forcerespawn` elapses.
+    StayDead,
+    /// Minimum death timeout elapsed and the player pressed fire/jump after release.
+    ManualRespawn,
+    /// `g_forcerespawn` timeout elapsed (`earliest_respawn_ms + g_forcerespawn * 1000`).
+    AutoRespawn,
+}
+
+/// Authentic Quake III Arena player death & respawn timer state machine
+/// (`player_die` in `code/game/g_combat.c` + `ClientThink_real` in `code/game/g_active.c`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PlayerDeathState {
+    /// Player is alive and active.
+    #[default]
+    Alive,
+    /// Player is dead (`PM_DEAD`) waiting out the 1700 ms minimum delay and optional
+    /// `g_forcerespawn` timeout.
+    Dead {
+        /// Clock timestamp (ms) when lethal damage occurred.
+        died_at_ms: i32,
+        /// Earliest timestamp (ms) at which manual respawn is allowed (`died_at_ms + 1700`).
+        earliest_respawn_ms: i32,
+        /// Optional automatic respawn timestamp (`earliest_respawn_ms + g_forcerespawn * 1000`).
+        force_respawn_ms: Option<i32>,
+        /// True if fire/jump was held at death; requires releasing before a press respawns.
+        waiting_for_release: bool,
+    },
+}
+
+impl PlayerDeathState {
+    /// Returns `true` while the player is dead (`PM_DEAD`).
+    pub(crate) const fn is_dead(&self) -> bool {
+        matches!(self, Self::Dead { .. })
+    }
+
+    /// Transition into `Dead` at `now_ms`, honoring the 1700 ms Q3A respawn lockout and
+    /// `g_forcerespawn` (seconds; `<= 0` disables auto-respawn).
+    pub(crate) const fn enter_dead(
+        now_ms: i32,
+        button_at_death: RespawnInput,
+        force_respawn_secs: i32,
+    ) -> Self {
+        let earliest_respawn_ms = now_ms.saturating_add(RESPAWN_DELAY_MS);
+        let force_respawn_ms =
+            Self::compute_force_respawn_ms(earliest_respawn_ms, force_respawn_secs);
+        Self::Dead {
+            died_at_ms: now_ms,
+            earliest_respawn_ms,
+            force_respawn_ms,
+            waiting_for_release: matches!(button_at_death, RespawnInput::Pressed),
+        }
+    }
+
+    const fn compute_force_respawn_ms(
+        earliest_respawn_ms: i32,
+        force_respawn_secs: i32,
+    ) -> Option<i32> {
+        if force_respawn_secs > 0 {
+            Some(earliest_respawn_ms.saturating_add(force_respawn_secs.saturating_mul(1000)))
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate whether the dead player should respawn on this frame.
+    ///
+    /// Mirrors `ClientThink_real` (`code/game/g_active.c`):
+    /// - Refuses manual respawn while `now_ms < earliest_respawn_ms` (`died_at_ms + 1700`).
+    /// - Requires releasing any fire/jump button held at the moment of death before a fresh
+    ///   press triggers [`RespawnDecision::ManualRespawn`].
+    /// - Automatically triggers [`RespawnDecision::AutoRespawn`] when `g_forcerespawn > 0`
+    ///   and `now_ms >= earliest_respawn_ms + g_forcerespawn * 1000`.
+    pub(crate) const fn evaluate_respawn(
+        &mut self,
+        now_ms: i32,
+        respawn_input: RespawnInput,
+        force_respawn_secs: i32,
+    ) -> RespawnDecision {
+        let Self::Dead {
+            earliest_respawn_ms,
+            force_respawn_ms,
+            waiting_for_release,
+            ..
+        } = self
+        else {
+            return RespawnDecision::StayDead;
+        };
+
+        *force_respawn_ms =
+            Self::compute_force_respawn_ms(*earliest_respawn_ms, force_respawn_secs);
+
+        let pressed = matches!(respawn_input, RespawnInput::Pressed);
+        if !pressed {
+            *waiting_for_release = false;
+        }
+
+        if now_ms < *earliest_respawn_ms {
+            return RespawnDecision::StayDead;
+        }
+
+        if let Some(force_at) = *force_respawn_ms
+            && now_ms >= force_at
+        {
+            return RespawnDecision::AutoRespawn;
+        }
+
+        if pressed && !*waiting_for_release {
+            return RespawnDecision::ManualRespawn;
+        }
+
+        RespawnDecision::StayDead
+    }
+
+    /// Center-print HUD hint shown while dead.
+    pub(crate) fn hud_hint(&self, now_ms: i32) -> String {
+        let Self::Dead {
+            earliest_respawn_ms,
+            force_respawn_ms,
+            ..
+        } = *self
+        else {
+            return String::new();
+        };
+
+        let lock_remaining_ms = earliest_respawn_ms.saturating_sub(now_ms);
+        if lock_remaining_ms > 0 {
+            let tenths = (lock_remaining_ms + 99) / 100;
+            let whole = tenths / 10;
+            let frac = tenths % 10;
+            format!("YOU DIED - RESPAWN IN {whole}.{frac}s")
+        } else if let Some(force_at) = force_respawn_ms {
+            let secs = (force_at.saturating_sub(now_ms).max(0) + 999) / 1000;
+            format!("PRESS FIRE OR JUMP TO RESPAWN ({secs}s)")
+        } else {
+            "PRESS FIRE OR JUMP TO RESPAWN".to_owned()
+        }
+    }
+}
+
 struct GameplaySession {
     player: [f32; 3],
     eye_height: f32,
     pm: Pmove,
     yaw: f32,
     pitch: f32,
+    roll: f32,
     selected_weapon: usize,
     weapon_select_time_ms: i32,
     weapons: WeaponSystem,
@@ -538,6 +705,8 @@ struct GameplaySession {
     notarget: bool,
     zoomed: bool,
     noclip: NoclipMode,
+    death_state: PlayerDeathState,
+    death_sound_index: usize,
     score: i32,
     items_collected: u32,
     match_start_ms: i32,
@@ -549,6 +718,37 @@ struct GameplaySession {
     center_print: Option<String>,
     center_print_until_ms: i32,
     scoreboard: ScoreboardState,
+}
+
+impl GameplaySession {
+    /// Returns `true` while the local player is in the dead/respawn-delay state (`PM_DEAD`).
+    ///
+    /// Exposed on the session so the HUD and TAB scoreboard can automatically display
+    /// the scoreboard whenever the player is dead (matching `CG_Draw2D` in Q3A).
+    pub(crate) const fn is_dead(&self) -> bool {
+        self.death_state.is_dead()
+    }
+
+    /// Cleanly reset death state back to `Alive` (used by `disconnect`, `/god`, and `/give health`).
+    fn reset_alive_state(&mut self) {
+        self.death_state = PlayerDeathState::Alive;
+        self.roll = 0.0_f32;
+        self.pitch = 0.0_f32;
+        self.eye_height = PLAYER_EYE_HEIGHT;
+        self.pm.ps.pm_type = if self.noclip.is_enabled() {
+            PM_NOCLIP
+        } else {
+            PM_NORMAL
+        };
+        self.pm.ps.viewheight = DEFAULT_VIEWHEIGHT_I32;
+        self.pm.ps.pm_flags &= !(PMF_DUCKED | PMF_RESPAWNED);
+        if self.pm.ps.stats[STAT_HEALTH] <= 0 {
+            self.pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
+        }
+        self.damage_flash_alpha = 0.0_f32;
+        self.center_print = None;
+        self.center_print_until_ms = 0;
+    }
 }
 
 struct ClientSubsystems {
@@ -1326,6 +1526,7 @@ fn create_gameplay_session(
         pm,
         yaw,
         pitch,
+        roll: 0.0_f32,
         selected_weapon: initial_weapon.min(WEAPON_COUNT - 1),
         weapon_select_time_ms: 0,
         weapons,
@@ -1336,6 +1537,8 @@ fn create_gameplay_session(
         notarget: false,
         zoomed: false,
         noclip,
+        death_state: PlayerDeathState::Alive,
+        death_sound_index: 0,
         score: 0,
         items_collected: 0,
         match_start_ms: now_i32,
@@ -1350,27 +1553,141 @@ fn create_gameplay_session(
     }
 }
 
-fn respawn_player_in_place(session: &mut GameplaySession, map: &ActiveMapWorld, now_i32: i32) {
-    session.player = map.spawn_feet;
-    session.yaw = map.spawn_yaw;
+/// Transition an alive session into authentic Q3A `PM_DEAD` state with 1700 ms respawn timeout,
+/// lowered `DEAD_VIEWHEIGHT`, 40-degree camera roll, and cycling death sound selection.
+///
+/// Returns the selected death sound asset path when transitioning from `Alive` to `Dead`, or
+/// `None` if the player was already dead.
+fn transition_session_to_dead(
+    session: &mut GameplaySession,
+    now_i32: i32,
+    respawn_input: RespawnInput,
+    force_respawn_secs: i32,
+) -> Option<&'static str> {
+    if session.is_dead() {
+        return None;
+    }
+    session.pm.ps.stats[STAT_HEALTH] = session.pm.ps.stats[STAT_HEALTH].min(0);
+    session.pm.ps.pm_type = PM_DEAD;
+    session.pm.ps.viewheight = DEAD_VIEWHEIGHT_I32;
+    session.roll = DEAD_CAMERA_ROLL_DEG;
+    session.pitch = DEAD_CAMERA_PITCH_DEG;
+    session.death_state = PlayerDeathState::enter_dead(now_i32, respawn_input, force_respawn_secs);
+    session.damage_flash_alpha = 1.0_f32;
+    session.center_print = Some(session.death_state.hud_hint(now_i32));
+    session.center_print_until_ms = now_i32.saturating_add(250);
+
+    let sound =
+        PLAYER_DEATH_SOUND_PATHS[session.death_sound_index % PLAYER_DEATH_SOUND_PATHS.len()];
+    session.death_sound_index = session.death_sound_index.wrapping_add(1);
+    Some(sound)
+}
+
+fn enter_player_death(
+    session: &mut GameplaySession,
+    audio: &mut ClientAudio,
+    paks: &PakSet,
+    now_i32: i32,
+    respawn_input: RespawnInput,
+    force_respawn_secs: i32,
+) {
+    if let Some(death_sound) =
+        transition_session_to_dead(session, now_i32, respawn_input, force_respawn_secs)
+    {
+        audio.reset_weapon_trigger_state();
+        audio.play_sound_path(paks, death_sound);
+    }
+}
+
+fn dist_sq_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Select the safest map spawn point (furthest from live bots, or furthest from death origin),
+/// returning `(feet_origin, yaw)`.
+fn select_player_respawn_pose(session: &GameplaySession, map: &ActiveMapWorld) -> ([f32; 3], f32) {
+    let spawns = session.bots.spawn_points();
+    if spawns.is_empty() {
+        return (map.spawn_feet, map.spawn_yaw);
+    }
+
+    let live_bot_origins: Vec<[f32; 3]> = session
+        .bots
+        .bots()
+        .iter()
+        .filter(|bot| bot.is_alive())
+        .map(|bot| bot.ps.origin)
+        .collect();
+
+    let best = if live_bot_origins.is_empty() {
+        spawns.iter().max_by(|a, b| {
+            let da = dist_sq_3d(a.origin, session.pm.ps.origin);
+            let db = dist_sq_3d(b.origin, session.pm.ps.origin);
+            da.total_cmp(&db)
+        })
+    } else {
+        spawns.iter().max_by(|a, b| {
+            let da = live_bot_origins
+                .iter()
+                .map(|&bot_pos| dist_sq_3d(a.origin, bot_pos))
+                .fold(f32::INFINITY, f32::min);
+            let db = live_bot_origins
+                .iter()
+                .map(|&bot_pos| dist_sq_3d(b.origin, bot_pos))
+                .fold(f32::INFINITY, f32::min);
+            da.total_cmp(&db)
+        })
+    };
+
+    best.map_or((map.spawn_feet, map.spawn_yaw), |sp| {
+        (
+            [sp.origin[0], sp.origin[1], sp.origin[2] - 24.0_f32],
+            sp.yaw,
+        )
+    })
+}
+
+fn respawn_player_at_pose(
+    session: &mut GameplaySession,
+    spawn_feet: [f32; 3],
+    spawn_yaw: f32,
+    now_i32: i32,
+) {
+    session.death_state = PlayerDeathState::Alive;
+    session.player = spawn_feet;
+    session.yaw = spawn_yaw;
     session.pitch = 0.0_f32;
+    session.roll = 0.0_f32;
     session.eye_height = PLAYER_EYE_HEIGHT;
-    session.pm.ps.origin = [
-        map.spawn_feet[0],
-        map.spawn_feet[1],
-        map.spawn_feet[2] + 24.0_f32,
-    ];
+    session.pm.ps.pm_type = if session.noclip.is_enabled() {
+        PM_NOCLIP
+    } else {
+        PM_NORMAL
+    };
+    session.pm.ps.viewheight = DEFAULT_VIEWHEIGHT_I32;
+    session.pm.ps.pm_flags = (session.pm.ps.pm_flags & !PMF_DUCKED) | PMF_RESPAWNED;
+    session.pm.ps.origin = [spawn_feet[0], spawn_feet[1], spawn_feet[2] + 24.0_f32];
     session.pm.ps.velocity = [0.0; 3];
     session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
     session.pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
     session.pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
     session.pm.ps.stats[STAT_ARMOR] = 0;
-    session.damage_flash_alpha = 0.85_f32;
+    session.weapons = WeaponSystem::starter_loadout();
+    session.selected_weapon = WeaponSlot::Machinegun.index();
+    session.damage_flash_alpha = 0.0_f32;
     session.weapon_anim = ViewWeaponAnimState::new();
     session.view_state = CgViewState::new();
     session.center_print = Some("RESPAWNED".to_owned());
     session.center_print_until_ms = now_i32.saturating_add(1500);
     sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+}
+
+fn respawn_player_in_place(session: &mut GameplaySession, map: &ActiveMapWorld, now_i32: i32) {
+    let (spawn_feet, spawn_yaw) = select_player_respawn_pose(session, map);
+    respawn_player_at_pose(session, spawn_feet, spawn_yaw, now_i32);
 }
 
 fn apply_self_damage(ps: &mut PlayerState, damage: i32) {
@@ -1385,7 +1702,9 @@ fn apply_self_damage(ps: &mut PlayerState, damage: i32) {
 }
 
 fn current_player_bounds(ps: &PlayerState) -> ([f32; 3], [f32; 3]) {
-    let max_z = if ps.pm_flags & PMF_DUCKED != 0 {
+    let max_z = if ps.pm_type == PM_DEAD {
+        DEAD_HEIGHT
+    } else if ps.pm_flags & PMF_DUCKED != 0 {
         CROUCH_HEIGHT
     } else {
         DEFAULT_HEIGHT
@@ -2345,6 +2664,9 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
     let lowered = kind.to_ascii_lowercase();
     match lowered.as_str() {
         "all" => {
+            if session.is_dead() {
+                session.reset_alive_state();
+            }
             session.pm.ps.stats[STAT_HEALTH] = 200;
             session.pm.ps.stats[STAT_ARMOR] = 200;
             for slot in WeaponSlot::ALL {
@@ -2354,6 +2676,9 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             console.print("Gave all weapons, ammo, health, and armor.\n");
         }
         "health" => {
+            if session.is_dead() {
+                session.reset_alive_state();
+            }
             let hp = amount.unwrap_or(200).clamp(1, 999);
             session.pm.ps.stats[STAT_HEALTH] = hp;
             console.print(&format!("Health set to {hp}.\n"));
@@ -2434,10 +2759,10 @@ fn print_status_report(
     }
 }
 
-fn apply_bot_or_cheat_command(
+fn apply_bot_or_cheat_command<R: RefExport>(
     cmd: &str,
     rest: &str,
-    renderer: &mut Q3Renderer<SystemGl>,
+    renderer: &mut R,
     bot_ctx: &mut BotHostContext<'_>,
     session: &mut GameplaySession,
     console: &mut ConsoleState,
@@ -2503,11 +2828,26 @@ fn apply_bot_or_cheat_command(
             }
             true
         }
+        _ => apply_cheat_command(cmd, rest, session, console),
+    }
+}
+
+fn apply_cheat_command(
+    cmd: &str,
+    rest: &str,
+    session: &mut GameplaySession,
+    console: &mut ConsoleState,
+) -> bool {
+    match cmd {
         "god" => {
             if console.cvar_int("sv_cheats") == 0 {
                 console.print("Cheats are not enabled on this server.\n");
             } else {
                 session.god_mode = !session.god_mode;
+                if session.god_mode && (session.is_dead() || session.pm.ps.stats[STAT_HEALTH] <= 0)
+                {
+                    session.reset_alive_state();
+                }
                 let state = if session.god_mode { "ON" } else { "OFF" };
                 console.print(&format!("godmode {state}\n"));
             }
@@ -2528,9 +2868,11 @@ fn apply_bot_or_cheat_command(
             true
         }
         "kill" => {
-            session.god_mode = false;
-            session.pm.ps.stats[STAT_HEALTH] = 0;
-            console.print("You killed yourself.\n");
+            if !session.is_dead() {
+                session.god_mode = false;
+                session.pm.ps.stats[STAT_HEALTH] = 0;
+                console.print("You killed yourself.\n");
+            }
             true
         }
         "give" => {
@@ -3777,6 +4119,7 @@ fn apply_host_command<'a>(
         ConnTransition::DisconnectedToMainMenu => {
             sub.disconnect_all();
             session.scoreboard.reset();
+            session.reset_alive_state();
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
@@ -4227,6 +4570,7 @@ pub(crate) fn run_window(
                     }
                     if down
                         && conn_state == ClientConnState::Active
+                        && !session.is_dead()
                         && let Some(slot) = crate::weapon_select::slot_for_sym(sym)
                         && !ui_fullscreen
                         && ui_runtime
@@ -4328,7 +4672,11 @@ pub(crate) fn run_window(
                     let ui_captured = ui_runtime
                         .as_ref()
                         .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
-                    if !console.is_open() && !ui_captured && conn_state == ClientConnState::Active {
+                    if !console.is_open()
+                        && !ui_captured
+                        && conn_state == ClientConnState::Active
+                        && !session.is_dead()
+                    {
                         let scroll_y = event.data_i32(20);
                         let next_slot = match scroll_y.cmp(&0) {
                             std::cmp::Ordering::Greater => Some(cycle_owned_weapon(
@@ -4580,7 +4928,7 @@ pub(crate) fn run_window(
             mp.send_reliable_command("score");
         }
 
-        if mouse.enabled && live_cvars.in_mouse && !input_captured {
+        if mouse.enabled && live_cvars.in_mouse && !input_captured && !session.is_dead() {
             let mut dx = 0_i32;
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
@@ -4602,9 +4950,15 @@ pub(crate) fn run_window(
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
         let mouse_buttons = unsafe { SDL_GetMouseState(&raw mut mouse_x, &raw mut mouse_y) };
-        let firing = (!input_captured && config.auto_fire == AutoFireMode::Enabled)
-            || game_key(SDL_SCANCODE_F)
-            || (!input_captured && mouse_buttons & 1 != 0);
+        let manual_fire_held =
+            game_key(SDL_SCANCODE_F) || (!input_captured && mouse_buttons & 1 != 0);
+        let firing =
+            (!input_captured && config.auto_fire == AutoFireMode::Enabled) || manual_fire_held;
+        let respawn_input = if manual_fire_held || game_key(SDL_SCANCODE_SPACE) {
+            RespawnInput::Pressed
+        } else {
+            RespawnInput::Released
+        };
 
         // Clear per-frame transient looping sounds (`CG_DrawActiveFrame` -> `S_ClearLoopingSounds`).
         audio.clear_looping_sounds();
@@ -4621,17 +4975,47 @@ pub(crate) fn run_window(
             });
             audio.reset_weapon_trigger_state();
         } else if conn_state == ClientConnState::Active && sub.demo_player.is_none() {
+            let force_respawn_secs = console.cvar_int("g_forcerespawn");
+            if !session.is_dead() && session.pm.ps.stats[STAT_HEALTH] <= 0 {
+                enter_player_death(
+                    &mut session,
+                    &mut audio,
+                    paks,
+                    now_i32,
+                    respawn_input,
+                    force_respawn_secs,
+                );
+            }
+            if session.is_dead() {
+                match session.death_state.evaluate_respawn(
+                    now_i32,
+                    respawn_input,
+                    force_respawn_secs,
+                ) {
+                    RespawnDecision::StayDead => {
+                        session.center_print = Some(session.death_state.hud_hint(now_i32));
+                        session.center_print_until_ms = now_i32.saturating_add(250);
+                    }
+                    RespawnDecision::ManualRespawn | RespawnDecision::AutoRespawn => {
+                        respawn_player_in_place(&mut session, &map_world, now_i32);
+                    }
+                }
+            }
+
+            let player_dead = session.is_dead();
             let command = build_movement_usercmd(&MovementInput {
                 server_time: now_i32,
                 pitch: session.pitch,
                 yaw: session.yaw,
-                firing,
-                input_captured,
+                firing: firing && !player_dead,
+                input_captured: input_captured || player_dead,
                 run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
                 keys,
                 keybinds: &sub.keybinds,
             });
-            session.pm.ps.pm_type = if session.noclip.is_enabled() {
+            session.pm.ps.pm_type = if player_dead {
+                PM_DEAD
+            } else if session.noclip.is_enabled() {
                 PM_NOCLIP
             } else {
                 PM_NORMAL
@@ -4660,7 +5044,9 @@ pub(crate) fn run_window(
             }
             if trig.hurt_damage > 0 && !session.god_mode {
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.75_f32).min(1.0_f32);
-                if let Some(hurt_snd) = trig.hurt_sound {
+                if session.pm.ps.stats[STAT_HEALTH] > 0
+                    && let Some(hurt_snd) = trig.hurt_sound
+                {
                     audio.play_sound_path(paks, hurt_snd);
                 }
             }
@@ -4703,7 +5089,7 @@ pub(crate) fn run_window(
                 session.player[1],
                 session.player[2] + session.eye_height,
             ];
-            let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, 0.0_f32]);
+            let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
             let step_view_axis = [forward, [-right[0], -right[1], -right[2]], up];
             session
                 .view_state
@@ -4712,17 +5098,20 @@ pub(crate) fn run_window(
             // Authentic Q3A continuous weapon loops (`CG_AddPlayerWeapon`):
             // Gauntlet (`fstrun.wav` while firing), Lightning Gun (`lg_hum.wav` while firing /
             // `fsthum.wav` while ready), Railgun (`rg_hum.wav`), BFG (`bfg_hum.wav`).
+            let can_fire_weapon = !session.is_dead()
+                && session.pm.ps.stats[STAT_HEALTH] > 0
+                && (config.auto_fire == AutoFireMode::Enabled
+                    || (session.pm.ps.pm_flags & PMF_RESPAWNED) == 0);
             let selected_has_ammo =
                 WeaponSlot::from_index(session.selected_weapon).is_some_and(|slot| {
                     slot.has_infinite_ammo() || session.weapons.ammo_for_slot(slot.index()) > 0
                 });
-            let weapon_loop_activity =
-                if firing && selected_has_ammo && session.pm.ps.stats[STAT_HEALTH] > 0 {
-                    WeaponLoopActivity::Firing
-                } else {
-                    WeaponLoopActivity::Ready
-                };
-            if session.pm.ps.stats[STAT_HEALTH] > 0 {
+            let weapon_loop_activity = if firing && can_fire_weapon && selected_has_ammo {
+                WeaponLoopActivity::Firing
+            } else {
+                WeaponLoopActivity::Ready
+            };
+            if !session.is_dead() && session.pm.ps.stats[STAT_HEALTH] > 0 {
                 audio.update_weapon_loop(session.selected_weapon, weapon_loop_activity, eye);
             } else {
                 audio.reset_weapon_trigger_state();
@@ -4736,6 +5125,7 @@ pub(crate) fn run_window(
 
             // Real 9-weapon firing (hitscan beams/pellets + ballistic projectiles + wall decals).
             if firing
+                && can_fire_weapon
                 && let Some(fire_ev) = session.weapons.try_fire(
                     session.selected_weapon,
                     eye,
@@ -4841,7 +5231,7 @@ pub(crate) fn run_window(
                     session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
                 }
             }
-            if weapon_step.self_damage > 0 && !session.god_mode {
+            if weapon_step.self_damage > 0 && !session.god_mode && !session.is_dead() {
                 apply_self_damage(&mut session.pm.ps, weapon_step.self_damage);
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
             }
@@ -4876,7 +5266,7 @@ pub(crate) fn run_window(
                     audio.play_sound_path_at(paks, shot.muzzle, shot.sound_path);
                 }
             }
-            if vector_length(&bot_step.player_knockback) > 0.01_f32 {
+            if !session.is_dead() && vector_length(&bot_step.player_knockback) > 0.01_f32 {
                 session.pm.ps.velocity[0] += bot_step.player_knockback[0];
                 session.pm.ps.velocity[1] += bot_step.player_knockback[1];
                 session.pm.ps.velocity[2] += bot_step.player_knockback[2];
@@ -4884,17 +5274,26 @@ pub(crate) fn run_window(
                     session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
                 }
             }
-            if bot_step.player_damage_taken > 0 && !session.god_mode {
+            if bot_step.player_damage_taken > 0 && !session.god_mode && !session.is_dead() {
                 apply_self_damage(&mut session.pm.ps, bot_step.player_damage_taken);
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
-                audio.play_sound_path(paks, PLAYER_PAIN_SOUND_PATH);
+                if session.pm.ps.stats[STAT_HEALTH] > 0 {
+                    audio.play_sound_path(paks, PLAYER_PAIN_SOUND_PATH);
+                }
             }
             sub.last_usercmd = command;
 
-            if session.pm.ps.stats[STAT_HEALTH] <= 0
-                || session.player[2] < map_world.map_center[2] - map_world.map_radius * 2.0_f32
-            {
-                respawn_player_in_place(&mut session, &map_world, now_i32);
+            let fell_into_void =
+                session.player[2] < map_world.map_center[2] - map_world.map_radius * 2.0_f32;
+            if !session.is_dead() && (session.pm.ps.stats[STAT_HEALTH] <= 0 || fell_into_void) {
+                enter_player_death(
+                    &mut session,
+                    &mut audio,
+                    paks,
+                    now_i32,
+                    respawn_input,
+                    force_respawn_secs,
+                );
             }
 
             session.damage_flash_alpha = (session.damage_flash_alpha - dt * 1.8_f32).max(0.0_f32);
@@ -4930,7 +5329,7 @@ pub(crate) fn run_window(
             session.player[1],
             session.player[2] + session.eye_height,
         ];
-        let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, 0.0_f32]);
+        let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
         let view_axis = [forward, [-right[0], -right[1], -right[2]], up];
         audio.update(listener_eye, view_axis, dt);
 
@@ -5055,7 +5454,8 @@ pub(crate) fn run_window(
             } else {
                 ScoreboardForce::Normal
             }
-        } else if session.pm.ps.stats[STAT_HEALTH] <= 0
+        } else if session.is_dead()
+            || session.pm.ps.stats[STAT_HEALTH] <= 0
             || session.pm.ps.pm_type == PM_DEAD
             || session.pm.ps.pm_type == PM_INTERMISSION
         {
@@ -5163,30 +5563,35 @@ pub(crate) fn run_window(
 
             // 4. Authentic Quake III first-person weapon viewmodel (`CG_AddViewWeapon` + `CG_AddPlayerWeapon`):
             //    `*_hand.md3` tag carrier -> `tag_weapon` -> `<weapon>.md3` -> `tag_barrel` -> `<weapon>_barrel.md3`.
-            let vm_params = ViewWeaponParams {
-                slot: session.selected_weapon,
-                view_origin: listener_eye,
-                view_angles: [session.pitch, session.yaw, 0.0_f32],
-                view_axis,
-                bob: bob_metrics_from_ps(&session.pm.ps),
-                land_time_ms: session.view_state.land_time,
-                land_change: session.view_state.land_change,
-                gun_offset: live_cvars.gun_offset,
-                cg_fov: live_cvars.cg_fov,
-                draw_gun: live_cvars.draw_gun,
-                trigger: if firing {
-                    FireTrigger::Firing
-                } else {
-                    FireTrigger::Idle
-                },
-                now_ms: now_i32,
+            //    Hidden while dead (`PM_DEAD`, matching `self->s.weapon = WP_NONE` in `player_die`).
+            let vm_pose = if session.is_dead() {
+                None
+            } else {
+                let vm_params = ViewWeaponParams {
+                    slot: session.selected_weapon,
+                    view_origin: listener_eye,
+                    view_angles: [session.pitch, session.yaw, session.roll],
+                    view_axis,
+                    bob: bob_metrics_from_ps(&session.pm.ps),
+                    land_time_ms: session.view_state.land_time,
+                    land_change: session.view_state.land_change,
+                    gun_offset: live_cvars.gun_offset,
+                    cg_fov: live_cvars.cg_fov,
+                    draw_gun: live_cvars.draw_gun,
+                    trigger: if firing && (session.pm.ps.pm_flags & PMF_RESPAWNED) == 0 {
+                        FireTrigger::Firing
+                    } else {
+                        FireTrigger::Idle
+                    },
+                    now_ms: now_i32,
+                };
+                submit_view_weapon(
+                    &mut renderer,
+                    &viewmodel_models,
+                    &mut session.weapon_anim,
+                    &vm_params,
+                )
             };
-            let vm_pose = submit_view_weapon(
-                &mut renderer,
-                &viewmodel_models,
-                &mut session.weapon_anim,
-                &vm_params,
-            );
 
             // 5. Real projectiles, railgun trails, lightning bolt, explosions, wall decals, and `tag_flash`.
             let (vm_handle, vm_org, vm_axis) = vm_pose
@@ -6164,6 +6569,125 @@ mod tests {
         );
     }
 
+    fn make_test_session(now_i32: i32) -> GameplaySession {
+        let weapons = WeaponSystem::new();
+        let bots = BotArena::from_map(
+            r#"
+            { "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "0" }
+            { "classname" "info_player_deathmatch" "origin" "512 0 24" "angle" "180" }
+            "#,
+            0,
+            2.0,
+            now_i32,
+        );
+        let mut pm = Pmove {
+            ps: PlayerState {
+                origin: [0.0, 0.0, 24.0],
+                gravity: 800,
+                speed: PLAYER_BASE_SPEED,
+                client_num: 0,
+                viewheight: DEFAULT_VIEWHEIGHT_I32,
+                command_time: now_i32,
+                ..PlayerState::default()
+            },
+            tracemask: PLAYER_MASK,
+            ..Pmove::default()
+        };
+        pm.ps.pm_type = PM_NORMAL;
+        pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
+        pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
+        pm.ps.stats[STAT_ARMOR] = 50;
+        sync_weapons_to_player_state(&weapons, &mut pm.ps);
+
+        GameplaySession {
+            player: [0.0, 0.0, 0.0],
+            eye_height: PLAYER_EYE_HEIGHT,
+            pm,
+            yaw: 45.0,
+            pitch: 10.0,
+            roll: 0.0,
+            selected_weapon: WeaponSlot::RocketLauncher.index(),
+            weapon_select_time_ms: 0,
+            weapons,
+            weapon_anim: ViewWeaponAnimState::new(),
+            view_state: CgViewState::new(),
+            bots,
+            god_mode: false,
+            notarget: false,
+            zoomed: false,
+            noclip: NoclipMode::Disabled,
+            death_state: PlayerDeathState::Alive,
+            death_sound_index: 0,
+            scoreboard: ScoreboardState::new(),
+            score: 0,
+            items_collected: 0,
+            match_start_ms: now_i32,
+            pickup_name: None,
+            pickup_icon_slot: None,
+            pickup_time_ms: 0,
+            damage_flash_alpha: 0.0,
+            hit_confirm_alpha: 0.0,
+            center_print: None,
+            center_print_until_ms: 0,
+        }
+    }
+
+    #[test]
+    fn lethal_damage_enters_dead_state_with_1700ms_timeout_and_cycles_death_sounds() {
+        let mut session = make_test_session(10_000);
+        assert!(!session.is_dead());
+
+        // Apply lethal self-damage (200 dmg through 50 armor -> kills player).
+        apply_self_damage(&mut session.pm.ps, 200);
+        assert!(session.pm.ps.stats[STAT_HEALTH] <= 0);
+
+        let snd1 = transition_session_to_dead(&mut session, 10_000, RespawnInput::Released, 20);
+        assert_eq!(snd1, Some("sound/player/sarge/death1.wav"));
+        assert!(session.is_dead());
+        assert_eq!(session.pm.ps.pm_type, PM_DEAD);
+        assert_eq!(session.pm.ps.viewheight, DEAD_VIEWHEIGHT_I32);
+        assert!((session.roll - DEAD_CAMERA_ROLL_DEG).abs() < 1e-5);
+        assert!((session.pitch - DEAD_CAMERA_PITCH_DEG).abs() < 1e-5);
+        assert_eq!(
+            session.death_state,
+            PlayerDeathState::Dead {
+                died_at_ms: 10_000,
+                earliest_respawn_ms: 11_700,
+                force_respawn_ms: Some(31_700),
+                waiting_for_release: false,
+            }
+        );
+
+        // Re-entering while already dead is a no-op (does not reset timer or replay sound).
+        assert_eq!(
+            transition_session_to_dead(&mut session, 10_500, RespawnInput::Released, 20),
+            None
+        );
+        assert_eq!(
+            session.death_state,
+            PlayerDeathState::Dead {
+                died_at_ms: 10_000,
+                earliest_respawn_ms: 11_700,
+                force_respawn_ms: Some(31_700),
+                waiting_for_release: false,
+            }
+        );
+
+        // Respawn then die twice more to verify cycling death1 -> death2 -> death3.
+        respawn_player_at_pose(&mut session, [512.0, 0.0, 0.0], 180.0, 12_000);
+        session.pm.ps.stats[STAT_HEALTH] = 0;
+        assert_eq!(
+            transition_session_to_dead(&mut session, 13_000, RespawnInput::Released, 20),
+            Some("sound/player/sarge/death2.wav")
+        );
+        respawn_player_at_pose(&mut session, [0.0, 0.0, 0.0], 0.0, 15_000);
+        session.pm.ps.stats[STAT_HEALTH] = 0;
+        assert_eq!(
+            transition_session_to_dead(&mut session, 16_000, RespawnInput::Released, 20),
+            Some("sound/player/sarge/death3.wav")
+        );
+    }
+
     #[test]
     fn parse_connect_target_handles_flags_quotes_and_empty() {
         assert_eq!(parse_connect_target(""), None);
@@ -6448,5 +6972,232 @@ mod tests {
             ScoreboardTrigger::Released,
             "releasing custom +scores binding closes scoreboard"
         );
+    }
+
+    #[test]
+    fn respawn_blocks_fire_and_jump_before_1700ms_and_allows_fresh_press_at_1700ms() {
+        let died_at = 5_000;
+        let mut state = PlayerDeathState::enter_dead(died_at, RespawnInput::Released, 20);
+        assert!(state.is_dead());
+
+        // Presses at t + 500 ms and t + 1699 ms must NOT trigger respawn.
+        assert_eq!(
+            state.evaluate_respawn(died_at + 500, RespawnInput::Pressed, 20),
+            RespawnDecision::StayDead
+        );
+        assert_eq!(
+            state.evaluate_respawn(died_at + 1_699, RespawnInput::Pressed, 20),
+            RespawnDecision::StayDead
+        );
+
+        // Idle at t + 1700 ms stays dead waiting for button press.
+        assert_eq!(
+            state.evaluate_respawn(died_at + RESPAWN_DELAY_MS, RespawnInput::Released, 20),
+            RespawnDecision::StayDead
+        );
+
+        // Fresh fire/jump press at t >= 1700 ms triggers ManualRespawn cleanly.
+        assert_eq!(
+            state.evaluate_respawn(died_at + RESPAWN_DELAY_MS, RespawnInput::Pressed, 20),
+            RespawnDecision::ManualRespawn
+        );
+    }
+
+    #[test]
+    fn held_fire_button_at_death_must_be_released_before_respawn() {
+        let died_at = 2_000;
+        let mut state = PlayerDeathState::enter_dead(died_at, RespawnInput::Pressed, 20);
+
+        // Still holding fire at 1700 ms and 2500 ms must NOT accidentally respawn.
+        assert_eq!(
+            state.evaluate_respawn(died_at + 1_000, RespawnInput::Pressed, 20),
+            RespawnDecision::StayDead
+        );
+        assert_eq!(
+            state.evaluate_respawn(died_at + RESPAWN_DELAY_MS, RespawnInput::Pressed, 20),
+            RespawnDecision::StayDead
+        );
+        assert_eq!(
+            state.evaluate_respawn(died_at + 2_500, RespawnInput::Pressed, 20),
+            RespawnDecision::StayDead
+        );
+
+        // Releasing clears `waiting_for_release` without respawning.
+        assert_eq!(
+            state.evaluate_respawn(died_at + 2_600, RespawnInput::Released, 20),
+            RespawnDecision::StayDead
+        );
+
+        // Subsequent fresh press triggers ManualRespawn.
+        assert_eq!(
+            state.evaluate_respawn(died_at + 2_650, RespawnInput::Pressed, 20),
+            RespawnDecision::ManualRespawn
+        );
+    }
+
+    #[test]
+    fn g_forcerespawn_auto_respawns_after_timeout_and_zero_disables_it() {
+        let died_at = 1_000;
+        let mut state = PlayerDeathState::enter_dead(died_at, RespawnInput::Pressed, 20);
+
+        // 1 ms before 1700 + 20_000 ms must stay dead (even with button held from death).
+        assert_eq!(
+            state.evaluate_respawn(
+                died_at + RESPAWN_DELAY_MS + 19_999,
+                RespawnInput::Pressed,
+                20
+            ),
+            RespawnDecision::StayDead
+        );
+
+        // At exactly 1700 + 20_000 ms, auto-respawn fires even if player never released or pressed.
+        assert_eq!(
+            state.evaluate_respawn(
+                died_at + RESPAWN_DELAY_MS + 20_000,
+                RespawnInput::Pressed,
+                20
+            ),
+            RespawnDecision::AutoRespawn
+        );
+
+        // With g_forcerespawn = 0, force_respawn_ms is None and auto-respawn never triggers.
+        let mut manual_only = PlayerDeathState::enter_dead(died_at, RespawnInput::Released, 0);
+        assert_eq!(
+            manual_only,
+            PlayerDeathState::Dead {
+                died_at_ms: died_at,
+                earliest_respawn_ms: died_at + RESPAWN_DELAY_MS,
+                force_respawn_ms: None,
+                waiting_for_release: false,
+            }
+        );
+        assert_eq!(
+            manual_only.evaluate_respawn(died_at + 600_000, RespawnInput::Released, 0),
+            RespawnDecision::StayDead
+        );
+        // Manual press still works cleanly when g_forcerespawn = 0.
+        assert_eq!(
+            manual_only.evaluate_respawn(died_at + 600_016, RespawnInput::Pressed, 0),
+            RespawnDecision::ManualRespawn
+        );
+    }
+
+    #[test]
+    fn respawn_restores_health_starter_loadout_zero_roll_and_pm_normal() {
+        let mut session = make_test_session(4_000);
+        session.pm.ps.stats[STAT_HEALTH] = 0;
+        let _ = transition_session_to_dead(&mut session, 4_000, RespawnInput::Released, 20);
+        assert!(session.is_dead());
+        assert_eq!(session.pm.ps.pm_type, PM_DEAD);
+        assert!((session.roll - 40.0).abs() < 1e-5);
+
+        respawn_player_at_pose(&mut session, [512.0, 0.0, 0.0], 180.0, 6_000);
+        assert!(!session.is_dead());
+        assert_eq!(session.death_state, PlayerDeathState::Alive);
+        assert_eq!(session.pm.ps.pm_type, PM_NORMAL);
+        assert_eq!(session.pm.ps.stats[STAT_HEALTH], DEFAULT_MAX_HEALTH);
+        assert_eq!(session.pm.ps.stats[STAT_ARMOR], 0);
+        assert_eq!(session.pm.ps.viewheight, DEFAULT_VIEWHEIGHT_I32);
+        assert_ne!(session.pm.ps.pm_flags & PMF_RESPAWNED, 0);
+        assert!((session.roll).abs() < 1e-5);
+        assert!((session.pitch).abs() < 1e-5);
+        assert!((session.yaw - 180.0).abs() < 1e-5);
+        assert_eq!(session.player, [512.0, 0.0, 0.0]);
+        assert_eq!(session.selected_weapon, WeaponSlot::Machinegun.index());
+        assert!(session.weapons.owns_slot(WeaponSlot::Gauntlet.index()));
+        assert!(session.weapons.owns_slot(WeaponSlot::Machinegun.index()));
+        assert!(
+            !session
+                .weapons
+                .owns_slot(WeaponSlot::RocketLauncher.index())
+        );
+        assert_eq!(
+            session
+                .weapons
+                .ammo_for_slot(WeaponSlot::Machinegun.index()),
+            WeaponSlot::Machinegun.starting_ammo()
+        );
+    }
+
+    #[test]
+    fn god_and_disconnect_reset_death_state_and_pm_dead_blocks_movement() {
+        let mut session = make_test_session(1_000);
+        let mut console = ConsoleState::new();
+        session.pm.ps.stats[STAT_HEALTH] = 0;
+        let _ = transition_session_to_dead(&mut session, 1_000, RespawnInput::Released, 20);
+        assert!(session.is_dead());
+
+        // Running /pmove while PM_DEAD must set DEAD_VIEWHEIGHT (-16) and block horizontal movement.
+        let keybinds = ClientKeyBinds::with_q3_defaults();
+        let mut keys = vec![0_u8; 300];
+        keys[SDL_SCANCODE_W] = 1;
+        let start_origin = session.pm.ps.origin;
+        for step in 1_i32..=10 {
+            session.pm.cmd = build_movement_usercmd(&MovementInput {
+                server_time: 1_000 + step * 16,
+                pitch: session.pitch,
+                yaw: session.yaw,
+                firing: false,
+                input_captured: true,
+                run_mode: RunMode::AlwaysRun,
+                keys: &keys,
+                keybinds: &keybinds,
+            });
+            pmove(&mut session.pm, &mut FlatFloorPmoveHost);
+        }
+        assert_eq!(session.pm.ps.viewheight, DEAD_VIEWHEIGHT_I32);
+        assert!(
+            (session.pm.ps.origin[0] - start_origin[0]).abs() < 1e-3
+                && (session.pm.ps.origin[1] - start_origin[1]).abs() < 1e-3,
+            "PM_DEAD must block horizontal WASD movement"
+        );
+
+        // `/kill` while already dead must not reset the death timer.
+        let mut mock_renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        let mock_roster = Arc::new(BotRoster::default());
+        let mock_arenas = ArenaRoster::default();
+        let mut mock_assets = BotModelAssets::register(&mut mock_renderer);
+        let mut bot_ctx = BotHostContext {
+            roster: &mock_roster,
+            arenas: &mock_arenas,
+            assets: &mut mock_assets,
+            default_skill: 2.0,
+        };
+        assert!(apply_bot_or_cheat_command(
+            "kill",
+            "",
+            &mut mock_renderer,
+            &mut bot_ctx,
+            &mut session,
+            &mut console,
+            1_500
+        ));
+        assert!(session.is_dead());
+
+        // `/god` while dead resets PlayerDeathState cleanly back to Alive.
+        assert!(apply_bot_or_cheat_command(
+            "god",
+            "",
+            &mut mock_renderer,
+            &mut bot_ctx,
+            &mut session,
+            &mut console,
+            1_600
+        ));
+        assert!(session.god_mode);
+        assert!(!session.is_dead());
+        assert_eq!(session.pm.ps.pm_type, PM_NORMAL);
+        assert_eq!(session.pm.ps.stats[STAT_HEALTH], DEFAULT_MAX_HEALTH);
+        assert!((session.roll).abs() < 1e-5);
+
+        // Die again, then simulate disconnect reset (`reset_alive_state`).
+        session.god_mode = false;
+        session.pm.ps.stats[STAT_HEALTH] = 0;
+        let _ = transition_session_to_dead(&mut session, 2_000, RespawnInput::Released, 20);
+        assert!(session.is_dead());
+        session.reset_alive_state();
+        assert!(!session.is_dead());
+        assert_eq!(session.pm.ps.pm_type, PM_NORMAL);
+        assert!((session.roll).abs() < 1e-5);
     }
 }
