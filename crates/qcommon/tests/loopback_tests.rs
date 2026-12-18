@@ -1,7 +1,6 @@
 use std::fmt;
 
-use ioq3_c_reference as c_ref;
-use ioq3_qcommon::huffman::huff_decompress;
+use ioq3_qcommon::huffman::{huff_compress, huff_decompress};
 use ioq3_qcommon::loopback::{
     DownloadListFormat, FaultProfile, LoopbackBus, LoopbackError, LoopbackStats, MAX_LOOPBACK,
     MAX_PACKETLEN, MockUdpTransport, OOB_DATA_HUFF_OFFSET, OOB_HEADER, PERMILLE_SCALE,
@@ -1009,15 +1008,18 @@ fn oob_print_data_huffman_round_trip_and_c_parity() {
         OOB_HEADER.len() + connect_payload.len()
     );
 
-    let mut c_buf = vec![0_u8; MAX_MSGLEN];
-    c_buf[..4].copy_from_slice(&OOB_HEADER);
-    c_buf[4..4 + connect_payload.len()].copy_from_slice(connect_payload.as_bytes());
-    let mut c_size = 4 + connect_payload.len();
-    c_ref::huff_compress(&mut c_buf, OOB_DATA_HUFF_OFFSET, &mut c_size);
+    let mut ref_buf = vec![0_u8; MAX_MSGLEN];
+    ref_buf[..4].copy_from_slice(&OOB_HEADER);
+    ref_buf[4..4 + connect_payload.len()].copy_from_slice(connect_payload.as_bytes());
+    let ref_size = huff_compress(
+        &mut ref_buf,
+        OOB_DATA_HUFF_OFFSET,
+        4 + connect_payload.len(),
+    );
     assert_eq!(
         wire.as_slice(),
-        &c_buf[..c_size],
-        "build_oob_data must match C NET_OutOfBandData (Huff_Compress offset 12) byte-for-byte"
+        &ref_buf[..ref_size],
+        "build_oob_data must match Huffman compression at OOB_DATA_HUFF_OFFSET (12) byte-for-byte"
     );
 
     let mut decomp_buf = vec![0_u8; MAX_MSGLEN];

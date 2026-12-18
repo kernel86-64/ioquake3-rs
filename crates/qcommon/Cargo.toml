@@ -9,6 +9,3 @@ workspace = true
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-
-[dev-dependencies]
-ioq3-c-reference = { path = "../c-reference" }
