@@ -10,19 +10,30 @@ use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
 use ioq3_server::dedicated::{DedicatedLaunchArgs, DedicatedServerRunner};
 use ioq3_server::sv_client::ProtocolCompat;
 use ioq3_server::sv_loopback::LocalServer;
+use ioq3_server::sv_native_game::{NativeDedicatedRunner, NativeGameConfig};
 
-const USAGE: &str = "usage: ioq3ded [+map NAME] [+set CVAR VAL] [--basedir DIR] [--bind IP] [--port PORT] [--maxclients N] [--hostname NAME] [--sv-fps N] [--rcon-password PASS] [--protocol 68|71] [--ticks N]";
+const USAGE: &str = "usage: ioq3ded [+map NAME] [+set CVAR VAL] [--basedir DIR] [--bind IP] [--port PORT] [--maxclients N] [--hostname NAME] [--sv-fps N] [--rcon-password PASS] [--protocol 68|71] [--native-game] [--bots N] [--ticks N]";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GameBackendMode {
+    Qvm,
+    NativeRust,
+}
 
 #[derive(Debug)]
 struct BinOptions {
     launch: DedicatedLaunchArgs,
     protocol: ProtocolCompat,
+    backend: GameBackendMode,
+    bots: usize,
     max_ticks: Option<u64>,
 }
 
 fn parse_bin_args(raw_args: &[String]) -> Result<BinOptions, String> {
     let mut forwarded: Vec<String> = Vec::with_capacity(raw_args.len());
     let mut protocol = ProtocolCompat::Legacy;
+    let mut backend = GameBackendMode::Qvm;
+    let mut bots = 0_usize;
     let mut max_ticks: Option<u64> = None;
     let mut idx = 0_usize;
 
@@ -43,6 +54,19 @@ fn parse_bin_args(raw_args: &[String]) -> Result<BinOptions, String> {
                         ));
                     }
                 };
+                idx += 2;
+            }
+            "--native-game" => {
+                backend = GameBackendMode::NativeRust;
+                idx += 1;
+            }
+            "--bots" => {
+                let Some(val) = raw_args.get(idx + 1) else {
+                    return Err("--bots requires a non-negative integer".to_owned());
+                };
+                bots = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --bots {val:?}: {e}"))?;
                 idx += 2;
             }
             "--ticks" => {
@@ -69,8 +93,71 @@ fn parse_bin_args(raw_args: &[String]) -> Result<BinOptions, String> {
     Ok(BinOptions {
         launch,
         protocol,
+        backend,
+        bots,
         max_ticks,
     })
+}
+
+fn run_native_server(
+    options: &BinOptions,
+    map_name: &str,
+    paks: &PakSet,
+    config: ioq3_server::sv_loopback::LocalServerConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bsp_bytes = paks.load_bsp(map_name)?;
+    let game_cfg = NativeGameConfig {
+        map_name: map_name.to_owned(),
+        max_clients: options.launch.max_clients,
+        bot_count: options.bots,
+        ..NativeGameConfig::default()
+    };
+    let mut runner = NativeDedicatedRunner::bind_native(
+        options.launch.bind_addr(),
+        map_name,
+        &bsp_bytes,
+        config,
+        game_cfg,
+    )?;
+    if let Some(ref password) = options.launch.rcon_password {
+        runner.set_rcon_password(Some(password.clone()));
+    }
+    let bound = runner.local_addr()?;
+    eprintln!(
+        "ioq3ded (Rust native-game): listening on {bound} map={map_name} protocol=68+71 bots={} maxclients={} sv_fps={}",
+        options.bots, options.launch.max_clients, options.launch.sv_fps
+    );
+
+    let tick_ms = (1000 / options.launch.sv_fps.max(1)).clamp(5, 100);
+    let sleep_dur = Duration::from_millis(u64::try_from(tick_ms).unwrap_or(50));
+    let start = Instant::now();
+    let mut prev_ms = 0_i32;
+    let mut ticks = 0_u64;
+
+    loop {
+        if let Some(limit) = options.max_ticks
+            && ticks >= limit
+        {
+            let _ = runner.send_shutdown_heartbeats();
+            eprintln!("ioq3ded (Rust native-game): completed {ticks} ticks cleanly.");
+            return Ok(());
+        }
+        let elapsed_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+        let dt_ms = elapsed_ms.saturating_sub(prev_ms).max(tick_ms);
+        prev_ms = elapsed_ms;
+
+        let stats = runner.poll_and_step(elapsed_ms, dt_ms)?;
+        if stats.packets_received > 0 {
+            eprintln!(
+                "ioq3ded: tick={ticks} in={} out={} active_clients={}",
+                stats.packets_received, stats.packets_sent, stats.active_clients
+            );
+        }
+        ticks = ticks.saturating_add(1);
+        if options.max_ticks.is_none_or(|limit| ticks < limit) {
+            thread::sleep(sleep_dur);
+        }
+    }
 }
 
 fn run_server(options: &BinOptions) -> Result<(), Box<dyn std::error::Error>> {
@@ -88,6 +175,10 @@ fn run_server(options: &BinOptions) -> Result<(), Box<dyn std::error::Error>> {
         ProtocolCompat::Legacy => 68,
         ProtocolCompat::Modern => 71,
     };
+
+    if options.backend == GameBackendMode::NativeRust {
+        return run_native_server(options, map_name, &paks, config);
+    }
 
     let local = LocalServer::spawn_from_pak_set(map_name, &paks, config)?;
     let mut runner =
@@ -171,6 +262,9 @@ mod tests {
             "27961",
             "--protocol",
             "68",
+            "--native-game",
+            "--bots",
+            "4",
             "--ticks",
             "5",
             "--maxclients",
@@ -184,6 +278,8 @@ mod tests {
         assert_eq!(parsed.launch.port, 27961);
         assert_eq!(parsed.launch.max_clients, 16);
         assert_eq!(parsed.protocol, ProtocolCompat::Legacy);
+        assert_eq!(parsed.backend, GameBackendMode::NativeRust);
+        assert_eq!(parsed.bots, 4);
         assert_eq!(parsed.max_ticks, Some(5));
     }
 }
