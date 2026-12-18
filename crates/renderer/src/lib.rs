@@ -20,6 +20,7 @@ pub mod scene;
 pub mod shade_calc;
 pub mod shader;
 pub mod shadows;
+pub mod skin_tags;
 pub mod sky;
 pub mod sky_portal;
 pub mod tess;
