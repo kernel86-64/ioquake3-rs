@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use crate::bsp::{BspMap, Surface};
-use crate::collision::{Collider, PLAYER_MASK, PLAYER_MAXS, PLAYER_MINS};
+use crate::collision::{Collider, PLAYER_MASK};
 use crate::console::ConsoleState;
 use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
@@ -14,13 +14,46 @@ use crate::console_font::{
 use crate::item_models::model_for_classname;
 use crate::md3::parse as parse_md3;
 use crate::ui_present::{quad_vertices, texture_candidates};
+use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
+use ioq3_game::bg_public::{PM_NOCLIP, PM_NORMAL, Pmove, STAT_HEALTH};
 use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
+use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
+use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::{BlendFactor, PakSet, ShaderInfo, TcGen, TcMod};
+use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{
     angle_vectors, cross_product, dot_product, vector_add, vector_length, vector_normalize,
-    vector_scale, vector_subtract,
+    vector_subtract,
 };
 use std::collections::HashMap;
+
+struct ClientPmoveHost<'a> {
+    collider: &'a Collider,
+}
+
+impl PmoveHost for ClientPmoveHost<'_> {
+    fn trace(
+        &mut self,
+        start: [f32; 3],
+        end: [f32; 3],
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        _pass: i32,
+        mask: i32,
+    ) -> (TraceResult, i32) {
+        let trace = box_trace(self.collider.map(), start, end, mins, maxs, 0, mask, false);
+        let entity = if trace.fraction < 1.0 || trace.startsolid {
+            ENTITYNUM_WORLD
+        } else {
+            ENTITYNUM_NONE
+        };
+        (trace, entity)
+    }
+
+    fn point_contents(&mut self, point: [f32; 3], _pass: i32) -> i32 {
+        self.collider.map().point_contents(point, 0)
+    }
+}
 
 const SDL_INIT_VIDEO: u32 = 0x20;
 const SDL_INIT_EVENTS: u32 = 0x4000;
@@ -98,14 +131,7 @@ const SDL_SCANCODE_SPACE: usize = 44;
 const SDL_SCANCODE_LCTRL: usize = 224;
 const SDL_SCANCODE_LSHIFT: usize = 225;
 const PLAYER_EYE_HEIGHT: f32 = 50.0;
-const CROUCH_EYE_HEIGHT: f32 = 26.0;
-const CROUCH_SPEED: f32 = 170.0;
 const CROUCH_EYE_SPEED: f32 = 240.0;
-const STEP_HEIGHT: f32 = 18.0;
-const MOVE_SPEED: f32 = 320.0;
-const SPRINT_SPEED: f32 = 550.0;
-const GRAVITY: f32 = 800.0;
-const JUMP_SPEED: f32 = 270.0;
 
 /// Error returned by the platform window layer.
 #[derive(Debug)]
@@ -325,6 +351,15 @@ fn int_to_f32(value: i32) -> f32 {
 
 #[expect(
     clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Quake usercmd angles are encoded as signed 16-bit turn units"
+)]
+fn angle_to_short(angle: f32) -> i32 {
+    (angle * (65536.0_f32 / 360.0_f32)).round() as i32
+}
+
+#[expect(
+    clippy::as_conversions,
     clippy::cast_precision_loss,
     reason = "SDL millisecond ticks converted to float seconds for frame timing"
 )]
@@ -536,20 +571,6 @@ fn upload_texture(width: c_int, height: c_int, format: u32, pixels: &[u8]) -> u3
         }
     }
     id
-}
-
-fn move_player_axis(collider: &Collider, pos: &mut [f32; 3], delta: f32, axis: usize) {
-    if delta.abs() < 1.0e-6_f32 {
-        return;
-    }
-    let center = [pos[0], pos[1], pos[2] + 24.0_f32];
-    let mut end = center;
-    end[axis] += delta;
-    let trace = collider.trace_box(center, end, PLAYER_MINS, PLAYER_MAXS, PLAYER_MASK);
-    if trace.startsolid {
-        return;
-    }
-    pos[axis] += delta * trace.fraction;
 }
 
 #[expect(
@@ -2901,8 +2922,23 @@ pub(crate) fn run_window(
     );
     let mut player = start_pos.unwrap_or(spawn_feet);
     let mut eye_height = PLAYER_EYE_HEIGHT;
-    let mut vel_z = 0.0_f32;
-    let mut on_ground = false;
+    let mut pm = Pmove {
+        ps: PlayerState {
+            origin: [player[0], player[1], player[2] + 24.0_f32],
+            gravity: 800,
+            speed: 320,
+            client_num: 0,
+            viewheight: 26,
+            ..PlayerState::default()
+        },
+        tracemask: PLAYER_MASK,
+        ..Pmove::default()
+    };
+    pm.ps.stats[STAT_HEALTH] = 100;
+    // Keep Pmove's clock aligned with the UI/render clock so the first input
+    // command cannot replay a second of movement from time zero.
+    // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+    pm.ps.command_time = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
     let mut yaw = start_yaw.unwrap_or_else(|| map.spawn.map_or(0.0_f32, |spawn| spawn.yaw));
     let mut pitch = start_pitch.unwrap_or(0.0_f32);
     let mut mouse = MouseGuard { enabled: false };
@@ -3118,8 +3154,12 @@ pub(crate) fn run_window(
             unsafe { std::slice::from_raw_parts(keys_ptr, usize::try_from(numkeys).unwrap_or(512)) }
         };
         let console_open = console.is_open();
-        let game_key = |scancode: usize| !console_open && key_down(keys, scancode);
-        if mouse.enabled && !console_open {
+        let input_captured = console_open
+            || ui_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
+        let game_key = |scancode: usize| !input_captured && key_down(keys, scancode);
+        if mouse.enabled && !input_captured {
             let mut dx = 0_i32;
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
@@ -3128,13 +3168,11 @@ pub(crate) fn run_window(
             yaw -= int_to_f32(dx) * look;
             pitch = (pitch + int_to_f32(dy) * look).clamp(-89.0_f32, 89.0_f32);
         }
-        let (forward_h, right_h, _) = angle_vectors(&[0.0_f32, yaw, 0.0_f32]);
-        let mut wish = [0.0_f32; 3];
         let mut mouse_x = 0_i32;
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
         let mouse_buttons = unsafe { SDL_GetMouseState(&raw mut mouse_x, &raw mut mouse_y) };
-        let firing = game_key(SDL_SCANCODE_F) || (!console_open && mouse_buttons & 1 != 0);
+        let firing = game_key(SDL_SCANCODE_F) || (!input_captured && mouse_buttons & 1 != 0);
         if firing {
             let (aim, _, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
             let eye = [player[0], player[1], player[2] + 26.0_f32];
@@ -3179,105 +3217,37 @@ pub(crate) fn run_window(
         }
         was_firing = firing;
         let fire_kick = crate::view_bob::fire_kick(fire_age_s);
-        let crouching = game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C);
-        let target_eye = if crouching {
-            CROUCH_EYE_HEIGHT
-        } else {
-            PLAYER_EYE_HEIGHT
+        let command = UserCmd {
+            server_time: now_i32,
+            angles: [pitch.clamp(-87.8_f32, 87.8_f32), yaw, 0.0_f32].map(angle_to_short),
+            buttons: if firing { BUTTON_ATTACK } else { 0 },
+            forward_move: i8::from(game_key(SDL_SCANCODE_W)) * 127
+                - i8::from(game_key(SDL_SCANCODE_S)) * 127,
+            right_move: i8::from(game_key(SDL_SCANCODE_D)) * 127
+                - i8::from(game_key(SDL_SCANCODE_A)) * 127,
+            up_move: i8::from(game_key(SDL_SCANCODE_SPACE)) * 127
+                - i8::from(game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C)) * 127,
+            ..UserCmd::default()
         };
+        pm.ps.pm_type = if noclip { PM_NOCLIP } else { PM_NORMAL };
+        pm.ps.speed = if game_key(SDL_SCANCODE_LSHIFT) {
+            550
+        } else {
+            320
+        };
+        pm.cmd = command;
+        pmove(
+            &mut pm,
+            &mut ClientPmoveHost {
+                collider: &collider,
+            },
+        );
+        player = [pm.ps.origin[0], pm.ps.origin[1], pm.ps.origin[2] - 24.0_f32];
+        let target_eye = 24.0_f32 + int_to_f32(pm.ps.viewheight);
         let eye_step = CROUCH_EYE_SPEED * dt;
         eye_height += (target_eye - eye_height).clamp(-eye_step, eye_step);
-        if noclip {
-            let (fly_forward, fly_right, _) = angle_vectors(&[pitch, yaw, 0.0_f32]);
-            let mut fly = [0.0_f32; 3];
-            if game_key(SDL_SCANCODE_W) {
-                fly = vector_add(&fly, &fly_forward);
-            }
-            if game_key(SDL_SCANCODE_S) {
-                fly = vector_subtract(&fly, &fly_forward);
-            }
-            if game_key(SDL_SCANCODE_D) {
-                fly = vector_add(&fly, &fly_right);
-            }
-            if game_key(SDL_SCANCODE_A) {
-                fly = vector_subtract(&fly, &fly_right);
-            }
-            if game_key(SDL_SCANCODE_SPACE) {
-                fly[2] += 1.0_f32;
-            }
-            if game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C) {
-                fly[2] -= 1.0_f32;
-            }
-            if vector_length(&fly) > 0.0_f32 {
-                let _ = vector_normalize(&mut fly);
-                let speed = if game_key(SDL_SCANCODE_LSHIFT) {
-                    SPRINT_SPEED
-                } else {
-                    MOVE_SPEED
-                };
-                fly = vector_scale(&fly, speed * dt);
-            }
-            player[0] += fly[0];
-            player[1] += fly[1];
-            player[2] += fly[2];
-            vel_z = 0.0_f32;
-            on_ground = false;
-        } else {
-            if game_key(SDL_SCANCODE_W) {
-                wish = vector_add(&wish, &forward_h);
-            }
-            if game_key(SDL_SCANCODE_S) {
-                wish = vector_subtract(&wish, &forward_h);
-            }
-            if game_key(SDL_SCANCODE_D) {
-                wish = vector_add(&wish, &right_h);
-            }
-            if game_key(SDL_SCANCODE_A) {
-                wish = vector_subtract(&wish, &right_h);
-            }
-            if vector_length(&wish) > 0.0_f32 {
-                let _ = vector_normalize(&mut wish);
-                let speed = if crouching {
-                    CROUCH_SPEED
-                } else if game_key(SDL_SCANCODE_LSHIFT) {
-                    SPRINT_SPEED
-                } else {
-                    MOVE_SPEED
-                };
-                wish = vector_scale(&wish, speed);
-            }
-            let dx = wish[0] * dt;
-            let dy = wish[1] * dt;
-            move_player_axis(&collider, &mut player, dx, 0);
-            move_player_axis(&collider, &mut player, dy, 1);
-
-            if game_key(SDL_SCANCODE_SPACE) && on_ground {
-                vel_z = JUMP_SPEED;
-            }
-            let old_z = player[2];
-            let floor =
-                collider.floor_height(player[0], player[1], old_z + STEP_HEIGHT, 6000.0_f32);
-            if let Some(floor_z) = floor
-                && vel_z <= 0.0_f32
-                && floor_z >= old_z - 0.01_f32
-                && floor_z <= old_z + STEP_HEIGHT
-            {
-                player[2] = floor_z;
-                vel_z = 0.0_f32;
-                on_ground = true;
-            } else {
-                on_ground = false;
-                vel_z = (vel_z - GRAVITY * dt).max(-2000.0_f32);
-                player[2] += vel_z * dt;
-                if let Some(floor_z) = floor
-                    && player[2] <= floor_z
-                {
-                    player[2] = floor_z;
-                    vel_z = 0.0_f32;
-                    on_ground = true;
-                }
-            }
-        }
+        let horizontal_speed = pm.ps.velocity[0].hypot(pm.ps.velocity[1]);
+        let move_fraction = (horizontal_speed / 320.0_f32).clamp(0.0_f32, 1.0_f32);
         if player[2] < map.center[2] - map.radius * 2.0_f32 {
             if let Some(pos) = start_pos {
                 player = pos;
@@ -3286,8 +3256,9 @@ pub(crate) fn run_window(
             } else {
                 player = spawn_feet;
             }
-            vel_z = 0.0_f32;
-            on_ground = false;
+            pm.ps.origin = [player[0], player[1], player[2] + 24.0_f32];
+            pm.ps.velocity = [0.0; 3];
+            pm.ps.ground_entity_num = ENTITYNUM_NONE;
         }
 
         let eye = [player[0], player[1], player[2] + eye_height];
@@ -3516,7 +3487,7 @@ pub(crate) fn run_window(
         if !ui_fullscreen
             && let Some(viewmodel) = viewmodel_for_selection(&viewmodels, selected_weapon)
         {
-            let speed_frac = (vector_length(&wish) / MOVE_SPEED).clamp(0.0_f32, 1.0_f32);
+            let speed_frac = move_fraction.clamp(0.0_f32, 1.0_f32);
             draw_viewmodel(
                 viewmodel, map, width_i32, height_i32, now, speed_frac, fire_kick,
             );

@@ -76,6 +76,7 @@ after the window is proven on real assets.
 
 | C source | Rust item | Status |
 |---|---|---|
+| `code/game/bg_pmove.c` / `bg_slidemove.c` baseq3 shared player movement | `crates/game/src/bg_pmove.rs`, `bg_slidemove.rs`, `bg_pmove/{events,motion}.rs`; public `bg_pmove::{PmoveHost, pmove, pmove_single, pm_update_view_angles}` | Ported baseq3 command movement, sliding/step resolution, ground/allsolid correction, duck/water sampling, air/water/ground movement and predictable movement events; thin client supplies collision callbacks backed by qcommon `ClipMap` |
 | `code/qcommon/md4.c` `struct mdfour`, `mdfour*`, `Com_BlockChecksum` | `crates/qcommon/src/md4.rs` `Md4State`, `md4_digest`, `block_checksum` (crate re-export `block_checksum`) | ported |
 | `code/qcommon/md5.c` `MD5Init`/`MD5Update`/`MD5Final` | `crates/qcommon/src/md5.rs` `Md5` streaming context, `md5` | ported |
 | `code/qcommon/md5.c` `Com_MD5File` | deferred with `FS_*` in the `files` slice | not in this slice |
@@ -137,7 +138,7 @@ after the window is proven on real assets.
   | Weapon slot switching (1..9) + `--weapon` and BSP PVS/leaf visibility culling | 5 new tests (2 weapon-select mapping, 3 BSP visibility synthetic/q3dm1; 157 workspace tests debug+release) + real-asset screenshots (`pvs_dm1`, `pvs_dm7`, rocket viewmodel) | 0 |
   | Collision BSP loader (`cm_load.c`) + bounds/vector helpers (`cm_test.c`/`cm_trace.c`) + VFS search-path/loose-file/pak writer (`files.c`/`pak.rs`) | 14 new tests (5 cm_load synthetic/q3dm1, 3 cm_bounds, 6 VFS/PakSet; 171 workspace tests debug+release) | 0 |
   | `cm_test`/`cm_trace`/`cm_patch` collision queries and patch integration, UDP socket/hostname networking, `common.c` command-line/frame-time helpers, real BSP collision in thin client, `--pitch` | 41 new qcommon/client tests; 258 workspace tests debug+release; q3dm1/q3dm7 real-asset screenshots | 0 |
-  | `botlib` `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct` parsers and tokenizers, `ioq3-game` crate (`bg_public`, `bg_misc` item/trajectory/playerstate helpers, `g_mem`) | 87 new tests (botlib 30, game 18, plus supporting tests); 258 workspace tests debug+release | 0 |
+  | `botlib` `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct` parsers and tokenizers, `ioq3-game` crate (`bg_public`, `bg_misc`, `g_mem`) | 87 new tests (botlib 30, game 18, plus supporting tests); 258 workspace tests debug+release | 0 |
   | `entity delta`: remove/unchanged/force, int/float bias/full changes, encode bytes + read roundtrip | 148 comparisons | 0 |
   | `playerstate delta`: None/previous baselines, 10 targets, changed arrays/fields, encode bytes + read roundtrip | 44 comparisons | 0 |
   | MSG non-delta IO, OOB, bit-width matrix, overflow/truncation, lookahead, strings, `MSG_HashKey`, 200 usercmd delta roundtrips, Rust error paths | 4561 comparisons | 0 |
@@ -153,6 +154,9 @@ after the window is proven on real assets.
   | `net_ip`: 8 address types squared, IPv4/IPv6 bytes, masks -5..200, ports, local/string/LAN/numeric-parse checks | 25,131 comparisons | 0 |
   | `files` pure helpers: filename/path comparisons, extensions/namelen, conversion, traversal/gamedir checks, file-list sort, demo extensions/legacy protocols, id-pak/existence checks | 4,818 comparisons | 0 |
   | `filters`: string contains + wildcard filter/filter_path matrices (190 C-UB past-NUL inputs skipped) | 1,004 comparisons | 0 |
+  | Baseq3 shared player movement: slide/free gravity and wall, holdable behavior, floor/wall/step fixtures and q3dm1 ClipMap checks | Six added movement/client regression tests; Linux C-reference fixture test; asset-gated q3dm1 checks | Fixture scenarios only; no broad gameplay corpus |
+
+- Movement contract boundary: callers pass mutable `Pmove` state and a `PmoveHost` implementing trace and point-contents callbacks. The client adapter connects this API to `ioq3_qcommon::cm_load::ClipMap`; this is the current public Rust seam. It is not a production C ABI.
 
 - The C reference is a test-support crate only; no production C/Rust FFI
   boundary was added.
@@ -223,11 +227,11 @@ after the window is proven on real assets.
 ## Verification
 
 - `cargo build --offline --all-targets --all-features` — OK.
-- `cargo test --offline --all-targets --all-features` — 258 tests passed
-  (debug); counts above (78,573 field comparisons, 0 differences on compared
-  cases, 210 Huffman input cases skipped as C UB + 47 `Com_SkipTokens` past-NUL
-  cases skipped as C UB + 190 `Com_Filter` short-name inputs skipped as C UB).
-- `cargo test --offline --release --all-targets --all-features` — 258 passed.
+- `cargo test --offline --all-targets --all-features` — 264 passed (debug).
+- `cargo test --offline --release --all-targets --all-features` — 264 passed.
+- Differential corpora recorded above: 0 differences on compared cases; 210
+  Huffman cases, 47 `Com_SkipTokens` cases, and 190 `Com_Filter` cases skipped
+  because the C source has out-of-bounds/uninitialized behavior for those inputs.
 - Client smoke (debug + release): q3dm1/q3dm7/q3tourney4/q3ctf1 exit 0;
   `--screenshot` emits 1280x720 PNG via glReadPixels + `image`.
 - `cargo clippy --offline --all-targets --all-features` — zero warnings/errors.
@@ -559,9 +563,46 @@ powerup/stat/event/entity flags, item/team/mask constants, `GItem`/`Pmove`),
 rules, trajectory evaluation/delta for all `TR_*` types, event ring, jump pad,
 playerstate->entitystate normal/extrapolated with snap, eventnames),
 and `g_mem.rs` (`GameMemory` 256 KiB 32-byte aligned pool with write/read/status).
-`bg_pmove.rs`/`bg_slidemove.rs` are module stubs ready for the next physics
-slice.
+The baseq3 shared movement slice is recorded in HW19 below.
 
-Verified at this stop point: **258 workspace tests debug+release**, clippy
-`--all-targets --all-features` zero warnings, `cargo fmt --all -- --check`
-clean; qcommon 63 tests, botlib 49 lib tests, game 18 tests, client 52 tests.
+The last recorded pre-movement milestone was **258 workspace tests** (debug
+and release; qcommon 63, botlib 49 library tests, game 18, client 52). HW19
+adds six movement/client regression tests; the workspace now passes 264 tests
+in both profiles.
+
+### HW19 — baseq3 shared player movement
+
+Ported `bg_pmove.c`/`bg_slidemove.c` baseq3 movement through the Rust
+`PmoveHost` trace/point-contents boundary. The slice includes command framing,
+view-angle updates, ground tracing and allsolid recovery, duck bounds, integer
+water sampling, timers, collision-plane sliding, step-slide movement, ground/air/
+water movement dispatch and predictable movement events. The thin client uses
+its qcommon `ClipMap` for those callbacks.
+
+The direct slide tests cover free gravity and wall collision; two holdable tests
+cover button latching and medkit behavior. Six movement/client regression tests
+were added for this slice. The C-reference differential harness compares 720
+frames/states across 9 fixture scenarios, including step/floor/wall movement,
+with zero differences on that corpus. q3dm1 client
+movement and spawn-floor checks use real `ClipMap` assets when installed. These
+are scenario checks, not a broad gameplay corpus. The differential harness is
+Linux-only and compiles its reference with `cc`/GNU linker tools; asset-backed
+tests skip when local q3dm1 assets are absent. The production C implementation
+remains in the repository; this Rust API is not a production C ABI and the
+project has not cut over or deleted the C tree. This slice is baseq3 only;
+missionpack movement is not included. For malformed or out-of-domain values,
+the Rust boundary clamps command time to a 1 ms minimum and fixed quanta to at
+least 1 ms (avoiding a zero-step loop), uses signed-byte `unsigned_abs` for
+movement threshold checks, and bounds the weapon-array lookup with a safe
+fallback instead of indexing out of range. These safety choices apply outside
+normal game-state inputs. Offscreen q3dm1 client smoke passed with:
+
+```sh
+SDL_VIDEODRIVER=offscreen LIBGL_ALWAYS_SOFTWARE=1 cargo run --offline -p ioquake3 -- --map q3dm1 --frames 10 --no-ui
+```
+
+HW19 verification: `cargo build --offline --all-targets --all-features`,
+`cargo fmt --all -- --check`, and the full debug and release workspace suites
+pass. Both suites report 264 passing tests (0 failed, 0 ignored). The movement
+differential reports 720 frame/state comparisons across 9 fixtures with 0
+differences.

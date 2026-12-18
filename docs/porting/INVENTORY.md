@@ -57,7 +57,8 @@ Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
 - **Product seam (eventual cut-over):** process/CLI for `ioq3ded`,
   `ioquake3` and tools; network packets/demo/QVM bytecode and on-disk formats
   at the boundaries; the game module QVM/syscall ABI remains a product
-  compatibility contract. The C tree is deleted at phase 5.
+  compatibility contract. The C tree remains in production today; deleting it
+  is a later cut-over phase and has not happened.
 - **Incremental port seam (first slice):** a Rust test/reference seam: the
   untouched C modules are compiled into `ioq3-c-reference` (test-support
   crate) and exposed through safe wrappers; `ioq3-qcommon` exports the ported
@@ -102,7 +103,15 @@ Ported so far (phase 2/3 start):
 8. `q3_ui` foundation crate (`crates/q3ui`): `ui_atoms.c` text/color/formatting, `UiSys` trap boundary, menu stack lifecycle, init scaling, key/mouse/refresh and 2D primitives; `ui_qmenu.c` menu framework, widget key logic and full menu/widget drawing; `ui_mfield.c` line editing/drawing/init/key routing, `ui_gameinfo.c` info pool/`UI_ParseInfos`, `ui_credits.c` draw layouts (65 unit tests), plus `ui_vm` host running the real `vm/ui.qvm` bytecode on the Rust QVM interpreter (3 host unit tests + 2 asset-backed integration tests); the SDL/GL client renders the real main menu (textured quads, UI textures, key/mouse input) with 7 client unit tests and a window screenshot.
 9. `vm_interpreted.c` portable QVM interpreter (`Vm::prepare_interpreter`,
    `Vm::call_interpreted`, all 60 opcodes, syscall stack protocol).
-10. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
+10. Baseq3 shared player movement (`code/game/bg_pmove.c` and
+    `bg_slidemove.c`) in `crates/game`: command state, ground/allsolid trace,
+    duck and integer water sampling, timers, slide/step collision, base ground,
+    air/water movement and predictable movement events. The `PmoveHost` API is
+    the Rust boundary; the client adapter routes trace/contents calls through
+    qcommon `ClipMap`. Six movement/client regression tests and a Linux
+    C-reference fixture test cover selected cases; q3dm1 checks require local
+    assets.
+11. Thin client (`crates/client`, binary `ioquake3`): PK3/BSP loader, textures
    and lightmaps, shader scripts, Bezier patches, walking collision/movement,
    item markers/pickup, crosshair/HUD, screenshot capture, SDL2/GL window,
    real `q3_ui` VM menu rendering, drop-down console (`~`) with scrollback,
@@ -121,14 +130,18 @@ Ported so far (phase 2/3 start):
    (now driving real client movement collision), `cm_patch.c` Bezier patch
    collision integrated into `ClipMap`, UDP socket/hostname helpers, botlib
    `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct`, `common.c` helpers,
-   and the new `crates/game` crate (`bg_public`, `bg_misc`, `g_mem`);
-   258 workspace tests total; see `PORTING.md` HW16-HW18).
+   and the new `crates/game` crate (`bg_public`, `bg_misc`, `bg_pmove`/`bg_slidemove` baseq3 movement, `g_mem`); prior recorded workspace baseline was 258 tests before movement tests
+   were added; see `PORTING.md` HW16-HW19).
 
-Deferred to the next slices with the same seam: `MSG_Copy` convenience,
-`files.c` full search-path/pak VFS and writer functions, `net_ip` socket and
-hostname resolution, `cm_load`/`cm_trace`/`cm_patch`, `vm*`, remaining
-`botlib` parser/struct/AI modules, renderer/server/game/client modules. Local
-Q3 assets path is in `docs/porting/ASSETS.md`.
+Deferred slices include full production cut-over and C-source removal,
+missionpack movement extensions, game/server/cgame modules beyond the shared baseq3 movement
+slice, and broader gameplay parity. The movement differential evidence is a
+small fixture corpus: its C reference is compiled at test time using Linux
+`cc`/GNU linker tools; asset-backed q3dm1 client movement checks require
+local assets described in `docs/porting/ASSETS.md` and skip when unavailable.
+Other module follow-ups remain: `MSG_Copy` convenience, `files.c` full
+search-path/pak VFS and writer functions, `net_ip` socket and hostname
+resolution, `vm*`, remaining `botlib` AI modules, renderer/server/client modules.
 
 ## Known source quirks and contract notes
 
