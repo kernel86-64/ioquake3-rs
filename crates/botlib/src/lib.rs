@@ -1,6 +1,7 @@
 //! Ported botlib leaf modules from ioquake3.
 
 pub mod aas_data;
+pub mod aas_entity;
 pub mod aas_file;
 pub mod aas_route;
 pub use aas_route::{
