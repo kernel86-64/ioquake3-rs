@@ -65,6 +65,9 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "messagemode",
     "messagemode2",
     "map",
+    "spmap",
+    "devmap",
+    "spdevmap",
 ];
 
 const DEFAULT_CVARS: &[(&str, &str)] = &[
@@ -111,6 +114,7 @@ pub struct ConsoleState {
     lines: Vec<ConsoleLine>,
     clock_ms: u32,
     quit_requested: bool,
+    host_commands: Vec<String>,
 }
 
 impl Default for ConsoleState {
@@ -147,6 +151,7 @@ impl ConsoleState {
             lines: Vec::new(),
             clock_ms: 0,
             quit_requested: false,
+            host_commands: Vec::new(),
         }
     }
 
@@ -489,6 +494,12 @@ impl ConsoleState {
         requested
     }
 
+    /// Drain pending host-level commands (`map`, `spmap`, `devmap`, `spdevmap`, `disconnect`)
+    /// queued from the console or `ui.qvm`.
+    pub fn drain_host_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.host_commands)
+    }
+
     fn push_line(&mut self, text: Vec<u8>) {
         let was_scrolled = self.scroll > 0;
         self.lines.push(ConsoleLine {
@@ -763,14 +774,20 @@ impl ConsoleState {
                 self.print("connect: networking is not implemented in the thin client\n");
                 true
             }
-            "map" => {
+            "map" | "spmap" | "devmap" | "spdevmap" => {
                 if tokens.len() < 2 {
-                    self.print("usage: map <mapname>\n");
+                    self.print(&format!("usage: {name} <mapname>\n"));
+                } else {
+                    self.host_commands.push(format!("{name} {}", tokens[1]));
                 }
                 true
             }
-            "togglemenu" | "vid_restart" | "localservers" | "globalservers" | "disconnect"
-            | "d1" | "nextdemo" | "say" | "say_team" | "messagemode" | "messagemode2" => true,
+            "disconnect" => {
+                self.host_commands.push("disconnect".to_owned());
+                true
+            }
+            "togglemenu" | "vid_restart" | "localservers" | "globalservers" | "d1" | "nextdemo"
+            | "say" | "say_team" | "messagemode" | "messagemode2" => true,
             _ => false,
         }
     }
