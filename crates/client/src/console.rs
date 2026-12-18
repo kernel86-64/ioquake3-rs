@@ -39,35 +39,44 @@ const KEY_N: i32 = 110; // 'n'
 const KEY_P: i32 = 112; // 'p'
 
 const BUILTIN_COMMANDS: &[&str] = &[
-    "echo",
+    "addbot",
     "clear",
-    "toggleconsole",
-    "togglemenu",
-    "vid_restart",
-    "quit",
-    "exit",
     "cmdlist",
+    "connect",
     "cvarlist",
+    "d1",
+    "devmap",
+    "disconnect",
+    "echo",
+    "exec",
+    "exit",
+    "give",
+    "globalservers",
+    "god",
+    "kick",
+    "kill",
+    "localservers",
+    "map",
+    "messagemode",
+    "messagemode2",
+    "nextdemo",
+    "noclip",
+    "print",
+    "quit",
+    "say",
+    "say_team",
     "set",
     "seta",
     "sets",
     "setu",
-    "toggle",
-    "print",
-    "localservers",
-    "globalservers",
-    "connect",
-    "disconnect",
-    "d1",
-    "nextdemo",
-    "say",
-    "say_team",
-    "messagemode",
-    "messagemode2",
-    "map",
-    "spmap",
-    "devmap",
     "spdevmap",
+    "spmap",
+    "status",
+    "toggle",
+    "toggleconsole",
+    "togglemenu",
+    "vid_restart",
+    "writeconfig",
 ];
 
 const DEFAULT_CVARS: &[(&str, &str)] = &[
@@ -76,6 +85,18 @@ const DEFAULT_CVARS: &[(&str, &str)] = &[
     ("scr_conspeed", "3"),
     ("con_autoclear", "1"),
     ("con_scale", "1"),
+    ("cg_fov", "90"),
+    ("sensitivity", "1"),
+    ("r_picmip", "0"),
+    ("r_overBrightBits", "0"),
+    ("r_mapOverBrightBits", "2"),
+    ("r_fastsky", "0"),
+    ("r_gamma", "1"),
+    ("s_volume", "0.8"),
+    ("cl_protocol", "68"),
+    ("name", "UnnamedPlayer"),
+    ("model", "sarge"),
+    ("sv_cheats", "1"),
 ];
 
 /// One line of console scrollback.
@@ -290,6 +311,8 @@ impl ConsoleState {
         }
         if self.cmd.find_command(name.as_bytes()) {
             self.cmd.execute_string(command_line.as_bytes());
+        } else if self.cvars.exists(name.as_bytes()) {
+            self.exec_bare_cvar(name, &tokens[1..]);
         } else {
             self.print(&format!("Unknown command \"{name}\"\n"));
         }
@@ -462,6 +485,12 @@ impl ConsoleState {
     pub fn cvar_string(&self, name: &str) -> String {
         let value = self.cvars.variable_string(name.as_bytes());
         String::from_utf8_lossy(&value).into_owned()
+    }
+
+    /// Read-only access to the underlying [`CvarSystem`] (used by `writeconfig`).
+    #[must_use]
+    pub const fn cvars(&self) -> &CvarSystem {
+        &self.cvars
     }
 
     /// All cvar names as lossy UTF-8 strings.
@@ -656,7 +685,7 @@ impl ConsoleState {
             .iter()
             .any(u8::is_ascii_whitespace);
         let candidates = if is_first {
-            command_candidates(&self.cmd)
+            command_candidates(&self.cmd, &self.cvars)
         } else {
             let first = self.input[..token_start]
                 .split(u8::is_ascii_whitespace)
@@ -771,7 +800,11 @@ impl ConsoleState {
                 true
             }
             "connect" => {
-                self.print("connect: networking is not implemented in the thin client\n");
+                if tokens.len() < 2 {
+                    self.print("usage: connect <host[:port]>\n");
+                } else {
+                    self.host_commands.push(format!("connect {}", tokens[1]));
+                }
                 true
             }
             "map" | "spmap" | "devmap" | "spdevmap" => {
@@ -782,12 +815,21 @@ impl ConsoleState {
                 }
                 true
             }
-            "disconnect" => {
-                self.host_commands.push("disconnect".to_owned());
+            "disconnect" | "vid_restart" | "god" | "noclip" | "kill" | "status" => {
+                self.host_commands.push(name.to_owned());
                 true
             }
-            "togglemenu" | "vid_restart" | "localservers" | "globalservers" | "d1" | "nextdemo"
-            | "say" | "say_team" | "messagemode" | "messagemode2" => true,
+            "addbot" | "kick" | "give" | "exec" | "writeconfig" | "say" => {
+                let args = tokens[1..].join(" ");
+                if args.is_empty() {
+                    self.host_commands.push(name.to_owned());
+                } else {
+                    self.host_commands.push(format!("{name} {args}"));
+                }
+                true
+            }
+            "togglemenu" | "localservers" | "globalservers" | "d1" | "nextdemo" | "say_team"
+            | "messagemode" | "messagemode2" => true,
             _ => false,
         }
     }
@@ -903,7 +945,21 @@ impl ConsoleState {
             self.print("usage: print <variable>\n");
             return;
         }
-        let name = &tokens[1];
+        self.print_cvar_value(&tokens[1]);
+    }
+
+    fn exec_bare_cvar(&mut self, name: &str, args: &[String]) {
+        if args.is_empty() {
+            self.print_cvar_value(name);
+            return;
+        }
+        let value = args.join(" ");
+        let value = value.trim();
+        self.cvars.set(name.as_bytes(), value.as_bytes());
+        self.print(&format!("{name} = \"{value}\"\n"));
+    }
+
+    fn print_cvar_value(&mut self, name: &str) {
         let value = self.cvar_string(name);
         match self.cvars.reset_string(name.as_bytes()) {
             Some(reset) => {
@@ -945,12 +1001,13 @@ fn output_segments(text: &str) -> Vec<&str> {
     segments
 }
 
-fn command_candidates(cmd: &CmdSystem) -> Vec<Vec<u8>> {
+fn command_candidates(cmd: &CmdSystem, cvars: &CvarSystem) -> Vec<Vec<u8>> {
     let mut names: Vec<Vec<u8>> = BUILTIN_COMMANDS
         .iter()
         .map(|name| name.as_bytes().to_vec())
         .collect();
     names.extend(cmd.command_names());
+    names.extend(cvars.ordered_names());
     names.sort();
     names.dedup();
     names
@@ -1283,5 +1340,52 @@ mod tests {
         assert_eq!(console.cvar_int("external_var"), 42);
         console.set_cvar_external("", "ignored");
         assert_eq!(console.cvar_string(""), "");
+    }
+
+    #[test]
+    fn bare_cvar_commands_and_tab_completion_work() {
+        let mut console = ConsoleState::new();
+        console.execute_line("/r_picmip");
+        assert!(
+            line_texts(&console)
+                .iter()
+                .any(|line| line.contains("\"r_picmip\" is:\"0\""))
+        );
+        console.execute_line("/r_picmip 4");
+        assert_eq!(console.cvar_int("r_picmip"), 4);
+        console.execute_line("/cg_fov 110");
+        assert_eq!(console.cvar_int("cg_fov"), 110);
+
+        console.open();
+        type_text(&mut console, "r_pic");
+        console.handle_key(9, false, false);
+        assert_eq!(console.input(), &b"r_picmip "[..]);
+    }
+
+    #[test]
+    fn queues_connect_bots_cheats_vid_restart_and_config_host_commands() {
+        let mut console = ConsoleState::new();
+        console.execute_line("/connect 127.0.0.1:27960");
+        console.execute_line("/addbot sarge 3");
+        console.execute_line("/god");
+        console.execute_line("/noclip");
+        console.execute_line("/give all");
+        console.execute_line("/vid_restart");
+        console.execute_line("/writeconfig q3config.cfg");
+        console.execute_line("/exec autoexec.cfg");
+        let queued = console.drain_host_commands();
+        assert_eq!(
+            queued,
+            vec![
+                "connect 127.0.0.1:27960",
+                "addbot sarge 3",
+                "god",
+                "noclip",
+                "give all",
+                "vid_restart",
+                "writeconfig q3config.cfg",
+                "exec autoexec.cfg",
+            ]
+        );
     }
 }
