@@ -431,6 +431,11 @@ impl ClientAudio {
         register_from_pak(&mut self.sound, paks, path)
     }
 
+    /// Set the master output volume multiplier (`s_volume`, clamped to `0.0..=4.0`).
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.sound.set_volume(volume);
+    }
+
     /// Stop all playing sounds and clear any audio queued in SDL2.
     pub(crate) fn stop_all(&mut self) {
         self.sound.stop_all_sounds();
@@ -882,5 +887,14 @@ mod tests {
             (0, 0),
             "stop_all must silence subsequent audio frames"
         );
+    }
+
+    #[test]
+    fn set_volume_updates_master_mixer_gain() {
+        let mut audio = ClientAudio::open_headless(None);
+        audio.set_volume(0.25);
+        assert!((audio.sound().volume() - 0.25).abs() < 1e-6);
+        audio.set_volume(0.0);
+        assert!(audio.sound().volume().abs() < 1e-6);
     }
 }
