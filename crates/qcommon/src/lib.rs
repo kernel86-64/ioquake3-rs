@@ -30,6 +30,7 @@ pub mod player_state;
 pub mod q_math;
 mod q_math_tables;
 pub mod q_shared;
+pub mod sys;
 pub mod vfs;
 pub mod vm;
 pub mod vm_disasm;
