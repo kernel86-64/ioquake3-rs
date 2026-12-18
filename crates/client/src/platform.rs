@@ -19,17 +19,19 @@ use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::ui_vm::{UiVmHost, UiVmRuntime};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
+use ioq3_qcommon::config_io::ConfigSnapshot;
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
-use ioq3_qcommon::q_math::{angle_vectors, vector_length};
+use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
 use ioq3_renderer::gl_state::SystemGl;
 use ioq3_renderer::{
     Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_DEPTHHACK, RF_FIRST_PERSON, RF_MINLIGHT, RefDef,
-    RefEntity, RefEntityType, RefExport, StereoFrame,
+    RefEntity, RefEntityType, RefExport, SkyRenderMode, StereoFrame,
 };
 
 use crate::audio::ClientAudio;
+use crate::bots::{BotArena, BotHitResult, BotModelAssets};
 use crate::collision::{Collider, PLAYER_MASK};
 use crate::console::ConsoleState;
 use crate::console_font::{
@@ -39,6 +41,7 @@ use crate::hud::{
     HudAssets, HudSnapshot, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, WEAPON_COUNT, draw_hud,
 };
 use crate::item_models::model_for_classname;
+use crate::net_client::{ClientUserInfo, NetServerEvent, NetSessionState, UdpClientSession};
 use crate::weapons::{WeaponAssets, WeaponSlot, WeaponSystem};
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
@@ -75,6 +78,8 @@ const CROUCH_EYE_SPEED: f32 = 240.0;
 const Q3_KEY_ESCAPE: i32 = 27;
 const Q3_MOUSE1: i32 = 178;
 const GRENADE_BOUNCE_SOUND_PATH: &str = "sound/weapons/grenade/hgrenb1a.wav";
+const HIT_BEEP_SOUND_PATH: &str = "sound/feedback/hit.wav";
+const PLAYER_PAIN_SOUND_PATH: &str = "sound/player/sarge/pain50_1.wav";
 
 /// Whether CLI requested continuous automatic weapon firing (for verification/screenshots).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,6 +108,10 @@ pub(crate) struct WindowConfig<'a> {
     pub ui_enabled: bool,
     pub initial_weapon: usize,
     pub auto_fire: AutoFireMode,
+    pub initial_bots: usize,
+    pub bot_skill: f32,
+    pub initial_connect: Option<&'a str>,
+    pub protocol_version: i32,
 }
 
 /// Error returned by the platform window layer.
@@ -301,6 +310,8 @@ struct SceneEntities {
 
 struct ActiveMapWorld {
     map_name: String,
+    bsp_bytes: Vec<u8>,
+    entity_string: String,
     collider: Collider,
     world_sim: WorldTriggerSim,
     item_models: Vec<QHandle>,
@@ -322,6 +333,9 @@ struct GameplaySession {
     pitch: f32,
     selected_weapon: usize,
     weapons: WeaponSystem,
+    bots: BotArena,
+    god_mode: bool,
+    noclip: NoclipMode,
     fire_age_s: f32,
     score: i32,
     items_collected: u32,
@@ -348,6 +362,25 @@ enum WeaponScrollDir {
     Prev,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NoclipMode {
+    Disabled,
+    Enabled,
+}
+
+impl NoclipMode {
+    const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    const fn toggled(self) -> Self {
+        match self {
+            Self::Disabled => Self::Enabled,
+            Self::Enabled => Self::Disabled,
+        }
+    }
+}
+
 fn is_visible_brush_classname(classname: &str) -> bool {
     !classname.eq_ignore_ascii_case("worldspawn")
         && !classname.to_ascii_lowercase().starts_with("trigger_")
@@ -367,6 +400,105 @@ fn compute_fov_xy(fov_y_deg: f32, width: i32, height: i32) -> (f32, f32) {
         .to_degrees()
         .clamp(1.0, 179.0);
     (fov_x, fov_y_deg.clamp(1.0, 179.0))
+}
+
+/// Compute horizontal and vertical FOV pair (`fov_x`, `fov_y`) from horizontal `cg_fov` degrees
+/// (`CG_CalcFov` in `code/cgame/cg_view.c`).
+fn compute_fov_from_horizontal(fov_x_deg: f32, width: i32, height: i32) -> (f32, f32) {
+    let fov_x = fov_x_deg.clamp(30.0, 140.0);
+    let aspect = int_to_f32(width.max(1)) / int_to_f32(height.max(1));
+    let half_x = (fov_x * 0.5_f32).to_radians();
+    let fov_y = (2.0_f32 * (half_x.tan() / aspect).atan())
+        .to_degrees()
+        .clamp(1.0, 179.0);
+    (fov_x, fov_y)
+}
+
+fn sync_live_cvars(
+    console: &ConsoleState,
+    renderer: &mut Q3Renderer<SystemGl>,
+    audio: &mut ClientAudio,
+    width: i32,
+    height: i32,
+) -> (f32, f32, f32) {
+    let cg_fov = console.cvar_float("cg_fov");
+    let (fov_x, fov_y) = compute_fov_from_horizontal(
+        if cg_fov.is_finite() && cg_fov >= 30.0 {
+            cg_fov
+        } else {
+            90.0
+        },
+        width,
+        height,
+    );
+    let sens_raw = console.cvar_float("sensitivity");
+    let sensitivity = if sens_raw.is_finite() && sens_raw > 0.0 {
+        sens_raw.clamp(0.05, 20.0)
+    } else {
+        1.0
+    };
+    let picmip = u32::try_from(console.cvar_int("r_picmip").clamp(0, 16)).unwrap_or(0);
+    renderer.set_picmip(picmip);
+    let map_ob = u8::try_from(console.cvar_int("r_mapOverBrightBits").clamp(0, 3)).unwrap_or(2);
+    let ob = u8::try_from(console.cvar_int("r_overBrightBits").clamp(0, 2)).unwrap_or(0);
+    renderer.set_overbright(map_ob, ob);
+    let fastsky = if console.cvar_int("r_fastsky") != 0 {
+        SkyRenderMode::Fast
+    } else {
+        SkyRenderMode::Normal
+    };
+    renderer.set_fastsky(fastsky);
+    let vol = console.cvar_float("s_volume");
+    if vol.is_finite() {
+        audio.set_volume(vol.clamp(0.0, 4.0));
+    }
+    (fov_x, fov_y, sensitivity)
+}
+
+const fn hitscan_damage_and_range(slot: WeaponSlot) -> Option<(i32, f32)> {
+    match slot {
+        WeaponSlot::Gauntlet => Some((50, 48.0)),
+        WeaponSlot::Machinegun => Some((7, 8192.0)),
+        WeaponSlot::Shotgun => Some((10, 8192.0)),
+        WeaponSlot::Railgun => Some((100, 8192.0)),
+        WeaponSlot::LightningGun => Some((8, 768.0)),
+        WeaponSlot::GrenadeLauncher
+        | WeaponSlot::RocketLauncher
+        | WeaponSlot::PlasmaGun
+        | WeaponSlot::Bfg10k => None,
+    }
+}
+
+const fn splash_params_for_slot(slot: WeaponSlot) -> Option<(f32, i32)> {
+    match slot {
+        WeaponSlot::RocketLauncher | WeaponSlot::Bfg10k => Some((120.0, 100)),
+        WeaponSlot::GrenadeLauncher => Some((150.0, 100)),
+        WeaponSlot::PlasmaGun => Some((20.0, 20)),
+        WeaponSlot::Gauntlet
+        | WeaponSlot::Machinegun
+        | WeaponSlot::Shotgun
+        | WeaponSlot::Railgun
+        | WeaponSlot::LightningGun => None,
+    }
+}
+
+fn record_bot_hit(
+    hit: &BotHitResult,
+    session: &mut GameplaySession,
+    audio: &mut ClientAudio,
+    paks: &PakSet,
+    console: &mut ConsoleState,
+    now_i32: i32,
+) {
+    session.hit_confirm_alpha = 1.0_f32;
+    audio.play_sound_path(paks, HIT_BEEP_SOUND_PATH);
+    if hit.killed {
+        session.score = session.score.saturating_add(1);
+        let msg = format!("You fragged {}", hit.bot_name);
+        session.center_print = Some(msg.clone());
+        session.center_print_until_ms = now_i32.saturating_add(2000);
+        console.print(&format!("^3{msg}^7 (score: {})\n", session.score));
+    }
 }
 
 fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> SceneEntities {
@@ -516,6 +648,8 @@ fn load_map_world(
 
     Ok(ActiveMapWorld {
         map_name: map_name.to_owned(),
+        bsp_bytes: bsp_bytes.to_vec(),
+        entity_string,
         collider,
         world_sim,
         item_models,
@@ -604,18 +738,26 @@ fn cycle_owned_weapon(weapons: &WeaponSystem, current: usize, dir: WeaponScrollD
     current.min(WEAPON_COUNT - 1)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "session constructor bundles map, spawn overrides, initial weapon/bot settings, and clock"
+)]
 fn create_gameplay_session(
     map: &ActiveMapWorld,
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
     start_pitch: Option<f32>,
     initial_weapon: usize,
+    bot_count: usize,
+    bot_skill: f32,
+    noclip: NoclipMode,
     now_i32: i32,
 ) -> GameplaySession {
     let player = start_pos.unwrap_or(map.spawn_feet);
     let yaw = start_yaw.unwrap_or(map.spawn_yaw);
     let pitch = start_pitch.unwrap_or(0.0_f32);
     let weapons = WeaponSystem::new();
+    let bots = BotArena::from_map(&map.entity_string, bot_count, bot_skill, now_i32);
 
     let mut pm = Pmove {
         ps: PlayerState {
@@ -643,6 +785,9 @@ fn create_gameplay_session(
         pitch,
         selected_weapon: initial_weapon.min(WEAPON_COUNT - 1),
         weapons,
+        bots,
+        god_mode: false,
+        noclip,
         fire_age_s: 1.0_f32,
         score: 0,
         items_collected: 0,
@@ -1271,9 +1416,320 @@ fn viewmodel_handle(handles: &[QHandle], selected_slot: usize) -> QHandle {
         .unwrap_or(QHandle::INVALID)
 }
 
+fn exec_cfg_script(console: &mut ConsoleState, paks: &PakSet, filename: &str) {
+    let content = std::fs::read_to_string(filename).ok().or_else(|| {
+        paks.read_file(filename)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    });
+    let Some(script) = content else {
+        console.print(&format!("couldn't exec {filename}\n"));
+        return;
+    };
+    console.print(&format!("execing {filename}\n"));
+    for raw_line in script.lines() {
+        let stripped = raw_line.split("//").next().map_or("", str::trim);
+        if !stripped.is_empty() {
+            console.exec_ui_command(stripped);
+        }
+    }
+}
+
+fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut ConsoleState) {
+    let mut parts = args.split_whitespace();
+    let Some(kind) = parts.next() else {
+        console.print("usage: give <all|health|armor|weapons|ammo> [amount]\n");
+        return;
+    };
+    let amount = parts.next().and_then(|s| s.parse::<i32>().ok());
+    let lowered = kind.to_ascii_lowercase();
+    match lowered.as_str() {
+        "all" => {
+            session.pm.ps.stats[STAT_HEALTH] = 200;
+            session.pm.ps.stats[STAT_ARMOR] = 200;
+            for slot in WeaponSlot::ALL {
+                session.weapons.give_weapon(slot.index(), 200);
+            }
+            sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+            console.print("Gave all weapons, ammo, health, and armor.\n");
+        }
+        "health" => {
+            let hp = amount.unwrap_or(200).clamp(1, 999);
+            session.pm.ps.stats[STAT_HEALTH] = hp;
+            console.print(&format!("Health set to {hp}.\n"));
+        }
+        "armor" => {
+            let ap = amount.unwrap_or(200).clamp(0, 999);
+            session.pm.ps.stats[STAT_ARMOR] = ap;
+            console.print(&format!("Armor set to {ap}.\n"));
+        }
+        "weapons" => {
+            for slot in WeaponSlot::ALL {
+                session.weapons.give_weapon(slot.index(), 0);
+            }
+            sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+            console.print("Gave all weapons.\n");
+        }
+        "ammo" => {
+            let amt = amount.unwrap_or(100).clamp(1, 200);
+            for slot in WeaponSlot::ALL {
+                session.weapons.give_ammo(slot.index(), amt);
+            }
+            sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+            console.print(&format!("Gave +{amt} ammo.\n"));
+        }
+        _ => console.print(&format!("give: unsupported target \"{kind}\"\n")),
+    }
+}
+
+fn print_status_report(
+    map_world: &ActiveMapWorld,
+    session: &GameplaySession,
+    net_session: Option<&UdpClientSession>,
+    console: &mut ConsoleState,
+) {
+    let net_desc = net_session.map_or("offline/local", |s| match s.state() {
+        NetSessionState::Disconnected => "disconnected",
+        NetSessionState::Challenging => "challenging",
+        NetSessionState::Connecting => "connecting",
+        NetSessionState::Connected => "connected",
+        NetSessionState::Active => "active",
+    });
+    console.print(&format!(
+        "map: {} | protocol: {} | net: {} | HP {} AP {} | score {} | bots: {}/{}\n",
+        map_world.map_name,
+        console.cvar_int("cl_protocol"),
+        net_desc,
+        session.pm.ps.stats[STAT_HEALTH],
+        session.pm.ps.stats[STAT_ARMOR],
+        session.score,
+        session.bots.live_bot_count(),
+        session.bots.bots().len()
+    ));
+    for bot in session.bots.bots() {
+        console.print(&format!(
+            "  bot #{}: {} ({}) HP {} frags {} deaths {}\n",
+            bot.id,
+            bot.name,
+            bot.model_name,
+            bot.health(),
+            bot.frags,
+            bot.deaths
+        ));
+    }
+}
+
+fn apply_bot_or_cheat_command(
+    cmd: &str,
+    rest: &str,
+    session: &mut GameplaySession,
+    console: &mut ConsoleState,
+    now_i32: i32,
+) -> bool {
+    match cmd {
+        "addbot" => {
+            let mut parts = rest.split_whitespace();
+            let requested_name = parts.next();
+            let skill = parts
+                .next()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(2.0);
+            match session.bots.add_bot(requested_name, skill, now_i32) {
+                Some(bot_name) => {
+                    console.print(&format!("Added bot {bot_name} (skill {skill:.1})\n"));
+                }
+                None => console.print("addbot: no spawn points available on this map\n"),
+            }
+            true
+        }
+        "kick" => {
+            if rest.is_empty() {
+                console.print("usage: kick <botname|allbots>\n");
+            } else {
+                let removed = session.bots.kick_bots(rest);
+                console.print(&format!("Kicked {removed} bot(s) matching \"{rest}\"\n"));
+            }
+            true
+        }
+        "god" => {
+            if console.cvar_int("sv_cheats") == 0 {
+                console.print("Cheats are not enabled on this server.\n");
+            } else {
+                session.god_mode = !session.god_mode;
+                let state = if session.god_mode { "ON" } else { "OFF" };
+                console.print(&format!("godmode {state}\n"));
+            }
+            true
+        }
+        "noclip" => {
+            if console.cvar_int("sv_cheats") == 0 {
+                console.print("Cheats are not enabled on this server.\n");
+            } else {
+                session.noclip = session.noclip.toggled();
+                let state = if session.noclip.is_enabled() {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                console.print(&format!("noclip {state}\n"));
+            }
+            true
+        }
+        "kill" => {
+            session.god_mode = false;
+            session.pm.ps.stats[STAT_HEALTH] = 0;
+            console.print("You killed yourself.\n");
+            true
+        }
+        "give" => {
+            if console.cvar_int("sv_cheats") == 0 {
+                console.print("Cheats are not enabled on this server.\n");
+            } else {
+                apply_give_cheat(rest, session, console);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, UI VM, and audio"
+    reason = "handles extended console commands across renderer, map world, session, bots, UDP net, and audio"
+)]
+fn apply_extended_host_command(
+    raw_cmd: &str,
+    paks: &Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &ActiveMapWorld,
+    session: &mut GameplaySession,
+    net_session: &mut Option<UdpClientSession>,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    width_i32: i32,
+    height_i32: i32,
+    now_i32: i32,
+) {
+    let trimmed = raw_cmd.trim();
+    let (cmd, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(c, r)| (c, r.trim()));
+    let lowered = cmd.to_ascii_lowercase();
+    if apply_bot_or_cheat_command(&lowered, rest, session, console, now_i32) {
+        return;
+    }
+    match lowered.as_str() {
+        "connect" => {
+            if let Some(mut old) = net_session.take() {
+                old.disconnect();
+            }
+            let userinfo = ClientUserInfo {
+                name: console.cvar_string("name"),
+                model: console.cvar_string("model"),
+                ..ClientUserInfo::default()
+            };
+            match UdpClientSession::connect(rest, userinfo, now_i32) {
+                Ok(client) => {
+                    console.print(&format!(
+                        "Connecting to {rest} (auto-negotiating Q3 protocol 68/71)...\n"
+                    ));
+                    *net_session = Some(client);
+                }
+                Err(err) => console.print(&format!("^1connect {rest} failed: {err}\n")),
+            }
+        }
+        "vid_restart" => {
+            let _ = sync_live_cvars(console, renderer, audio, width_i32, height_i32);
+            match renderer.load_world_bytes(&map_world.bsp_bytes) {
+                Ok(()) => console.print(&format!(
+                    "vid_restart: reloaded {} (r_picmip={}, r_overBrightBits={}, r_fastsky={})\n",
+                    map_world.map_name,
+                    renderer.picmip(),
+                    console.cvar_int("r_overBrightBits"),
+                    console.cvar_int("r_fastsky")
+                )),
+                Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
+            }
+        }
+        "status" => print_status_report(map_world, session, net_session.as_ref(), console),
+        "exec" => {
+            if rest.is_empty() {
+                console.print("usage: exec <filename>\n");
+            } else {
+                exec_cfg_script(console, paks, rest);
+            }
+        }
+        "writeconfig" => {
+            let path = if rest.is_empty() {
+                "q3config.cfg"
+            } else {
+                rest
+            };
+            let snap = ConfigSnapshot::from_state(console.cvars(), &[]);
+            match snap.write_to_file(Path::new(path)) {
+                Ok(()) => console.print(&format!(
+                    "Wrote {path} ({} archived cvars)\n",
+                    snap.archived_cvars.len()
+                )),
+                Err(err) => console.print(&format!("^1writeconfig {path} failed: {err}\n")),
+            }
+        }
+        "say" if !rest.is_empty() => {
+            let player_name = console.cvar_string("name");
+            console.print(&format!("^2{player_name}^7: {rest}\n"));
+        }
+        _ => {}
+    }
+}
+
+fn poll_udp_session(
+    net_session: &mut Option<UdpClientSession>,
+    session: &mut GameplaySession,
+    console: &mut ConsoleState,
+    now_i32: i32,
+) {
+    let mut should_clear = false;
+    if let Some(client) = net_session.as_mut() {
+        for event in client.poll(now_i32) {
+            match event {
+                NetServerEvent::Challenged { challenge } => {
+                    console.print(&format!(
+                        "Received challenge {challenge}, sending connect...\n"
+                    ));
+                }
+                NetServerEvent::Connected => {
+                    console.print("Server accepted connection; awaiting gamestate...\n");
+                }
+                NetServerEvent::GamestateReceived {
+                    server_message_sequence,
+                    ..
+                } => {
+                    let map_label = client.server_map_name().unwrap_or("unknown");
+                    let msg = format!("CONNECTED: {map_label} (seq {server_message_sequence})");
+                    session.center_print = Some(msg.clone());
+                    session.center_print_until_ms = now_i32.saturating_add(2500);
+                    console.print(&format!("^2{msg}\n"));
+                }
+                NetServerEvent::SnapshotPacket { .. } => {}
+                NetServerEvent::Print(text) => {
+                    console.print(&format!("server: {text}\n"));
+                }
+                NetServerEvent::Disconnected(reason) => {
+                    console.print(&format!("^1Disconnected from server: {reason}\n"));
+                    should_clear = true;
+                }
+            }
+        }
+    }
+    if should_clear {
+        *net_session = None;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, bots, UDP net, UI VM, and audio"
 )]
 fn apply_host_command(
     raw_cmd: &str,
@@ -1282,17 +1738,44 @@ fn apply_host_command(
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
+    net_session: &mut Option<UdpClientSession>,
     ui_runtime: &mut Option<UiVmRuntime<'_>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
+    width_i32: i32,
+    height_i32: i32,
+    bot_skill: f32,
     now_i32: i32,
 ) -> bool {
     let action = parse_ui_or_console_command(raw_cmd);
     match conn_state.apply_command(action) {
-        ConnTransition::Unchanged => false,
-        ConnTransition::QuitClient => true,
+        ConnTransition::Unchanged => {
+            apply_extended_host_command(
+                raw_cmd,
+                paks,
+                renderer,
+                map_world,
+                session,
+                net_session,
+                console,
+                audio,
+                width_i32,
+                height_i32,
+                now_i32,
+            );
+            false
+        }
+        ConnTransition::QuitClient => {
+            if let Some(mut client) = net_session.take() {
+                client.disconnect();
+            }
+            true
+        }
         ConnTransition::DisconnectedToMainMenu => {
+            if let Some(mut client) = net_session.take() {
+                client.disconnect();
+            }
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
@@ -1302,6 +1785,11 @@ fn apply_host_command(
             false
         }
         ConnTransition::StartMap { map_name } => {
+            if let Some(mut client) = net_session.take() {
+                client.disconnect();
+            }
+            let bot_count = session.bots.bots().len();
+            let noclip = session.noclip;
             let load_result = paks
                 .load_bsp(&map_name)
                 .map_err(|e| format!("load_bsp {map_name}: {e}"))
@@ -1319,6 +1807,9 @@ fn apply_host_command(
                         None,
                         None,
                         session.selected_weapon,
+                        bot_count,
+                        bot_skill,
+                        noclip,
                         now_i32,
                     );
                     audio.stop_all();
@@ -1328,11 +1819,12 @@ fn apply_host_command(
                         *ui_fullscreen = false;
                     }
                     console.print(&format!(
-                        "Loaded map {} ({} surfs, {} items, {} jump pads)\n",
+                        "Loaded map {} ({} surfs, {} items, {} jump pads, {} bots)\n",
                         map_world.map_name,
                         map_world.surf_count,
                         map_world.world_sim.items().len(),
-                        map_world.world_sim.jump_pads().len()
+                        map_world.world_sim.jump_pads().len(),
+                        session.bots.bots().len()
                     ));
                 }
                 Err(err) => {
@@ -1417,9 +1909,11 @@ pub(crate) fn run_window(
         .collect();
     let hud_assets = HudAssets::register(&mut renderer);
     let weapon_assets = WeaponAssets::register(&mut renderer);
+    let bot_assets = BotModelAssets::register(&mut renderer);
     renderer.end_registration();
 
     let mut audio = ClientAudio::open(paks);
+    let mut net_session: Option<UdpClientSession> = None;
 
     let mut ui_runtime = if config.ui_enabled {
         open_ui_runtime(paks, width_i32, height_i32)
@@ -1437,6 +1931,10 @@ pub(crate) fn run_window(
         .is_some_and(|rt| rt.is_fullscreen().is_ok_and(|v| v != 0));
 
     let mut console = ConsoleState::new();
+    let (initial_fov_x, _) = compute_fov_xy(config.fov, width_i32, height_i32);
+    console.set_cvar_external("cg_fov", &format!("{initial_fov_x:.1}"));
+    console.set_cvar_external("sensitivity", &format!("{}", config.sensitivity));
+    console.set_cvar_external("cl_protocol", &config.protocol_version.to_string());
     console.set_columns(console_columns(width_i32, console.cvar_float("con_scale")));
     console.print(&format!(
         "ioquake3 (Rust real 3D) - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
@@ -1448,7 +1946,7 @@ pub(crate) fn run_window(
         map_world.world_sim.jump_pads().len()
     ));
     console.print(
-        "Press ~ or ` to open console. Commands: map <name>, disconnect, echo, set, toggle, quit\n",
+        "Press ~ or ` to open console. Commands: map, connect, addbot, kick, god, noclip, give, r_picmip, cg_fov, vid_restart, writeconfig, exec\n",
     );
 
     // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
@@ -1459,6 +1957,13 @@ pub(crate) fn run_window(
         config.start_yaw,
         config.start_pitch,
         config.initial_weapon,
+        config.initial_bots,
+        config.bot_skill,
+        if config.noclip {
+            NoclipMode::Enabled
+        } else {
+            NoclipMode::Disabled
+        },
         initial_now_i32,
     );
 
@@ -1476,6 +1981,9 @@ pub(crate) fn run_window(
     if config.console_open {
         console.open();
     }
+    if let Some(addr) = config.initial_connect {
+        console.exec_ui_command(&format!("connect {addr}"));
+    }
     if let Some(command) = config.console_cmd {
         console.exec_ui_command(command);
         if let Some(runtime) = ui_runtime.as_mut() {
@@ -1490,10 +1998,14 @@ pub(crate) fn run_window(
             &mut renderer,
             &mut map_world,
             &mut session,
+            &mut net_session,
             &mut ui_runtime,
             &mut ui_fullscreen,
             &mut console,
             &mut audio,
+            width_i32,
+            height_i32,
+            config.bot_skill,
             initial_now_i32,
         ) {
             return Ok(());
@@ -1503,7 +2015,7 @@ pub(crate) fn run_window(
         return Ok(());
     }
 
-    let (fov_x, fov_y) = compute_fov_xy(config.fov, width_i32, height_i32);
+    let _ = sync_live_cvars(&console, &mut renderer, &mut audio, width_i32, height_i32);
 
     let mut mouse = MouseGuard { enabled: false };
     if config.frames.is_none() {
@@ -1734,15 +2246,22 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &mut map_world,
                 &mut session,
+                &mut net_session,
                 &mut ui_runtime,
                 &mut ui_fullscreen,
                 &mut console,
                 &mut audio,
+                width_i32,
+                height_i32,
+                config.bot_skill,
                 now_i32,
             ) {
                 return Ok(());
             }
         }
+        let (fov_x, fov_y, sensitivity) =
+            sync_live_cvars(&console, &mut renderer, &mut audio, width_i32, height_i32);
+        poll_udp_session(&mut net_session, &mut session, &mut console, now_i32);
 
         // Enforce real ioq3 `cl_scrn.c` invariant: while CA_DISCONNECTED, never drop into a map
         // if ESC popped `UIMENU_MAIN`; immediately re-open `UIMENU_MAIN`.
@@ -1788,7 +2307,7 @@ pub(crate) fn run_window(
             let mut dy = 0_i32;
             // SAFETY: both pointers are valid writable ints.
             let _ = unsafe { SDL_GetRelativeMouseState(&raw mut dx, &raw mut dy) };
-            let look = 0.12_f32 * config.sensitivity;
+            let look = 0.12_f32 * sensitivity;
             session.yaw -= int_to_f32(dx) * look;
             session.pitch = (session.pitch + int_to_f32(dy) * look).clamp(-89.0_f32, 89.0_f32);
         }
@@ -1819,7 +2338,11 @@ pub(crate) fn run_window(
                     - i8::from(game_key(SDL_SCANCODE_LCTRL) || game_key(SDL_SCANCODE_C)) * 127,
                 ..UserCmd::default()
             };
-            session.pm.ps.pm_type = if config.noclip { PM_NOCLIP } else { PM_NORMAL };
+            session.pm.ps.pm_type = if session.noclip.is_enabled() {
+                PM_NOCLIP
+            } else {
+                PM_NORMAL
+            };
             session.pm.ps.speed = if game_key(SDL_SCANCODE_LSHIFT) {
                 550
             } else {
@@ -1846,7 +2369,7 @@ pub(crate) fn run_window(
                 session.pitch = 0.0_f32;
                 audio.play_teleport(session.pm.ps.origin);
             }
-            if trig.hurt_damage > 0 {
+            if trig.hurt_damage > 0 && !session.god_mode {
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.75_f32).min(1.0_f32);
                 if let Some(hurt_snd) = trig.hurt_sound {
                     audio.play_sound_path(paks, hurt_snd);
@@ -1906,6 +2429,38 @@ pub(crate) fn run_window(
                 if !fire_ev.hit_positions.is_empty() {
                     session.hit_confirm_alpha = 0.75_f32;
                 }
+                if let Some((dmg, range)) = hitscan_damage_and_range(fire_ev.slot) {
+                    if fire_ev.hit_positions.is_empty() {
+                        let ray_end = vector_ma(&eye, range, &forward);
+                        if let Some(hit) =
+                            session.bots.apply_hitscan_ray(eye, ray_end, dmg, now_i32)
+                        {
+                            record_bot_hit(
+                                &hit,
+                                &mut session,
+                                &mut audio,
+                                paks,
+                                &mut console,
+                                now_i32,
+                            );
+                        }
+                    } else {
+                        for &hit_end in &fire_ev.hit_positions {
+                            if let Some(hit) =
+                                session.bots.apply_hitscan_ray(eye, hit_end, dmg, now_i32)
+                            {
+                                record_bot_hit(
+                                    &hit,
+                                    &mut session,
+                                    &mut audio,
+                                    paks,
+                                    &mut console,
+                                    now_i32,
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
             let (player_mins, player_maxs) = current_player_bounds(&session.pm.ps);
@@ -1919,6 +2474,18 @@ pub(crate) fn run_window(
             );
             for exp in &weapon_step.explosions {
                 audio.play_explosion(exp.origin);
+                if let Some((radius, max_dmg)) = splash_params_for_slot(exp.slot) {
+                    let bot_hits = session.bots.apply_splash_damage(
+                        exp.origin,
+                        radius,
+                        max_dmg,
+                        map_world.collider.map(),
+                        now_i32,
+                    );
+                    for hit in &bot_hits {
+                        record_bot_hit(hit, &mut session, &mut audio, paks, &mut console, now_i32);
+                    }
+                }
             }
             for &bounce_pos in &weapon_step.bounce_positions {
                 audio.play_sound_path_at(paks, bounce_pos, GRENADE_BOUNCE_SOUND_PATH);
@@ -1931,9 +2498,42 @@ pub(crate) fn run_window(
                     session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
                 }
             }
-            if weapon_step.self_damage > 0 {
+            if weapon_step.self_damage > 0 && !session.god_mode {
                 apply_self_damage(&mut session.pm.ps, weapon_step.self_damage);
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
+            }
+
+            // Step live 3D arena bots (`BotBrain`, `bg_pmove`, LOS combat, 3s respawn).
+            let bot_step = session.bots.step(
+                now_i32,
+                session.pm.ps.origin,
+                session.pm.ps.velocity,
+                session.pm.ps.stats[STAT_HEALTH],
+                map_world.collider.map(),
+            );
+            for shot in &bot_step.bot_fire_events {
+                audio.play_sound_path_at(paks, shot.muzzle, shot.sound_path);
+            }
+            if vector_length(&bot_step.player_knockback) > 0.01_f32 {
+                session.pm.ps.velocity[0] += bot_step.player_knockback[0];
+                session.pm.ps.velocity[1] += bot_step.player_knockback[1];
+                session.pm.ps.velocity[2] += bot_step.player_knockback[2];
+                if bot_step.player_knockback[2] > 50.0_f32 {
+                    session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
+                }
+            }
+            if bot_step.player_damage_taken > 0 && !session.god_mode {
+                apply_self_damage(&mut session.pm.ps, bot_step.player_damage_taken);
+                session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
+                audio.play_sound_path(paks, PLAYER_PAIN_SOUND_PATH);
+            }
+            if let Some(client) = net_session.as_mut()
+                && client.state() == NetSessionState::Active
+            {
+                let server_id = client.server_id();
+                let msg_ack = client.incoming_sequence();
+                let reliable_ack = client.server_command_sequence();
+                let _ = client.send_usercmds(server_id, msg_ack, reliable_ack, &[command], &[]);
             }
 
             let horizontal_speed = session.pm.ps.velocity[0].hypot(session.pm.ps.velocity[1]);
@@ -2075,6 +2675,11 @@ pub(crate) fn run_window(
                 vm_org,
                 vm_axis,
             );
+
+            // 5b. Articulated 3D arena bots (`lower.md3` + `upper.md3` + `head.md3` + weapon).
+            session
+                .bots
+                .submit_to_renderer(&mut renderer, &bot_assets, now_i32);
 
             let refdef = RefDef {
                 x: 0,

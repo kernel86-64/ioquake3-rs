@@ -37,6 +37,10 @@ struct Options {
     no_ui: bool,
     weapon_slot: usize,
     auto_fire: platform::AutoFireMode,
+    bots: usize,
+    bot_skill: f32,
+    connect: Option<String>,
+    protocol: i32,
 }
 
 #[expect(
@@ -62,6 +66,10 @@ fn parse_args() -> Result<Options, String> {
         no_ui: false,
         weapon_slot: crate::weapon_select::DEFAULT_WEAPON_SLOT,
         auto_fire: platform::AutoFireMode::Disabled,
+        bots: 0,
+        bot_skill: 2.0,
+        connect: None,
+        protocol: crate::net_client::PROTOCOL_LEGACY_VERSION,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -125,6 +133,43 @@ fn parse_args() -> Result<Options, String> {
             "--fire" => {
                 options.auto_fire = platform::AutoFireMode::Enabled;
             }
+            "--bots" => {
+                let v = value("--bots")?;
+                let count = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --bots {v:?}: {e}"))?;
+                if count > 16 {
+                    return Err(format!("bots {count} out of range 0..=16"));
+                }
+                options.bots = count;
+            }
+            "--bot-skill" => {
+                let v = value("--bot-skill")?;
+                let skill = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --bot-skill {v:?}: {e}"))?;
+                if !(1.0..=5.0).contains(&skill) {
+                    return Err(format!("bot-skill {skill} out of range 1.0..=5.0"));
+                }
+                options.bot_skill = skill;
+            }
+            "--connect" => {
+                options.connect = Some(value("--connect")?);
+            }
+            "--protocol" => {
+                let v = value("--protocol")?;
+                let proto = v
+                    .parse::<i32>()
+                    .map_err(|e| format!("invalid --protocol {v:?}: {e}"))?;
+                if proto != crate::net_client::PROTOCOL_LEGACY_VERSION
+                    && proto != crate::net_client::PROTOCOL_IOQ3_VERSION
+                {
+                    return Err(format!(
+                        "unsupported --protocol {proto} (expected 68 or 71)"
+                    ));
+                }
+                options.protocol = proto;
+            }
             "--weapon" => {
                 let v = value("--weapon")?;
                 let key = v
@@ -161,7 +206,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -205,6 +250,10 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         ui_enabled: !options.no_ui,
         initial_weapon: options.weapon_slot,
         auto_fire: options.auto_fire,
+        initial_bots: options.bots,
+        bot_skill: options.bot_skill,
+        initial_connect: options.connect.as_deref(),
+        protocol_version: options.protocol,
     };
     platform::run_window(&config, collision, &paks)?;
     Ok(())
