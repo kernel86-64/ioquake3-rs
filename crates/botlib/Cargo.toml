@@ -9,6 +9,3 @@ workspace = true
 
 [dependencies]
 ioq3-qcommon = { path = "../qcommon" }
-
-[dev-dependencies]
-ioq3-c-reference = { path = "../c-reference" }
