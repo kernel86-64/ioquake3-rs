@@ -736,3 +736,72 @@ HW22 verification:
   verified `MissingBsp` and `MapChecksumMode::Ignore` load.
 - C reference probe (`aas_world_ref.c`) compiled and executed against `q3dm1.aas`
   under ASan + UBSan + LSan with exit code 0.
+
+## HW23 — botlib AAS routing tables, caches, and path prediction
+
+Ported `code/botlib/be_aas_route.c` core into `crates/botlib/src/aas_route.rs`:
+- `AasRouting::new(&AasWorld)` precomputes per-area content travel flags
+  (`AAS_AreaContentsTravelFlags`), reversed reachability lists, intra-area
+  travel time tables (`DISTANCEFACTOR_WALK = 0.33`, `CROUCH = 1.3`, `SWIM = 1.0`),
+  portal maximum travel times, and reachability pass-through areas.
+- Queries and routing caches: `area_travel_time`, `cluster_area_num`,
+  `enable_routing_area` (`RoutingAreaState::Enabled | Disabled`), lazy
+  intra-cluster area routing cache and inter-cluster portal routing cache,
+  `area_route_to_goal_area`, `area_travel_time_to_goal_area`,
+  `next_area_reachability`, and `predict_route` (`AasPredictRoute` + `RSE_*`).
+- Differential C probe (`crates/botlib/tests/aas_route_diff.rs` +
+  `aas_route_ref.c` against unmodified `be_aas_route.c`, `be_aas_sample.c`,
+  `be_aas_file.c`, `be_aas_reach.c`, `be_aas_main.c`, `q_math.c`): **146**
+  synthetic multi-cluster queries + **2,367** real `q3dm1.aas` queries =
+  **2,513 queries, 0 differences**; ASan/UBSan/LSan passed with exit code 0.
+
+## HW24 — `ioq3-renderer` foundation (`code/renderercommon` + `code/renderergl1`)
+
+Created `crates/renderer` (`ioq3-renderer`) behind the safe `RefExport` trait
+(`tr_public.h` / `tr_types.h`) with 12 foundation modules (zero `unsafe`, zero
+`unwrap`/`expect` in `src/`):
+- `types.rs` (`RefExport`, `RefEntity`, `RefDef`, `PolyVert`, `Orientation`,
+  `MarkFragment`, `GlConfig`, `EntityLight`, `QHandle`) and `noise.rs`
+  (`tr_noise.c` `NoiseTable::noise_get_4f`).
+- `curve.rs` (`tr_curve.c`: `subdivide_patch_to_grid`, `put_points_on_curve`,
+  `make_mesh_normals`, `grid_insert_column`/`row`, `lod_error_for_distance`,
+  `tessellate_grid_at_lod`) and `light.rs` (`tr_light.c`: `LightGrid::from_lump`,
+  8-corner trilinear `light_for_point`, `DLight`, `transform_dlights`,
+  `setup_entity_lighting`). Verified differentially against unmodified
+  `code/renderergl1/tr_curve.c` + `tr_light.c` on synthetic fixtures and all
+  patches + `LUMP_LIGHTGRID` of real `maps/q3dm1.bsp` (`curve_light_diff.rs`).
+- `shader.rs` (`tr_shader.c` full Q3 shader AST + `ShaderRegistry`, parsing all
+  **1,476** shaders from baseq3 `scripts/*.shader`: 1,388 active + 88 editor/stage-less)
+  and `shade_calc.rs` (`tr_shade_calc.c`: 1024-entry `WaveTables`, `tcMod`,
+  `tcGen`, `rgbGen`, `alphaGen`, fog modulation, vertex deforms).
+- `model.rs` (`tr_model.c`/`tr_mesh.c`: multi-frame MD3, `lerp_tag`,
+  `model_bounds`, `lerp_surface_verts`, `.skin` parser, verified on real Q3A
+  player/weapon/item MD3s) and `marks.rs` (`tr_marks.c` decal clipping/projection).
+- `image_proc.rs` (`tr_image.c`: bilinear resample, mipmap chains, gamma/overbright
+  LUTs, procedural `*white`/`*default`/`*dlight`/`*fog` 256x32 table, PAK/FS image
+  loader) and `sky.rs` (`tr_sky.c`: 6-face skybox + cloud dome geometry & UV calc).
+- `frustum.rs` (`tr_main.c`: frustum culling, Q3 projection/view/entity matrices,
+  portal/mirror `mirror_view_by_surface`), `shadows.rs` (`tr_shadows.c`
+  projection & stencil silhouette edges), and `font.rs` (`tr_font.c` `.dat` font
+  metrics).
+
+## HW25 — `cgame` QVM host, `server` world/snapshots, 3D `sound` mixer, and `game` map entities
+
+- `crates/cgame` (`ioq3-cgame`): `cg_public.rs` (`CgameExport`, all 102 `CG_*`
+  `CgameImport` syscalls, `CgameSnapshot`, `CgameGameState`) and `cg_vm.rs`
+  (`CgameVmHost` + `CgameVmRuntime` running real `vm/cgame.qvm` through `CG_INIT`,
+  `CG_DRAW_ACTIVE_FRAME`, and `CG_SHUTDOWN` in tests).
+- `crates/server` (`ioq3-server`): `sv_world.rs` (`WorldSector` BSP sector tree,
+  entity linking/unlinking, `area_entities`, `point_contents`, `trace`) and
+  `sv_snapshot.rs` (PVS/area-portal `build_client_snapshot` + `Msg` delta
+  encoding/decoding, verified on real `maps/q3dm1.bsp`).
+- `crates/sound` (`ioq3-sound`): `wav.rs` (`parse_wav` 8/16-bit PCM +
+  `resample_sfx`, verified on real `pak0.pk3` `.wav` assets) and `mixer.rs`
+  (`SoundSystem` 96-channel 3D stereo spatializer + software mixer).
+- `crates/game` (`ioq3-game`): `g_utils.rs`, `g_spawn.rs` (BSP entity lump parser
+  and spawner), and `g_mover.rs` (door/plat/bobbing/rotating mover trajectories,
+  verified on `q3dm1`, `q3dm7`, `q3dm17`).
+
+HW23–HW25 workspace verification:
+- `cargo fmt --all -- --check`: clean; `cargo clippy --offline --all-targets --all-features`: **0 warnings**.
+- Debug and release workspace test suites each passed **350 passed, 0 failed, 0 ignored** (53 test binaries).

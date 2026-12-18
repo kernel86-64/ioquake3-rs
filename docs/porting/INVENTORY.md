@@ -46,8 +46,10 @@ Build targets from CMake (`cmake/identity.cmake`, `cmake/tools/CMakeLists.txt`,
    `l_struct`, `l_utils`), the AAS v4/v5 header/table reader, typed record
    decoder and validator (`aas_file.rs`, `aas_data.rs`, `aas_validate.rs`),
    and the queryable `AasWorld` with BSP checksum verification and
-   spatial/face/reachability/flag queries (`aas_world.rs`); AAS routing and
-   entity linking remain deferred.
+   spatial/face/reachability/flag queries (`aas_world.rs`) plus AAS routing
+   tables, caches, and path prediction (`aas_route.rs`); alternate routes
+   (`be_aas_routealt.c`), entity linking (`be_aas_entity.c`), and bot AI remain
+   deferred.
 2. **Engine utilities:** `cmd.c`, `cvar.c`, `common.c`, `files.c`, `cm_*`
    collision, `net_*`, `vm*`, `qcommon` codecs (`unzip`/`ioapi` via crates).
 3. **Game modules:** shared `bg_*` + `game`/`cgame`/`q3_ui`/`ui` behind the
@@ -134,18 +136,19 @@ Ported so far (phase 2/3 start):
    (now driving real client movement collision), `cm_patch.c` Bezier patch
    collision integrated into `ClipMap`, UDP socket/hostname helpers, botlib
    `l_log`/`l_memory`/`l_precomp`/`l_script`/`l_struct`, `common.c` helpers,
-   and the new `crates/game` crate (`bg_public`, `bg_misc`, `bg_pmove`/`bg_slidemove` baseq3 movement, `g_mem`); see `PORTING.md` HW16-HW21 for subsequent test totals and slices).
+   and `crates/game` (`bg_public`, `bg_misc`, `bg_pmove`/`bg_slidemove` baseq3 movement, `g_mem`, `g_utils`, `g_spawn`, `g_mover`), `crates/renderer` (`ioq3-renderer` foundation: `types`/`RefExport`, `noise`, `curve`, `light`, `shader`, `shade_calc`, `model`, `marks`, `image_proc`, `sky`, `frustum`, `shadows`, `font`), `crates/cgame` (`cgame.qvm` host runtime), `crates/server` (`sv_world`, `sv_snapshot`), and `crates/sound` (`wav`, 3D stereo `mixer`); see `PORTING.md` HW16–HW25 for subsequent test totals and slices).
 
 Deferred slices include full production cut-over and C-source removal,
-missionpack movement extensions, game/server/cgame modules beyond the shared baseq3 movement
-slice, and broader gameplay parity. The movement differential evidence is a
+missionpack movement extensions, renderer world BSP/scene/OpenGL `RefExport` backend
+and client cut-over, remaining `botlib` (`be_aas_routealt`, `be_aas_entity`, AI),
+full `server`/`game`/`cgame` loop integration, and `renderergl2`. The movement differential evidence is a
 small fixture corpus: its C reference is compiled at test time using Linux
 `cc`/GNU linker tools; asset-backed q3dm1 client movement checks require
 local assets described in `docs/porting/ASSETS.md` and skip when unavailable.
-Other module follow-ups remain: AAS routing (`be_aas_route.c`), entity linking,
+Other module follow-ups remain: AAS alternate routes (`be_aas_routealt.c`), entity linking (`be_aas_entity.c`),
 `MSG_Copy` convenience, `files.c` full
 search-path/pak VFS and writer functions, `net_ip` socket and hostname
-resolution, remaining `botlib` AI modules, renderer/server/client modules.
+resolution, remaining `botlib` AI modules, renderer backend/server/client modules.
 
 ## Known source quirks and contract notes
 
