@@ -7,6 +7,7 @@ mod console;
 mod console_font;
 mod hud;
 mod item_models;
+mod mp_world;
 mod net_client;
 mod platform;
 mod view_bob;
