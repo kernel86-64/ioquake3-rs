@@ -2900,6 +2900,15 @@ fn key_down(keys: &[u8], scancode: usize) -> bool {
 
 #[expect(
     clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "bounded banner yaw angle narrowed from f64 trig to f32"
+)]
+const fn f64_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
     clippy::cast_precision_loss,
     reason = "small integer coordinates and millisecond clocks converted to f32"
 )]
@@ -3466,6 +3475,24 @@ fn sync_console_cvars_to_host(console: &ConsoleState, host: &mut UiVmHost) {
     }
 }
 
+fn sync_keybinds_to_ui_host(keybinds: &ClientKeyBinds, host: &mut UiVmHost) {
+    host.key_bindings.clear();
+    let keys = keybinds.keys();
+    for keynum in 0..256_i32 {
+        if let Some(binding) = keys.get_binding(keynum)
+            && !binding.is_empty()
+        {
+            host.set_host_key_binding(keynum, Some(binding));
+        }
+    }
+}
+
+fn drain_ui_keybind_changes(host: &mut UiVmHost, keybinds: &mut ClientKeyBinds) {
+    for (keynum, binding) in host.drain_key_binding_changes() {
+        keybinds.keys_mut().set_binding(keynum, &binding);
+    }
+}
+
 fn clear_download_cvars(console: &mut ConsoleState) {
     console.set_cvar_external("cl_downloadName", "");
     console.set_cvar_external("cl_downloadSize", "0");
@@ -3691,7 +3718,7 @@ fn draw_ui_banner_3d<R: RefExport>(
     let view_h = 120.0_f32 * scale;
     let view_x = ((width_f - view_w) * 0.5_f32).max(0.0_f32);
 
-    let adjust = (int_to_f32(now_i32) / 5000.0_f32).sin() * 5.0_f32;
+    let adjust = f64_to_f32((f64::from(now_i32) / 5000.0).sin() * 5.0);
     renderer.clear_scene();
     renderer.add_ref_entity_to_scene(&RefEntity {
         re_type: RefEntityType::Model,
@@ -5695,6 +5722,7 @@ fn sync_video_size_to_subsystems(
             target_menu,
         ) {
             restarted.host.server_browser = saved_browser;
+            restarted.host.key_bindings = std::mem::take(&mut prev_runtime.host.key_bindings);
             if conn_state != ClientConnState::Disconnected {
                 // Never allow a UI VM restart during `vid_restart` or window resize
                 // to leak init music stop/start commands or menu sounds over active gameplay.
@@ -6232,6 +6260,9 @@ fn apply_extended_host_command(
                 Ok(out) if !out.is_empty() => console.print(&out),
                 Ok(_) => {}
                 Err(err) => console.print(&format!("{err}\n")),
+            }
+            if let Some(runtime) = ui_runtime.as_mut() {
+                sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
             }
         }
         "connect" => apply_connect_command(
@@ -7035,6 +7066,9 @@ fn apply_host_command(
             session.reset_alive_state();
             audio.stop_all();
             if let Some(runtime) = ui_runtime.as_mut() {
+                runtime.host.client_state = UiClientState::default();
+                runtime.host.clear_configstrings();
+                sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
                 runtime.set_time_ms(now_i32);
                 let _ = runtime.refresh(now_i32);
@@ -7270,6 +7304,9 @@ pub(crate) fn run_window(
     } else {
         None
     };
+    if let Some(runtime) = ui_runtime.as_mut() {
+        sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+    }
     let mut ui_shaders: Vec<Option<QHandle>> = Vec::new();
     let mut conn_state = ClientConnState::initial(if ui_runtime.is_some() {
         UiStartupMode::Enabled
@@ -7568,9 +7605,11 @@ pub(crate) fn run_window(
                                 if let Some(runtime) = ui_runtime.as_mut() {
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
+                                    sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
                                     if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
                                         eprintln!("ioquake3-rs: UI ESC event: {error}");
                                     }
+                                    drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     drain_ui_sounds(runtime, &mut audio, &paks);
                                 }
@@ -7683,11 +7722,14 @@ pub(crate) fn run_window(
                         .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
                     if ui_catcher {
                         if let Some(runtime) = ui_runtime.as_mut()
-                            && let Some(key) = q3_key_from_sym(sym)
+                            && let Some(key) = ClientKeyBinds::sdl_sym_to_q3_key(sym)
+                                .or_else(|| q3_key_from_sym(sym))
                         {
+                            sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
                             if let Err(error) = runtime.key_event(key, i32::from(down)) {
                                 eprintln!("ioquake3-rs: UI key event: {error}");
                             }
+                            drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
                             sync_host_cvars_to_console(&mut runtime.host, &mut console);
                             drain_ui_sounds(runtime, &mut audio, &paks);
                         }
@@ -7802,9 +7844,11 @@ pub(crate) fn run_window(
                         continue;
                     }
                     if let Some(key) = q3_mouse_key(event.data_u8(16)) {
+                        sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
                         if let Err(error) = runtime.key_event(key, i32::from(down)) {
                             eprintln!("ioquake3-rs: UI mouse key: {error}");
                         }
+                        drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
                         sync_host_cvars_to_console(&mut runtime.host, &mut console);
                         drain_ui_sounds(runtime, &mut audio, &paks);
                     }
@@ -7813,12 +7857,23 @@ pub(crate) fn run_window(
                     let ui_captured = ui_runtime
                         .as_ref()
                         .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
-                    if !console.is_open()
+                    let scroll_y = event.data_i32(20);
+                    if ui_captured
+                        && !console.is_open()
+                        && let Some(runtime) = ui_runtime.as_mut()
+                        && let Some(key) = ClientKeyBinds::sdl_mouse_wheel_to_q3_key(scroll_y)
+                    {
+                        sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+                        let _ = runtime.key_event(key, 1);
+                        let _ = runtime.key_event(key, 0);
+                        drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
+                        sync_host_cvars_to_console(&mut runtime.host, &mut console);
+                        drain_ui_sounds(runtime, &mut audio, &paks);
+                    } else if !console.is_open()
                         && !sub.chat_prompt.is_active()
                         && !ui_captured
                         && conn_state == ClientConnState::Active
                     {
-                        let scroll_y = event.data_i32(20);
                         if let Some(mp) = sub.mp_client.as_mut() {
                             if !mp.is_local_player_dead() && scroll_y != 0 {
                                 // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
@@ -7952,8 +8007,10 @@ pub(crate) fn run_window(
                 &mut runtime.host,
             );
             runtime.set_time_ms(now_i32);
+            sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
             match runtime.refresh(now_i32) {
                 Ok(_) => {
+                    drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
                     video.ui_cursor.observe_vm_draws(runtime);
                     drain_ui_sounds(runtime, &mut audio, &paks);
                     // Immediately transmit any `EXEC_NOW` ping / status probes queued
@@ -9271,10 +9328,7 @@ pub(crate) fn run_window(
                 let entity_is_banner = runtime
                     .host
                     .entity_model
-                    .and_then(|handle| {
-                        let index = usize::try_from(handle).ok()?.checked_sub(1)?;
-                        runtime.host.models.get(index)
-                    })
+                    .and_then(|handle| runtime.host.model_name(handle))
                     .is_some_and(|name| name.contains("banner5"));
                 if entity_is_banner {
                     draw_ui_banner_3d(
@@ -14797,5 +14851,37 @@ mod tests {
         renderer.begin_frame(StereoFrame::Center);
         draw_hud(&mut renderer, &resolved, &snap, 640, 480, effective_time);
         let _ = renderer.end_frame();
+    }
+
+    #[test]
+    fn sync_keybinds_to_ui_host_and_drain_changes_round_trip() {
+        let mut keybinds = ClientKeyBinds::with_q3_defaults();
+        let mut host = UiVmHost::new();
+
+        sync_keybinds_to_ui_host(&keybinds, &mut host);
+        assert_eq!(
+            host.key_bindings.get(&i32::from(b'w')).map(String::as_str),
+            Some("+forward")
+        );
+        assert_eq!(
+            host.key_bindings.get(&32).map(String::as_str),
+            Some("+moveup")
+        );
+        assert_eq!(
+            host.key_bindings.get(&138).map(String::as_str),
+            Some("+speed")
+        );
+        assert_eq!(
+            host.key_bindings.get(&178).map(String::as_str),
+            Some("+attack")
+        );
+
+        host.set_host_key_binding(i32::from(b'w'), None);
+        keybinds.keys_mut().set_binding(i32::from(b'e'), "+forward");
+        sync_keybinds_to_ui_host(&keybinds, &mut host);
+        assert_eq!(
+            host.key_bindings.get(&i32::from(b'e')).map(String::as_str),
+            Some("+forward")
+        );
     }
 }

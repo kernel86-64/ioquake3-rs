@@ -236,11 +236,13 @@ pub struct UiVmHost {
     pub argv: Vec<Vec<u8>>,
     pub unhandled: Vec<i32>,
     pub keys_down: HashSet<i32>,
+    pub key_bindings: HashMap<i32, String>,
     pub entity_model: Option<i32>,
     pub server_browser: ServerBrowserState,
     cvar_defaults: HashMap<String, String>,
     cvar_handles: HashMap<i32, String>,
     dirty_cvars: Vec<String>,
+    pending_key_binding_changes: Vec<(i32, String)>,
     next_cvar_handle: i32,
     files: HashMap<i32, (Vec<u8>, usize)>,
     next_file_handle: i32,
@@ -248,7 +250,7 @@ pub struct UiVmHost {
     sound_handles: HashMap<String, i32>,
     pending_local_sounds: Vec<(String, i32)>,
     pending_background_tracks: Vec<UiBackgroundTrackEvent>,
-    next_model: i32,
+    next_skin: i32,
     color: Option<[f32; 4]>,
     cdkey: String,
 }
@@ -584,6 +586,24 @@ fn key_to_string(key: i32) -> String {
         143 => "HOME".to_string(),
         144 => "END".to_string(),
         145..=159 => format!("F{}", key - 144),
+        160 => "KP_HOME".to_string(),
+        161 => "KP_UPARROW".to_string(),
+        162 => "KP_PGUP".to_string(),
+        163 => "KP_LEFTARROW".to_string(),
+        164 => "KP_5".to_string(),
+        165 => "KP_RIGHTARROW".to_string(),
+        166 => "KP_END".to_string(),
+        167 => "KP_DOWNARROW".to_string(),
+        168 => "KP_PGDN".to_string(),
+        169 => "KP_ENTER".to_string(),
+        170 => "KP_INS".to_string(),
+        171 => "KP_DEL".to_string(),
+        172 => "KP_SLASH".to_string(),
+        173 => "KP_MINUS".to_string(),
+        174 => "KP_PLUS".to_string(),
+        175 => "KP_NUMLOCK".to_string(),
+        176 => "KP_STAR".to_string(),
+        177 => "KP_EQUALS".to_string(),
         178 => "MOUSE1".to_string(),
         179 => "MOUSE2".to_string(),
         180 => "MOUSE3".to_string(),
@@ -591,6 +611,7 @@ fn key_to_string(key: i32) -> String {
         182 => "MOUSE5".to_string(),
         183 => "MWHEELDOWN".to_string(),
         184 => "MWHEELUP".to_string(),
+        59 => "SEMICOLON".to_string(),
         33..=126 => {
             let ch = u8::try_from(key).map_or('?', char::from);
             ch.to_ascii_uppercase().to_string()
@@ -649,7 +670,7 @@ impl UiVmHost {
             next_cvar_handle: 1,
             next_file_handle: 1,
             next_shader: 1,
-            next_model: 1,
+            next_skin: 1,
             cdkey: "2222222222222222".to_string(),
             ..Self::default()
         };
@@ -720,6 +741,32 @@ impl UiVmHost {
     pub fn sound_name(&self, handle: i32) -> Option<&str> {
         let index = usize::try_from(handle.checked_sub(1)?).ok()?;
         self.sounds.get(index).map(String::as_str)
+    }
+
+    /// Return the registered model path for a 1-based VM `qhandle_t`.
+    #[must_use]
+    pub fn model_name(&self, handle: i32) -> Option<&str> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        self.models.get(index).map(String::as_str)
+    }
+
+    /// Synchronize a single key binding from the client keybind table into the UI VM
+    /// without marking it as a VM-initiated change.
+    pub fn set_host_key_binding(&mut self, keynum: i32, binding: Option<&str>) {
+        match binding {
+            Some(cmd) if !cmd.is_empty() => {
+                self.key_bindings.insert(keynum, cmd.to_owned());
+            }
+            _ => {
+                self.key_bindings.remove(&keynum);
+            }
+        }
+    }
+
+    /// Drain `(keynum, binding)` updates emitted by `ui.qvm` via `UI_KEY_SETBINDING`.
+    /// An empty `binding` string indicates unbinding `keynum`.
+    pub fn drain_key_binding_changes(&mut self) -> Vec<(i32, String)> {
+        std::mem::take(&mut self.pending_key_binding_changes)
     }
 
     /// Drain queued `UI_S_STARTLOCALSOUND` calls as `(sound_path, channel_num)` pairs.
@@ -826,7 +873,6 @@ impl UiVmHost {
     }
 
     #[expect(
-        clippy::match_same_arms,
         clippy::too_many_lines,
         reason = "central UI trap dispatcher mirrors CL_UISystemCalls"
     )]
@@ -858,7 +904,7 @@ impl UiVmHost {
                 }
                 0
             }
-            23 | 24 | 28 | 35 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
+            23 | 24 | 28 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
             // UI_FS_GETFILELIST (17): list files in `dir` matching `extension` into NUL-separated `listbuf`.
             17 => {
                 let dir = read_cstr(image, parms[1], mask);
@@ -1002,8 +1048,22 @@ impl UiVmHost {
                 write_str(image, parms[2], mask, parms[3], &text);
                 0
             }
+            // UI_KEY_GETBINDINGBUF (34)
             34 => {
-                write_str(image, parms[2], mask, parms[3], "");
+                let binding = self.key_bindings.get(&parms[1]).map_or("", String::as_str);
+                write_str(image, parms[2], mask, parms[3], binding);
+                0
+            }
+            // UI_KEY_SETBINDING (35)
+            35 => {
+                let key = parms[1];
+                let binding = read_cstr(image, parms[2], mask);
+                if binding.is_empty() {
+                    self.key_bindings.remove(&key);
+                } else {
+                    self.key_bindings.insert(key, binding.clone());
+                }
+                self.pending_key_binding_changes.push((key, binding));
                 0
             }
             36 => i32::from(self.keys_down.contains(&parms[1])),
@@ -1122,16 +1182,28 @@ impl UiVmHost {
                 self.files.remove(&parms[1]);
                 0
             }
+            // UI_R_REGISTERMODEL (18): deduplicate by normalized path and return the exact
+            // 1-based index into `self.models` so `UI_R_REGISTERSKIN` never shifts handles.
             18 => {
                 let name = read_cstr(image, parms[1], mask);
+                if name.is_empty() {
+                    return 0;
+                }
+                let key = normalize_sound_key(&name);
+                if let Some(pos) = self
+                    .models
+                    .iter()
+                    .position(|existing| normalize_sound_key(existing) == key)
+                {
+                    return i32::try_from(pos.saturating_add(1)).unwrap_or(i32::MAX);
+                }
                 self.models.push(name);
-                let h = self.next_model;
-                self.next_model = self.next_model.saturating_add(1);
-                h
+                i32::try_from(self.models.len()).unwrap_or(i32::MAX)
             }
+            // UI_R_REGISTERSKIN (19): separate handle namespace from `self.models`.
             19 => {
-                let h = self.next_model;
-                self.next_model = self.next_model.saturating_add(1);
+                let h = self.next_skin;
+                self.next_skin = self.next_skin.saturating_add(1);
                 h
             }
             20 => {
@@ -3010,6 +3082,126 @@ mod tests {
         assert!(
             text.contains("ID LOGO") && text.contains("INTRO") && text.contains("END"),
             "ui_cinematics 0 must render CINEMATICS menu; decoded:\n{text}"
+        );
+    }
+
+    #[test]
+    fn ui_key_binding_syscalls_and_register_skin_model_handle_stability() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 4096];
+        let mask = u32::try_from(image.len() - 1).expect("mask");
+
+        // 1. Registering a skin (syscall 19) must NEVER shift model handles (syscall 18).
+        let write_input = |buf: &mut [u8], offset: usize, text: &str| {
+            let bytes = text.as_bytes();
+            buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+            buf[offset + bytes.len()] = 0;
+        };
+        write_input(&mut image, 64, "models/mapobjects/banner/banner5.md3");
+        write_input(&mut image, 192, "models/players/sarge/head_default.skin");
+
+        let mut p_reg_model = [0_i32; 16];
+        p_reg_model[0] = 18;
+        p_reg_model[1] = 64;
+        let h1 = host.syscall(&mut p_reg_model, &mut image, mask, None);
+        assert_eq!(h1, 1);
+        assert_eq!(
+            host.model_name(h1),
+            Some("models/mapobjects/banner/banner5.md3")
+        );
+
+        let mut p_reg_skin = [0_i32; 16];
+        p_reg_skin[0] = 19;
+        p_reg_skin[1] = 192;
+        let _skin1 = host.syscall(&mut p_reg_skin, &mut image, mask, None);
+        let _skin2 = host.syscall(&mut p_reg_skin, &mut image, mask, None);
+
+        // Re-registering banner5 after skins returns the same valid 1-based model handle.
+        let h2 = host.syscall(&mut p_reg_model, &mut image, mask, None);
+        assert_eq!(h2, h1);
+        assert_eq!(
+            host.model_name(h2),
+            Some("models/mapobjects/banner/banner5.md3")
+        );
+
+        // Registering a brand-new model also resolves cleanly via `model_name`.
+        write_input(&mut image, 320, "models/players/sarge/lower.md3");
+        p_reg_model[1] = 320;
+        let h3 = host.syscall(&mut p_reg_model, &mut image, mask, None);
+        assert_eq!(h3, 2);
+        assert_eq!(host.model_name(h3), Some("models/players/sarge/lower.md3"));
+
+        // 2. `UI_KEY_GETBINDINGBUF` (34) reads host bindings and `UI_KEY_SETBINDING` (35)
+        //    updates them and queues host changes.
+        host.set_host_key_binding(i32::from(b'w'), Some("+forward"));
+        let mut p_get = [0_i32; 16];
+        p_get[0] = 34;
+        p_get[1] = i32::from(b'w');
+        p_get[2] = 512;
+        p_get[3] = 64;
+        assert_eq!(host.syscall(&mut p_get, &mut image, mask, None), 0);
+        assert_eq!(read_cstr(&image, 512, mask), "+forward");
+
+        write_input(&mut image, 640, "+moveup");
+        let mut p_set = [0_i32; 16];
+        p_set[0] = 35;
+        p_set[1] = 32; // SPACE
+        p_set[2] = 640;
+        assert_eq!(host.syscall(&mut p_set, &mut image, mask, None), 0);
+        assert_eq!(
+            host.key_bindings.get(&32).map(String::as_str),
+            Some("+moveup")
+        );
+        assert_eq!(
+            host.drain_key_binding_changes(),
+            vec![(32, "+moveup".to_owned())]
+        );
+    }
+
+    #[test]
+    fn real_ui_qvm_banner5_survives_returning_from_server_after_skins() {
+        let Some(mut runtime) = open_real_ui_qvm_for_connect_test() else {
+            return;
+        };
+
+        // 1. Open main menu initially -> `banner5.md3` is rendered.
+        assert_eq!(runtime.set_active_menu(1), Ok(0));
+        assert_eq!(runtime.refresh(1_000), Ok(0));
+        let initial_banner = runtime
+            .host
+            .entity_model
+            .and_then(|h| runtime.host.model_name(h))
+            .map(str::to_owned);
+        assert!(
+            initial_banner
+                .as_deref()
+                .is_some_and(|name| name.contains("banner5")),
+            "initial UIMENU_MAIN must render banner5.md3, got {initial_banner:?}"
+        );
+
+        // 2. Simulate visiting menus that register skins, entering an online server
+        //    (`UIMENU_NONE` -> `UIMENU_INGAME`), then returning to `UIMENU_MAIN`.
+        runtime.host.next_skin = runtime.host.next_skin.saturating_add(10);
+        assert_eq!(runtime.set_active_menu(0), Ok(0));
+        runtime.host.client_state.conn_state = UiConnState::Active;
+        assert_eq!(runtime.set_active_menu(2), Ok(0));
+        assert_eq!(runtime.refresh(2_000), Ok(0));
+
+        runtime.host.client_state = UiClientState::default();
+        runtime.host.clear_configstrings();
+        assert_eq!(runtime.set_active_menu(1), Ok(0));
+        assert_eq!(runtime.refresh(3_000), Ok(0));
+
+        let returned_banner = runtime
+            .host
+            .entity_model
+            .and_then(|h| runtime.host.model_name(h))
+            .map(str::to_owned);
+        assert!(
+            returned_banner
+                .as_deref()
+                .is_some_and(|name| name.contains("banner5")),
+            "returning from server to UIMENU_MAIN must still render banner5.md3, got {returned_banner:?}"
         );
     }
 }
