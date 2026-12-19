@@ -65,8 +65,8 @@ use ioq3_renderer::gl_state::{
 };
 use ioq3_renderer::{
     DynamicLightMode, FullscreenMode, Gl2Settings, MultisampleMode, Q3Renderer, QHandle,
-    RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, RendererBackend,
-    SkyRenderMode, StereoFrame, VertexLightMode,
+    RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, RendererBackend, SkyRenderMode,
+    StereoFrame, VertexLightMode,
 };
 use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
@@ -130,6 +130,9 @@ use crate::scoreboard::{
     build_offline_snapshot, draw_scoreboard,
 };
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
+use crate::ui_3d_scene::{
+    UI_VIRTUAL_HEIGHT, UI_VIRTUAL_WIDTH, UiAssetCache, draw_ui_interleaved, ui_virtual_transform,
+};
 use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
     bob_metrics_from_ps, calc_fov_in_world, powerups_bitmask_from_ps, submit_view_weapon,
@@ -3236,15 +3239,6 @@ fn key_down(keys: &[u8], scancode: usize) -> bool {
 
 #[expect(
     clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "bounded banner yaw angle narrowed from f64 trig to f32"
-)]
-const fn f64_to_f32(value: f64) -> f32 {
-    value as f32
-}
-
-#[expect(
-    clippy::as_conversions,
     clippy::cast_precision_loss,
     reason = "small integer coordinates and millisecond clocks converted to f32"
 )]
@@ -3408,33 +3402,12 @@ fn q3_mouse_key(button: u8) -> Option<i32> {
 }
 
 const UI_CURSOR_SHADER_NAME: &str = "menu/art/3_cursor2";
-const UI_VIRTUAL_WIDTH: i32 = 640;
-const UI_VIRTUAL_HEIGHT: i32 = 480;
-const UI_VIRTUAL_WIDTH_F: f32 = 640.0;
-const UI_VIRTUAL_HEIGHT_F: f32 = 480.0;
 const UI_INGAME_CURSOR_X: i32 = 319;
 const UI_INGAME_CURSOR_Y: i32 = 80;
 
 fn is_ui_cursor_shader(name: &str) -> bool {
     name.eq_ignore_ascii_case(UI_CURSOR_SHADER_NAME)
         || name.eq_ignore_ascii_case("menu\\art\\3_cursor2")
-}
-
-/// Authentic `UI_Init` (`code/q3_ui/ui_atoms.c`) virtual `640x480` to screen pixel
-/// transform, returning `(xscale, yscale, bias)`.
-fn ui_virtual_transform(width: i32, height: i32) -> (f32, f32, f32) {
-    let w = int_to_f32(width.max(1));
-    let h = int_to_f32(height.max(1));
-    let yscale = h / UI_VIRTUAL_HEIGHT_F;
-    if i64::from(width) * i64::from(UI_VIRTUAL_HEIGHT)
-        > i64::from(height) * i64::from(UI_VIRTUAL_WIDTH)
-    {
-        let bias = 0.5_f32 * (w - h * (UI_VIRTUAL_WIDTH_F / UI_VIRTUAL_HEIGHT_F));
-        (yscale, yscale, bias)
-    } else {
-        let xscale = w / UI_VIRTUAL_WIDTH_F;
-        (xscale, yscale, 0.0_f32)
-    }
 }
 
 /// Host-tracked full-screen UI cursor state.
@@ -4002,100 +3975,40 @@ fn discard_ui_sounds(runtime: &mut UiVmRuntime<'_>) {
     let _ = runtime.host.take_pending_background_tracks();
 }
 
-fn ensure_ui_shaders<R: RefExport>(
+fn ensure_ui_assets<R: RefExport>(
     runtime: &UiVmRuntime<'_>,
     renderer: &mut R,
-    cache: &mut Vec<Option<QHandle>>,
+    cache: &mut UiAssetCache,
 ) {
-    let handles = runtime.host.shaders.len();
-    if cache.len() < handles {
-        cache.resize(handles, None);
-    }
-    for (index, name) in runtime.host.shaders.iter().enumerate() {
-        if cache.get(index).is_some_and(Option::is_none) {
-            let shader = renderer.register_shader_no_mip(name);
-            if let Some(slot) = cache.get_mut(index) {
-                *slot = Some(shader);
-            }
-        }
-    }
+    cache.sync(&runtime.host, renderer);
 }
 
 fn draw_ui_layer<R: RefExport>(
     runtime: &UiVmRuntime<'_>,
-    shaders: &[Option<QHandle>],
+    assets: &UiAssetCache,
     white_shader: QHandle,
     cursor: &UiCursorState,
     renderer: &mut R,
 ) {
-    for draw in &runtime.host.draws {
-        let shader = draw
-            .shader
-            .checked_sub(1)
-            .and_then(|value| usize::try_from(value).ok())
-            .and_then(|index| shaders.get(index).copied().flatten())
-            .filter(|h| h.is_valid())
-            .unwrap_or(white_shader);
-        let is_cursor = runtime
-            .host
-            .shader_name(draw.shader)
-            .is_some_and(is_ui_cursor_shader);
-        let (x, y) = if is_cursor {
-            cursor.cursor_draw_origin(draw.w, draw.h)
-        } else {
-            (draw.x, draw.y)
-        };
-        renderer.set_color(Some(draw.color));
-        renderer.draw_stretch_pic(
-            x, y, draw.w, draw.h, draw.s0, draw.t0, draw.s1, draw.t1, shader,
-        );
-    }
-    renderer.set_color(None);
-}
-
-fn draw_ui_banner_3d<R: RefExport>(
-    banner_model: QHandle,
-    width: i32,
-    height: i32,
-    now_i32: i32,
-    renderer: &mut R,
-) {
-    if !banner_model.is_valid() || width <= 0 || height <= 0 {
-        return;
-    }
-    let width_f = int_to_f32(width);
-    let height_f = int_to_f32(height);
-    let scale = (height_f / 480.0_f32)
-        .min(width_f / 640.0_f32)
-        .max(0.001_f32);
-    let view_w = 640.0_f32 * scale;
-    let view_h = 120.0_f32 * scale;
-    let view_x = ((width_f - view_w) * 0.5_f32).max(0.0_f32);
-
-    let adjust = f64_to_f32((f64::from(now_i32) / 5000.0).sin() * 5.0);
-    renderer.clear_scene();
-    renderer.add_ref_entity_to_scene(&RefEntity {
-        re_type: RefEntityType::Model,
-        h_model: banner_model,
-        origin: [300.0, 0.0, -32.0],
-        axis: q3_axis_from_angles(0.0, 180.0 + adjust, 0.0),
-        renderfx: RF_MINLIGHT,
-        ..RefEntity::default()
-    });
-    let refdef = RefDef {
-        x: f32_to_i32_round(view_x),
-        y: 0,
-        width: f32_to_i32_round(view_w).max(1),
-        height: f32_to_i32_round(view_h).max(1),
-        fov_x: 72.0,
-        fov_y: 25.0,
-        vieworg: [0.0, 0.0, 0.0],
-        viewaxis: q3_axis_from_angles(0.0, 0.0, 0.0),
-        time: now_i32,
-        rdflags: RDF_NOWORLDMODEL,
-        ..RefDef::default()
-    };
-    renderer.render_scene(&refdef);
+    draw_ui_interleaved(
+        runtime,
+        assets,
+        white_shader,
+        cursor.width,
+        cursor.height,
+        renderer,
+        |draw| {
+            let is_cursor = runtime
+                .host
+                .shader_name(draw.shader)
+                .is_some_and(is_ui_cursor_shader);
+            if is_cursor {
+                cursor.cursor_draw_origin(draw.w, draw.h)
+            } else {
+                (draw.x, draw.y)
+            }
+        },
+    );
 }
 
 #[expect(
@@ -5146,7 +5059,7 @@ fn start_cinematic_playback(
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
-                runtime.host.entity_model = None;
+                runtime.host.clear_frame_draws();
                 discard_ui_sounds(runtime);
                 *ui_fullscreen = false;
             }
@@ -6284,7 +6197,7 @@ fn sync_video_size_to_subsystems(
     renderer: &mut Q3Renderer<SystemGl>,
     sub_gl_config: &mut UiGlConfig,
     ui_runtime: &mut Option<UiVmRuntime<'static>>,
-    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_assets: &mut UiAssetCache,
     ui_fullscreen: &mut bool,
     conn_state: ClientConnState,
     paks: &Arc<PakSet>,
@@ -6335,7 +6248,7 @@ fn sync_video_size_to_subsystems(
             }
             *ui_fullscreen = restarted.is_fullscreen().is_ok_and(|v| v != 0);
             *ui_runtime = Some(restarted);
-            ui_shaders.clear();
+            ui_assets.clear();
             if target_menu == UIMENU_INGAME {
                 video.ui_cursor.resize(w, h);
                 video
@@ -6446,7 +6359,7 @@ fn apply_vid_restart(
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &ActiveMapWorld,
     ui_runtime: &mut Option<UiVmRuntime<'static>>,
-    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_assets: &mut UiAssetCache,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
@@ -6574,7 +6487,7 @@ fn apply_vid_restart(
         renderer,
         &mut sub.gl_config,
         ui_runtime,
-        ui_shaders,
+        ui_assets,
         ui_fullscreen,
         conn_state,
         paks,
@@ -6821,7 +6734,7 @@ fn apply_extended_host_command(
     bot_ctx: &mut BotHostContext<'_>,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'static>>,
-    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_assets: &mut UiAssetCache,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
@@ -7104,7 +7017,7 @@ fn apply_extended_host_command(
                 renderer,
                 map_world,
                 ui_runtime,
-                ui_shaders,
+                ui_assets,
                 ui_fullscreen,
                 console,
                 audio,
@@ -7741,7 +7654,7 @@ fn apply_start_map_command(
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
-                runtime.host.entity_model = None;
+                runtime.host.clear_frame_draws();
                 discard_ui_sounds(runtime);
                 *ui_fullscreen = false;
             }
@@ -7774,7 +7687,7 @@ fn apply_host_command(
     bot_ctx: &mut BotHostContext<'_>,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'static>>,
-    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_assets: &mut UiAssetCache,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
@@ -7795,7 +7708,7 @@ fn apply_host_command(
                 bot_ctx,
                 sub,
                 ui_runtime,
-                ui_shaders,
+                ui_assets,
                 ui_fullscreen,
                 console,
                 audio,
@@ -8062,7 +7975,6 @@ pub(crate) fn run_window(
     let white_shader = renderer.register_shader_no_mip("white");
     let console_shader = renderer.register_shader_no_mip("console");
     let font_shader = renderer.register_shader_no_mip("gfx/2d/bigchars");
-    let banner_model = renderer.register_model("models/mapobjects/banner/banner5.md3");
     let viewmodel_models = ViewWeaponModels::register(&mut renderer);
     let hud_assets = HudAssets::register(&mut renderer);
     let scoreboard_assets = ScoreboardAssets::register(&mut renderer, &hud_assets);
@@ -8085,7 +7997,7 @@ pub(crate) fn run_window(
     if let Some(runtime) = ui_runtime.as_mut() {
         sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
     }
-    let mut ui_shaders: Vec<Option<QHandle>> = Vec::new();
+    let mut ui_assets = UiAssetCache::new();
     let mut conn_state = ClientConnState::initial(if ui_runtime.is_some() {
         UiStartupMode::Enabled
     } else {
@@ -8236,7 +8148,7 @@ pub(crate) fn run_window(
             &mut bot_ctx,
             &mut sub,
             &mut ui_runtime,
-            &mut ui_shaders,
+            &mut ui_assets,
             &mut ui_fullscreen,
             &mut console,
             &mut audio,
@@ -8325,7 +8237,7 @@ pub(crate) fn run_window(
                                     &mut renderer,
                                     &mut sub.gl_config,
                                     &mut ui_runtime,
-                                    &mut ui_shaders,
+                                    &mut ui_assets,
                                     &mut ui_fullscreen,
                                     conn_state,
                                     &paks,
@@ -8758,7 +8670,7 @@ pub(crate) fn run_window(
                 &mut bot_ctx,
                 &mut sub,
                 &mut ui_runtime,
-                &mut ui_shaders,
+                &mut ui_assets,
                 &mut ui_fullscreen,
                 &mut console,
                 &mut audio,
@@ -8850,7 +8762,7 @@ pub(crate) fn run_window(
                 &mut bot_ctx,
                 &mut sub,
                 &mut ui_runtime,
-                &mut ui_shaders,
+                &mut ui_assets,
                 &mut ui_fullscreen,
                 &mut console,
                 &mut audio,
@@ -8892,7 +8804,7 @@ pub(crate) fn run_window(
                     &mut renderer,
                     &map_world,
                     &mut ui_runtime,
-                    &mut ui_shaders,
+                    &mut ui_assets,
                     &mut ui_fullscreen,
                     &mut console,
                     &mut audio,
@@ -9689,7 +9601,7 @@ pub(crate) fn run_window(
                     &mut renderer,
                     &mut sub.gl_config,
                     &mut ui_runtime,
-                    &mut ui_shaders,
+                    &mut ui_assets,
                     &mut ui_fullscreen,
                     conn_state,
                     &paks,
@@ -9710,7 +9622,7 @@ pub(crate) fn run_window(
                 &mut renderer,
                 &mut sub.gl_config,
                 &mut ui_runtime,
-                &mut ui_shaders,
+                &mut ui_assets,
                 &mut ui_fullscreen,
                 conn_state,
                 &paks,
@@ -10121,7 +10033,7 @@ pub(crate) fn run_window(
                 let ok =
                     runtime.refresh(now_i32).is_ok() && runtime.draw_connect_screen(false).is_ok();
                 if !ok {
-                    runtime.host.draws.clear();
+                    runtime.host.clear_frame_draws();
                 }
                 ok
             } else {
@@ -10189,30 +10101,14 @@ pub(crate) fn run_window(
                 let _ = renderer.draw_cinematic_frame(rect, cin.frame_tick(), cw, ch, rgba);
             }
         } else if let Some(runtime) = ui_runtime.as_ref() {
-            ensure_ui_shaders(runtime, &mut renderer, &mut ui_shaders);
+            ensure_ui_assets(runtime, &mut renderer, &mut ui_assets);
             draw_ui_layer(
                 runtime,
-                &ui_shaders,
+                &ui_assets,
                 white_shader,
                 &video.ui_cursor,
                 &mut renderer,
             );
-            if ui_fullscreen {
-                let entity_is_banner = runtime
-                    .host
-                    .entity_model
-                    .and_then(|handle| runtime.host.model_name(handle))
-                    .is_some_and(|name| name.contains("banner5"));
-                if entity_is_banner {
-                    draw_ui_banner_3d(
-                        banner_model,
-                        video.width,
-                        video.height,
-                        now_i32,
-                        &mut renderer,
-                    );
-                }
-            }
         }
 
         let console_layer_mode = if sub.active_cinematic.is_some() {
@@ -11269,7 +11165,7 @@ mod tests {
         let mut runtime = initialize_ui_runtime(raw_runtime, gl_config, None, UIMENU_MAIN)
             .expect("initialize stock vm/ui.qvm");
         let mut cursor = UiCursorState::centered(1920, 1080);
-        let mut ui_shaders = Vec::new();
+        let mut ui_assets = UiAssetCache::new();
         let mut renderer = RecordingUiRenderer::default();
         let white_shader = renderer.register_shader_no_mip("white");
 
@@ -11299,9 +11195,9 @@ mod tests {
         );
 
         // Verify draw_ui_layer replaces ui.qvm's clamped cursor draw call with true x = 0 center.
-        ensure_ui_shaders(&runtime, &mut renderer, &mut ui_shaders);
+        ensure_ui_assets(&runtime, &mut renderer, &mut ui_assets);
         renderer.pics.clear();
-        draw_ui_layer(&runtime, &ui_shaders, white_shader, &cursor, &mut renderer);
+        draw_ui_layer(&runtime, &ui_assets, white_shader, &cursor, &mut renderer);
         renderer.assert_single_cursor_center_x(0.0, "left widescreen bar");
 
         // Sweep all the way to the right edge x = 1919.
@@ -11317,7 +11213,7 @@ mod tests {
         assert_eq!(cursor.vm_pos(), (640, 240));
 
         renderer.pics.clear();
-        draw_ui_layer(&runtime, &ui_shaders, white_shader, &cursor, &mut renderer);
+        draw_ui_layer(&runtime, &ui_assets, white_shader, &cursor, &mut renderer);
         renderer.assert_single_cursor_center_x(1919.0, "right widescreen bar");
 
         // Return inside the 4:3 menu region and verify ZERO drift between rendered cursor and ui.qvm!
@@ -11358,7 +11254,7 @@ mod tests {
         assert_eq!(runtime.set_active_menu(UIMENU_NONE), Ok(0));
         assert_eq!(runtime.refresh(1080), Ok(0));
         renderer.pics.clear();
-        draw_ui_layer(&runtime, &ui_shaders, white_shader, &cursor, &mut renderer);
+        draw_ui_layer(&runtime, &ui_assets, white_shader, &cursor, &mut renderer);
         assert!(
             renderer.pics.is_empty(),
             "closing UI menu must emit zero draws and zero cursor quads"
@@ -12941,7 +12837,7 @@ mod tests {
 
         let mut renderer = Q3Renderer::headless(MockGl::new(), 1280, 720);
         let white = renderer.register_shader("white");
-        let mut ui_shaders = Vec::new();
+        let mut ui_assets = UiAssetCache::new();
         let cursor = UiCursorState::centered(1280, 720);
 
         runtime.host.client_state = UiClientState {
@@ -12960,8 +12856,8 @@ mod tests {
         renderer.set_color(Some([0.0, 0.0, 0.0, 1.0]));
         renderer.draw_stretch_pic(0.0, 0.0, 1280.0, 720.0, 0.0, 0.0, 0.0, 0.0, white);
         renderer.set_color(None);
-        ensure_ui_shaders(&runtime, &mut renderer, &mut ui_shaders);
-        draw_ui_layer(&runtime, &ui_shaders, white, &cursor, &mut renderer);
+        ensure_ui_assets(&runtime, &mut renderer, &mut ui_assets);
+        draw_ui_layer(&runtime, &ui_assets, white, &cursor, &mut renderer);
         let _ = renderer.end_frame();
 
         let stats = renderer.last_frame_stats();

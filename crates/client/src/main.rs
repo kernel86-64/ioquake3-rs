@@ -27,6 +27,7 @@ mod pak_downloader;
 mod platform;
 mod scoreboard;
 mod server_browser;
+mod ui_3d_scene;
 mod view_bob;
 mod weapon_select;
 mod weapons;

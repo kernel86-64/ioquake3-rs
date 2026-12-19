@@ -15,7 +15,119 @@ use ioq3_qcommon::vm::{Vm, VmError};
 use crate::server_browser::{
     DEFAULT_MAX_PING_MS, ServerBrowserState, ServerVisibility, StatusBufferMode,
 };
+use crate::ui_md3::UiMd3Data;
 use crate::ui_pc::{PC_TOKEN_STRUCT_SIZE, UiPrecompiler};
+
+/// Byte size of authentic ioquake3 `refEntity_t` (`code/renderercommon/tr_types.h`).
+pub const REFENTITY_STRUCT_SIZE: usize = 140;
+/// Byte size of authentic ioquake3 `refdef_t` (`code/renderercommon/tr_types.h`).
+pub const REFDEF_STRUCT_SIZE: usize = 368;
+/// Byte size of authentic ioquake3 `orientation_t` (`code/qcommon/q_shared.h`).
+pub const ORIENTATION_STRUCT_SIZE: usize = 48;
+
+const IDENTITY_AXIS: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// Captured `UI_R_ADDREFENTITYTOSCENE` (`refEntity_t`) entity descriptor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiRefEntity {
+    pub re_type: i32,
+    pub renderfx: i32,
+    pub h_model: i32,
+    pub lighting_origin: [f32; 3],
+    pub shadow_plane: f32,
+    pub axis: [[f32; 3]; 3],
+    pub non_normalized_axes: bool,
+    pub origin: [f32; 3],
+    pub frame: i32,
+    pub oldorigin: [f32; 3],
+    pub oldframe: i32,
+    pub backlerp: f32,
+    pub skin_num: i32,
+    pub custom_skin: i32,
+    pub custom_shader: i32,
+    pub shader_rgba: [u8; 4],
+    pub shader_tex_coord: [f32; 2],
+    pub shader_time: f32,
+    pub radius: f32,
+    pub rotation: f32,
+}
+
+impl Default for UiRefEntity {
+    fn default() -> Self {
+        Self {
+            re_type: 0,
+            renderfx: 0,
+            h_model: 0,
+            lighting_origin: [0.0; 3],
+            shadow_plane: 0.0,
+            axis: IDENTITY_AXIS,
+            non_normalized_axes: false,
+            origin: [0.0; 3],
+            frame: 0,
+            oldorigin: [0.0; 3],
+            oldframe: 0,
+            backlerp: 0.0,
+            skin_num: 0,
+            custom_skin: 0,
+            custom_shader: 0,
+            shader_rgba: [0; 4],
+            shader_tex_coord: [0.0; 2],
+            shader_time: 0.0,
+            radius: 0.0,
+            rotation: 0.0,
+        }
+    }
+}
+
+/// Captured `UI_R_RENDERSCENE` (`refdef_t`) view definition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiRefDef {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub fov_x: f32,
+    pub fov_y: f32,
+    pub vieworg: [f32; 3],
+    pub viewaxis: [[f32; 3]; 3],
+    pub time: i32,
+    pub rdflags: i32,
+}
+
+impl Default for UiRefDef {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+            fov_x: 90.0,
+            fov_y: 73.739_79,
+            vieworg: [0.0; 3],
+            viewaxis: IDENTITY_AXIS,
+            time: 0,
+            rdflags: 0,
+        }
+    }
+}
+
+/// Captured `UI_R_ADDLIGHTTOSCENE` dynamic light inside a UI 3D scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiSceneLight {
+    pub origin: [f32; 3],
+    pub intensity: f32,
+    pub rgb: [f32; 3],
+}
+
+/// Captured `UI_R_RENDERSCENE` 3D scene emitted during `UI_REFRESH`, interleaved
+/// with `UiVmHost::draws` at `draw_order_index`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRenderSceneCmd {
+    pub refdef: UiRefDef,
+    pub entities: Vec<UiRefEntity>,
+    pub lights: Vec<UiSceneLight>,
+    pub draw_order_index: usize,
+}
 
 /// Captured `UI_R_DrawStretchPic` call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -336,14 +448,6 @@ pub struct UiScenePoly {
     pub verts: Vec<UiPolyVert>,
 }
 
-/// Captured dynamic light submission from `UI_R_ADDLIGHTTOSCENE` (syscall 24).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UiSceneLight {
-    pub origin: [f32; 3],
-    pub intensity: f32,
-    pub color: [f32; 3],
-}
-
 /// Captured `UI_S_STARTBACKGROUNDTRACK` / `UI_S_STOPBACKGROUNDTRACK` syscall event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiBackgroundTrackEvent {
@@ -362,8 +466,10 @@ pub struct UiVmHost {
     pub shaders: Vec<String>,
     pub sounds: Vec<String>,
     pub models: Vec<String>,
+    pub skins: Vec<String>,
     pub fonts: Vec<String>,
     pub draws: Vec<DrawCall>,
+    pub scene_cmds: Vec<UiRenderSceneCmd>,
     pub render_scenes: usize,
     pub sounds_played: Vec<(i32, i32)>,
     pub catcher: i32,
@@ -395,7 +501,9 @@ pub struct UiVmHost {
     pending_background_tracks: Vec<UiBackgroundTrackEvent>,
     cinematics: [Option<UiCinematicSlot>; MAX_UI_CINEMATIC_HANDLES],
     precompiler: UiPrecompiler,
-    next_skin: i32,
+    pending_scene_entities: Vec<UiRefEntity>,
+    pending_scene_lights: Vec<UiSceneLight>,
+    model_md3_cache: Vec<Option<UiMd3Data>>,
     color: Option<[f32; 4]>,
     cdkey: String,
 }
@@ -497,6 +605,149 @@ fn write_bytes(image: &mut [u8], ptr: i32, mask: u32, data: &[u8]) {
 
 fn write_i32(image: &mut [u8], ptr: i32, mask: u32, value: i32) {
     write_bytes(image, ptr, mask, &value.to_ne_bytes());
+}
+
+fn read_i32_at(image: &[u8], offset: usize) -> Option<i32> {
+    let bytes = image.get(offset..offset.checked_add(4)?)?;
+    Some(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_f32_at(image: &[u8], offset: usize) -> Option<f32> {
+    let bytes = image.get(offset..offset.checked_add(4)?)?;
+    Some(f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_vec3(image: &[u8], ptr: i32, mask: u32) -> Option<[f32; 3]> {
+    if ptr == 0 {
+        return None;
+    }
+    let base = masked(ptr, mask);
+    Some([
+        read_f32_at(image, base)?,
+        read_f32_at(image, base.checked_add(4)?)?,
+        read_f32_at(image, base.checked_add(8)?)?,
+    ])
+}
+
+fn write_f32_at(image: &mut [u8], offset: usize, value: f32) {
+    if let Some(dst) = image.get_mut(offset..offset.saturating_add(4)) {
+        dst.copy_from_slice(&value.to_ne_bytes());
+    }
+}
+
+fn write_vec3_at(image: &mut [u8], offset: usize, vec: [f32; 3]) {
+    write_f32_at(image, offset, vec[0]);
+    write_f32_at(image, offset.saturating_add(4), vec[1]);
+    write_f32_at(image, offset.saturating_add(8), vec[2]);
+}
+
+fn write_vec3(image: &mut [u8], ptr: i32, mask: u32, vec: [f32; 3]) {
+    if ptr == 0 {
+        return;
+    }
+    let base = masked(ptr, mask);
+    if image.get(base..base.saturating_add(12)).is_some() {
+        write_vec3_at(image, base, vec);
+    }
+}
+
+fn write_orientation(image: &mut [u8], ptr: i32, mask: u32, origin: [f32; 3], axis: [[f32; 3]; 3]) {
+    if ptr == 0 {
+        return;
+    }
+    let base = masked(ptr, mask);
+    if image
+        .get(base..base.saturating_add(ORIENTATION_STRUCT_SIZE))
+        .is_none()
+    {
+        return;
+    }
+    write_vec3_at(image, base, origin);
+    for (row_idx, row) in axis.iter().enumerate() {
+        write_vec3_at(image, base + 12 + row_idx * 12, *row);
+    }
+}
+
+fn read_ui_ref_entity(image: &[u8], ptr: i32, mask: u32) -> Option<UiRefEntity> {
+    if ptr == 0 {
+        return None;
+    }
+    let base = masked(ptr, mask);
+    image.get(base..base.checked_add(REFENTITY_STRUCT_SIZE)?)?;
+    let mut axis = [[0.0_f32; 3]; 3];
+    for (row_idx, row) in axis.iter_mut().enumerate() {
+        for (col_idx, slot) in row.iter_mut().enumerate() {
+            *slot = read_f32_at(image, base + 28 + (row_idx * 3 + col_idx) * 4)?;
+        }
+    }
+    let rgba = image.get(base + 116..base + 120)?;
+    Some(UiRefEntity {
+        re_type: read_i32_at(image, base)?,
+        renderfx: read_i32_at(image, base + 4)?,
+        h_model: read_i32_at(image, base + 8)?,
+        lighting_origin: [
+            read_f32_at(image, base + 12)?,
+            read_f32_at(image, base + 16)?,
+            read_f32_at(image, base + 20)?,
+        ],
+        shadow_plane: read_f32_at(image, base + 24)?,
+        axis,
+        non_normalized_axes: read_i32_at(image, base + 64)? != 0,
+        origin: [
+            read_f32_at(image, base + 68)?,
+            read_f32_at(image, base + 72)?,
+            read_f32_at(image, base + 76)?,
+        ],
+        frame: read_i32_at(image, base + 80)?,
+        oldorigin: [
+            read_f32_at(image, base + 84)?,
+            read_f32_at(image, base + 88)?,
+            read_f32_at(image, base + 92)?,
+        ],
+        oldframe: read_i32_at(image, base + 96)?,
+        backlerp: read_f32_at(image, base + 100)?,
+        skin_num: read_i32_at(image, base + 104)?,
+        custom_skin: read_i32_at(image, base + 108)?,
+        custom_shader: read_i32_at(image, base + 112)?,
+        shader_rgba: [rgba[0], rgba[1], rgba[2], rgba[3]],
+        shader_tex_coord: [
+            read_f32_at(image, base + 120)?,
+            read_f32_at(image, base + 124)?,
+        ],
+        shader_time: read_f32_at(image, base + 128)?,
+        radius: read_f32_at(image, base + 132)?,
+        rotation: read_f32_at(image, base + 136)?,
+    })
+}
+
+fn read_ui_ref_def(image: &[u8], ptr: i32, mask: u32) -> Option<UiRefDef> {
+    if ptr == 0 {
+        return None;
+    }
+    let base = masked(ptr, mask);
+    image.get(base..base.checked_add(REFDEF_STRUCT_SIZE)?)?;
+    let mut viewaxis = [[0.0_f32; 3]; 3];
+    for (row_idx, row) in viewaxis.iter_mut().enumerate() {
+        for (col_idx, slot) in row.iter_mut().enumerate() {
+            *slot = read_f32_at(image, base + 36 + (row_idx * 3 + col_idx) * 4)?;
+        }
+    }
+    Some(UiRefDef {
+        x: read_i32_at(image, base)?,
+        y: read_i32_at(image, base + 4)?,
+        width: read_i32_at(image, base + 8)?,
+        height: read_i32_at(image, base + 12)?,
+        fov_x: read_f32_at(image, base + 16)?,
+        fov_y: read_f32_at(image, base + 20)?,
+        vieworg: [
+            read_f32_at(image, base + 24)?,
+            read_f32_at(image, base + 28)?,
+            read_f32_at(image, base + 32)?,
+        ],
+        viewaxis,
+        time: read_i32_at(image, base + 72)?,
+        rdflags: read_i32_at(image, base + 76)?,
+    })
 }
 
 fn write_str(image: &mut [u8], ptr: i32, mask: u32, cap: i32, text: &str) {
@@ -937,7 +1188,6 @@ impl UiVmHost {
             next_cvar_handle: 1,
             next_file_handle: 1,
             next_shader: 1,
-            next_skin: 1,
             cdkey: "2222222222222222".to_string(),
             ..Self::default()
         };
@@ -1015,6 +1265,39 @@ impl UiVmHost {
     pub fn model_name(&self, handle: i32) -> Option<&str> {
         let index = usize::try_from(handle.checked_sub(1)?).ok()?;
         self.models.get(index).map(String::as_str)
+    }
+
+    /// Return the registered skin path for a 1-based VM `qhandle_t`.
+    #[must_use]
+    pub fn skin_name(&self, handle: i32) -> Option<&str> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        self.skins.get(index).map(String::as_str)
+    }
+
+    /// Clear all per-frame 2D draw calls and 3D scene commands emitted by `ui.qvm`.
+    pub fn clear_frame_draws(&mut self) {
+        self.draws.clear();
+        self.scene_cmds.clear();
+        self.pending_scene_entities.clear();
+        self.pending_scene_lights.clear();
+        self.entity_model = None;
+    }
+
+    fn ensure_model_md3(&mut self, handle: i32, paks: Option<&PakSet>) -> Option<&UiMd3Data> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        if index >= self.models.len() {
+            return None;
+        }
+        if self.model_md3_cache.len() < self.models.len() {
+            self.model_md3_cache.resize(self.models.len(), None);
+        }
+        if self.model_md3_cache[index].is_none()
+            && let Some(set) = paks
+            && let Some(bytes) = set.read_file(&self.models[index]).ok().flatten()
+        {
+            self.model_md3_cache[index] = UiMd3Data::parse(&bytes);
+        }
+        self.model_md3_cache[index].as_ref()
     }
 
     /// Synchronize a single key binding from the client keybind table into the UI VM
@@ -1251,11 +1534,13 @@ impl UiVmHost {
         ) else {
             return;
         };
-        self.scene_lights.push(UiSceneLight {
+        let light = UiSceneLight {
             origin: [ox, oy, oz],
             intensity: bits_f32(parms[2]),
-            color: [bits_f32(parms[3]), bits_f32(parms[4]), bits_f32(parms[5])],
-        });
+            rgb: [bits_f32(parms[3]), bits_f32(parms[4]), bits_f32(parms[5])],
+        };
+        self.scene_lights.push(light);
+        self.pending_scene_lights.push(light);
     }
 
     fn cin_play(
@@ -1410,15 +1695,14 @@ impl UiVmHost {
             2 => self.time_ms,
             21 => {
                 self.entity_model = None;
+                self.pending_scene_entities.clear();
+                self.pending_scene_lights.clear();
                 0
             }
             22 => {
-                if parms[1] != 0 {
-                    let base = masked(parms[1], mask);
-                    if let Some(bytes) = image.get(base + 8..base + 12) {
-                        let handle = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                        self.entity_model = Some(handle);
-                    }
+                if let Some(ent) = read_ui_ref_entity(image, parms[1], mask) {
+                    self.entity_model = Some(ent.h_model);
+                    self.pending_scene_entities.push(ent);
                 }
                 0
             }
@@ -1432,7 +1716,7 @@ impl UiVmHost {
                 self.add_light_to_scene(parms, image, mask);
                 0
             }
-            28 | 56 | 71 | 72 | 87 | 88 => 0,
+            28 | 71 | 72 | 87 | 88 => 0,
             // UI_FS_GETFILELIST (17): list files in `dir` matching `extension` into NUL-separated
             // `listbuf`, or `$modlist` pairs (`dir\0description\0`) matching `FS_GetModList`.
             17 => {
@@ -1755,14 +2039,44 @@ impl UiVmHost {
                 {
                     return i32::try_from(pos.saturating_add(1)).unwrap_or(i32::MAX);
                 }
+                let md3_data = if let Some(set) = paks {
+                    let Some(bytes) = set.read_file(&name).ok().flatten() else {
+                        return 0;
+                    };
+                    UiMd3Data::parse(&bytes)
+                } else {
+                    None
+                };
                 self.models.push(name);
+                if self.model_md3_cache.len() + 1 < self.models.len() {
+                    self.model_md3_cache
+                        .resize(self.models.len().saturating_sub(1), None);
+                }
+                self.model_md3_cache.push(md3_data);
                 i32::try_from(self.models.len()).unwrap_or(i32::MAX)
             }
-            // UI_R_REGISTERSKIN (19): separate handle namespace from `self.models`.
+            // UI_R_REGISTERSKIN (19): deduplicate by normalized path into `self.skins`
+            // (separate 1-based handle namespace from `self.models`).
             19 => {
-                let h = self.next_skin;
-                self.next_skin = self.next_skin.saturating_add(1);
-                h
+                let name = read_cstr(image, parms[1], mask);
+                if name.is_empty() {
+                    return 0;
+                }
+                let key = normalize_sound_key(&name);
+                if let Some(pos) = self
+                    .skins
+                    .iter()
+                    .position(|existing| normalize_sound_key(existing) == key)
+                {
+                    return i32::try_from(pos.saturating_add(1)).unwrap_or(i32::MAX);
+                }
+                if let Some(set) = paks
+                    && !set.contains_file(&name)
+                {
+                    return 0;
+                }
+                self.skins.push(name);
+                i32::try_from(self.skins.len()).unwrap_or(i32::MAX)
             }
             20 => {
                 let name = read_cstr(image, parms[1], mask);
@@ -1773,6 +2087,14 @@ impl UiVmHost {
             }
             25 => {
                 self.render_scenes += 1;
+                if let Some(refdef) = read_ui_ref_def(image, parms[1], mask) {
+                    self.scene_cmds.push(UiRenderSceneCmd {
+                        refdef,
+                        entities: self.pending_scene_entities.clone(),
+                        lights: self.pending_scene_lights.clone(),
+                        draw_order_index: self.draws.len(),
+                    });
+                }
                 0
             }
             26 => {
@@ -1809,6 +2131,21 @@ impl UiVmHost {
                     color: self.color.unwrap_or([1.0; 4]),
                 });
                 0
+            }
+            // UI_CM_LERPTAG (29): interpolate an MD3 attachment tag for UI player models.
+            29 => {
+                let tag_name = read_cstr(image, parms[6], mask);
+                let frac = bits_f32(parms[5]);
+                if let Some((origin, axis)) = self
+                    .ensure_model_md3(parms[2], paks)
+                    .and_then(|md3| md3.lerp_tag(parms[3], parms[4], frac, &tag_name))
+                {
+                    write_orientation(image, parms[1], mask, origin, axis);
+                    1
+                } else {
+                    write_orientation(image, parms[1], mask, [0.0; 3], IDENTITY_AXIS);
+                    0
+                }
             }
             31 => {
                 if parms[1] == 0 {
@@ -1932,6 +2269,15 @@ impl UiVmHost {
             55 => {
                 let name = read_cstr(image, parms[1], mask);
                 self.fonts.push(name);
+                0
+            }
+            // UI_R_MODELBOUNDS (56): return frame-0 MD3 bounding box `(mins, maxs)`.
+            56 => {
+                let (mins, maxs) = self
+                    .ensure_model_md3(parms[1], paks)
+                    .map_or(([0.0; 3], [0.0; 3]), UiMd3Data::model_bounds);
+                write_vec3(image, parms[2], mask, mins);
+                write_vec3(image, parms[3], mask, maxs);
                 0
             }
             // UI_PC_ADD_GLOBAL_DEFINE (57)
@@ -2152,8 +2498,7 @@ impl<'a> UiVmRuntime<'a> {
     ///
     /// Returns [`VmError`] from QVM execution.
     pub fn refresh(&mut self, realtime: i32) -> Result<i32, VmError> {
-        self.host.draws.clear();
-        self.host.entity_model = None;
+        self.host.clear_frame_draws();
         let mut args = [0_i32; 12];
         args[0] = realtime;
         self.call(5, &args)
@@ -2269,8 +2614,7 @@ impl<'a> UiVmRuntime<'a> {
         reason = "mirrors authentic ioquake3 UI_DrawConnectScreen(qboolean overlay)"
     )]
     pub fn draw_connect_screen(&mut self, overlay: bool) -> Result<i32, VmError> {
-        self.host.draws.clear();
-        self.host.entity_model = None;
+        self.host.clear_frame_draws();
         let mut args = [0_i32; 12];
         args[0] = i32::from(overlay);
         self.call(9, &args)
@@ -3770,7 +4114,12 @@ mod tests {
 
         // 2. Simulate visiting menus that register skins, entering an online server
         //    (`UIMENU_NONE` -> `UIMENU_INGAME`), then returning to `UIMENU_MAIN`.
-        runtime.host.next_skin = runtime.host.next_skin.saturating_add(10);
+        for idx in 0..10 {
+            runtime
+                .host
+                .skins
+                .push(format!("models/players/sarge/head_skin{idx}.skin"));
+        }
         assert_eq!(runtime.set_active_menu(0), Ok(0));
         runtime.host.client_state.conn_state = UiConnState::Active;
         assert_eq!(runtime.set_active_menu(2), Ok(0));
@@ -4354,7 +4703,7 @@ mod tests {
             vec![UiSceneLight {
                 origin: [10.0, -20.0, 30.5],
                 intensity: 250.0,
-                color: [1.0, 0.5, 0.25],
+                rgb: [1.0, 0.5, 0.25],
             }],
             "scene light matches exact origin, intensity, and RGB"
         );
@@ -4511,5 +4860,277 @@ mod tests {
         assert_eq!(read_cstr(&image, 1024 + 5, mask), "Challenge ProMode Arena");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn put_ne_i32(buf: &mut [u8], off: usize, val: i32) {
+        buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    fn put_ne_f32(buf: &mut [u8], off: usize, val: f32) {
+        buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    fn write_test_ref_entity(
+        image: &mut [u8],
+        ent_base: usize,
+        h_model: i32,
+        h_skin: i32,
+        h_shader: i32,
+    ) {
+        put_ne_i32(image, ent_base, 0); // reType = RT_MODEL
+        put_ne_i32(image, ent_base + 4, 0x00c0); // RF_LIGHTING_ORIGIN | RF_NOSHADOW
+        put_ne_i32(image, ent_base + 8, h_model);
+        put_ne_f32(image, ent_base + 12, 80.0); // lightingOrigin.x
+        put_ne_f32(image, ent_base + 24, 1.5); // shadowPlane
+        put_ne_f32(image, ent_base + 32, 1.0); // axis[0][1]
+        put_ne_f32(image, ent_base + 40, -1.0); // axis[1][0]
+        put_ne_f32(image, ent_base + 60, 1.0); // axis[2][2]
+        put_ne_i32(image, ent_base + 64, 1); // nonNormalizedAxes
+        put_ne_f32(image, ent_base + 68, 95.0); // origin.x
+        put_ne_f32(image, ent_base + 72, 2.0); // origin.y
+        put_ne_f32(image, ent_base + 76, -4.0); // origin.z
+        put_ne_i32(image, ent_base + 80, 14); // frame
+        put_ne_f32(image, ent_base + 84, 94.0); // oldorigin.x
+        put_ne_i32(image, ent_base + 96, 13); // oldframe
+        put_ne_f32(image, ent_base + 100, 0.25); // backlerp
+        put_ne_i32(image, ent_base + 104, 2); // skinNum
+        put_ne_i32(image, ent_base + 108, h_skin); // customSkin
+        put_ne_i32(image, ent_base + 112, h_shader); // customShader
+        image[ent_base + 116..ent_base + 120].copy_from_slice(&[255, 128, 64, 200]);
+        put_ne_f32(image, ent_base + 120, 0.5); // shaderTexCoord[0]
+        put_ne_f32(image, ent_base + 124, 0.75); // shaderTexCoord[1]
+        put_ne_f32(image, ent_base + 128, 3.5); // shaderTime
+        put_ne_f32(image, ent_base + 132, 10.0); // radius
+        put_ne_f32(image, ent_base + 136, 45.0); // rotation
+    }
+
+    fn write_test_ref_def(image: &mut [u8], rd_base: usize) {
+        put_ne_i32(image, rd_base, 400);
+        put_ne_i32(image, rd_base + 4, 72);
+        put_ne_i32(image, rd_base + 8, 240);
+        put_ne_i32(image, rd_base + 12, 360);
+        put_ne_f32(image, rd_base + 16, 33.0);
+        put_ne_f32(image, rd_base + 20, 48.0);
+        put_ne_f32(image, rd_base + 24, 1.0);
+        put_ne_f32(image, rd_base + 36, 1.0);
+        put_ne_f32(image, rd_base + 52, 1.0);
+        put_ne_f32(image, rd_base + 68, 1.0);
+        put_ne_i32(image, rd_base + 72, 4200);
+        put_ne_i32(image, rd_base + 76, 1); // RDF_NOWORLDMODEL
+    }
+
+    #[test]
+    fn scene_syscalls_capture_full_refdef_refentity_lights_skins_and_draw_order() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 4096];
+        let mask = 0xfff_u32;
+
+        // Register model + deduplicated skin (separate 1-based namespaces).
+        let model_ptr = write_test_cstr(&mut image, 64, "models/players/sarge/lower.md3");
+        let skin_ptr = write_test_cstr(&mut image, 128, "models/players/sarge/lower_default.skin");
+        let skin_dup_ptr = write_test_cstr(
+            &mut image,
+            192,
+            "MODELS\\PLAYERS\\SARGE\\LOWER_DEFAULT.SKIN",
+        );
+        let shader_ptr = write_test_cstr(&mut image, 256, "menuback");
+
+        let h_model = call_sys(&mut host, &mut image, mask, &[18, model_ptr]);
+        let h_skin = call_sys(&mut host, &mut image, mask, &[19, skin_ptr]);
+        let h_skin_dup = call_sys(&mut host, &mut image, mask, &[19, skin_dup_ptr]);
+        let h_shader = call_sys(&mut host, &mut image, mask, &[20, shader_ptr]);
+        assert_eq!(h_model, 1, "first model handle must be 1");
+        assert_eq!(h_skin, 1, "first skin handle must be 1");
+        assert_eq!(h_skin_dup, 1, "duplicate skin path must return same handle");
+        assert_eq!(
+            host.skin_name(h_skin),
+            Some("models/players/sarge/lower_default.skin"),
+            "skin_name must resolve 1-based skin handle"
+        );
+        assert_eq!(host.skin_name(0), None, "handle 0 is invalid");
+
+        // Emit one 2D draw before the 3D scene to verify `draw_order_index == 1`.
+        let _ = call_sys(
+            &mut host,
+            &mut image,
+            mask,
+            &[
+                27,
+                f32_bits(0.0),
+                f32_bits(0.0),
+                f32_bits(640.0),
+                f32_bits(480.0),
+                f32_bits(0.0),
+                f32_bits(0.0),
+                f32_bits(1.0),
+                f32_bits(1.0),
+                h_shader,
+            ],
+        );
+
+        // Clear scene, populate a full `refEntity_t` at offset 512, add a light, and render.
+        let _ = call_sys(&mut host, &mut image, mask, &[21]);
+        write_test_ref_entity(&mut image, 512, h_model, h_skin, h_shader);
+        let _ = call_sys(&mut host, &mut image, mask, &[22, 512]);
+
+        let light_base = 768_usize;
+        put_ne_f32(&mut image, light_base, -10.0);
+        put_ne_f32(&mut image, light_base + 4, 100.0);
+        put_ne_f32(&mut image, light_base + 8, 96.0);
+        let _ = call_sys(
+            &mut host,
+            &mut image,
+            mask,
+            &[
+                24,
+                768,
+                f32_bits(500.0),
+                f32_bits(1.0),
+                f32_bits(0.5),
+                f32_bits(0.25),
+            ],
+        );
+
+        write_test_ref_def(&mut image, 1024);
+        let _ = call_sys(&mut host, &mut image, mask, &[25, 1024]);
+
+        assert_eq!(host.entity_model, Some(h_model), "entity_model preserved");
+        assert_eq!(host.scene_cmds.len(), 1, "one scene cmd captured");
+        let cmd = &host.scene_cmds[0];
+        assert_eq!(cmd.draw_order_index, 1, "scene interleaved after draw 0");
+        assert_eq!(
+            (
+                cmd.refdef.x,
+                cmd.refdef.y,
+                cmd.refdef.width,
+                cmd.refdef.height
+            ),
+            (400, 72, 240, 360),
+            "refdef viewport captured"
+        );
+        assert_eq!(cmd.refdef.time, 4200, "refdef time captured");
+        assert_eq!(cmd.refdef.rdflags, 1, "refdef rdflags captured");
+        assert_eq!(cmd.entities.len(), 1, "one entity captured");
+        let ent = &cmd.entities[0];
+        assert_eq!(ent.h_model, h_model, "entity h_model");
+        assert_eq!(ent.custom_skin, h_skin, "entity custom_skin");
+        assert_eq!(ent.origin, [95.0, 2.0, -4.0], "entity origin");
+        assert_eq!(ent.frame, 14, "entity frame");
+        assert_eq!(ent.oldframe, 13, "entity oldframe");
+        assert!((ent.backlerp - 0.25).abs() < 1e-6, "entity backlerp");
+        assert_eq!(ent.shader_rgba, [255, 128, 64, 200], "entity shader_rgba");
+        assert_eq!(cmd.lights.len(), 1, "one light captured");
+        assert_eq!(cmd.lights[0].origin, [-10.0, 100.0, 96.0], "light origin");
+    }
+
+    #[test]
+    fn real_ui_qvm_lerp_tag_model_bounds_and_player_settings_3d_scene() {
+        let Some(mut runtime) = open_real_ui_qvm_for_connect_test() else {
+            return;
+        };
+
+        // 1. Direct verification of UI_R_MODELBOUNDS (56) and UI_CM_LERPTAG (29) on sarge lower.md3.
+        let paks = runtime.paks.as_pak_set();
+        let mut scratch = vec![0_u8; 4096];
+        let mask = 0xfff_u32;
+        let model_ptr = write_test_cstr(&mut scratch, 64, "models/players/sarge/lower.md3");
+        let tag_ptr = write_test_cstr(&mut scratch, 128, "tag_torso");
+        let mut reg_parms = [0_i32; 16];
+        reg_parms[0] = 18;
+        reg_parms[1] = model_ptr;
+        let lower_handle = runtime
+            .host
+            .syscall(&mut reg_parms, &mut scratch, mask, Some(paks));
+        assert!(lower_handle > 0, "lower.md3 must register cleanly");
+
+        let mut bounds_parms = [0_i32; 16];
+        bounds_parms[0] = 56;
+        bounds_parms[1] = lower_handle;
+        bounds_parms[2] = 256;
+        bounds_parms[3] = 288;
+        let _ = runtime
+            .host
+            .syscall(&mut bounds_parms, &mut scratch, mask, Some(paks));
+        let mins = [
+            read_le_f32(&scratch, 256),
+            read_le_f32(&scratch, 260),
+            read_le_f32(&scratch, 264),
+        ];
+        let maxs = [
+            read_le_f32(&scratch, 288),
+            read_le_f32(&scratch, 292),
+            read_le_f32(&scratch, 296),
+        ];
+        assert!(
+            maxs[2] > mins[2],
+            "UI_R_MODELBOUNDS must populate non-empty MD3 bounds, got mins={mins:?} maxs={maxs:?}"
+        );
+
+        let mut lerp_parms = [0_i32; 16];
+        lerp_parms[0] = 29;
+        lerp_parms[1] = 512;
+        lerp_parms[2] = lower_handle;
+        lerp_parms[3] = 0;
+        lerp_parms[4] = 1;
+        lerp_parms[5] = f32_bits(0.5);
+        lerp_parms[6] = tag_ptr;
+        let found = runtime
+            .host
+            .syscall(&mut lerp_parms, &mut scratch, mask, Some(paks));
+        assert_eq!(found, 1, "UI_CM_LERPTAG must find tag_torso on lower.md3");
+        let axis_norm_sq = read_le_f32(&scratch, 524).powi(2)
+            + read_le_f32(&scratch, 528).powi(2)
+            + read_le_f32(&scratch, 532).powi(2);
+        assert!(
+            (axis_norm_sq - 1.0).abs() < 1e-3,
+            "UI_CM_LERPTAG axis[0] must be normalized, got norm^2={axis_norm_sq}"
+        );
+
+        // 2. Navigate real vm/ui.qvm: Main Menu -> Setup -> Player and inspect emitted 3D scene.
+        runtime.host.set_cvar_from_string("model", "sarge");
+        runtime.host.set_cvar_from_string("headmodel", "sarge");
+        assert_eq!(runtime.set_active_menu(1), Ok(0));
+        assert_eq!(runtime.refresh(1_000), Ok(0));
+        assert!(
+            !runtime.host.scene_cmds.is_empty(),
+            "Main Menu must emit banner5.md3 UiRenderSceneCmd"
+        );
+
+        for step in 0..2 {
+            assert_eq!(runtime.key_event(133, 1), Ok(0));
+            assert_eq!(runtime.key_event(133, 0), Ok(0));
+            assert_eq!(runtime.refresh(1_050 + step * 32), Ok(0));
+        }
+        assert_eq!(runtime.key_event(13, 1), Ok(0));
+        assert_eq!(runtime.key_event(13, 0), Ok(0));
+        assert_eq!(runtime.refresh(1_200), Ok(0));
+        assert_eq!(runtime.key_event(13, 1), Ok(0));
+        assert_eq!(runtime.key_event(13, 0), Ok(0));
+        assert_eq!(runtime.refresh(1_400), Ok(0));
+
+        assert!(
+            runtime.host.unhandled.is_empty(),
+            "Player Settings must have zero unhandled syscalls, got {:?}",
+            runtime.host.unhandled
+        );
+        assert!(
+            !runtime.host.scene_cmds.is_empty(),
+            "Player Settings must emit 3D player model scene"
+        );
+        let scene = &runtime.host.scene_cmds[0];
+        assert!(
+            scene.entities.len() >= 4,
+            "expected legs + torso + head + weapon entities, got {}",
+            scene.entities.len()
+        );
+        assert!(
+            scene
+                .entities
+                .iter()
+                .filter(|e| runtime.host.skin_name(e.custom_skin).is_some())
+                .count()
+                >= 3,
+            "legs, torso, and head must carry valid registered skin handles"
+        );
     }
 }
