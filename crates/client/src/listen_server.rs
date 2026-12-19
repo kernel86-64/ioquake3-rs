@@ -2714,4 +2714,257 @@ mod tests {
             }
         }
     }
+
+    fn connect_pmove_fixed_zero_test_pair(
+        bsp: &[u8],
+        name: &str,
+    ) -> (
+        ListenServer,
+        crate::mp_world::MpWorldClient,
+        ioq3_renderer::Q3Renderer<ioq3_renderer::gl_state::MockGl>,
+        i32,
+    ) {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+        use ioq3_cgame::cg_runtime::PredictionMode;
+        use ioq3_renderer::Q3Renderer;
+        use ioq3_renderer::gl_state::MockGl;
+
+        use crate::console::ConsoleState;
+        use crate::mp_world::{MpNetCvars, MpWorldClient, MpWorldConfig};
+        use crate::net_client::{BindScope, ClientUserInfo, NetSessionState, UdpClientSession};
+
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("sv_fps", "20");
+        console.set_cvar_external("pmove_fixed", "0");
+
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0;
+        let mut server = ListenServer::start(name, bsp, &cfg).expect("start pmove_fixed=0 server");
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+        let mut sim_ms = 500_i32;
+        let session = UdpClientSession::connect_addr(
+            addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            sim_ms,
+        )
+        .expect("connect");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        mp.set_net_cvars(MpNetCvars {
+            max_packets: 125,
+            packet_dup: 1,
+            time_nudge_ms: 0,
+            error_decay_ms: 100,
+            prediction_mode: PredictionMode::Enabled,
+        });
+        for step in 0..32_i32 {
+            let d = if step == 0 { 20 } else { 10 };
+            sim_ms += d;
+            let _ = server.poll_and_step(sim_ms, d).expect("hs");
+            let _ = mp.poll_incoming(sim_ms);
+            if mp.state() == NetSessionState::Active && !mp.is_ready_to_render_world() {
+                let _ = mp.push_local_usercmd(UserCmd::default(), sim_ms);
+            }
+            mp.flush_outgoing_packet(sim_ms);
+            if mp.is_ready_to_render_world() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            mp.pmove_params().0,
+            0,
+            "{name}: simulated internet server must advertise pmove_fixed=0"
+        );
+        (server, mp, renderer, sim_ms)
+    }
+
+    #[test]
+    fn pmove_fixed_zero_internet_server_high_fps_jump_bhop_and_live_mouse_look() {
+        use ioq3_server::sv_native_game::ServerGameBackend;
+
+        use crate::mp_world::MpFreelook;
+
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ioq3_qcommon::cm_load::ClipMap::load(&bsp).expect("parse clipmap");
+
+        // 1. Single-jump parity at 144 FPS (7ms), 500 FPS (2ms), and 1000 FPS (1ms) on a
+        //    `pmove_fixed 0` internet server: decoupled 125 Hz UserCmd cadence preserves
+        //    exact Q3A ~48.5u jump height and ~712ms hang time without fast-fall or double-jump.
+        for &(label, dt_ms) in &[("144fps", 7_i32), ("500fps", 2_i32), ("1000fps", 1_i32)] {
+            let (mut server, mut mp, mut renderer, mut sim_ms) =
+                connect_pmove_fixed_zero_test_pair(&bsp, "inet_jump");
+            let start_ms = sim_ms;
+            let mut metrics = JumpParityMetrics {
+                max_z: f32::NEG_INFINITY,
+                was_grounded: true,
+                ..JumpParityMetrics::default()
+            };
+            let mut live_yaws = Vec::new();
+
+            while sim_ms - start_ms < 2_200 {
+                sim_ms += dt_ms;
+                let elapsed = sim_ms - start_ms;
+                let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv");
+                let _ = mp.poll_incoming(sim_ms);
+                if (100..150).contains(&elapsed) {
+                    mp.apply_mouse_look(-5, 0, 5.0, 0.022, 0.022, MpFreelook::Enabled);
+                }
+                let cmd = UserCmd {
+                    angles: mp.viewangles_shorts(),
+                    forward_move: 127,
+                    up_move: if (300..360).contains(&elapsed) {
+                        127
+                    } else {
+                        0
+                    },
+                    ..UserCmd::default()
+                };
+                let _ = mp.push_local_usercmd(cmd, sim_ms);
+                mp.flush_outgoing_packet(sim_ms);
+                let _ = server.poll_and_step(sim_ms, 0).expect("sv0");
+                let sv_ps = server
+                    .runner
+                    .server()
+                    .game()
+                    .player_state(0)
+                    .copied()
+                    .expect("sv ps");
+                let (pf, pm) = mp.pmove_params();
+                let mut predictor =
+                    |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                     c: &UserCmd,
+                     clip: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                        run_pmove_step(ps, c, clip, pf, pm);
+                    };
+                let _ = mp.render_world_predicted(sim_ms, &clip_map, &mut predictor, &mut renderer);
+                if (100..150).contains(&elapsed)
+                    && let Some(ps) = mp.cgame().last_predicted_ps
+                {
+                    live_yaws.push(ps.viewangles[1]);
+                }
+                metrics.observe(elapsed, &mp, &sv_ps);
+            }
+
+            // Every physics UserCmd emitted into `cmd_history` must step by exact 8ms (125 Hz).
+            let cmds = mp.usercmd_history();
+            assert!(cmds.len() >= 100);
+            for pair in cmds.windows(2).skip(4) {
+                let step = pair[1].server_time - pair[0].server_time;
+                assert_eq!(
+                    step, 8,
+                    "{label}: decoupled UserCmd cadence must emit pure 8ms steps on pmove_fixed=0 (got {step})"
+                );
+            }
+            mp.disconnect();
+
+            let hang_ms = metrics.jump_land_ms.unwrap_or(0) - metrics.jump_takeoff_ms.unwrap_or(0);
+            assert_eq!(
+                metrics.jump_air_transitions, 1,
+                "{label} (pmove_fixed=0): single Space press must trigger exactly 1 jump"
+            );
+            assert!(
+                (45.0..=52.0).contains(&metrics.max_z),
+                "{label} (pmove_fixed=0): jump apex must match 125 Hz Q3A ~48.5u (got {:.2})",
+                metrics.max_z
+            );
+            assert!(
+                (650..=780).contains(&hang_ms),
+                "{label} (pmove_fixed=0): jump hang time must match 125 Hz Q3A ~712ms (got {hang_ms}ms)"
+            );
+            let yaw_steps = live_yaws
+                .windows(2)
+                .filter(|w| (w[1] - w[0]).abs() > 0.1)
+                .count();
+            assert!(
+                yaw_steps * 10 >= live_yaws.len() * 8,
+                "{label}: mouse look must update smoothly on every display frame between 8ms physics ticks ({yaw_steps}/{})",
+                live_yaws.len()
+            );
+        }
+    }
+
+    #[test]
+    fn pmove_fixed_zero_internet_server_1000fps_bhop_accelerates_above_650() {
+        use ioq3_cgame::cl_input::angle_to_short;
+        use ioq3_game::bg_pmove::ENTITYNUM_NONE;
+
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ioq3_qcommon::cm_load::ClipMap::load(&bsp).expect("parse clipmap");
+        let (mut server, mut mp, mut renderer, mut sim_ms) =
+            connect_pmove_fixed_zero_test_pair(&bsp, "inet_bhop_1000fps");
+        let dt_ms = 1_i32;
+        let start_ms = sim_ms;
+        let mut was_grounded = true;
+        let mut side = -1.0_f32;
+        let mut jumps = 0_u32;
+        let mut max_speed = 0.0_f32;
+        while sim_ms - start_ms < 5_000 {
+            sim_ms += dt_ms;
+            let elapsed = sim_ms - start_ms;
+            let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv");
+            let _ = mp.poll_incoming(sim_ms);
+            let cur_ps = mp
+                .cgame()
+                .last_predicted_ps
+                .or_else(|| mp.current_player_state().copied())
+                .expect("ps");
+            let grounded = cur_ps.ground_entity_num != ENTITYNUM_NONE;
+            if grounded && !was_grounded {
+                side = -side;
+            }
+            let want_jump = elapsed >= 200 && grounded;
+            let speed = cur_ps.velocity[0].hypot(cur_ps.velocity[1]);
+            let yaw = if elapsed < 200 || speed < 50.0 {
+                0.0
+            } else {
+                let vel_angle = cur_ps.velocity[1].atan2(cur_ps.velocity[0]);
+                let target_cos = ((320.0_f32 - 320.0_f32 * 0.008_f32) / speed).clamp(-0.99, 0.99);
+                let opt_delta = target_cos.acos() + 0.02_f32;
+                (vel_angle + side * opt_delta - side * std::f32::consts::FRAC_PI_4).to_degrees()
+            };
+            let _ = mp.push_local_usercmd(
+                UserCmd {
+                    angles: [0, angle_to_short(yaw), 0],
+                    forward_move: 127,
+                    right_move: if elapsed < 200 {
+                        0
+                    } else if side < 0.0 {
+                        127
+                    } else {
+                        -127
+                    },
+                    up_move: if want_jump { 127 } else { 0 },
+                    ..UserCmd::default()
+                },
+                sim_ms,
+            );
+            mp.flush_outgoing_packet(sim_ms);
+            let _ = server.poll_and_step(sim_ms, 0).expect("sv0");
+            let (pf, pm) = mp.pmove_params();
+            let mut predictor =
+                |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                 c: &UserCmd,
+                 clip: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                    run_pmove_step(ps, c, clip, pf, pm);
+                };
+            let _ = mp.render_world_predicted(sim_ms, &clip_map, &mut predictor, &mut renderer);
+            let pred_ps = mp.cgame().last_predicted_ps.expect("pred");
+            max_speed = max_speed.max(pred_ps.velocity[0].hypot(pred_ps.velocity[1]));
+            if was_grounded && pred_ps.ground_entity_num == ENTITYNUM_NONE {
+                jumps += 1;
+                if jumps >= 5 {
+                    break;
+                }
+            }
+            was_grounded = pred_ps.ground_entity_num != ENTITYNUM_NONE;
+        }
+        mp.disconnect();
+        assert!(
+            jumps >= 4 && max_speed > 650.0,
+            "1000 FPS bhop on pmove_fixed=0 internet server must accelerate > 650 u/s (jumps={jumps}, max_speed={max_speed:.1})"
+        );
+    }
 }

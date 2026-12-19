@@ -108,6 +108,25 @@ const MAX_PITCH_STEP_DEG: f32 = 90.0;
 /// Default `pmove_msec` value when `pmove_fixed` is enabled.
 const DEFAULT_PMOVE_MSEC: i32 = 8;
 
+/// Minimum physics `UserCmd` interval in milliseconds (`8 ms` = 125 Hz, Q3A's golden physics
+/// step). Decoupling `UserCmd` emission to `8 ms` while rendering & mouse look run at full
+/// display FPS (144–1000 FPS) preserves authentic Q3A gravity/bhop physics on `pmove_fixed 0`
+/// internet servers and prevents `MAX_PACKET_USERCMDS` (32) packet overflow.
+const USERCMD_PHYSICS_MSEC: i32 = 8;
+
+/// Transient button bits latched across skipped sub-8ms display frames so brief taps are
+/// never lost between 125 Hz physics `UserCmd` ticks (`BUTTON_ATTACK | BUTTON_USE_HOLDABLE | BUTTON_GESTURE`).
+const LATCHABLE_BUTTONS: i32 = 1 | 4 | 8;
+
+/// Edge-input latch carrying brief button/jump/weapon taps across sub-8ms display frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PendingCmdLatch {
+    buttons: i32,
+    jump_rising_edge: bool,
+    prev_raw_up_move: i8,
+    weapon: u8,
+}
+
 /// Maximum number of recent outgoing packet command watermarks retained for `cl_packetdup`.
 const OUT_PACKET_HISTORY: usize = 128;
 
@@ -380,6 +399,8 @@ pub(crate) struct MpWorldClient {
     /// Updated immediately every display frame from mouse input and never overwritten by
     /// 20 Hz server snapshots (`ps.delta_angles` handles teleports and respawns).
     viewangles: [f32; 3],
+    /// Edge-input latch for sub-8ms display frames between 125 Hz physics `UserCmd` ticks.
+    pending_latch: PendingCmdLatch,
     /// Monotonically increasing usercmd sequence counter (`cl.cmdNumber`).
     cmd_number: i32,
     /// Chronological `CMD_BACKUP` (64) ring buffer of local `UserCmd`s (`cl.cmds`).
@@ -443,6 +464,7 @@ impl MpWorldClient {
             pmove_fixed: 0,
             pmove_msec: DEFAULT_PMOVE_MSEC,
             viewangles: [0.0; 3],
+            pending_latch: PendingCmdLatch::default(),
             cmd_number: 0,
             cmd_history: Vec::with_capacity(LOCAL_CMD_HISTORY_CAP),
             cmd_history_nums: Vec::with_capacity(LOCAL_CMD_HISTORY_CAP),
@@ -522,6 +544,8 @@ impl MpWorldClient {
             let delta_pitch = (m_pitch * my).clamp(-MAX_PITCH_STEP_DEG, MAX_PITCH_STEP_DEG);
             self.viewangles[PITCH] = wrap_angle_signed_180(old_pitch + delta_pitch);
         }
+        self.cgame
+            .set_live_view_angles(Some(self.viewangles_shorts()));
     }
 
     /// Current client-owned local view angles `[PITCH, YAW, ROLL]` in degrees (`cl.viewangles`).
@@ -565,32 +589,62 @@ impl MpWorldClient {
     }
 
     /// Stamp `cmd.server_time` in the server's clock domain (`cl.serverTime`) and append it
-    /// to the `CMD_BACKUP` (64) ring buffer used for both client-side prediction and
-    /// `cl_packetdup` outgoing packet construction.
+    /// to the `CMD_BACKUP` ring buffer at a clean `<= 125 Hz` (`>= 8 ms`) physics cadence
+    /// while updating live camera viewangles on every display frame (144–1000 FPS).
     pub(crate) fn push_local_usercmd(&mut self, mut cmd: UserCmd, now_ms: i32) -> UserCmd {
         let cmd_time = self.ensure_server_time_for_frame(now_ms);
-        cmd.server_time = cmd_time;
         if cmd.weapon == 0 && self.selected_wp_id > 0 {
             cmd.weapon = self.selected_wp_id;
         }
+        self.cgame.set_live_view_angles(Some(cmd.angles));
 
-        // Never overwrite the first recorded command at a given `server_time` (it may already
-        // have been transmitted to the server or predicted locally — overwriting it would erase
-        // a 1-frame jump press/release and desync client vs server). If multiple ultra-high-FPS
-        // frames share the same `server_time`, keep the executed first entry intact and update
-        // only a single trailing unexecuted duplicate so viewangles stay live without overflowing
-        // `CMD_BACKUP`.
-        if let Some(last) = self.cmd_history.last()
-            && last.server_time == cmd.server_time
-        {
-            let len = self.cmd_history.len();
-            if len >= 2
-                && self.cmd_history[len - 2].server_time == cmd.server_time
-                && let Some(trailing_dup) = self.cmd_history.last_mut()
-            {
-                *trailing_dup = cmd;
+        let is_jump_rising = cmd.up_move > 0 && self.pending_latch.prev_raw_up_move <= 0;
+        self.pending_latch.prev_raw_up_move = cmd.up_move;
+
+        if let Some(&last_cmd) = self.cmd_history.last() {
+            let elapsed = cmd_time.wrapping_sub(last_cmd.server_time);
+            let high_fps_decouple = self.last_frame_dt_ms < USERCMD_PHYSICS_MSEC;
+            if elapsed == 0 || (high_fps_decouple && (0..USERCMD_PHYSICS_MSEC).contains(&elapsed)) {
+                // Sub-125 Hz display frame (144..1000 FPS) or stalled clock: latch transient edge
+                // inputs so brief taps are delivered cleanly on the next 8 ms tick without
+                // corrupting `pmove_fixed 0` server physics or overflowing `MAX_PACKET_USERCMDS` (32).
+                self.pending_latch.buttons |= cmd.buttons & LATCHABLE_BUTTONS;
+                if is_jump_rising {
+                    self.pending_latch.jump_rising_edge = true;
+                }
+                if cmd.weapon != 0 {
+                    self.pending_latch.weapon = cmd.weapon;
+                }
+                cmd.server_time = cmd_time;
                 return cmd;
             }
+
+            cmd.buttons |= self.pending_latch.buttons;
+            if self.pending_latch.jump_rising_edge && cmd.up_move <= 0 {
+                cmd.up_move = 127;
+            }
+            if cmd.weapon == 0 && self.pending_latch.weapon != 0 {
+                cmd.weapon = self.pending_latch.weapon;
+            }
+            self.pending_latch.buttons = 0;
+            self.pending_latch.jump_rising_edge = false;
+            self.pending_latch.weapon = 0;
+
+            // At >125 FPS (`last_frame_dt_ms < 8`, e.g. 144/165/240/333/500/1000 FPS), lock
+            // `cmd.server_time` onto an exact 8 ms grid (`last + 8`) so non-divisors like 144 FPS
+            // (7ms) or 165 FPS (6ms) emit pure `msec = 8` commands without 14ms/12ms aliasing.
+            cmd.server_time = if (USERCMD_PHYSICS_MSEC..USERCMD_PHYSICS_MSEC * 4).contains(&elapsed)
+                && self.last_frame_dt_ms < USERCMD_PHYSICS_MSEC
+            {
+                last_cmd.server_time.wrapping_add(USERCMD_PHYSICS_MSEC)
+            } else {
+                cmd_time
+            };
+        } else {
+            self.pending_latch.buttons = 0;
+            self.pending_latch.jump_rising_edge = false;
+            self.pending_latch.weapon = 0;
+            cmd.server_time = cmd_time;
         }
 
         self.cmd_number = self.cmd_number.wrapping_add(1);
@@ -701,7 +755,8 @@ impl MpWorldClient {
         }
 
         let batch = self.collect_outgoing_usercmds();
-        let should_send = urgent_send || !batch.is_empty() || msg_ack != self.last_acked_sequence;
+        let has_new_cmd = unsent_cmds > 0;
+        let should_send = urgent_send || has_new_cmd || msg_ack != self.last_acked_sequence;
         if !should_send {
             return;
         }
@@ -1298,6 +1353,7 @@ impl MpWorldClient {
                     if let Some(new_map) = extract_info_key(&value, b"mapname") {
                         self.record_map_if_changed(&new_map, events);
                     }
+                    self.refresh_pmove_params_from_configstrings();
                 } else if index == CS_MUSIC {
                     self.record_music_if_changed(&value, MusicChangeOrigin::ServerCommand, events);
                 } else if index == CS_SYSTEMINFO {
@@ -1363,6 +1419,12 @@ impl MpWorldClient {
     fn refresh_pmove_params_from_configstrings(&mut self) {
         self.pmove_fixed = 0;
         self.pmove_msec = DEFAULT_PMOVE_MSEC;
+        // Check `CS_SERVERINFO` as a fallback (used by some OSP/CPMA servers), then let
+        // authoritative `CS_SYSTEMINFO` override it when present.
+        if let Some(server_info) = self.cgame.configstrings.get(CS_SERVERINFO) {
+            let owned = server_info.to_owned();
+            self.update_pmove_params_from_sysinfo(&owned);
+        }
         if let Some(sys_info) = self.cgame.configstrings.get(CS_SYSTEMINFO) {
             let owned = sys_info.to_owned();
             self.update_pmove_params_from_sysinfo(&owned);
@@ -1823,6 +1885,8 @@ impl MpWorldClient {
         self.cgame
             .set_pmove_params(self.pmove_fixed, self.pmove_msec);
         self.viewangles = [0.0; 3];
+        self.pending_latch = PendingCmdLatch::default();
+        self.cgame.set_live_view_angles(None);
         self.cmd_number = 0;
         self.cmd_history.clear();
         self.cmd_history_nums.clear();
@@ -3615,9 +3679,9 @@ mod tests {
         );
         assert_eq!(first.server_time, 10_008);
 
-        // Simulate a stalled clock (same `now_ms = 1_008`, e.g. ultra-high FPS during `-2ms` drift)
-        // with a new jump press (`up_move = 127`) and rotated yaw: the first recorded entry MUST
-        // stay intact so client prediction never diverges from the command already sent to server.
+        // Simulate a stalled clock (same `now_ms = 1_008`) with a brief jump tap (`up_move = 127`)
+        // and rotated yaw: the first recorded entry MUST stay intact (never overwritten or
+        // duplicated at 0ms delta), while the rising jump edge latches cleanly for the next 8ms tick.
         let second = client.push_local_usercmd(
             UserCmd {
                 forward_move: 127,
@@ -3628,29 +3692,56 @@ mod tests {
             1_008,
         );
         assert_eq!(second.server_time, 10_008);
-        assert_eq!(client.usercmd_history().len(), 2);
+        assert_eq!(client.usercmd_history().len(), 1);
         assert_eq!(
             client.usercmd_history()[0].up_move,
             0,
             "first recorded command at timestamp 10_008 must not be overwritten"
         );
-        assert_eq!(client.usercmd_history()[1].up_move, 127);
 
-        // A third frame at the exact same timestamp updates only the trailing unexecuted duplicate
-        // so `CMD_BACKUP` never overflows at 1000+ FPS.
+        // Release jump on a sub-8ms frame (`1_010`) and rotate yaw further: live angles update,
+        // `cmd_history` stays untouched, and the brief jump tap stays latched.
         let third = client.push_local_usercmd(
             UserCmd {
                 forward_move: 127,
-                up_move: 127,
+                up_move: 0,
                 angles: [0, 300, 0],
                 ..UserCmd::default()
             },
-            1_008,
+            1_010,
         );
-        assert_eq!(third.server_time, 10_008);
-        assert_eq!(client.usercmd_history().len(), 2);
+        assert_eq!(third.server_time, 10_010);
+        assert_eq!(client.usercmd_history().len(), 1);
         assert_eq!(client.usercmd_history()[0].up_move, 0);
-        assert_eq!(client.usercmd_history()[1].angles[1], 300);
+
+        // On the next 8ms physics tick (`1_016`), the latched jump tap is delivered once, and on
+        // the following 8ms tick (`1_024`) jump cleanly releases without double-jumping.
+        let fourth = client.push_local_usercmd(
+            UserCmd {
+                forward_move: 127,
+                up_move: 0,
+                angles: [0, 350, 0],
+                ..UserCmd::default()
+            },
+            1_016,
+        );
+        assert_eq!(fourth.server_time, 10_016);
+        assert_eq!(client.usercmd_history().len(), 2);
+        assert_eq!(client.usercmd_history()[1].up_move, 127);
+        assert_eq!(client.usercmd_history()[1].angles[1], 350);
+
+        let fifth = client.push_local_usercmd(
+            UserCmd {
+                forward_move: 127,
+                up_move: 0,
+                angles: [0, 400, 0],
+                ..UserCmd::default()
+            },
+            1_024,
+        );
+        assert_eq!(fifth.server_time, 10_024);
+        assert_eq!(client.usercmd_history().len(), 3);
+        assert_eq!(client.usercmd_history()[2].up_move, 0);
     }
 
     #[test]

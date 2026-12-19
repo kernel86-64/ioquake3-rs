@@ -71,7 +71,7 @@ use crate::cg_view::{
     DEFAULT_VIEWHEIGHT, DF_FIXED_FOV, FixedFovMode, InterpolateAngleMode, MAX_FOV, MIN_FOV,
     PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL,
     STAT_HEALTH, SolidEntity, StepSmoothingMode, ViewConfig, ZoomState, build_damage_blend_entity,
-    calc_view_values, effective_camera_mode,
+    calc_view_values, effective_camera_mode, pm_update_view_angles,
 };
 use crate::cg_weapons::{
     ANIM_TOGGLEBIT, CgameEffect, DEFAULT_SWING_SPEED, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
@@ -910,6 +910,7 @@ pub struct CgRuntime {
     pending_shader_remaps: Option<String>,
     pending_server_commands: Vec<String>,
     last_frame_time_ms: Option<i32>,
+    live_view_angles: Option<[i32; 3]>,
 }
 
 impl CgRuntime {
@@ -1008,6 +1009,7 @@ impl CgRuntime {
             pending_shader_remaps: None,
             pending_server_commands: Vec::new(),
             last_frame_time_ms: None,
+            live_view_angles: None,
         }
     }
 
@@ -1087,6 +1089,12 @@ impl CgRuntime {
     /// Update server-advertised `pmove_fixed` and `pmove_msec` (`8..=33`) parameters.
     pub const fn set_pmove_params(&mut self, pmove_fixed: i32, pmove_msec: i32) {
         self.predict.set_pmove_params(pmove_fixed, pmove_msec);
+    }
+
+    /// Update the live per-frame client `UserCmd::angles` shorts so camera viewangles stay
+    /// responsive at full display FPS (e.g. 240–1000 FPS) even between 125 Hz physics ticks.
+    pub const fn set_live_view_angles(&mut self, angles: Option<[i32; 3]>) {
+        self.live_view_angles = angles;
     }
 
     /// Return `true` if a parsed `animation.cfg` is already cached for `model_name`.
@@ -1457,7 +1465,22 @@ impl CgRuntime {
             clip,
             predictor,
         );
-        (predicted.ps, predicted.error_offset)
+        let mut ps = predicted.ps;
+        if let Some(angles) = self.live_view_angles
+            && ps.pm_type != PM_DEAD
+            && ps.pm_type != PM_INTERMISSION
+            && ps.pm_type != PM_SPINTERMISSION
+            && (ps.pm_flags & PMF_FOLLOW) == 0
+        {
+            pm_update_view_angles(
+                &mut ps,
+                &UserCmd {
+                    angles,
+                    ..UserCmd::default()
+                },
+            );
+        }
+        (ps, predicted.error_offset)
     }
 
     fn process_step_commands_and_events<R: RefExport>(
@@ -3327,7 +3350,8 @@ impl CgRuntime {
 
         if wp.barrel.is_valid() {
             let barrel_roll = if (es.e_flags & EF_FIRING) != 0 {
-                i32_to_f32((time_ms.wrapping_mul(9) / 10) % 360)
+                let deg = i32::try_from((i64::from(time_ms) * 9 / 10).rem_euclid(360)).unwrap_or(0);
+                i32_to_f32(deg)
             } else {
                 0.0
             };
@@ -3451,7 +3475,8 @@ impl CgRuntime {
             if self.effect_media.lightning_impact_model.is_valid() {
                 let (_, dir) = vector_normalize2(&vector_subtract(&trace_end, &beam_origin));
                 let crackle_origin = vector_ma(&trace_end, -16.0, &dir);
-                let spin = i32_to_f32((now_ms.wrapping_mul(3)) % 360);
+                let spin =
+                    i32_to_f32(i32::try_from((i64::from(now_ms) * 3).rem_euclid(360)).unwrap_or(0));
                 renderer.add_ref_entity_to_scene(&RefEntity {
                     re_type: RefEntityType::Model,
                     h_model: self.effect_media.lightning_impact_model,
@@ -3517,9 +3542,9 @@ impl CgRuntime {
             axis[0] = forward;
         }
         let spin_deg = if es.pos.tr_type == 0 {
-            i32_to_f32(es.time)
+            i32_to_f32(es.time.rem_euclid(360))
         } else {
-            i32_to_f32(time_ms / 4)
+            i32_to_f32((time_ms / 4).rem_euclid(360))
         };
         rotate_around_direction(&mut axis, spin_deg);
 
