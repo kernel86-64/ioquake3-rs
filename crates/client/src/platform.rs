@@ -415,6 +415,7 @@ struct VideoHostState {
     height: i32,
     fullscreen: FullscreenMode,
     last_applied_gamma: f32,
+    ui_cursor: UiCursorState,
 }
 
 impl VideoHostState {
@@ -1853,38 +1854,169 @@ fn q3_mouse_key(button: u8) -> Option<i32> {
     }
 }
 
-fn scale_mouse_delta(delta: i32, target: i32, actual: i32) -> i32 {
-    if delta == 0 {
-        return 0;
-    }
-    let actual = actual.max(1);
-    let numerator = delta.saturating_mul(target);
-    let half = actual / 2;
-    let rounded = if numerator >= 0 {
-        numerator.saturating_add(half) / actual
+const UI_CURSOR_SHADER_NAME: &str = "menu/art/3_cursor2";
+const UI_VIRTUAL_WIDTH: i32 = 640;
+const UI_VIRTUAL_HEIGHT: i32 = 480;
+const UI_VIRTUAL_WIDTH_F: f32 = 640.0;
+const UI_VIRTUAL_HEIGHT_F: f32 = 480.0;
+const UI_INGAME_CURSOR_X: i32 = 319;
+const UI_INGAME_CURSOR_Y: i32 = 80;
+
+fn is_ui_cursor_shader(name: &str) -> bool {
+    name.eq_ignore_ascii_case(UI_CURSOR_SHADER_NAME)
+        || name.eq_ignore_ascii_case("menu\\art\\3_cursor2")
+}
+
+/// Authentic `UI_Init` (`code/q3_ui/ui_atoms.c`) virtual `640x480` to screen pixel
+/// transform, returning `(xscale, yscale, bias)`.
+fn ui_virtual_transform(width: i32, height: i32) -> (f32, f32, f32) {
+    let w = int_to_f32(width.max(1));
+    let h = int_to_f32(height.max(1));
+    let yscale = h / UI_VIRTUAL_HEIGHT_F;
+    if i64::from(width) * i64::from(UI_VIRTUAL_HEIGHT)
+        > i64::from(height) * i64::from(UI_VIRTUAL_WIDTH)
+    {
+        let bias = 0.5_f32 * (w - h * (UI_VIRTUAL_WIDTH_F / UI_VIRTUAL_HEIGHT_F));
+        (yscale, yscale, bias)
     } else {
-        numerator.saturating_sub(half) / actual
-    };
-    if rounded == 0 {
-        delta.signum()
-    } else {
-        rounded
+        let xscale = w / UI_VIRTUAL_WIDTH_F;
+        (xscale, yscale, 0.0_f32)
     }
 }
 
-/// Convert SDL relative mouse motion into virtual `640x480` UI deltas matching `UI_Init`'s
-/// pillarboxed widescreen scaling (`uis.xscale == uis.yscale == height / 480` when
-/// `width * 480 > height * 640`).
-fn scale_ui_mouse_delta(delta_x: i32, delta_y: i32, width: i32, height: i32) -> (i32, i32) {
-    let (target_w, actual_w) = if i64::from(width) * 480 > i64::from(height) * 640 {
-        (480, height)
-    } else {
-        (640, width)
-    };
-    (
-        scale_mouse_delta(delta_x, target_w, actual_w),
-        scale_mouse_delta(delta_y, 480, height),
-    )
+/// Host-tracked full-screen UI cursor state.
+///
+/// Retail Quake III Arena `vm/ui.qvm` clamps `uis.cursorx` to `0..=640`, trapping the
+/// cursor inside `[bias .. width - bias]` on widescreen resolutions. Tracking the cursor
+/// in full window pixels lets `menu/art/3_cursor2` move smoothly across the entire
+/// `[0 .. width - 1] x [0 .. height - 1]` window while keeping `ui.qvm`'s internal
+/// `(cursorx, cursory)` synced to `((screen_x - bias) / xscale).clamp(0, 640)` with
+/// zero drift and suppressing clicks outside the active 4:3 menu bounds.
+#[derive(Clone, Copy, Debug)]
+struct UiCursorState {
+    width: i32,
+    height: i32,
+    screen_x: f32,
+    screen_y: f32,
+    vm_cursor_x: i32,
+    vm_cursor_y: i32,
+}
+
+impl UiCursorState {
+    fn centered(width: i32, height: i32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut state = Self {
+            width: w,
+            height: h,
+            screen_x: 0.0,
+            screen_y: 0.0,
+            vm_cursor_x: UI_VIRTUAL_WIDTH / 2,
+            vm_cursor_y: UI_VIRTUAL_HEIGHT / 2,
+        };
+        state.snap_to_vm_coords(UI_VIRTUAL_WIDTH / 2, UI_VIRTUAL_HEIGHT / 2);
+        state
+    }
+
+    fn reset_centered(&mut self, width: i32, height: i32) {
+        *self = Self::centered(width, height);
+    }
+
+    fn resize(&mut self, width: i32, height: i32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let max_x = int_to_f32(self.width.saturating_sub(1));
+        let max_y = int_to_f32(self.height.saturating_sub(1));
+        self.screen_x = self.screen_x.clamp(0.0, max_x);
+        self.screen_y = self.screen_y.clamp(0.0, max_y);
+    }
+
+    fn snap_to_vm_coords(&mut self, vm_x: i32, vm_y: i32) {
+        let (xscale, yscale, bias) = ui_virtual_transform(self.width, self.height);
+        let max_x = int_to_f32(self.width.saturating_sub(1));
+        let max_y = int_to_f32(self.height.saturating_sub(1));
+        self.vm_cursor_x = vm_x;
+        self.vm_cursor_y = vm_y;
+        self.screen_x = int_to_f32(vm_x).mul_add(xscale, bias).clamp(0.0, max_x);
+        self.screen_y = (int_to_f32(vm_y) * yscale).clamp(0.0, max_y);
+    }
+
+    fn move_delta(&mut self, rel_x: i32, rel_y: i32) {
+        let max_x = int_to_f32(self.width.saturating_sub(1));
+        let max_y = int_to_f32(self.height.saturating_sub(1));
+        self.screen_x = (self.screen_x + int_to_f32(rel_x)).clamp(0.0, max_x);
+        self.screen_y = (self.screen_y + int_to_f32(rel_y)).clamp(0.0, max_y);
+    }
+
+    fn menu_x_bounds(&self) -> (f32, f32) {
+        let (_xscale, _yscale, bias) = ui_virtual_transform(self.width, self.height);
+        (bias, int_to_f32(self.width) - bias)
+    }
+
+    fn is_inside_menu_area(&self) -> bool {
+        let (left, right) = self.menu_x_bounds();
+        self.screen_x >= left && self.screen_x <= right
+    }
+
+    fn desired_vm_coords(&self) -> (i32, i32) {
+        let (xscale, yscale, bias) = ui_virtual_transform(self.width, self.height);
+        let vx = f32_to_i32_round((self.screen_x - bias) / xscale).clamp(0, UI_VIRTUAL_WIDTH);
+        let vy = f32_to_i32_round(self.screen_y / yscale).clamp(0, UI_VIRTUAL_HEIGHT);
+        (vx, vy)
+    }
+
+    fn sync_to_vm(
+        &mut self,
+        runtime: &mut UiVmRuntime<'_>,
+    ) -> Result<bool, ioq3_qcommon::vm::VmError> {
+        let (target_x, target_y) = self.desired_vm_coords();
+        let dx = target_x - self.vm_cursor_x;
+        let dy = target_y - self.vm_cursor_y;
+        if dx == 0 && dy == 0 {
+            return Ok(false);
+        }
+        runtime.mouse_event(dx, dy)?;
+        self.vm_cursor_x = target_x;
+        self.vm_cursor_y = target_y;
+        Ok(true)
+    }
+
+    fn observe_vm_draws(&mut self, runtime: &UiVmRuntime<'_>) {
+        let Some(draw) = runtime.host.draws.iter().rev().find(|draw| {
+            runtime
+                .host
+                .shader_name(draw.shader)
+                .is_some_and(is_ui_cursor_shader)
+        }) else {
+            return;
+        };
+        let (xscale, yscale, bias) = ui_virtual_transform(self.width, self.height);
+        if xscale <= 0.0 || yscale <= 0.0 {
+            return;
+        }
+        let observed_x = f32_to_i32_round((draw.w.mul_add(0.5_f32, draw.x) - bias) / xscale);
+        let observed_y = f32_to_i32_round(draw.h.mul_add(0.5_f32, draw.y) / yscale);
+        if observed_x != self.vm_cursor_x || observed_y != self.vm_cursor_y {
+            self.snap_to_vm_coords(observed_x, observed_y);
+        }
+    }
+
+    fn cursor_draw_origin(&self, draw_w: f32, draw_h: f32) -> (f32, f32) {
+        (
+            draw_w.mul_add(-0.5_f32, self.screen_x),
+            draw_h.mul_add(-0.5_f32, self.screen_y),
+        )
+    }
+
+    #[cfg(test)]
+    const fn screen_pos(&self) -> (f32, f32) {
+        (self.screen_x, self.screen_y)
+    }
+
+    #[cfg(test)]
+    const fn vm_pos(&self) -> (i32, i32) {
+        (self.vm_cursor_x, self.vm_cursor_y)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2070,7 +2202,9 @@ fn open_ui_runtime_with_console<'a>(
         eprintln!("ioquake3: ui.qvm menu {initial_menu}: {error}");
         return None;
     }
-    if let Err(error) = runtime.mouse_event(320, 240) {
+    if initial_menu == UIMENU_MAIN
+        && let Err(error) = runtime.mouse_event(UI_VIRTUAL_WIDTH / 2, UI_VIRTUAL_HEIGHT / 2)
+    {
         eprintln!("ioquake3: ui.qvm cursor center: {error}");
     }
     Some(runtime)
@@ -2128,6 +2262,7 @@ fn draw_ui_layer<R: RefExport>(
     runtime: &UiVmRuntime<'_>,
     shaders: &[Option<QHandle>],
     white_shader: QHandle,
+    cursor: &UiCursorState,
     renderer: &mut R,
 ) {
     for draw in &runtime.host.draws {
@@ -2138,9 +2273,18 @@ fn draw_ui_layer<R: RefExport>(
             .and_then(|index| shaders.get(index).copied().flatten())
             .filter(|h| h.is_valid())
             .unwrap_or(white_shader);
+        let is_cursor = runtime
+            .host
+            .shader_name(draw.shader)
+            .is_some_and(is_ui_cursor_shader);
+        let (x, y) = if is_cursor {
+            cursor.cursor_draw_origin(draw.w, draw.h)
+        } else {
+            (draw.x, draw.y)
+        };
         renderer.set_color(Some(draw.color));
         renderer.draw_stretch_pic(
-            draw.x, draw.y, draw.w, draw.h, draw.s0, draw.t0, draw.s1, draw.t1, shader,
+            x, y, draw.w, draw.h, draw.s0, draw.t0, draw.s1, draw.t1, shader,
         );
     }
     renderer.set_color(None);
@@ -3562,9 +3706,20 @@ fn sync_video_size_to_subsystems<'a>(
             *ui_fullscreen = restarted.is_fullscreen().is_ok_and(|v| v != 0);
             *ui_runtime = Some(restarted);
             ui_shaders.clear();
+            if target_menu == UIMENU_INGAME {
+                video.ui_cursor.resize(w, h);
+                video
+                    .ui_cursor
+                    .snap_to_vm_coords(UI_INGAME_CURSOR_X, UI_INGAME_CURSOR_Y);
+            } else {
+                video.ui_cursor.reset_centered(w, h);
+            }
         } else {
             prev_runtime.host.server_browser = saved_browser;
+            video.ui_cursor.resize(w, h);
         }
+    } else {
+        video.ui_cursor.resize(w, h);
     }
 }
 
@@ -4125,6 +4280,7 @@ fn apply_host_command<'a>(
                 let _ = runtime.set_active_menu(UIMENU_MAIN);
                 runtime.set_time_ms(now_i32);
                 let _ = runtime.refresh(now_i32);
+                video.ui_cursor.observe_vm_draws(runtime);
                 drain_ui_sounds(runtime, audio, paks);
                 *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
                 drain_ui_music_commands(runtime, paks, audio, console);
@@ -4279,10 +4435,12 @@ pub(crate) fn run_window(
         height: initial_h,
         fullscreen: initial_fullscreen,
         last_applied_gamma: f32::NAN,
+        ui_cursor: UiCursorState::centered(initial_w, initial_h),
     };
     if let Some((draw_w, draw_h)) = video.query_drawable_size() {
         video.width = draw_w;
         video.height = draw_h;
+        video.ui_cursor.reset_centered(draw_w, draw_h);
     }
 
     let mut renderer =
@@ -4534,6 +4692,11 @@ pub(crate) fn run_window(
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
                                         eprintln!("ioquake3: UI in-game menu: {error}");
+                                    } else {
+                                        video.ui_cursor.snap_to_vm_coords(
+                                            UI_INGAME_CURSOR_X,
+                                            UI_INGAME_CURSOR_Y,
+                                        );
                                     }
                                     drain_ui_sounds(runtime, &mut audio, paks);
                                 }
@@ -4637,14 +4800,11 @@ pub(crate) fn run_window(
                     if runtime.host.catcher & KEYCATCH_UI == 0 {
                         continue;
                     }
-                    let (dx, dy) = scale_ui_mouse_delta(
-                        event.data_i32(28),
-                        event.data_i32(32),
-                        video.width,
-                        video.height,
-                    );
-                    if dx != 0 || dy != 0 {
-                        if let Err(error) = runtime.mouse_event(dx, dy) {
+                    let rel_x = event.data_i32(28);
+                    let rel_y = event.data_i32(32);
+                    if rel_x != 0 || rel_y != 0 {
+                        video.ui_cursor.move_delta(rel_x, rel_y);
+                        if let Err(error) = video.ui_cursor.sync_to_vm(runtime) {
                             eprintln!("ioquake3: UI mouse event: {error}");
                         }
                         drain_ui_sounds(runtime, &mut audio, paks);
@@ -4661,6 +4821,9 @@ pub(crate) fn run_window(
                         continue;
                     }
                     let down = event.kind == SDL_MOUSEBUTTONDOWN;
+                    if down && !video.ui_cursor.is_inside_menu_area() {
+                        continue;
+                    }
                     if let Some(key) = q3_mouse_key(event.data_u8(16)) {
                         if let Err(error) = runtime.key_event(key, i32::from(down)) {
                             eprintln!("ioquake3: UI mouse key: {error}");
@@ -4785,6 +4948,7 @@ pub(crate) fn run_window(
             runtime.set_time_ms(now_i32);
             match runtime.refresh(now_i32) {
                 Ok(_) => {
+                    video.ui_cursor.observe_vm_draws(runtime);
                     drain_ui_sounds(runtime, &mut audio, paks);
                     // Immediately transmit any `EXEC_NOW` ping / status probes queued
                     // during `UI_REFRESH`.
@@ -4884,6 +5048,7 @@ pub(crate) fn run_window(
             let _ = runtime.set_active_menu(UIMENU_MAIN);
             runtime.set_time_ms(now_i32);
             let _ = runtime.refresh(now_i32);
+            video.ui_cursor.observe_vm_draws(runtime);
             drain_ui_sounds(runtime, &mut audio, paks);
             ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
             drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
@@ -5753,7 +5918,13 @@ pub(crate) fn run_window(
 
         if let Some(runtime) = ui_runtime.as_ref() {
             ensure_ui_shaders(runtime, &mut renderer, &mut ui_shaders);
-            draw_ui_layer(runtime, &ui_shaders, white_shader, &mut renderer);
+            draw_ui_layer(
+                runtime,
+                &ui_shaders,
+                white_shader,
+                &video.ui_cursor,
+                &mut renderer,
+            );
         }
         if ui_fullscreen && let Some(runtime) = ui_runtime.as_ref() {
             let entity_is_banner = runtime
@@ -5954,21 +6125,359 @@ mod tests {
         assert_eq!(q3_mouse_key(9), None);
     }
 
-    #[test]
-    fn scales_mouse_delta_to_virtual_screen() {
-        assert_eq!(scale_mouse_delta(0, 640, 1280), 0);
-        assert_eq!(scale_mouse_delta(10, 640, 1280), 5);
-        assert_eq!(scale_mouse_delta(-10, 640, 1280), -5);
-        assert_eq!(scale_mouse_delta(1, 640, 1920), 1);
-        assert_eq!(scale_mouse_delta(-1, 480, 1440), -1);
-        assert_eq!(scale_mouse_delta(48, 480, 720), 32);
+    #[derive(Default)]
+    struct RecordingUiRenderer {
+        shaders: Vec<String>,
+        pics: Vec<(f32, f32, f32, f32, QHandle)>,
+    }
 
-        // 4:3 screen: 1:1 with both axes at 640x480.
-        assert_eq!(scale_ui_mouse_delta(15, -15, 640, 480), (15, -15));
-        // 16:9 screen (1280x720): uis.xscale == uis.yscale == 1.5, so X and Y scale identically.
-        assert_eq!(scale_ui_mouse_delta(48, -48, 1280, 720), (32, -32));
-        // Ultrawide (2560x1080): uis.xscale == uis.yscale == 2.25.
-        assert_eq!(scale_ui_mouse_delta(90, 90, 2560, 1080), (40, 40));
+    impl RecordingUiRenderer {
+        fn shader_name(&self, handle: QHandle) -> Option<&str> {
+            let idx = usize::try_from(handle.raw().checked_sub(1)?).ok()?;
+            self.shaders.get(idx).map(String::as_str)
+        }
+
+        fn cursor_pics(&self) -> Vec<(f32, f32, f32, f32, QHandle)> {
+            self.pics
+                .iter()
+                .copied()
+                .filter(|pic| self.shader_name(pic.4).is_some_and(is_ui_cursor_shader))
+                .collect()
+        }
+
+        fn assert_single_cursor_center_x(&self, expected_x: f32, context: &str) {
+            let pics = self.cursor_pics();
+            assert_eq!(
+                pics.len(),
+                1,
+                "{context}: must render exactly one cursor quad"
+            );
+            let center_x = pics[0].0 + pics[0].2 * 0.5;
+            assert!(
+                (center_x - expected_x).abs() < 1e-3,
+                "{context}: cursor center must be {expected_x}, got {center_x}"
+            );
+        }
+    }
+
+    impl RefExport for RecordingUiRenderer {
+        fn begin_registration(&mut self) -> ioq3_renderer::GlConfig {
+            ioq3_renderer::GlConfig::default()
+        }
+        fn register_model(&mut self, _name: &str) -> QHandle {
+            QHandle::default()
+        }
+        fn register_skin(&mut self, _name: &str) -> QHandle {
+            QHandle::default()
+        }
+        fn register_shader(&mut self, name: &str) -> QHandle {
+            self.register_shader_no_mip(name)
+        }
+        fn register_shader_no_mip(&mut self, name: &str) -> QHandle {
+            if let Some(pos) = self.shaders.iter().position(|s| s == name) {
+                return QHandle::new(i32::try_from(pos + 1).unwrap_or(1));
+            }
+            self.shaders.push(name.to_owned());
+            QHandle::new(i32::try_from(self.shaders.len()).unwrap_or(1))
+        }
+        fn load_world(&mut self, _name: &str) {}
+        fn end_registration(&mut self) {}
+        fn clear_scene(&mut self) {}
+        fn add_ref_entity_to_scene(&mut self, _entity: &RefEntity) {}
+        fn add_poly_to_scene(&mut self, _shader: QHandle, _verts: &[ioq3_renderer::PolyVert]) {}
+        fn light_for_point(&self, _point: [f32; 3]) -> Option<ioq3_renderer::EntityLight> {
+            None
+        }
+        fn add_light_to_scene(&mut self, _org: [f32; 3], _intensity: f32, _rgb: [f32; 3]) {}
+        fn add_additive_light_to_scene(&mut self, _org: [f32; 3], _intensity: f32, _rgb: [f32; 3]) {
+        }
+        fn render_scene(&mut self, _refdef: &RefDef) {}
+        fn set_color(&mut self, _rgba: Option<[f32; 4]>) {}
+        fn draw_stretch_pic(
+            &mut self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            _s1: f32,
+            _t1: f32,
+            _s2: f32,
+            _t2: f32,
+            shader: QHandle,
+        ) {
+            self.pics.push((x, y, w, h, shader));
+        }
+        fn begin_frame(&mut self, _stereo_frame: StereoFrame) {}
+        fn end_frame(&mut self) -> (i32, i32) {
+            (0, 0)
+        }
+        fn mark_fragments(
+            &self,
+            _points: &[[f32; 3]],
+            _projection: [f32; 3],
+            _max_points: usize,
+            _max_fragments: usize,
+        ) -> (Vec<[f32; 3]>, Vec<ioq3_renderer::MarkFragment>) {
+            (Vec::new(), Vec::new())
+        }
+        fn lerp_tag(
+            &self,
+            _model: QHandle,
+            _start_frame: i32,
+            _end_frame: i32,
+            _frac: f32,
+            _tag_name: &str,
+        ) -> Option<ioq3_renderer::Orientation> {
+            None
+        }
+        fn model_bounds(&self, _model: QHandle) -> Option<([f32; 3], [f32; 3])> {
+            None
+        }
+        fn remap_shader(&mut self, _old_shader: &str, _new_shader: &str, _time_offset: &str) {}
+        fn in_pvs(&self, _p1: [f32; 3], _p2: [f32; 3]) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn ui_cursor_widescreen_1920x1080_moves_past_4_3_bounds_and_suppresses_sidebar_clicks() {
+        let (xscale, yscale, bias) = ui_virtual_transform(1920, 1080);
+        assert!(
+            (xscale - 2.25).abs() < 1e-5
+                && (yscale - 2.25).abs() < 1e-5
+                && (bias - 240.0).abs() < 1e-4,
+            "1920x1080 transform must match UI_Init (xscale=yscale=2.25, bias=240), got ({xscale}, {yscale}, {bias})"
+        );
+
+        let mut cursor = UiCursorState::centered(1920, 1080);
+        assert_eq!(cursor.vm_pos(), (320, 240));
+        assert!(
+            (cursor.screen_pos().0 - 960.0).abs() < 1e-4
+                && (cursor.screen_pos().1 - 540.0).abs() < 1e-4,
+            "centered cursor must start at exact screen center (960, 540), got {:?}",
+            cursor.screen_pos()
+        );
+        assert!(
+            cursor.is_inside_menu_area(),
+            "center of 1920x1080 must be inside 4:3 menu bounds"
+        );
+        assert_eq!(cursor.menu_x_bounds(), (240.0, 1680.0));
+
+        // Move all the way to x = 0 (far past left 4:3 border at x = 240).
+        cursor.move_delta(-1500, 0);
+        assert!(
+            (cursor.screen_pos().0 - 0.0).abs() < 1e-4,
+            "left clamp must reach pixel 0, got {:?}",
+            cursor.screen_pos()
+        );
+        assert!(
+            !cursor.is_inside_menu_area(),
+            "cursor at x = 0 must be outside 4:3 bounds so clicks are suppressed"
+        );
+        assert_eq!(cursor.desired_vm_coords(), (0, 240));
+        let (draw_x, draw_y) = cursor.cursor_draw_origin(72.0, 72.0);
+        assert!(
+            (draw_x - (-36.0)).abs() < 1e-4 && (draw_y - 504.0).abs() < 1e-4,
+            "cursor draw origin at x=0 must center 72x72 quad on (0, 540), got ({draw_x}, {draw_y})"
+        );
+
+        // Check exact left border transition (239 outside vs 240 inside).
+        cursor.move_delta(239, 0);
+        assert!(
+            !cursor.is_inside_menu_area(),
+            "x = 239 must remain outside left 4:3 boundary (240)"
+        );
+        cursor.move_delta(1, 0);
+        assert!(
+            cursor.is_inside_menu_area(),
+            "x = 240 must be inside left 4:3 boundary"
+        );
+        assert_eq!(cursor.desired_vm_coords(), (0, 240));
+
+        // Move all the way to x = 1919 (far past right 4:3 border at x = 1680).
+        cursor.move_delta(2500, 0);
+        assert!(
+            (cursor.screen_pos().0 - 1919.0).abs() < 1e-4,
+            "right clamp must reach pixel 1919, got {:?}",
+            cursor.screen_pos()
+        );
+        assert!(
+            !cursor.is_inside_menu_area(),
+            "cursor at x = 1919 must be outside 4:3 bounds so clicks are suppressed"
+        );
+        assert_eq!(cursor.desired_vm_coords(), (640, 240));
+
+        // Check exact right border transition (1681 outside vs 1680 inside).
+        cursor.move_delta(-238, 0);
+        assert!(
+            (cursor.screen_pos().0 - 1681.0).abs() < 1e-4 && !cursor.is_inside_menu_area(),
+            "x = 1681 must remain outside right 4:3 boundary (1680)"
+        );
+        cursor.move_delta(-1, 0);
+        assert!(
+            (cursor.screen_pos().0 - 1680.0).abs() < 1e-4 && cursor.is_inside_menu_area(),
+            "x = 1680 must be inside right 4:3 boundary"
+        );
+
+        // Return to exact center: zero drift between screen position and VM coordinates.
+        cursor.move_delta(-720, 0);
+        assert!(
+            (cursor.screen_pos().0 - 960.0).abs() < 1e-4,
+            "returning from right edge must land exactly on x = 960, got {:?}",
+            cursor.screen_pos()
+        );
+        assert_eq!(cursor.desired_vm_coords(), (320, 240));
+
+        // Resizing window down clamps cursor into new bounds cleanly.
+        cursor.move_delta(900, 500);
+        cursor.resize(1280, 720);
+        assert!(
+            cursor.screen_pos().0 <= 1279.0 && cursor.screen_pos().1 <= 719.0,
+            "resize(1280, 720) must clamp cursor into new viewport, got {:?}",
+            cursor.screen_pos()
+        );
+    }
+
+    #[test]
+    fn ui_cursor_4_3_1024x768_matches_vanilla_q3() {
+        let (xscale, yscale, bias) = ui_virtual_transform(1024, 768);
+        assert!(
+            (xscale - 1.6).abs() < 1e-5 && (yscale - 1.6).abs() < 1e-5 && bias.abs() < 1e-5,
+            "4:3 1024x768 must have zero bias and uniform 1.6 scale, got ({xscale}, {yscale}, {bias})"
+        );
+
+        let mut cursor = UiCursorState::centered(1024, 768);
+        assert_eq!(cursor.menu_x_bounds(), (0.0, 1024.0));
+        assert!(
+            cursor.is_inside_menu_area(),
+            "center of 4:3 screen must be inside menu area"
+        );
+
+        cursor.move_delta(-1000, -1000);
+        assert!(
+            cursor.is_inside_menu_area(),
+            "top-left corner on 4:3 must be inside menu area"
+        );
+        assert_eq!(cursor.desired_vm_coords(), (0, 0));
+
+        cursor.move_delta(2000, 2000);
+        assert!(
+            cursor.is_inside_menu_area(),
+            "bottom-right corner on 4:3 must be inside menu area"
+        );
+        assert_eq!(cursor.desired_vm_coords(), (639, 479));
+    }
+
+    #[test]
+    fn ui_cursor_real_ui_qvm_widescreen_zero_drift_and_draw_replacement() {
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real UI cursor integration test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open baseq3 pak set");
+        let gl_config = UiGlConfig {
+            vid_width: 1920,
+            vid_height: 1080,
+            window_aspect: 1920.0 / 1080.0,
+            ..UiGlConfig::default()
+        };
+        let mut runtime = open_ui_runtime(&paks, gl_config).expect("open vm/ui.qvm runtime");
+        let mut cursor = UiCursorState::centered(1920, 1080);
+        let mut ui_shaders = Vec::new();
+        let mut renderer = RecordingUiRenderer::default();
+        let white_shader = renderer.register_shader_no_mip("white");
+
+        // Initial refresh at center (960, 540).
+        assert_eq!(runtime.refresh(1000), Ok(0));
+        cursor.observe_vm_draws(&runtime);
+        assert_eq!(cursor.vm_pos(), (320, 240));
+        assert!(
+            (cursor.screen_pos().0 - 960.0).abs() < 1e-4,
+            "initial refresh must keep cursor at screen center 960"
+        );
+
+        // Sweep all the way to the left edge x = 0 (outside 4:3 box [240..1680]).
+        cursor.move_delta(-960, 0);
+        assert_eq!(cursor.sync_to_vm(&mut runtime), Ok(true));
+        assert_eq!(runtime.refresh(1016), Ok(0));
+        cursor.observe_vm_draws(&runtime);
+        assert!(
+            (cursor.screen_pos().0 - 0.0).abs() < 1e-4,
+            "observe_vm_draws must NOT pull cursor back into 4:3 box when VM clamps at 0; got {:?}",
+            cursor.screen_pos()
+        );
+        assert_eq!(cursor.vm_pos(), (0, 240));
+        assert!(
+            !cursor.is_inside_menu_area(),
+            "cursor at x = 0 must be outside 4:3 menu bounds"
+        );
+
+        // Verify draw_ui_layer replaces ui.qvm's clamped cursor draw call with true x = 0 center.
+        ensure_ui_shaders(&runtime, &mut renderer, &mut ui_shaders);
+        renderer.pics.clear();
+        draw_ui_layer(&runtime, &ui_shaders, white_shader, &cursor, &mut renderer);
+        renderer.assert_single_cursor_center_x(0.0, "left widescreen bar");
+
+        // Sweep all the way to the right edge x = 1919.
+        cursor.move_delta(2500, 0);
+        assert_eq!(cursor.sync_to_vm(&mut runtime), Ok(true));
+        assert_eq!(runtime.refresh(1032), Ok(0));
+        cursor.observe_vm_draws(&runtime);
+        assert!(
+            (cursor.screen_pos().0 - 1919.0).abs() < 1e-4,
+            "cursor must reach x = 1919 in right widescreen bar, got {:?}",
+            cursor.screen_pos()
+        );
+        assert_eq!(cursor.vm_pos(), (640, 240));
+
+        renderer.pics.clear();
+        draw_ui_layer(&runtime, &ui_shaders, white_shader, &cursor, &mut renderer);
+        renderer.assert_single_cursor_center_x(1919.0, "right widescreen bar");
+
+        // Return inside the 4:3 menu region and verify ZERO drift between rendered cursor and ui.qvm!
+        cursor.move_delta(-959, 0);
+        assert_eq!(cursor.sync_to_vm(&mut runtime), Ok(true));
+        assert_eq!(runtime.refresh(1048), Ok(0));
+        cursor.observe_vm_draws(&runtime);
+        let vm_cursor_draw = runtime
+            .host
+            .draws
+            .iter()
+            .rev()
+            .find(|d| {
+                runtime
+                    .host
+                    .shader_name(d.shader)
+                    .is_some_and(is_ui_cursor_shader)
+            })
+            .expect("ui.qvm cursor draw present");
+        let vm_center_x = vm_cursor_draw.x + vm_cursor_draw.w * 0.5;
+        assert!(
+            (vm_center_x - 960.0).abs() < 1e-3 && (cursor.screen_pos().0 - 960.0).abs() < 1e-3,
+            "returning to center must have zero drift: vm_center_x={vm_center_x}, host_x={}",
+            cursor.screen_pos().0
+        );
+
+        // Opening in-game menu warps uis.cursorx/y to (319, 80); observe_vm_draws picks it up.
+        assert_eq!(runtime.set_active_menu(UIMENU_INGAME), Ok(0));
+        assert_eq!(runtime.refresh(1064), Ok(0));
+        cursor.observe_vm_draws(&runtime);
+        assert_eq!(
+            cursor.vm_pos(),
+            (UI_INGAME_CURSOR_X, UI_INGAME_CURSOR_Y),
+            "observe_vm_draws must detect UI_InGameMenu cursor warp to (319, 80)"
+        );
+
+        // When menu is closed (UIMENU_NONE / KEYCATCH_UI == 0), no cursor is drawn at all.
+        assert_eq!(runtime.set_active_menu(UIMENU_NONE), Ok(0));
+        assert_eq!(runtime.refresh(1080), Ok(0));
+        renderer.pics.clear();
+        draw_ui_layer(&runtime, &ui_shaders, white_shader, &cursor, &mut renderer);
+        assert!(
+            renderer.pics.is_empty(),
+            "closing UI menu must emit zero draws and zero cursor quads"
+        );
     }
 
     #[test]
