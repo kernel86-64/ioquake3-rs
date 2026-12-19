@@ -149,6 +149,10 @@ pub const DEAD_VIEWHEIGHT: i32 = -16;
 /// Minimum prediction origin mismatch length in world units before error decay activates.
 pub const PREDICTION_MISS_THRESHOLD: f32 = 0.1;
 
+/// Maximum prediction origin mismatch length in world units that decays smoothly;
+/// larger discrepancies snap immediately like a teleport.
+pub const MAX_ERROR_DECAY_DIST: f32 = 200.0;
+
 /// `EF_TELEPORT_BIT`: toggled in `e_flags` whenever an entity teleports abruptly.
 pub const EF_TELEPORT_BIT: i32 = 0x0000_0004;
 
@@ -923,6 +927,10 @@ impl PredictionErrorDecay {
         if len <= PREDICTION_MISS_THRESHOLD {
             return 0.0;
         }
+        if len >= MAX_ERROR_DECAY_DIST {
+            self.clear();
+            return 0.0;
+        }
         if error_decay_ms > 0.0 && self.state == ErrorDecayState::Active {
             let elapsed = current_time.wrapping_sub(self.error_time);
             let frac = ((error_decay_ms - i32_to_f32(elapsed)) / error_decay_ms).clamp(0.0, 1.0);
@@ -1221,6 +1229,15 @@ impl CgPredictState {
             miss_distance =
                 self.error_decay
                     .record_miss(delta, server_time, self.old_time, error_decay_ms);
+        }
+
+        // Always keep local camera viewangles responsive at full display FPS from the latest
+        // local usercmd + authoritative delta_angles even when no new command timestamp advanced
+        // past `ps.command_time` (e.g., multiple frames within 1ms or right on a fresh snapshot).
+        if replayed_cmds == 0
+            && let Some(latest_cmd) = window.last()
+        {
+            pm_update_view_angles(&mut self.predicted_ps, latest_cmd);
         }
 
         let error_offset = self.error_decay.current_offset(server_time, error_decay_ms);

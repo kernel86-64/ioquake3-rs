@@ -46,9 +46,9 @@ use crate::cg_snapshot::{
 };
 use crate::cg_view::{
     CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV, DF_FIXED_FOV,
-    FixedFovMode, PM_INTERMISSION, PM_SPINTERMISSION, PmovePredictor, SOLID_BMODEL, STAT_HEALTH,
-    SolidEntity, ViewConfig, ZoomState, build_damage_blend_entity, calc_view_values,
-    effective_camera_mode,
+    FixedFovMode, InterpolateAngleMode, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW,
+    PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity, ViewConfig, ZoomState,
+    build_damage_blend_entity, calc_view_values, effective_camera_mode,
 };
 use crate::cg_weapons::{
     CgameEffect, EV_FIRE_WEAPON, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN, WP_RAILGUN,
@@ -101,6 +101,13 @@ const MAX_PRINT_HISTORY: usize = 64;
 /// Default prediction-error smoothing duration in milliseconds (`cg_errorDecay`).
 const DEFAULT_ERROR_DECAY_I32: i32 = 100;
 
+/// Linear-stop trajectory type (`TR_LINEAR_STOP`), interpolated between snapshots for clients.
+const TR_LINEAR_STOP: i32 = 3;
+
+/// Maximum bounded fallback extrapolation window (ms) for `TR_INTERPOLATE` entities when
+/// `next_snap` has not arrived yet (e.g., transient packet jitter).
+const MAX_ENTITY_EXTRAPOLATE_MS: i32 = 100;
+
 // ---------------------------------------------------------------------------
 // Public configuration, telemetry, and state types
 // ---------------------------------------------------------------------------
@@ -152,6 +159,16 @@ pub struct CgFrameReport {
     pub hud_stats: HudDrawStats,
     /// Number of reliable server commands parsed and applied this frame.
     pub server_commands_processed: usize,
+}
+
+/// Controls whether client-side `pmove` prediction runs (`cg_nopredict`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum PredictionMode {
+    /// Run client-side `pmove` prediction over unacknowledged `UserCmd`s (`cg_nopredict 0`).
+    #[default]
+    Enabled,
+    /// Skip `pmove` prediction and interpolate snapshots while preserving instant local mouse look (`cg_nopredict 1`).
+    Disabled,
 }
 
 /// Controls whether the full scoreboard overlay is drawn during [`CgRuntime::draw_active_frame`].
@@ -311,6 +328,8 @@ pub struct CgRuntime {
     pub initialized: bool,
     /// Prediction-error smoothing decay duration in milliseconds (`cg_errorDecay`).
     pub error_decay_ms: i32,
+    /// Client-side `pmove` prediction toggle (`cg_nopredict`).
+    pub prediction_mode: PredictionMode,
     /// Virtual 640x480 HUD projection mode (`Stretch` vs `PreserveAspect`).
     pub aspect_mode: AspectMode,
     /// Registered shaders for explosions, rail trails, bullet impacts, and blood blends.
@@ -410,6 +429,7 @@ impl CgRuntime {
             score_visible: ScoreboardVisibility::Hidden,
             initialized: true,
             error_decay_ms: config.error_decay_ms.max(0),
+            prediction_mode: PredictionMode::Enabled,
             aspect_mode: AspectMode::Stretch,
             effect_media,
             game_models: vec![QHandle::INVALID; MAX_MODELS],
@@ -469,6 +489,20 @@ impl CgRuntime {
     /// Update the FOV zoom transition state (`+zoom` / `-zoom`).
     pub const fn set_zoom_state(&mut self, zoom: ZoomState) {
         self.view_config.zoom_state = zoom;
+    }
+
+    /// Update prediction-error smoothing decay window in milliseconds (`cg_errordecay`).
+    pub const fn set_error_decay_ms(&mut self, error_decay_ms: i32) {
+        self.error_decay_ms = if error_decay_ms < 0 {
+            0
+        } else {
+            error_decay_ms
+        };
+    }
+
+    /// Enable or disable client-side `pmove` prediction (`cg_nopredict`).
+    pub const fn set_prediction_mode(&mut self, mode: PredictionMode) {
+        self.prediction_mode = mode;
     }
 
     /// Highlight a weapon slot in the weapon selection HUD bar at `now_ms`.
@@ -612,51 +646,49 @@ impl CgRuntime {
         let solid_entities = self.collect_solid_entities(&cur_snap, effective_time);
         let collision_world = CgCollisionWorld::new(clip, &solid_entities);
 
-        let error_decay_f32 = i32_to_f32(self.error_decay_ms.max(0));
-        let predicted = self.predict.predict_player_state_with_map(
-            &cur_snap.ps,
+        let (predicted_ps, error_offset) = self.resolve_predicted_player_state(
+            &cur_snap,
             usercmds,
             effective_time,
-            error_decay_f32,
             clip,
             predictor,
         );
 
         let prev_damage_event = self.view.last_predicted_ps.map(|ps| ps.damage_event);
-        let pre_axis = angles_to_axis(&predicted.ps.viewangles);
+        let pre_axis = angles_to_axis(&predicted_ps.viewangles);
         self.view
-            .transition_player_state(effective_time, &predicted.ps, &pre_axis);
+            .transition_player_state(effective_time, &predicted_ps, &pre_axis);
         self.view.client_frame = self.view.client_frame.wrapping_add(1);
 
-        if prev_damage_event.is_some_and(|prev| prev != predicted.ps.damage_event)
-            && predicted.ps.damage_count > 0
+        if prev_damage_event.is_some_and(|prev| prev != predicted_ps.damage_event)
+            && predicted_ps.damage_count > 0
         {
-            self.record_attacker_from_ps(&predicted.ps, effective_time);
+            self.record_attacker_from_ps(&predicted_ps, effective_time);
         }
 
         let mut effective_view_config = self.view_config;
         effective_view_config.third_person =
-            effective_camera_mode(self.view_config.third_person, &cur_snap.ps);
+            effective_camera_mode(self.view_config.third_person, &predicted_ps);
 
         let mut view_values = calc_view_values(
             &mut self.view,
-            &predicted.ps,
+            &predicted_ps,
             &effective_view_config,
             &collision_world,
-            predicted.error_offset,
+            error_offset,
             effective_time,
             StereoFrame::Center,
         );
         view_values.refdef.areamask = cur_snap.areamask;
 
-        self.maybe_emit_powerup_wearoff(&predicted.ps, effective_time);
+        self.maybe_emit_powerup_wearoff(&predicted_ps, effective_time);
         self.update_frame_timing(effective_time);
         self.local_entities
             .set_view_origin(view_values.refdef.vieworg);
 
         let (entities_submitted, marks_drawn, local_ent_events) = self.render_3d_scene(
             &cur_snap,
-            &predicted.ps,
+            &predicted_ps,
             effective_view_config.third_person,
             &view_values.refdef,
             effective_time,
@@ -667,9 +699,9 @@ impl CgRuntime {
         let local_events_count = dispatched_entity_events.saturating_add(local_ent_events.len());
         self.last_local_events = local_ent_events;
         self.last_refdef = Some(view_values.refdef);
-        self.last_predicted_ps = Some(predicted.ps);
+        self.last_predicted_ps = Some(predicted_ps);
 
-        let hud_stats = self.render_2d_hud(&predicted.ps, effective_time, renderer);
+        let hud_stats = self.render_2d_hud(&predicted_ps, effective_time, renderer);
 
         CgFrameReport {
             render_time_ms: effective_time,
@@ -680,6 +712,77 @@ impl CgRuntime {
             hud_stats,
             server_commands_processed,
         }
+    }
+
+    fn resolve_predicted_player_state<P: PmovePredictor>(
+        &mut self,
+        cur_snap: &CgSnapshot,
+        usercmds: &[UserCmd],
+        effective_time: i32,
+        clip: Option<&ClipMap>,
+        predictor: &mut P,
+    ) -> (PlayerState, [f32; 3]) {
+        if (cur_snap.ps.pm_flags & PMF_FOLLOW) != 0 {
+            let next_ps = self.snapshots.next_snap.as_ref().map(|s| &s.ps);
+            let next_time = self
+                .snapshots
+                .next_snap
+                .as_ref()
+                .map_or(cur_snap.server_time, |s| s.server_time);
+            let ps = self.predict.interpolate_player_state(
+                &cur_snap.ps,
+                cur_snap.server_time,
+                next_ps,
+                next_time,
+                effective_time,
+                InterpolateAngleMode::Interpolate,
+            );
+            return (ps, [0.0; 3]);
+        }
+
+        if self.prediction_mode == PredictionMode::Disabled {
+            let next_ps = self.snapshots.next_snap.as_ref().map(|s| &s.ps);
+            let next_time = self
+                .snapshots
+                .next_snap
+                .as_ref()
+                .map_or(cur_snap.server_time, |s| s.server_time);
+            let angle_mode = usercmds.last().copied().map_or(
+                InterpolateAngleMode::Interpolate,
+                InterpolateAngleMode::GrabLatestCmd,
+            );
+            let ps = self.predict.interpolate_player_state(
+                &cur_snap.ps,
+                cur_snap.server_time,
+                next_ps,
+                next_time,
+                effective_time,
+                angle_mode,
+            );
+            return (ps, [0.0; 3]);
+        }
+
+        let error_decay_f32 = i32_to_f32(self.error_decay_ms.max(0));
+        // Match authentic `CG_PredictPlayerState`: predict from `nextSnap->ps` when
+        // available and not teleporting so local prediction starts from the freshest
+        // authoritative state while remote entities interpolate between `snap` and `nextSnap`.
+        let base_ps = match self.snapshots.next_snap.as_ref() {
+            Some(next)
+                if !self.snapshots.next_frame_teleport && !self.snapshots.this_frame_teleport =>
+            {
+                &next.ps
+            }
+            _ => &cur_snap.ps,
+        };
+        let predicted = self.predict.predict_player_state_with_map(
+            base_ps,
+            usercmds,
+            effective_time,
+            error_decay_f32,
+            clip,
+            predictor,
+        );
+        (predicted.ps, predicted.error_offset)
     }
 
     fn process_step_commands_and_events<R: RefExport>(
@@ -1069,17 +1172,19 @@ impl CgRuntime {
         local_client_num: Option<i32>,
     ) {
         let entity_idx = usize::try_from(entity_num).ok();
-        let next_snap_presence = if self.snapshots.next_snap.is_some() {
-            NextSnapPresence::Present
-        } else {
-            NextSnapPresence::Absent
-        };
+        let snap_time = self
+            .snapshots
+            .snap
+            .as_ref()
+            .map_or(effective_time, |s| s.server_time);
+        let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
         let (origin, old_origin, weapon, ent_powerups) = entity_idx
             .and_then(|idx| self.snapshots.entity(idx))
             .map_or(([0.0; 3], [0.0; 3], 0, 0), |cent| {
                 let pos = evaluate_entity_origin(
                     cent,
-                    next_snap_presence,
+                    snap_time,
+                    next_snap_time,
                     self.snapshots.frame_interpolation,
                     effective_time,
                 );
@@ -1252,11 +1357,7 @@ impl CgRuntime {
     }
 
     fn collect_solid_entities(&self, snap: &CgSnapshot, time_ms: i32) -> Vec<SolidEntity> {
-        let next_snap_presence = if self.snapshots.next_snap.is_some() {
-            NextSnapPresence::Present
-        } else {
-            NextSnapPresence::Absent
-        };
+        let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
         let frac = self.snapshots.frame_interpolation;
         let mut solids = Vec::new();
         for es in &snap.entities {
@@ -1266,8 +1367,10 @@ impl CgRuntime {
             if let Ok(idx) = usize::try_from(es.number)
                 && let Some(cent) = self.snapshots.entity(idx)
             {
-                solid.origin = evaluate_entity_origin(cent, next_snap_presence, frac, time_ms);
-                solid.angles = evaluate_entity_angles(cent, next_snap_presence, frac, time_ms);
+                solid.origin =
+                    evaluate_entity_origin(cent, snap.server_time, next_snap_time, frac, time_ms);
+                solid.angles =
+                    evaluate_entity_angles(cent, snap.server_time, next_snap_time, frac, time_ms);
             }
             solids.push(solid);
         }
@@ -1282,11 +1385,7 @@ impl CgRuntime {
         time_ms: i32,
         renderer: &mut impl RefExport,
     ) {
-        let next_snap_presence = if self.snapshots.next_snap.is_some() {
-            NextSnapPresence::Present
-        } else {
-            NextSnapPresence::Absent
-        };
+        let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
         let frac = self.snapshots.frame_interpolation;
 
         for es in &snap.entities {
@@ -1301,8 +1400,20 @@ impl CgRuntime {
                     (fallback_entity_origin(es), fallback_entity_angles(es)),
                     |cent| {
                         (
-                            evaluate_entity_origin(cent, next_snap_presence, frac, time_ms),
-                            evaluate_entity_angles(cent, next_snap_presence, frac, time_ms),
+                            evaluate_entity_origin(
+                                cent,
+                                snap.server_time,
+                                next_snap_time,
+                                frac,
+                                time_ms,
+                            ),
+                            evaluate_entity_angles(
+                                cent,
+                                snap.server_time,
+                                next_snap_time,
+                                frac,
+                                time_ms,
+                            ),
                         )
                     },
                 );
@@ -1754,30 +1865,54 @@ fn fallback_entity_angles(es: &EntityState) -> [f32; 3] {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum NextSnapPresence {
-    Absent,
-    Present,
+fn is_client_entity(entity_num: i32) -> bool {
+    usize::try_from(entity_num).is_ok_and(|idx| idx < MAX_CLIENTS)
 }
 
 fn evaluate_entity_origin(
     cent: &TrackedEntity,
-    next_snap: NextSnapPresence,
+    snap_time: i32,
+    next_snap_time: Option<i32>,
     frame_interpolation: f32,
     time_ms: i32,
 ) -> [f32; 3] {
     let es = &cent.current_state;
-    if es.pos.tr_type == TR_INTERPOLATE {
-        if cent.interpolate && next_snap == NextSnapPresence::Present {
-            let cur = es.pos.tr_base;
-            let next = cent.next_state.pos.tr_base;
+    let should_interp_pair = es.pos.tr_type == TR_INTERPOLATE
+        || (es.pos.tr_type == TR_LINEAR_STOP && is_client_entity(es.number));
+    if should_interp_pair {
+        if cent.interpolate
+            && let Some(next_time) = next_snap_time
+        {
+            let cur = if es.pos.tr_type == TR_INTERPOLATE {
+                es.pos.tr_base
+            } else {
+                evaluate_trajectory(&wire_to_local_trajectory(&es.pos), snap_time)
+            };
+            let next = if cent.next_state.pos.tr_type == TR_INTERPOLATE {
+                cent.next_state.pos.tr_base
+            } else {
+                evaluate_trajectory(&wire_to_local_trajectory(&cent.next_state.pos), next_time)
+            };
             return [
                 cur[0] + frame_interpolation * (next[0] - cur[0]),
                 cur[1] + frame_interpolation * (next[1] - cur[1]),
                 cur[2] + frame_interpolation * (next[2] - cur[2]),
             ];
         }
-        return fallback_entity_origin(es);
+        if es.pos.tr_type == TR_INTERPOLATE {
+            let base = fallback_entity_origin(es);
+            let dt_ms = time_ms.wrapping_sub(snap_time);
+            if dt_ms > 0 && vector_length_squared(&es.pos.tr_delta) > 0.0 {
+                let dt_sec = i32_to_f32(dt_ms.min(MAX_ENTITY_EXTRAPOLATE_MS)) * 0.001_f32;
+                return [
+                    base[0] + es.pos.tr_delta[0] * dt_sec,
+                    base[1] + es.pos.tr_delta[1] * dt_sec,
+                    base[2] + es.pos.tr_delta[2] * dt_sec,
+                ];
+            }
+            return base;
+        }
+        return evaluate_trajectory(&wire_to_local_trajectory(&es.pos), time_ms);
     }
     if es.pos.tr_type == 0 {
         return fallback_entity_origin(es);
@@ -1787,22 +1922,38 @@ fn evaluate_entity_origin(
 
 fn evaluate_entity_angles(
     cent: &TrackedEntity,
-    next_snap: NextSnapPresence,
+    snap_time: i32,
+    next_snap_time: Option<i32>,
     frame_interpolation: f32,
     time_ms: i32,
 ) -> [f32; 3] {
     let es = &cent.current_state;
-    if es.apos.tr_type == TR_INTERPOLATE {
-        if cent.interpolate && next_snap == NextSnapPresence::Present {
-            let cur = es.apos.tr_base;
-            let next = cent.next_state.apos.tr_base;
+    let should_interp_pair = es.apos.tr_type == TR_INTERPOLATE
+        || (es.apos.tr_type == TR_LINEAR_STOP && is_client_entity(es.number));
+    if should_interp_pair {
+        if cent.interpolate
+            && let Some(next_time) = next_snap_time
+        {
+            let cur = if es.apos.tr_type == TR_INTERPOLATE {
+                es.apos.tr_base
+            } else {
+                evaluate_trajectory(&wire_to_local_trajectory(&es.apos), snap_time)
+            };
+            let next = if cent.next_state.apos.tr_type == TR_INTERPOLATE {
+                cent.next_state.apos.tr_base
+            } else {
+                evaluate_trajectory(&wire_to_local_trajectory(&cent.next_state.apos), next_time)
+            };
             return [
                 lerp_angle(cur[0], next[0], frame_interpolation),
                 lerp_angle(cur[1], next[1], frame_interpolation),
                 lerp_angle(cur[2], next[2], frame_interpolation),
             ];
         }
-        return fallback_entity_angles(es);
+        if es.apos.tr_type == TR_INTERPOLATE {
+            return fallback_entity_angles(es);
+        }
+        return evaluate_trajectory(&wire_to_local_trajectory(&es.apos), time_ms);
     }
     if es.apos.tr_type == 0 {
         return fallback_entity_angles(es);

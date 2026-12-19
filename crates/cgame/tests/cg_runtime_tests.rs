@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ioq3_cgame::cg_draw::{GameType, HudToggle, Team};
 use ioq3_cgame::cg_localents::{MARK_TOTAL_TIME, MarkFadeMode};
 use ioq3_cgame::cg_public::{CgameGameState, CgameSnapshot};
-use ioq3_cgame::cg_runtime::{CgRuntime, CgRuntimeConfig, ScoreboardVisibility};
+use ioq3_cgame::cg_runtime::{CgRuntime, CgRuntimeConfig, PredictionMode, ScoreboardVisibility};
 use ioq3_cgame::cg_snapshot::{
     CS_INTERMISSION, CS_LEVEL_START_TIME, CS_MESSAGE, CS_PLAYERS, CS_SCORES1, CS_SCORES2,
     CS_SERVERINFO, CgSnapshot, ChatChannel, ET_EVENTS, ET_PLAYER, SNAPFLAG_NOT_ACTIVE,
@@ -992,5 +992,187 @@ fn baseq3_four_dm68_end_to_end_native_cgame_playback_if_present() {
     assert!(
         !runtime.is_initialized(),
         "runtime must shut down cleanly after 40 live demo frames"
+    );
+}
+
+#[test]
+fn cg_nopredict_interpolates_player_origin_and_keeps_instant_local_mouse_look() {
+    let mut renderer = make_synthetic_renderer(640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+    runtime.set_prediction_mode(PredictionMode::Disabled);
+
+    let mut ps1 = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0);
+    ps1.delta_angles = [0, ioq3_cgame::cl_input::angle_to_short(20.0), 0];
+    let mut ps2 = make_player_state(0, 1050, [100.0, 0.0, 24.0], 100, 0);
+    ps2.delta_angles = ps1.delta_angles;
+
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps: ps1,
+        ..CgameSnapshot::default()
+    });
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1050,
+        ps: ps2,
+        ..CgameSnapshot::default()
+    });
+
+    let mut predictor = LinearPredictor::new();
+    let cmd = UserCmd {
+        server_time: 1025,
+        angles: [0, ioq3_cgame::cl_input::angle_to_short(35.0), 0],
+        forward_move: 127,
+        ..UserCmd::default()
+    };
+    let _ = runtime.draw_active_frame(1025, &[cmd], None, &mut predictor, &mut renderer);
+
+    assert_eq!(
+        predictor.steps, 0,
+        "cg_nopredict must skip client-side pmove prediction"
+    );
+    let ps = runtime
+        .last_predicted_ps
+        .expect("last_predicted_ps populated");
+    assert!(
+        (ps.origin[0] - 50.0).abs() < 1e-2,
+        "cg_nopredict must smoothly interpolate player origin to midpoint 50.0, got {}",
+        ps.origin[0]
+    );
+    assert!(
+        (ps.viewangles[1] - 55.0).abs() < 0.05,
+        "cg_nopredict must still apply instant local cmd (35) + delta (20) = 55 deg yaw, got {}",
+        ps.viewangles[1]
+    );
+}
+
+#[derive(Default)]
+struct CaptureOriginRenderer {
+    origins: Vec<[f32; 3]>,
+}
+
+impl RefExport for CaptureOriginRenderer {
+    fn begin_registration(&mut self) -> ioq3_renderer::types::GlConfig {
+        ioq3_renderer::types::GlConfig::default()
+    }
+    fn register_model(&mut self, _name: &str) -> ioq3_renderer::types::QHandle {
+        ioq3_renderer::types::QHandle::INVALID
+    }
+    fn register_skin(&mut self, _name: &str) -> ioq3_renderer::types::QHandle {
+        ioq3_renderer::types::QHandle::INVALID
+    }
+    fn register_shader(&mut self, _name: &str) -> ioq3_renderer::types::QHandle {
+        ioq3_renderer::types::QHandle::INVALID
+    }
+    fn register_shader_no_mip(&mut self, _name: &str) -> ioq3_renderer::types::QHandle {
+        ioq3_renderer::types::QHandle::INVALID
+    }
+    fn load_world(&mut self, _name: &str) {}
+    fn end_registration(&mut self) {}
+    fn clear_scene(&mut self) {
+        self.origins.clear();
+    }
+    fn add_ref_entity_to_scene(&mut self, entity: &ioq3_renderer::types::RefEntity) {
+        self.origins.push(entity.origin);
+    }
+    fn add_poly_to_scene(&mut self, _shader: ioq3_renderer::types::QHandle, _verts: &[PolyVert]) {}
+    fn light_for_point(&self, _point: [f32; 3]) -> Option<ioq3_renderer::types::EntityLight> {
+        None
+    }
+    fn add_light_to_scene(&mut self, _org: [f32; 3], _intensity: f32, _rgb: [f32; 3]) {}
+    fn add_additive_light_to_scene(&mut self, _org: [f32; 3], _intensity: f32, _rgb: [f32; 3]) {}
+    fn render_scene(&mut self, _refdef: &ioq3_renderer::types::RefDef) {}
+    fn set_color(&mut self, _rgba: Option<[f32; 4]>) {}
+    fn draw_stretch_pic(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _s1: f32,
+        _t1: f32,
+        _s2: f32,
+        _t2: f32,
+        _shader: ioq3_renderer::types::QHandle,
+    ) {
+    }
+    fn begin_frame(&mut self, _stereo_frame: StereoFrame) {}
+    fn end_frame(&mut self) -> (i32, i32) {
+        (0, 0)
+    }
+    fn mark_fragments(
+        &self,
+        _points: &[[f32; 3]],
+        _projection: [f32; 3],
+        _max_points: usize,
+        _max_fragments: usize,
+    ) -> (Vec<[f32; 3]>, Vec<ioq3_renderer::types::MarkFragment>) {
+        (Vec::new(), Vec::new())
+    }
+    fn lerp_tag(
+        &self,
+        _model: ioq3_renderer::types::QHandle,
+        _start_frame: i32,
+        _end_frame: i32,
+        _frac: f32,
+        _tag_name: &str,
+    ) -> Option<ioq3_renderer::types::Orientation> {
+        None
+    }
+    fn model_bounds(&self, _model: ioq3_renderer::types::QHandle) -> Option<([f32; 3], [f32; 3])> {
+        None
+    }
+    fn remap_shader(&mut self, _old_shader: &str, _new_shader: &str, _time_offset: &str) {}
+    fn in_pvs(&self, _p1: [f32; 3], _p2: [f32; 3]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn remote_player_interpolates_smoothly_across_intermediate_timestamps() {
+    let mut renderer = CaptureOriginRenderer::default();
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+
+    let remote_t0 = make_interpolated_player_entity(1, [100.0, 0.0, 24.0]);
+    let remote_t1 = make_interpolated_player_entity(1, [200.0, 50.0, 24.0]);
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 2000,
+        ps: make_player_state(0, 2000, [0.0, 0.0, 24.0], 100, 0),
+        entities: vec![remote_t0],
+        ..CgameSnapshot::default()
+    });
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 2050,
+        ps: make_player_state(0, 2050, [0.0, 0.0, 24.0], 100, 0),
+        entities: vec![remote_t1],
+        ..CgameSnapshot::default()
+    });
+
+    let mut predictor = NoOpPredictor;
+    let mut sampled_x = Vec::new();
+    for (time_ms, expected_x, expected_y) in [
+        (2000, 100.0_f32, 0.0_f32),
+        (2010, 120.0, 10.0),
+        (2025, 150.0, 25.0),
+        (2040, 180.0, 40.0),
+    ] {
+        let _ = runtime.draw_active_frame(time_ms, &[], None, &mut predictor, &mut renderer);
+        assert_eq!(renderer.origins.len(), 1, "one remote player rendered");
+        assert!(
+            (renderer.origins[0][0] - expected_x).abs() < 1e-2,
+            "at t={time_ms} expected remote x={expected_x}, got {}",
+            renderer.origins[0][0]
+        );
+        assert!(
+            (renderer.origins[0][1] - expected_y).abs() < 1e-2,
+            "at t={time_ms} expected remote y={expected_y}, got {}",
+            renderer.origins[0][1]
+        );
+        sampled_x.push(renderer.origins[0][0]);
+    }
+    assert!(
+        sampled_x.windows(2).all(|w| w[1] > w[0]),
+        "remote player X must advance strictly monotonically between snapshots: {sampled_x:?}"
     );
 }

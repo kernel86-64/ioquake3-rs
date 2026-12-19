@@ -1607,3 +1607,68 @@ fn third_person_camera_collision_against_q3dm1_walls() {
         "short open-room third-person orbit in q3dm1 should be unobstructed"
     );
 }
+
+#[test]
+fn prediction_large_miss_over_200_units_snaps_immediately_without_decay() {
+    let mut state = CgPredictState::new();
+    let mut predictor = LinearPredictor::new();
+
+    let mut snap1 = living_player([0.0, 0.0, 0.0]);
+    snap1.command_time = 1000;
+    let cmd1020 = UserCmd {
+        server_time: 1020,
+        forward_move: 100,
+        ..UserCmd::default()
+    };
+    let _ = state.predict_player_state(&snap1, &[cmd1020], 1000, 100.0, &mut predictor);
+
+    // Server jumps player by 250 units (>= 200 threshold) without setting EF_TELEPORT_BIT.
+    let mut snap_warp = living_player([270.0, 0.0, 0.0]);
+    snap_warp.command_time = 1020;
+    let r_warp = state.predict_player_state(&snap_warp, &[cmd1020], 1020, 100.0, &mut predictor);
+    assert_vec_approx(
+        r_warp.error_offset,
+        [0.0, 0.0, 0.0],
+        "discrepancy >= 200 units must snap immediately with zero error decay",
+    );
+    assert_vec_approx(
+        r_warp.ps.origin,
+        [270.0, 0.0, 0.0],
+        "predicted origin snaps directly to authoritative position",
+    );
+}
+
+#[test]
+fn prediction_applies_latest_local_mouse_angles_even_when_command_time_matches_snapshot() {
+    let mut state = CgPredictState::new();
+    let mut predictor = LinearPredictor::new();
+
+    // Server snapshot has stale viewangles [0, 0, 0] and delta_angles yaw +45 deg.
+    let mut snap = living_player([0.0, 0.0, 24.0]);
+    snap.command_time = 2000;
+    snap.delta_angles = [0, angle_to_short(45.0), 0];
+    snap.viewangles = [0.0, 0.0, 0.0];
+
+    // Local command has the SAME server_time (0 commands replayed), but fresh mouse yaw +30 deg.
+    let cmd = UserCmd {
+        server_time: 2000,
+        angles: [angle_to_short(-10.0), angle_to_short(30.0), 0],
+        ..UserCmd::default()
+    };
+
+    let res = state.predict_player_state(&snap, &[cmd], 2000, 100.0, &mut predictor);
+    assert_eq!(
+        res.replayed_cmds, 0,
+        "no pmove steps replayed at equal time"
+    );
+    assert!(
+        (res.ps.viewangles[YAW] - 75.0).abs() < 0.05,
+        "viewangles yaw must reflect local cmd (30) + delta_angles (45) = 75, got {}",
+        res.ps.viewangles[YAW]
+    );
+    assert!(
+        (res.ps.viewangles[PITCH] - (-10.0)).abs() < 0.05,
+        "viewangles pitch must reflect local cmd (-10), got {}",
+        res.ps.viewangles[PITCH]
+    );
+}

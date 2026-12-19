@@ -17,11 +17,12 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use ioq3_cgame::cg_draw::HudToggle;
-use ioq3_cgame::cg_runtime::{CgFrameReport, CgRuntime, CgRuntimeConfig};
+use ioq3_cgame::cg_runtime::{CgFrameReport, CgRuntime, CgRuntimeConfig, PredictionMode};
 use ioq3_cgame::cg_snapshot::{
     CS_MUSIC, CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command,
 };
 use ioq3_cgame::cg_view::{CameraMode, DEFAULT_FOV, PmovePredictor};
+use ioq3_cgame::cl_input::{CMD_BACKUP, MAX_PACKET_USERCMDS, PITCH, YAW, angle_to_short};
 use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::msg::{MAX_STRING_CHARS, UserCmd};
@@ -54,6 +55,40 @@ const CONNECTED_GAMESTATE_PROBE_MS: i32 = 1000;
 /// Maximum millisecond drift allowed between local client clock + offset and
 /// incoming snapshot `server_time` before re-anchoring (`CL_SetCGameTime`).
 const MAX_SERVER_TIME_DRIFT_MS: i32 = 500;
+
+/// Drift threshold above which `CL_AdjustTimeDelta` cuts the offset error in half.
+const FAST_SERVER_TIME_DRIFT_MS: i32 = 100;
+
+/// Safety margin before the latest received snapshot timestamp at which `CL_SetCGameTime`
+/// marks `extrapolated_snapshot = true` so `CL_AdjustTimeDelta` nudges the buffer back.
+const EXTRAPOLATE_MARGIN_MS: i32 = 5;
+
+/// Default `cl_maxpackets` rate limit (packets per second).
+const DEFAULT_MAX_PACKETS: i32 = 30;
+
+/// Minimum clamped `cl_maxpackets` value (`CL_ReadyToSendPacket`).
+const MIN_MAX_PACKETS: i32 = 15;
+
+/// Maximum clamped `cl_maxpackets` value (`CL_ReadyToSendPacket`).
+const MAX_MAX_PACKETS: i32 = 125;
+
+/// Default `cl_packetdup` redundant command packet count.
+const DEFAULT_PACKET_DUP: i32 = 1;
+
+/// Maximum clamped `cl_packetdup` value (`CL_WritePacket`).
+const MAX_PACKET_DUP: i32 = 5;
+
+/// Maximum magnitude of `cl_timeNudge` in milliseconds (`CL_SetCGameTime`).
+const MAX_TIME_NUDGE_MS: i32 = 30;
+
+/// Maximum single-frame pitch change in degrees (`CL_CreateCmd`).
+const MAX_PITCH_STEP_DEG: f32 = 90.0;
+
+/// Default `pmove_msec` value when `pmove_fixed` is enabled.
+const DEFAULT_PMOVE_MSEC: i32 = 8;
+
+/// Maximum number of recent outgoing packet command watermarks retained for `cl_packetdup`.
+const OUT_PACKET_HISTORY: usize = 32;
 
 /// Configuration for initializing an [`MpWorldClient`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -230,6 +265,26 @@ enum MusicChangeOrigin {
     ServerCommand,
 }
 
+/// Whether vertical mouse movement pitches the camera (`cl_freelook`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MpFreelook {
+    /// Mouse Y adjusts camera pitch (`cl_freelook 1`).
+    #[default]
+    Enabled,
+    /// Mouse Y does not pitch the camera (`cl_freelook 0`).
+    Disabled,
+}
+
+/// Live networking and prediction cvar snapshot synchronized into [`MpWorldClient`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MpNetCvars {
+    pub(crate) max_packets: i32,
+    pub(crate) packet_dup: i32,
+    pub(crate) time_nudge_ms: i32,
+    pub(crate) error_decay_ms: i32,
+    pub(crate) prediction_mode: PredictionMode,
+}
+
 /// Tracks whether the client has transmitted at least one packet after entering `Active`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ActivePacketState {
@@ -252,7 +307,31 @@ pub(crate) struct MpWorldClient {
     current_music: Option<String>,
     server_id: i32,
     server_time_delta: Option<i32>,
+    server_time: i32,
+    old_server_time: i32,
     latest_server_time: Option<i32>,
+    new_snapshots: bool,
+    extrapolated_snapshot: bool,
+    last_clock_advance_ms: Option<i32>,
+    time_nudge_ms: i32,
+    max_packets: i32,
+    packet_dup: i32,
+    pmove_fixed: i32,
+    pmove_msec: i32,
+    /// Client-owned local view angles `[PITCH, YAW, ROLL]` in degrees (`cl.viewangles`).
+    /// Updated immediately every display frame from mouse input and never overwritten by
+    /// 20 Hz server snapshots (`ps.delta_angles` handles teleports and respawns).
+    viewangles: [f32; 3],
+    /// Monotonically increasing usercmd sequence counter (`cl.cmdNumber`).
+    cmd_number: i32,
+    /// Chronological `CMD_BACKUP` (64) ring buffer of local `UserCmd`s (`cl.cmds`).
+    cmd_history: Vec<UserCmd>,
+    /// Sequence numbers parallel to `cmd_history`.
+    cmd_history_nums: Vec<i32>,
+    /// `p_cmdNumber` recorded for each transmitted outgoing packet (`cl.outPackets`).
+    out_packet_cmd_numbers: VecDeque<i32>,
+    /// Local millisecond timestamp of the most recent active outgoing move packet.
+    last_usercmd_packet_ms: Option<i32>,
     reliable_sequence: i32,
     pending_reliable_commands: VecDeque<(i32, String)>,
     last_acked_sequence: i32,
@@ -289,7 +368,23 @@ impl MpWorldClient {
             current_music: None,
             server_id: initial_server_id,
             server_time_delta: None,
+            server_time: 0,
+            old_server_time: 0,
             latest_server_time: None,
+            new_snapshots: false,
+            extrapolated_snapshot: false,
+            last_clock_advance_ms: None,
+            time_nudge_ms: 0,
+            max_packets: DEFAULT_MAX_PACKETS,
+            packet_dup: DEFAULT_PACKET_DUP,
+            pmove_fixed: 0,
+            pmove_msec: DEFAULT_PMOVE_MSEC,
+            viewangles: [0.0; 3],
+            cmd_number: 0,
+            cmd_history: Vec::with_capacity(CMD_BACKUP),
+            cmd_history_nums: Vec::with_capacity(CMD_BACKUP),
+            out_packet_cmd_numbers: VecDeque::with_capacity(OUT_PACKET_HISTORY),
+            last_usercmd_packet_ms: None,
             reliable_sequence: 0,
             pending_reliable_commands: VecDeque::new(),
             last_acked_sequence: 0,
@@ -306,31 +401,114 @@ impl MpWorldClient {
         }
     }
 
-    /// Enable or disable `SVC_DOWNLOAD` parsing for active UDP file transfers.
-    pub(crate) fn set_download_expected_block(&mut self, expected_block: Option<i32>) {
-        self.parser.set_download_expected_block(expected_block);
+    /// Synchronize live networking and prediction cvars (`cl_maxpackets`, `cl_packetdup`,
+    /// `cl_timeNudge`, `cg_errordecay`, `cg_nopredict`).
+    pub(crate) fn set_net_cvars(&mut self, cvars: MpNetCvars) {
+        self.max_packets = cvars.max_packets.clamp(MIN_MAX_PACKETS, MAX_MAX_PACKETS);
+        self.packet_dup = cvars.packet_dup.clamp(0, MAX_PACKET_DUP);
+        self.time_nudge_ms = cvars
+            .time_nudge_ms
+            .clamp(-MAX_TIME_NUDGE_MS, MAX_TIME_NUDGE_MS);
+        self.cgame.set_error_decay_ms(cvars.error_decay_ms);
+        self.cgame.set_prediction_mode(cvars.prediction_mode);
     }
 
-    /// Immediately transmit any queued reliable client commands (such as `download`,
-    /// `nextdl`, `stopdl`, or `donedl`) without sending a `CLC_MOVE` usercmd.
-    pub(crate) fn flush_reliable_commands(&mut self, now_ms: i32) {
-        self.reliable_dirty = true;
-        self.transmit_active_packet(now_ms, &[]);
+    /// Update client-owned local view angles (`cl.viewangles`) immediately from relative mouse
+    /// deltas (`CL_MouseMove` + `CL_CreateCmd`).
+    ///
+    /// Unlike offline single-player mode, raw `cl.viewangles[PITCH]` is NOT clamped to
+    /// `[-89, 89]` here because the server/client `PM_UpdateViewAngles` adds `ps.delta_angles`
+    /// and performs the authoritative `[-16000, 16000]` short-angle clamp without deadzones.
+    pub(crate) fn apply_mouse_look(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        sensitivity: f32,
+        m_yaw: f32,
+        m_pitch: f32,
+        freelook: MpFreelook,
+    ) {
+        let zoom_scale = self.cgame.view.zoom_sensitivity;
+        let mx = i32_to_f32(dx) * sensitivity * zoom_scale;
+        let my = i32_to_f32(dy) * sensitivity * zoom_scale;
+
+        self.viewangles[YAW] = wrap_angle_360(self.viewangles[YAW] - m_yaw * mx);
+
+        if freelook == MpFreelook::Enabled {
+            let old_pitch = self.viewangles[PITCH];
+            let delta_pitch = (m_pitch * my).clamp(-MAX_PITCH_STEP_DEG, MAX_PITCH_STEP_DEG);
+            self.viewangles[PITCH] = wrap_angle_signed_180(old_pitch + delta_pitch);
+        }
     }
 
-    /// Keep the embedded `CgRuntime` viewport dimensions synced with live window resizes
-    /// and fullscreen toggles (`vid_restart` / `SDL_WINDOWEVENT_SIZE_CHANGED`).
-    pub(crate) fn set_screen_size(&mut self, width: i32, height: i32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        self.cgame.view_config.screen_width = w;
-        self.cgame.view_config.screen_height = h;
+    /// Current client-owned local view angles `[PITCH, YAW, ROLL]` in degrees (`cl.viewangles`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn viewangles(&self) -> [f32; 3] {
+        self.viewangles
     }
 
-    /// Poll incoming UDP packets at `now_ms`, track handshake attempt progress,
-    /// ingest gamestates/snapshots/commands, and transmit active client packets
-    /// without invoking 3D scene rendering.
-    pub(crate) fn poll_network(&mut self, now_ms: i32, usercmds: &[UserCmd]) -> MpPollOutcome {
+    /// Encode current `cl.viewangles` into 16-bit Quake III `UserCmd::angles` (`CL_FinishMove`).
+    #[must_use]
+    pub(crate) fn viewangles_shorts(&self) -> [i32; 3] {
+        [
+            angle_to_short(self.viewangles[0]),
+            angle_to_short(self.viewangles[1]),
+            angle_to_short(self.viewangles[2]),
+        ]
+    }
+
+    /// Server-advertised `(pmove_fixed, pmove_msec)` parameters from `CS_SYSTEMINFO`.
+    #[must_use]
+    pub(crate) const fn pmove_params(&self) -> (i32, i32) {
+        (self.pmove_fixed, self.pmove_msec)
+    }
+
+    /// Chronological slice of local `UserCmd`s retained in the `CMD_BACKUP` (64) ring buffer.
+    #[must_use]
+    pub(crate) fn usercmd_history(&self) -> &[UserCmd] {
+        &self.cmd_history
+    }
+
+    /// Current client view of server time in milliseconds (`cl.serverTime`), without mutating
+    /// clock-drift state.
+    #[must_use]
+    pub(crate) fn current_server_time_ms(&self, now_ms: i32) -> i32 {
+        if self.server_time_delta.is_some() && self.last_clock_advance_ms.is_some() {
+            self.server_time
+        } else {
+            self.effective_render_time_ms(now_ms)
+        }
+    }
+
+    /// Stamp `cmd.server_time` in the server's clock domain (`cl.serverTime`) and append it
+    /// to the `CMD_BACKUP` (64) ring buffer used for both client-side prediction and
+    /// `cl_packetdup` outgoing packet construction.
+    pub(crate) fn push_local_usercmd(&mut self, mut cmd: UserCmd, now_ms: i32) -> UserCmd {
+        let cmd_time = self.ensure_server_time_for_frame(now_ms);
+        cmd.server_time = cmd_time;
+
+        if let Some(last) = self.cmd_history.last_mut()
+            && last.server_time == cmd.server_time
+        {
+            *last = cmd;
+            return cmd;
+        }
+
+        self.cmd_number = self.cmd_number.wrapping_add(1);
+        if self.cmd_history.len() >= CMD_BACKUP {
+            let _ = self.cmd_history.remove(0);
+            let _ = self.cmd_history_nums.remove(0);
+        }
+        self.cmd_history.push(cmd);
+        self.cmd_history_nums.push(self.cmd_number);
+        cmd
+    }
+
+    /// Poll incoming UDP packets at `now_ms`, track handshake attempt progress, ingest
+    /// gamestates/snapshots/commands, and advance the monotonic server clock (`CL_SetCGameTime`
+    /// + `CL_AdjustTimeDelta`) without transmitting an outgoing move packet yet.
+    pub(crate) fn poll_incoming(&mut self, now_ms: i32) -> MpPollOutcome {
         let mut events = Vec::new();
         let mut snapshots_received = 0_usize;
         let mut disconnected = false;
@@ -369,7 +547,9 @@ impl MpWorldClient {
         }
 
         self.record_handshake_progress_if_changed(&mut events);
-        self.transmit_active_packet(now_ms, usercmds);
+        if !disconnected {
+            let _ = self.advance_server_time(now_ms);
+        }
 
         MpPollOutcome {
             snapshots_received,
@@ -378,6 +558,125 @@ impl MpWorldClient {
             download_blocks: std::mem::take(&mut self.pending_download_blocks),
             disconnected,
         }
+    }
+
+    /// Transmit queued reliable commands and accumulated `UserCmd`s from the `CMD_BACKUP`
+    /// ring buffer, honoring `cl_maxpackets` rate pacing and `cl_packetdup` redundancy
+    /// (`CL_ReadyToSendPacket` + `CL_WritePacket`).
+    pub(crate) fn flush_outgoing_packet(&mut self, now_ms: i32) {
+        if self.session.state() == NetSessionState::Connected {
+            let should_probe = self
+                .last_connected_probe_ms
+                .is_none_or(|prev| now_ms.wrapping_sub(prev) >= CONNECTED_GAMESTATE_PROBE_MS);
+            if should_probe && self.session.send_usercmds(0, 0, 0, &[], &[]).is_ok() {
+                self.last_connected_probe_ms = Some(now_ms);
+            }
+            return;
+        }
+        if self.session.state() != NetSessionState::Active {
+            return;
+        }
+
+        let msg_ack = self.session.incoming_sequence();
+        let reliable_retransmit_due = !self.pending_reliable_commands.is_empty()
+            && (self.reliable_dirty
+                || self
+                    .last_reliable_tx_ms
+                    .is_none_or(|prev| now_ms.wrapping_sub(prev) >= RELIABLE_RETRANSMIT_MS));
+        let urgent_send = reliable_retransmit_due
+            || self.active_packet_state == ActivePacketState::AwaitingInitialAck
+            || self.snapshot_sync == SnapshotSyncMode::NeedsFullSnapshot;
+
+        let min_interval_ms = 1000 / self.max_packets.clamp(MIN_MAX_PACKETS, MAX_MAX_PACKETS);
+        let rate_ready = self
+            .last_usercmd_packet_ms
+            .is_none_or(|prev| now_ms.wrapping_sub(prev) >= min_interval_ms);
+
+        if !urgent_send && !rate_ready {
+            return;
+        }
+
+        let batch = self.collect_outgoing_usercmds();
+        let should_send = urgent_send || !batch.is_empty() || msg_ack != self.last_acked_sequence;
+        if !should_send {
+            return;
+        }
+
+        if self.send_active_packet_payload(now_ms, msg_ack, &batch) {
+            self.last_usercmd_packet_ms = Some(now_ms);
+            if self.out_packet_cmd_numbers.len() >= OUT_PACKET_HISTORY {
+                let _ = self.out_packet_cmd_numbers.pop_front();
+            }
+            self.out_packet_cmd_numbers.push_back(self.cmd_number);
+        }
+    }
+
+    /// Render the active multiplayer 3D scene and 2D HUD using the client's internal
+    /// `CMD_BACKUP` (64) `UserCmd` ring buffer for smooth full-FPS prediction.
+    pub(crate) fn render_world_predicted<R: RefExport, P: PmovePredictor>(
+        &mut self,
+        now_ms: i32,
+        clip: &ClipMap,
+        predictor: &mut P,
+        renderer: &mut R,
+    ) -> MpFrameSummary {
+        let render_time_ms = self.ensure_server_time_for_frame(now_ms);
+        let frame_report = self.cgame.draw_active_frame(
+            render_time_ms,
+            &self.cmd_history,
+            Some(clip),
+            predictor,
+            renderer,
+        );
+        self.last_frame_report = Some(frame_report);
+
+        let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) =
+            self.extract_hud_readout();
+
+        MpFrameSummary {
+            render_time_ms: frame_report.render_time_ms,
+            snapshots_received: 0,
+            entities_submitted: frame_report.entities_submitted,
+            hud_health,
+            hud_armor,
+            hud_ammo,
+            hud_score,
+            hud_powerups,
+            connected_map: self.current_map.clone(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Enable or disable `SVC_DOWNLOAD` parsing for active UDP file transfers.
+    pub(crate) fn set_download_expected_block(&mut self, expected_block: Option<i32>) {
+        self.parser.set_download_expected_block(expected_block);
+    }
+
+    /// Immediately transmit any queued reliable client commands (such as `download`,
+    /// `nextdl`, `stopdl`, or `donedl`) without sending a `CLC_MOVE` usercmd.
+    pub(crate) fn flush_reliable_commands(&mut self, now_ms: i32) {
+        self.reliable_dirty = true;
+        self.transmit_active_packet(now_ms, &[]);
+    }
+
+    /// Keep the embedded `CgRuntime` viewport dimensions synced with live window resizes
+    /// and fullscreen toggles (`vid_restart` / `SDL_WINDOWEVENT_SIZE_CHANGED`).
+    pub(crate) fn set_screen_size(&mut self, width: i32, height: i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.cgame.view_config.screen_width = w;
+        self.cgame.view_config.screen_height = h;
+    }
+
+    /// Poll incoming UDP packets at `now_ms`, track handshake attempt progress,
+    /// ingest gamestates/snapshots/commands, and transmit active client packets
+    /// without invoking 3D scene rendering.
+    pub(crate) fn poll_network(&mut self, now_ms: i32, usercmds: &[UserCmd]) -> MpPollOutcome {
+        let outcome = self.poll_incoming(now_ms);
+        if !outcome.disconnected {
+            self.transmit_active_packet(now_ms, usercmds);
+        }
+        outcome
     }
 
     /// Render the active multiplayer 3D scene and 2D HUD via `CgRuntime::draw_active_frame`.
@@ -389,10 +688,19 @@ impl MpWorldClient {
         predictor: &mut P,
         renderer: &mut R,
     ) -> MpFrameSummary {
-        let render_time_ms = self.effective_render_time_ms(now_ms);
-        let frame_report =
-            self.cgame
-                .draw_active_frame(render_time_ms, usercmds, Some(clip), predictor, renderer);
+        let render_time_ms = self.ensure_server_time_for_frame(now_ms);
+        let effective_cmds = if usercmds.is_empty() && !self.cmd_history.is_empty() {
+            self.cmd_history.as_slice()
+        } else {
+            usercmds
+        };
+        let frame_report = self.cgame.draw_active_frame(
+            render_time_ms,
+            effective_cmds,
+            Some(clip),
+            predictor,
+            renderer,
+        );
         self.last_frame_report = Some(frame_report);
 
         let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) = self.extract_hud_readout();
@@ -654,11 +962,21 @@ impl MpWorldClient {
             self.cgame.ingest_gamestate(&self.parser.game_state);
             self.session.set_checksum_feed(self.parser.checksum_feed);
             self.server_time_delta = None;
+            self.server_time = 0;
+            self.old_server_time = 0;
             self.latest_server_time = None;
+            self.new_snapshots = false;
+            self.extrapolated_snapshot = false;
+            self.last_clock_advance_ms = None;
+            self.cmd_history.clear();
+            self.cmd_history_nums.clear();
+            self.out_packet_cmd_numbers.clear();
+            self.last_usercmd_packet_ms = None;
             self.active_packet_state = ActivePacketState::AwaitingInitialAck;
             self.snapshot_sync = SnapshotSyncMode::Normal;
 
             self.refresh_server_id_from_configstrings();
+            self.refresh_pmove_params_from_configstrings();
             let gamestate_map = self.cgame.server_info.map_name.clone();
             self.record_map_if_changed(&gamestate_map, events);
             let gamestate_music = self
@@ -732,11 +1050,13 @@ impl MpWorldClient {
                     }
                 } else if index == CS_MUSIC {
                     self.record_music_if_changed(&value, MusicChangeOrigin::ServerCommand, events);
-                } else if index == CS_SYSTEMINFO
-                    && let Some(id_str) = extract_info_key(&value, b"sv_serverid")
-                    && let Ok(parsed_id) = id_str.trim().parse::<i32>()
-                {
-                    self.server_id = parsed_id;
+                } else if index == CS_SYSTEMINFO {
+                    if let Some(id_str) = extract_info_key(&value, b"sv_serverid")
+                        && let Ok(parsed_id) = id_str.trim().parse::<i32>()
+                    {
+                        self.server_id = parsed_id;
+                    }
+                    self.update_pmove_params_from_sysinfo(&value);
                 }
             }
             ServerCmdEvent::Scores { .. }
@@ -787,6 +1107,28 @@ impl MpWorldClient {
         let session_id = self.session.server_id();
         if session_id != 0 {
             self.server_id = session_id;
+        }
+    }
+
+    fn refresh_pmove_params_from_configstrings(&mut self) {
+        self.pmove_fixed = 0;
+        self.pmove_msec = DEFAULT_PMOVE_MSEC;
+        if let Some(sys_info) = self.cgame.configstrings.get(CS_SYSTEMINFO) {
+            let owned = sys_info.to_owned();
+            self.update_pmove_params_from_sysinfo(&owned);
+        }
+    }
+
+    fn update_pmove_params_from_sysinfo(&mut self, sys_info: &str) {
+        if let Some(fixed_str) = extract_info_key(sys_info, b"pmove_fixed")
+            && let Ok(v) = fixed_str.trim().parse::<i32>()
+        {
+            self.pmove_fixed = v;
+        }
+        if let Some(msec_str) = extract_info_key(sys_info, b"pmove_msec")
+            && let Ok(v) = msec_str.trim().parse::<i32>()
+        {
+            self.pmove_msec = v.clamp(8, 33);
         }
     }
 
@@ -895,6 +1237,15 @@ impl MpWorldClient {
             return;
         }
 
+        let _ = self.send_active_packet_payload(now_ms, msg_ack, usercmds);
+    }
+
+    fn send_active_packet_payload(
+        &mut self,
+        now_ms: i32,
+        msg_ack: i32,
+        usercmds: &[UserCmd],
+    ) -> bool {
         let server_id = if self.server_id != 0 {
             self.server_id
         } else {
@@ -929,7 +1280,35 @@ impl MpWorldClient {
             if !self.pending_reliable_commands.is_empty() {
                 self.last_reliable_tx_ms = Some(now_ms);
             }
+            true
+        } else {
+            false
         }
+    }
+
+    fn collect_outgoing_usercmds(&self) -> Vec<UserCmd> {
+        if self.cmd_history.is_empty() {
+            return Vec::new();
+        }
+        let dup = usize::try_from(self.packet_dup.clamp(0, MAX_PACKET_DUP)).unwrap_or(1);
+        let lookback = 1_usize.saturating_add(dup);
+        let base_cmd_num = if self.out_packet_cmd_numbers.len() >= lookback {
+            self.out_packet_cmd_numbers[self.out_packet_cmd_numbers.len() - lookback]
+        } else {
+            0
+        };
+
+        let mut batch: Vec<UserCmd> = self
+            .cmd_history
+            .iter()
+            .zip(self.cmd_history_nums.iter())
+            .filter_map(|(&cmd, &seq)| (seq.wrapping_sub(base_cmd_num) > 0).then_some(cmd))
+            .collect();
+        if batch.len() > MAX_PACKET_USERCMDS {
+            let drop_count = batch.len() - MAX_PACKET_USERCMDS;
+            batch.drain(..drop_count);
+        }
+        batch
     }
 
     fn update_server_time_anchor(&mut self, snap_server_time: i32, now_ms: i32) {
@@ -937,20 +1316,115 @@ impl MpWorldClient {
         match self.server_time_delta {
             None => {
                 self.server_time_delta = Some(snap_server_time.wrapping_sub(now_ms));
+                self.server_time = snap_server_time;
+                self.old_server_time = snap_server_time;
+                self.new_snapshots = false;
+                self.extrapolated_snapshot = false;
             }
             Some(delta) => {
                 let estimated = now_ms.wrapping_add(delta);
                 let drift = estimated.wrapping_sub(snap_server_time);
-                if !(-MAX_SERVER_TIME_DRIFT_MS..=MAX_SERVER_TIME_DRIFT_MS).contains(&drift) {
+                if (-MAX_SERVER_TIME_DRIFT_MS..=MAX_SERVER_TIME_DRIFT_MS).contains(&drift) {
+                    self.new_snapshots = true;
+                } else {
                     self.server_time_delta = Some(snap_server_time.wrapping_sub(now_ms));
+                    self.server_time = snap_server_time;
+                    self.old_server_time = snap_server_time;
+                    self.new_snapshots = false;
+                    self.extrapolated_snapshot = false;
                 }
             }
         }
     }
 
+    fn ensure_server_time_for_frame(&mut self, now_ms: i32) -> i32 {
+        if self.last_clock_advance_ms == Some(now_ms) && self.server_time_delta.is_some() {
+            return self.server_time;
+        }
+        self.advance_server_time(now_ms)
+    }
+
+    /// Advance the client's monotonic server clock (`CL_SetCGameTime` + `CL_AdjustTimeDelta`).
+    ///
+    /// Keeps `cl.serverTime` smoothly lagged by one snapshot interval (~50ms) behind incoming
+    /// snapshots so `SnapshotTimeline` continuously interpolates between `snap` and `next_snap`,
+    /// while guaranteeing time never flows backwards.
+    pub(crate) fn advance_server_time(&mut self, now_ms: i32) -> i32 {
+        self.last_clock_advance_ms = Some(now_ms);
+        let Some(delta) = self.server_time_delta else {
+            return self.latest_server_time.unwrap_or(now_ms);
+        };
+
+        let tn = self
+            .time_nudge_ms
+            .clamp(-MAX_TIME_NUDGE_MS, MAX_TIME_NUDGE_MS);
+        let raw_time = now_ms.wrapping_add(delta).wrapping_sub(tn);
+        let next_time = if raw_time.wrapping_sub(self.old_server_time) < 0 {
+            self.old_server_time
+        } else {
+            raw_time
+        };
+        self.server_time = next_time;
+        self.old_server_time = next_time;
+
+        if let Some(latest_snap_time) = self.latest_server_time
+            && now_ms
+                .wrapping_add(delta)
+                .wrapping_sub(latest_snap_time.wrapping_sub(EXTRAPOLATE_MARGIN_MS))
+                >= 0
+        {
+            self.extrapolated_snapshot = true;
+        }
+
+        if self.new_snapshots {
+            self.adjust_time_delta(now_ms);
+        }
+
+        self.server_time
+    }
+
+    fn adjust_time_delta(&mut self, now_ms: i32) {
+        self.new_snapshots = false;
+        let (Some(delta), Some(latest_snap_time)) =
+            (self.server_time_delta, self.latest_server_time)
+        else {
+            return;
+        };
+
+        let new_delta = latest_snap_time.wrapping_sub(now_ms);
+        let delta_diff = new_delta.wrapping_sub(delta).abs();
+
+        if delta_diff > MAX_SERVER_TIME_DRIFT_MS {
+            self.server_time_delta = Some(new_delta);
+            self.server_time = latest_snap_time;
+            self.old_server_time = latest_snap_time;
+            self.extrapolated_snapshot = false;
+        } else if delta_diff > FAST_SERVER_TIME_DRIFT_MS {
+            self.server_time_delta = Some(delta.wrapping_add(new_delta.wrapping_sub(delta) / 2));
+        } else if self.extrapolated_snapshot {
+            self.extrapolated_snapshot = false;
+            // Converge swiftly over the first ~15 snapshots to open a full 1-snapshot
+            // interpolation buffer without pausing monotonic clock progression, then
+            // match exact ioq3 `-2ms` / `+1ms` steady-state feedback.
+            let step = if self.total_snapshots_received <= 16 {
+                4
+            } else {
+                2
+            };
+            self.server_time_delta = Some(delta.wrapping_sub(step));
+        } else {
+            self.server_time_delta = Some(delta.wrapping_add(1));
+        }
+    }
+
     fn effective_render_time_ms(&self, now_ms: i32) -> i32 {
         match self.server_time_delta {
-            Some(delta) => now_ms.wrapping_add(delta),
+            Some(delta) => {
+                let tn = self
+                    .time_nudge_ms
+                    .clamp(-MAX_TIME_NUDGE_MS, MAX_TIME_NUDGE_MS);
+                now_ms.wrapping_add(delta).wrapping_sub(tn)
+            }
             None => self.latest_server_time.unwrap_or(now_ms),
         }
     }
@@ -982,7 +1456,20 @@ impl MpWorldClient {
         self.current_music = None;
         self.server_id = 0;
         self.server_time_delta = None;
+        self.server_time = 0;
+        self.old_server_time = 0;
         self.latest_server_time = None;
+        self.new_snapshots = false;
+        self.extrapolated_snapshot = false;
+        self.last_clock_advance_ms = None;
+        self.pmove_fixed = 0;
+        self.pmove_msec = DEFAULT_PMOVE_MSEC;
+        self.viewangles = [0.0; 3];
+        self.cmd_number = 0;
+        self.cmd_history.clear();
+        self.cmd_history_nums.clear();
+        self.out_packet_cmd_numbers.clear();
+        self.last_usercmd_packet_ms = None;
         self.pending_reliable_commands.clear();
         self.last_acked_sequence = 0;
         self.active_packet_state = ActivePacketState::AwaitingInitialAck;
@@ -994,6 +1481,36 @@ impl MpWorldClient {
         self.pending_gamestate = None;
         self.pending_download_blocks.clear();
         self.parser.set_download_expected_block(None);
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "relative mouse deltas and millisecond spans convert i32 to f32 matching Q3 C"
+)]
+const fn i32_to_f32(value: i32) -> f32 {
+    value as f32
+}
+
+fn wrap_angle_360(deg: f32) -> f32 {
+    let wrapped = deg.rem_euclid(360.0_f32);
+    if wrapped.is_finite() {
+        wrapped
+    } else {
+        0.0_f32
+    }
+}
+
+fn wrap_angle_signed_180(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0_f32;
+    }
+    let wrapped = (deg + 180.0_f32).rem_euclid(360.0_f32) - 180.0_f32;
+    if wrapped.is_finite() {
+        wrapped
+    } else {
+        0.0_f32
     }
 }
 
@@ -2256,5 +2773,550 @@ mod tests {
             )),
             "MP Quad crossing 3s remaining must emit sound/items/wearoff.wav"
         );
+    }
+
+    struct TestPmoveHost<'a> {
+        map: &'a ClipMap,
+    }
+
+    impl ioq3_game::bg_pmove::PmoveHost for TestPmoveHost<'_> {
+        fn trace(
+            &mut self,
+            start: [f32; 3],
+            end: [f32; 3],
+            mins: [f32; 3],
+            maxs: [f32; 3],
+            _pass: i32,
+            mask: i32,
+        ) -> (ioq3_qcommon::cm_trace::TraceResult, i32) {
+            let tr =
+                ioq3_qcommon::cm_trace::box_trace(self.map, start, end, mins, maxs, 0, mask, false);
+            let ent = if tr.fraction < 1.0 || tr.startsolid {
+                ioq3_game::bg_pmove::ENTITYNUM_WORLD
+            } else {
+                ioq3_game::bg_pmove::ENTITYNUM_NONE
+            };
+            (tr, ent)
+        }
+
+        fn point_contents(&mut self, point: [f32; 3], _pass: i32) -> i32 {
+            self.map.point_contents(point, 0)
+        }
+    }
+
+    fn real_pmove_predictor(ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>) {
+        if let Some(cm) = clip {
+            let mut pm = ioq3_game::bg_public::Pmove {
+                ps: *ps,
+                cmd: *cmd,
+                tracemask: crate::collision::PLAYER_MASK,
+                ..ioq3_game::bg_public::Pmove::default()
+            };
+            ioq3_game::bg_pmove::pmove(&mut pm, &mut TestPmoveHost { map: cm });
+            *ps = pm.ps;
+        }
+    }
+
+    fn angle_delta_deg(a: f32, b: f32) -> f32 {
+        let mut d = (a - b) % 360.0_f32;
+        if d > 180.0_f32 {
+            d -= 360.0_f32;
+        } else if d < -180.0_f32 {
+            d += 360.0_f32;
+        }
+        d
+    }
+
+    #[test]
+    fn local_mouse_look_rotates_monotonically_at_high_fps_despite_stale_20hz_snapshots_and_handles_delta_angles_teleport()
+     {
+        let (_sock, mut client, mut renderer) = bind_dummy_client();
+        let gs = build_gamestate_payload(
+            0,
+            0,
+            &[(0, "\\mapname\\q3dm1"), (1, "\\sv_serverid\\55")],
+            0,
+            1234,
+        );
+        let mut events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1_000, &mut events);
+
+        let server_base = 5_000_000_i32;
+        let make_stale_ps = |cmd_time: i32, delta_yaw_deg: f32, e_flags: i32| {
+            let mut ps = PlayerState {
+                command_time: cmd_time,
+                pm_type: ioq3_game::bg_public::PM_NOCLIP,
+                origin: [0.0, 0.0, 64.0],
+                speed: 320,
+                gravity: 800,
+                viewheight: 26,
+                client_num: 0,
+                // Deliberately stale 20 Hz server viewangles that must NEVER overwrite local look.
+                viewangles: [0.0, 0.0, 0.0],
+                delta_angles: [0, super::angle_to_short(delta_yaw_deg), 0],
+                e_flags,
+                ..PlayerState::default()
+            };
+            ps.stats[STAT_HEALTH] = 100;
+            ps
+        };
+
+        let clip = ClipMap::default();
+        let mut pred = real_pmove_predictor;
+        let mut seq = 2_i32;
+        let mut recorded_yaws = Vec::new();
+
+        // Simulate 20 display frames at 16ms (~62.5 FPS) while server snapshots arrive only every 50ms.
+        for frame in 0..20_i32 {
+            let now_ms = 1_000 + frame * 16;
+            if frame == 0 || (frame * 16) % 50 < 16 {
+                let snap_time = server_base + frame * 16;
+                let ps = make_stale_ps(snap_time - 20, 0.0, 0);
+                let payload = build_uncompressed_snapshot_payload(0, snap_time, &ps, &[], &[]);
+                let _ = client.ingest_server_payload(seq, &payload, now_ms, &mut events);
+                seq += 1;
+            }
+            let _ = client.advance_server_time(now_ms);
+            // Smooth constant mouse turn left (dx = -20 -> positive yaw step every frame).
+            client.apply_mouse_look(-20, 0, 5.0, 0.022, 0.022, super::MpFreelook::Enabled);
+            let cmd = UserCmd {
+                angles: client.viewangles_shorts(),
+                ..UserCmd::default()
+            };
+            let _ = client.push_local_usercmd(cmd, now_ms);
+
+            renderer.begin_frame(StereoFrame::Center);
+            let _ = client.render_world_predicted(now_ms, &clip, &mut pred, &mut renderer);
+            let _ = renderer.end_frame();
+
+            let yaw = client
+                .cgame()
+                .last_predicted_ps
+                .expect("predicted ps")
+                .viewangles[1];
+            recorded_yaws.push(yaw);
+        }
+
+        // Every single 16ms frame must rotate forward smoothly by ~2.2 degrees (never snapping back to 0).
+        assert!(
+            client.viewangles()[1] > 40.0,
+            "local cl.viewangles yaw must have accumulated across all 20 frames, got {:?}",
+            client.viewangles()
+        );
+        for pair in recorded_yaws.windows(2) {
+            let step = angle_delta_deg(pair[1], pair[0]);
+            assert!(
+                step > 1.5 && step < 3.0,
+                "expected smooth ~2.2 deg yaw increment per 16ms frame, got step={step:.3} ({pair:?})"
+            );
+        }
+
+        // Now deliver a teleport/respawn snapshot changing ps.delta_angles[YAW] by +180 degrees.
+        let yaw_before_tp = *recorded_yaws.last().expect("has yaw");
+        let tp_now = 1_000 + 20 * 16;
+        let tp_server_time = client.current_server_time_ms(tp_now) + 100;
+        let tp_ps = make_stale_ps(
+            client.current_server_time_ms(tp_now) - 10,
+            180.0,
+            ioq3_cgame::cg_snapshot::EF_TELEPORT_BIT,
+        );
+        let tp_payload = build_uncompressed_snapshot_payload(0, tp_server_time, &tp_ps, &[], &[]);
+        let _ = client.ingest_server_payload(seq, &tp_payload, tp_now, &mut events);
+
+        // Advance time past the teleport snapshot so it activates cleanly.
+        let post_tp_now = tp_now + 120;
+        let _ = client.advance_server_time(post_tp_now);
+        let cmd = UserCmd {
+            angles: client.viewangles_shorts(),
+            ..UserCmd::default()
+        };
+        let _ = client.push_local_usercmd(cmd, post_tp_now);
+        renderer.begin_frame(StereoFrame::Center);
+        let _ = client.render_world_predicted(post_tp_now, &clip, &mut pred, &mut renderer);
+        let _ = renderer.end_frame();
+
+        let yaw_after_tp = client
+            .cgame()
+            .last_predicted_ps
+            .expect("post-teleport ps")
+            .viewangles[1];
+        let tp_shift = angle_delta_deg(yaw_after_tp, yaw_before_tp).abs();
+        assert!(
+            (tp_shift - 180.0).abs() < 1.0,
+            "delta_angles +180 teleport must rotate camera by ~180 deg immediately (before={yaw_before_tp:.2}, after={yaw_after_tp:.2}, shift={tp_shift:.2})"
+        );
+    }
+
+    #[test]
+    fn client_side_pmove_prediction_advances_smoothly_at_60fps_between_20hz_snapshots_and_reconciles_with_errordecay()
+     {
+        let (_sock, mut client, mut renderer) = bind_dummy_client();
+        let gs = build_gamestate_payload(
+            0,
+            0,
+            &[(0, "\\mapname\\q3dm1"), (1, "\\sv_serverid\\88")],
+            0,
+            5678,
+        );
+        let mut events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1_000, &mut events);
+
+        // Server clock is 5,000,000 ms ahead of local SDL_GetTicks (1,000 ms) — authentic remote server scenario!
+        let server_t0 = 5_000_000_i32;
+        let mut initial_ps = PlayerState {
+            command_time: server_t0,
+            pm_type: ioq3_game::bg_public::PM_NOCLIP,
+            origin: [0.0, 0.0, 64.0],
+            speed: 320,
+            gravity: 800,
+            viewheight: 26,
+            client_num: 0,
+            ..PlayerState::default()
+        };
+        initial_ps.stats[STAT_HEALTH] = 100;
+        let snap1 = build_uncompressed_snapshot_payload(0, server_t0, &initial_ps, &[], &[]);
+        let _ = client.ingest_server_payload(2, &snap1, 1_000, &mut events);
+
+        let clip = ClipMap::default();
+        let mut pred = real_pmove_predictor;
+        let mut view_xs = Vec::new();
+
+        // Hold +forward for 4 consecutive 16ms frames (64ms) BEFORE any second snapshot arrives!
+        for frame in 1..=4_i32 {
+            let now_ms = 1_000 + frame * 16;
+            let _ = client.advance_server_time(now_ms);
+            let cmd = UserCmd {
+                angles: client.viewangles_shorts(),
+                forward_move: 127,
+                ..UserCmd::default()
+            };
+            let stamped = client.push_local_usercmd(cmd, now_ms);
+            assert!(
+                stamped.server_time > server_t0,
+                "UserCmd server_time ({}) must be in server clock domain (> {server_t0})",
+                stamped.server_time
+            );
+
+            renderer.begin_frame(StereoFrame::Center);
+            let _ = client.render_world_predicted(now_ms, &clip, &mut pred, &mut renderer);
+            let _ = renderer.end_frame();
+
+            let view_x = client.cgame().last_refdef.as_ref().expect("refdef").vieworg[0];
+            view_xs.push(view_x);
+        }
+
+        assert!(
+            view_xs.windows(2).all(|w| w[1] > w[0] + 0.5),
+            "predicted camera X must advance smoothly every 16ms frame between 20 Hz snapshots: {view_xs:?}"
+        );
+
+        // Now deliver a server snapshot at cmd_time matching frame 4, but nudged back by 20 units
+        // (e.g. knockback/bump) -> cg_errordecay (100ms) must absorb the discrepancy smoothly!
+        let predicted_ps_f4 = client
+            .cgame()
+            .last_predicted_ps
+            .expect("predicted ps at frame 4");
+        let mut reconciled_ps = predicted_ps_f4;
+        reconciled_ps.origin[0] -= 20.0;
+        let snap2_time = predicted_ps_f4.command_time;
+        let snap2 = build_uncompressed_snapshot_payload(0, snap2_time, &reconciled_ps, &[], &[]);
+        let now_f5 = 1_000 + 5 * 16;
+        let _ = client.ingest_server_payload(3, &snap2, now_f5, &mut events);
+
+        let _ = client.advance_server_time(now_f5);
+        let cmd_f5 = UserCmd {
+            angles: client.viewangles_shorts(),
+            forward_move: 0,
+            ..UserCmd::default()
+        };
+        let _ = client.push_local_usercmd(cmd_f5, now_f5);
+        renderer.begin_frame(StereoFrame::Center);
+        let _ = client.render_world_predicted(now_f5, &clip, &mut pred, &mut renderer);
+        let _ = renderer.end_frame();
+
+        let err_after_miss = client.cgame().predict.error_decay.error[0];
+        assert!(
+            (err_after_miss - 20.0).abs() < 1.0,
+            "20-unit server correction must engage cg_errordecay smoothly, got error={err_after_miss:.2}"
+        );
+        let refdef_x_f5 = client.cgame().last_refdef.as_ref().expect("refdef").vieworg[0];
+        let ps_x_f5 = client.cgame().last_predicted_ps.expect("ps").origin[0];
+        assert!(
+            refdef_x_f5 > ps_x_f5 + 10.0,
+            "decayed error offset must keep camera vieworg ({refdef_x_f5:.2}) close to pre-correction trajectory rather than snapping straight to {ps_x_f5:.2}"
+        );
+    }
+
+    #[test]
+    fn remote_player_interpolates_smoothly_between_20hz_snapshots_via_time_delta_buffer() {
+        let (_sock, mut client, mut renderer) = bind_dummy_client();
+        let gs = build_gamestate_payload(
+            0,
+            0,
+            &[(0, "\\mapname\\q3dm1"), (1, "\\sv_serverid\\99")],
+            0,
+            9012,
+        );
+        let mut events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1_000, &mut events);
+
+        let clip = ClipMap::default();
+        let mut pred = noop_predictor;
+        let server_base = 100_000_i32;
+        let mut seq = 2_i32;
+        let mut next_snap_idx = 0_i32;
+        let mut intermediate_fracs = Vec::new();
+        let mut remote_xs_in_steady_state = Vec::new();
+
+        // Run ~1.4 seconds of 62.5 FPS (16ms) rendering while 20 Hz (50ms) snapshots arrive.
+        for frame in 0..90_i32 {
+            let now_ms = 1_000 + frame * 16;
+            while next_snap_idx * 50 <= frame * 16 {
+                let snap_time = server_base + next_snap_idx * 50;
+                let mut ps = PlayerState {
+                    command_time: snap_time,
+                    client_num: 0,
+                    origin: [0.0, 0.0, 32.0],
+                    viewheight: 26,
+                    ..PlayerState::default()
+                };
+                ps.stats[STAT_HEALTH] = 100;
+                let remote_x =
+                    100.0_f32 + f32::from(i16::try_from(next_snap_idx).unwrap_or(0)) * 20.0;
+                let remote = EntityState {
+                    number: 1,
+                    e_type: 1, // ET_PLAYER
+                    pos: ioq3_qcommon::entity_state::Trajectory {
+                        tr_type: ioq3_cgame::cg_snapshot::TR_INTERPOLATE,
+                        tr_base: [remote_x, 0.0, 32.0],
+                        tr_delta: [400.0, 0.0, 0.0],
+                        ..ioq3_qcommon::entity_state::Trajectory::default()
+                    },
+                    origin: [remote_x, 0.0, 32.0],
+                    ..EntityState::default()
+                };
+                let payload =
+                    build_uncompressed_snapshot_payload(0, snap_time, &ps, &[remote], &[]);
+                let _ = client.ingest_server_payload(seq, &payload, now_ms, &mut events);
+                seq += 1;
+                next_snap_idx += 1;
+            }
+
+            let _ = client.advance_server_time(now_ms);
+            renderer.begin_frame(StereoFrame::Center);
+            let _ = client.render_world_predicted(now_ms, &clip, &mut pred, &mut renderer);
+            let _ = renderer.end_frame();
+
+            if frame >= 50 {
+                let frac = client.cgame().snapshots.frame_interpolation;
+                if client.cgame().snapshots.next_snap.is_some() && frac > 0.05 && frac < 0.95 {
+                    intermediate_fracs.push(frac);
+                }
+                if let Some(origin) = client.cgame().snapshots.interpolated_entity_origin(1) {
+                    remote_xs_in_steady_state.push(origin[0]);
+                }
+            }
+        }
+
+        assert!(
+            intermediate_fracs.len() >= 15,
+            "CL_AdjustTimeDelta must maintain a 1-snapshot interpolation buffer yielding intermediate frame_interpolation values, got {} samples: {intermediate_fracs:?}",
+            intermediate_fracs.len()
+        );
+        assert!(
+            remote_xs_in_steady_state.windows(2).all(|w| w[1] > w[0]),
+            "remote player X must interpolate strictly monotonically on every 16ms frame (no 20 Hz stair-stepping): {remote_xs_in_steady_state:?}"
+        );
+    }
+
+    #[test]
+    fn cl_maxpackets_paces_outgoing_packets_while_preserving_all_usercmds_with_packetdup() {
+        let (_server_sock, mut client, _renderer) = bind_dummy_client();
+        client.set_net_cvars(super::MpNetCvars {
+            max_packets: 20,
+            packet_dup: 1,
+            time_nudge_ms: 0,
+            error_decay_ms: 100,
+            prediction_mode: super::PredictionMode::Enabled,
+        });
+        assert_eq!(client.max_packets, 20);
+        assert_eq!(client.packet_dup, 1);
+        assert_eq!(client.cgame().error_decay_ms, 100);
+        assert_eq!(
+            client.cgame().prediction_mode,
+            super::PredictionMode::Enabled
+        );
+
+        let push_forward = |c: &mut MpWorldClient, now: i32| {
+            let _ = c.advance_server_time(now);
+            let _ = c.push_local_usercmd(
+                UserCmd {
+                    forward_move: 127,
+                    ..UserCmd::default()
+                },
+                now,
+            );
+        };
+
+        // Push 4 local UserCmds spaced 16ms apart and verify all 4 are buffered in CMD_BACKUP history.
+        client.update_server_time_anchor(10_000, 1_000);
+        for i in 0..4_i32 {
+            push_forward(&mut client, 1_000 + i * 16);
+        }
+        assert_eq!(
+            client.usercmd_history().len(),
+            4,
+            "all 4 generated commands must be retained in CMD_BACKUP ring buffer"
+        );
+        assert_eq!(
+            client.collect_outgoing_usercmds().len(),
+            4,
+            "first outgoing packet must carry all 4 accumulated commands"
+        );
+
+        // Simulate first packet sent at cmd_number = 4, then push 2 more commands.
+        client.out_packet_cmd_numbers.push_back(client.cmd_number);
+        for i in 4..6_i32 {
+            push_forward(&mut client, 1_000 + i * 16);
+        }
+        assert_eq!(
+            client.collect_outgoing_usercmds().len(),
+            6,
+            "cl_packetdup=1 must include previous packet commands alongside new commands"
+        );
+
+        // After a second packet watermark is recorded, third packet carries cmds > watermark 1 (5, 6, 7).
+        client.out_packet_cmd_numbers.push_back(client.cmd_number);
+        push_forward(&mut client, 1_000 + 6 * 16);
+        assert_eq!(
+            client.collect_outgoing_usercmds().len(),
+            3,
+            "with cl_packetdup=1, third packet carries cmds since packet 1 watermark (5, 6, 7)"
+        );
+
+        // Verify clamping bounds on set_net_cvars.
+        client.set_net_cvars(super::MpNetCvars {
+            max_packets: 5,
+            packet_dup: 99,
+            time_nudge_ms: -100,
+            error_decay_ms: -5,
+            prediction_mode: super::PredictionMode::Disabled,
+        });
+        assert_eq!(client.max_packets, 15, "cl_maxpackets clamps to >= 15");
+        assert_eq!(client.packet_dup, 5, "cl_packetdup clamps to <= 5");
+        assert_eq!(client.time_nudge_ms, -30, "cl_timeNudge clamps to >= -30");
+        assert_eq!(
+            client.cgame().error_decay_ms,
+            0,
+            "cg_errordecay clamps to >= 0"
+        );
+        assert_eq!(
+            client.cgame().prediction_mode,
+            super::PredictionMode::Disabled,
+            "cg_nopredict propagated to CgRuntime"
+        );
+    }
+
+    #[test]
+    fn live_c_ioq3ded_smooth_prediction_and_mouse_look_if_configured() {
+        let Ok(addr_str) = std::env::var("IOQ3_LIVE_C_DED_ADDR") else {
+            return;
+        };
+        let server_addr: SocketAddr = addr_str.parse().expect("parse IOQ3_LIVE_C_DED_ADDR");
+        let paks = Arc::new(PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open PakSet"));
+        let bsp_bytes = paks.load_bsp("q3dm1").expect("load q3dm1.bsp");
+        let clip = ClipMap::load(&bsp_bytes).expect("load q3dm1 ClipMap");
+        let mut renderer = Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&paks), 640, 480)
+            .expect("create Q3Renderer");
+
+        let start = Instant::now();
+        let now_ms = || i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo {
+                name: "SmoothPredTest".to_owned(),
+                model: "sarge".to_owned(),
+                ..ClientUserInfo::default()
+            },
+            BindScope::LoopbackOnly,
+            now_ms(),
+        )
+        .expect("connect to C ioq3ded");
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        client.set_net_cvars(super::MpNetCvars {
+            max_packets: 60,
+            packet_dup: 1,
+            time_nudge_ms: 0,
+            error_decay_ms: 100,
+            prediction_mode: super::PredictionMode::Enabled,
+        });
+
+        let mut pred = real_pmove_predictor;
+        let mut yaws = Vec::new();
+        let mut positions = Vec::new();
+        let mut interp_hits = 0_usize;
+
+        for _ in 0..160 {
+            let t = now_ms();
+            let poll = client.poll_incoming(t);
+            assert!(
+                !poll.disconnected,
+                "must stay connected to real C ioq3ded: {:?}",
+                poll.events
+            );
+            if client.is_ready_to_render_world() {
+                client.apply_mouse_look(-12, 0, 5.0, 0.022, 0.022, super::MpFreelook::Enabled);
+                let _ = client.push_local_usercmd(
+                    UserCmd {
+                        angles: client.viewangles_shorts(),
+                        forward_move: 127,
+                        ..UserCmd::default()
+                    },
+                    t,
+                );
+                client.flush_outgoing_packet(t);
+                renderer.begin_frame(StereoFrame::Center);
+                let _ = client.render_world_predicted(t, &clip, &mut pred, &mut renderer);
+                let _ = renderer.end_frame();
+                if let Some(ps) = client.cgame().last_predicted_ps {
+                    yaws.push(ps.viewangles[1]);
+                    positions.push(ps.origin);
+                }
+                let frac = client.cgame().snapshots.frame_interpolation;
+                if client.cgame().snapshots.next_snap.is_some() && frac > 0.01 && frac < 0.99 {
+                    interp_hits += 1;
+                }
+            } else {
+                client.flush_outgoing_packet(t);
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+
+        assert!(client.total_snapshots_received() >= 15);
+        assert!(yaws.len() >= 50);
+        let tail_yaws = &yaws[yaws.len() - 40..];
+        let smooth_steps = tail_yaws
+            .windows(2)
+            .filter(|w| {
+                let d = angle_delta_deg(w[1], w[0]);
+                d > 0.8 && d < 2.0
+            })
+            .count();
+        assert!(
+            smooth_steps >= 35,
+            "local mouse look must rotate smoothly every 16ms frame against C ioq3ded ({smooth_steps}/39; {tail_yaws:?})"
+        );
+        assert!(
+            interp_hits >= 10,
+            "CL_AdjustTimeDelta must open snapshot interpolation buffer against C ioq3ded ({interp_hits} hits)"
+        );
+        let p0 = positions[positions.len() - 40];
+        let p1 = *positions.last().expect("has last pos");
+        let moved = ioq3_qcommon::q_math::vector_length(&[p1[0] - p0[0], p1[1] - p0[1], 0.0]);
+        assert!(
+            moved > 20.0,
+            "predicted movement must displace player ({moved:.1})"
+        );
+        client.disconnect();
     }
 }

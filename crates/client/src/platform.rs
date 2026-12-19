@@ -8,19 +8,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{ColorType, ImageFormat};
+use ioq3_cgame::cg_draw::HudToggle;
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
-use ioq3_cgame::cg_runtime::{CgRuntimeConfig, ScoreboardVisibility};
+use ioq3_cgame::cg_runtime::{CgRuntimeConfig, PredictionMode, ScoreboardVisibility};
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
-use ioq3_cgame::cg_view::{CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
+use ioq3_cgame::cg_view::{CameraMode, CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
 use ioq3_cgame::cg_weapons::CgameEffect;
 use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
-use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
+use ioq3_game::bg_pmove::{
+    BUTTON_ATTACK, BUTTON_TALK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove,
+};
 use ioq3_game::bg_public::{
-    CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION,
-    PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT,
-    PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
-    STAT_WEAPONS,
+    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PERS_TEAM, PLAYER_WIDTH,
+    PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED,
+    PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR,
+    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR,
 };
 use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
@@ -75,7 +78,9 @@ use crate::keybinds::{
 use crate::listen_server::{
     ListenServer, ListenServerConfig, is_devmap_command, should_start_listen_server,
 };
-use crate::mp_world::{MpFrameEvent, MpGamestateReady, MpWorldClient, MpWorldConfig};
+use crate::mp_world::{
+    MpFrameEvent, MpFreelook, MpGamestateReady, MpNetCvars, MpWorldClient, MpWorldConfig,
+};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::pak_downloader::{
     DownloadStartResult, DownloadStepEvent, DownloadUiProgress, PakDownloadManager,
@@ -5665,12 +5670,34 @@ fn step_multiplayer_network(
     let mut disconnected_for_http_now = false;
 
     if let Some(mp) = sub.mp_client.as_mut() {
-        let usercmds: &[UserCmd] = if *conn_state == ClientConnState::Active {
-            std::slice::from_ref(&sub.last_usercmd)
-        } else {
-            &[]
-        };
-        let poll = mp.poll_network(now_i32, usercmds);
+        mp.set_net_cvars(MpNetCvars {
+            max_packets: console.cvar_int("cl_maxpackets"),
+            packet_dup: console.cvar_int("cl_packetdup"),
+            time_nudge_ms: console.cvar_int("cl_timeNudge"),
+            error_decay_ms: console.cvar_int("cg_errordecay"),
+            prediction_mode: if console.cvar_int("cg_nopredict") != 0 {
+                PredictionMode::Disabled
+            } else {
+                PredictionMode::Enabled
+            },
+        });
+        let cg_fov = console.cvar_float("cg_fov");
+        if cg_fov.is_finite() && cg_fov >= MIN_FOV {
+            mp.cgame_mut().view_config.fov = cg_fov.clamp(MIN_FOV, MAX_FOV);
+        }
+        mp.cgame_mut()
+            .set_hud_draw_2d(if console.cvar_int("cg_draw2D") != 0 {
+                HudToggle::Enabled
+            } else {
+                HudToggle::Disabled
+            });
+        mp.cgame_mut()
+            .set_camera_mode(if console.cvar_int("cg_thirdPerson") != 0 {
+                CameraMode::ThirdPerson
+            } else {
+                CameraMode::FirstPerson
+            });
+        let poll = mp.poll_incoming(now_i32);
         download_blocks = poll.download_blocks;
         let mp_disconnected =
             handle_mp_events(mp, &poll.events, session, paks, audio, console, now_i32)
@@ -6965,6 +6992,27 @@ pub(crate) fn run_window(
             fps = fps * 0.9_f32 + (1.0_f32 / dt) * 0.1_f32;
         }
 
+        // Always pump incoming live multiplayer UDP packets and active pak downloads BEFORE
+        // generating this frame's UserCmd (matching authentic Q3A `Com_EventLoop` -> `CL_SetCGameTime`
+        // -> `CL_CreateNewCommands`) so `cl.serverTime` and incoming snapshots are fresh first.
+        if sub.mp_client.is_some() || sub.pak_downloader.is_busy() {
+            step_multiplayer_network(
+                &mut conn_state,
+                &mut paks,
+                &mut renderer,
+                &mut map_world,
+                &mut session,
+                &mut sub,
+                &mut ui_runtime,
+                &mut ui_fullscreen,
+                &mut console,
+                &mut audio,
+                video.width,
+                video.height,
+                now_i32,
+            );
+        }
+
         let mut numkeys = 0_i32;
         // SAFETY: SDL returns a static keyboard-state array of numkeys bytes.
         let keys_ptr = unsafe { SDL_GetKeyboardState(&raw mut numkeys) };
@@ -6998,23 +7046,42 @@ pub(crate) fn run_window(
             mp.send_reliable_command("score");
         }
 
-        if mouse.enabled && live_cvars.in_mouse && !input_captured && !session.is_dead() {
-            let mut dx = 0_i32;
-            let mut dy = 0_i32;
+        let mut dx = 0_i32;
+        let mut dy = 0_i32;
+        if mouse.enabled && live_cvars.in_mouse {
+            // Always drain SDL relative mouse state so closing console/menus never injects
+            // an accumulated jump into the first gameplay frame.
             // SAFETY: both pointers are valid writable ints.
             let _ = unsafe { SDL_GetRelativeMouseState(&raw mut dx, &raw mut dy) };
-            let (next_yaw, next_pitch) = apply_mouse_look(
-                session.yaw,
-                session.pitch,
-                dx,
-                dy,
-                live_cvars.sensitivity,
-                live_cvars.m_yaw,
-                live_cvars.m_pitch,
-                live_cvars.freelook,
-            );
-            session.yaw = next_yaw;
-            session.pitch = next_pitch;
+        }
+        if mouse.enabled && live_cvars.in_mouse && !input_captured {
+            if let Some(mp) = sub.mp_client.as_mut() {
+                mp.apply_mouse_look(
+                    dx,
+                    dy,
+                    live_cvars.sensitivity,
+                    live_cvars.m_yaw,
+                    live_cvars.m_pitch,
+                    if live_cvars.freelook == FreelookMode::Enabled {
+                        MpFreelook::Enabled
+                    } else {
+                        MpFreelook::Disabled
+                    },
+                );
+            } else if !session.is_dead() {
+                let (next_yaw, next_pitch) = apply_mouse_look(
+                    session.yaw,
+                    session.pitch,
+                    dx,
+                    dy,
+                    live_cvars.sensitivity,
+                    live_cvars.m_yaw,
+                    live_cvars.m_pitch,
+                    live_cvars.freelook,
+                );
+                session.yaw = next_yaw;
+                session.pitch = next_pitch;
+            }
         }
         let mut mouse_x = 0_i32;
         let mut mouse_y = 0_i32;
@@ -7032,17 +7099,25 @@ pub(crate) fn run_window(
 
         // Clear per-frame transient looping sounds (`CG_DrawActiveFrame` -> `S_ClearLoopingSounds`).
         audio.clear_looping_sounds();
-        if conn_state == ClientConnState::Active && sub.mp_client.is_some() {
-            sub.last_usercmd = build_movement_usercmd(&MovementInput {
-                server_time: now_i32,
-                pitch: session.pitch,
-                yaw: session.yaw,
-                firing,
-                input_captured,
-                run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
-                keys,
-                keybinds: &sub.keybinds,
-            });
+        if let Some(mp) = sub.mp_client.as_mut() {
+            if conn_state == ClientConnState::Active {
+                let mut cmd = build_movement_usercmd(&MovementInput {
+                    server_time: 0,
+                    pitch: 0.0,
+                    yaw: 0.0,
+                    firing,
+                    input_captured,
+                    run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
+                    keys,
+                    keybinds: &sub.keybinds,
+                });
+                cmd.angles = mp.viewangles_shorts();
+                if input_captured {
+                    cmd.buttons |= BUTTON_TALK;
+                }
+                sub.last_usercmd = mp.push_local_usercmd(cmd, now_i32);
+            }
+            mp.flush_outgoing_packet(now_i32);
             audio.reset_weapon_trigger_state();
         } else if conn_state == ClientConnState::Active && sub.demo_player.is_none() {
             let force_respawn_secs = console.cvar_int("g_forcerespawn");
@@ -7458,27 +7533,6 @@ pub(crate) fn run_window(
             audio.reset_weapon_trigger_state();
         }
 
-        // Always pump live multiplayer UDP session and active pak downloads in both
-        // `Connecting` and `Active` states so handshake retries, HTTP/UDP downloads,
-        // gamestate map loading, and pure checksums progress regardless of UI/console visibility.
-        if sub.mp_client.is_some() || sub.pak_downloader.is_busy() {
-            step_multiplayer_network(
-                &mut conn_state,
-                &mut paks,
-                &mut renderer,
-                &mut map_world,
-                &mut session,
-                &mut sub,
-                &mut ui_runtime,
-                &mut ui_fullscreen,
-                &mut console,
-                &mut audio,
-                video.width,
-                video.height,
-                now_i32,
-            );
-        }
-
         if let Some(listen) = sub.listen_server.as_mut() {
             listen.sync_from_client(&console, session.score);
             let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
@@ -7487,13 +7541,19 @@ pub(crate) fn run_window(
             }
         }
 
-        let listener_eye = [
-            session.player[0],
-            session.player[1],
-            session.player[2] + session.eye_height,
-        ];
-        let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
-        let view_axis = [forward, [-right[0], -right[1], -right[2]], up];
+        let (listener_eye, view_axis) = if let Some(mp) = sub.mp_client.as_ref()
+            && let Some(refdef) = mp.cgame().last_refdef.as_ref()
+        {
+            (refdef.vieworg, refdef.viewaxis)
+        } else {
+            let eye = [
+                session.player[0],
+                session.player[1],
+                session.player[2] + session.eye_height,
+            ];
+            let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
+            (eye, [forward, [-right[0], -right[1], -right[2]], up])
+        };
         audio.update(listener_eye, view_axis, dt);
 
         if frame.is_multiple_of(15) {
@@ -7592,22 +7652,30 @@ pub(crate) fn run_window(
                     mp.set_screen_size(video.width, video.height);
                     mp.cgame_mut()
                         .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
+                    let (pmove_fixed, pmove_msec) = mp.pmove_params();
                     let mut predictor =
                         |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
                             if let Some(cm) = clip {
+                                let mut tracemask = PLAYER_MASK;
+                                if ps.pm_type == PM_DEAD
+                                    || ps.persistant[PERS_TEAM] == TEAM_SPECTATOR
+                                {
+                                    tracemask &= !CONTENTS_BODY;
+                                }
                                 let mut pm = Pmove {
                                     ps: *ps,
                                     cmd: *cmd,
-                                    tracemask: PLAYER_MASK,
+                                    tracemask,
+                                    pmove_fixed,
+                                    pmove_msec,
                                     ..Pmove::default()
                                 };
                                 pmove(&mut pm, &mut ClientPmoveHost { map: cm });
                                 *ps = pm.ps;
                             }
                         };
-                    let _ = mp.render_world(
+                    let _ = mp.render_world_predicted(
                         now_i32,
-                        &[sub.last_usercmd],
                         map_world.collider.map(),
                         &mut predictor,
                         &mut renderer,
