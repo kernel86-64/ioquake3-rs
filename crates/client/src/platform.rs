@@ -2086,7 +2086,7 @@ fn start_music_track(
 ) {
     if let Err(warning) = audio.start_background_track(paks, intro, loop_track) {
         console.print(&format!("^3{warning}\n"));
-        eprintln!("ioquake3: {warning}");
+        eprintln!("ioquake3-rs: {warning}");
     }
 }
 
@@ -2402,7 +2402,7 @@ fn load_map_world(
     let collider = Collider::new(collision);
 
     eprintln!(
-        "ioquake3: loaded {map_name} ({surf_count} surfs, {lm_count} lightmaps, {fog_count} fogs, {bmodel_count} bmodels, {} jump pads, {} teleporters, {} items, {} brushes)",
+        "ioquake3-rs: loaded {map_name} ({surf_count} surfs, {lm_count} lightmaps, {fog_count} fogs, {bmodel_count} bmodels, {} jump pads, {} teleporters, {} items, {} brushes)",
         world_sim.jump_pads().len(),
         world_sim.teleporters().len(),
         world_sim.items().len(),
@@ -3322,18 +3322,18 @@ fn open_ui_runtime_with_console<'a>(
     let qvm = match paks.read_file("vm/ui.qvm") {
         Ok(Some(qvm)) => qvm,
         Ok(None) => {
-            eprintln!("ioquake3: vm/ui.qvm not found; UI disabled");
+            eprintln!("ioquake3-rs: vm/ui.qvm not found; UI disabled");
             return None;
         }
         Err(error) => {
-            eprintln!("ioquake3: vm/ui.qvm: {error}");
+            eprintln!("ioquake3-rs: vm/ui.qvm: {error}");
             return None;
         }
     };
     let runtime = match UiVmRuntime::new(&qvm, paks) {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("ioquake3: load vm/ui.qvm: {error}");
+            eprintln!("ioquake3-rs: load vm/ui.qvm: {error}");
             return None;
         }
     };
@@ -3349,18 +3349,18 @@ fn open_ui_runtime_shared(
     let qvm = match paks.read_file("vm/ui.qvm") {
         Ok(Some(qvm)) => qvm,
         Ok(None) => {
-            eprintln!("ioquake3: vm/ui.qvm not found; UI disabled");
+            eprintln!("ioquake3-rs: vm/ui.qvm not found; UI disabled");
             return None;
         }
         Err(error) => {
-            eprintln!("ioquake3: vm/ui.qvm: {error}");
+            eprintln!("ioquake3-rs: vm/ui.qvm: {error}");
             return None;
         }
     };
     let runtime = match UiVmRuntime::with_shared_paks(&qvm, paks) {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("ioquake3: load vm/ui.qvm: {error}");
+            eprintln!("ioquake3-rs: load vm/ui.qvm: {error}");
             return None;
         }
     };
@@ -3379,24 +3379,24 @@ fn initialize_ui_runtime<'a>(
         sync_console_cvars_to_host(con, &mut runtime.host);
     }
     match runtime.api_version() {
-        Ok(version) => eprintln!("ioquake3: ui.qvm API version {version}"),
+        Ok(version) => eprintln!("ioquake3-rs: ui.qvm API version {version}"),
         Err(error) => {
-            eprintln!("ioquake3: ui.qvm version: {error}");
+            eprintln!("ioquake3-rs: ui.qvm version: {error}");
             return None;
         }
     }
     if let Err(error) = runtime.init(0) {
-        eprintln!("ioquake3: ui.qvm init: {error}");
+        eprintln!("ioquake3-rs: ui.qvm init: {error}");
         return None;
     }
     if let Err(error) = runtime.set_active_menu(initial_menu) {
-        eprintln!("ioquake3: ui.qvm menu {initial_menu}: {error}");
+        eprintln!("ioquake3-rs: ui.qvm menu {initial_menu}: {error}");
         return None;
     }
     if initial_menu == UIMENU_MAIN
         && let Err(error) = runtime.mouse_event(UI_VIRTUAL_WIDTH / 2, UI_VIRTUAL_HEIGHT / 2)
     {
-        eprintln!("ioquake3: ui.qvm cursor center: {error}");
+        eprintln!("ioquake3-rs: ui.qvm cursor center: {error}");
     }
     Some(runtime)
 }
@@ -4836,7 +4836,7 @@ fn restart_audio_subsystem(
     }
     if let Err(warning) = restart_res {
         console.print(&format!("^3{warning}\n"));
-        eprintln!("ioquake3: {warning}");
+        eprintln!("ioquake3-rs: {warning}");
     } else if conn_state == ClientConnState::Active
         && session_kind == AudioSessionKind::LocalMap
         && audio.music_phase() == ioq3_sound::music::MusicPhase::Stopped
@@ -6885,7 +6885,7 @@ pub(crate) fn run_window(
             }
             Err(err) => {
                 eprintln!(
-                    "ioquake3: failed to load {}: {err}",
+                    "ioquake3-rs: failed to load {}: {err}",
                     q3config_path.display()
                 );
             }
@@ -6904,8 +6904,7 @@ pub(crate) fn run_window(
     console.set_cvar_external("cl_protocol", &config.protocol_version.to_string());
     console.set_cvar_external("protocol", &config.protocol_version.to_string());
 
-    let title =
-        CString::new("ioquake3 (Rust real 3D)").map_err(|e| PlatformError(e.to_string()))?;
+    let title = CString::new("ioquake3-rs").map_err(|e| PlatformError(e.to_string()))?;
 
     // SAFETY: SDL_Init takes a bitmask of subsystem flags.
     if unsafe { SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) } != 0 {
@@ -7071,7 +7070,7 @@ pub(crate) fn run_window(
         console.print(&format!("Loaded {Q3CONFIG_PATH}\n"));
     }
     console.print(&format!(
-        "ioquake3 (Rust real 3D) - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
+        "ioquake3-rs - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
         map_world.map_name,
         map_world.surf_count,
         map_world.lm_count,
@@ -7208,7 +7207,7 @@ pub(crate) fn run_window(
         if unsafe { SDL_SetRelativeMouseMode(1) } == 0 {
             mouse.enabled = true;
         } else {
-            eprintln!("ioquake3: relative mouse mode unavailable; keyboard-only controls");
+            eprintln!("ioquake3-rs: relative mouse mode unavailable; keyboard-only controls");
         }
     }
 
@@ -7298,7 +7297,7 @@ pub(crate) fn run_window(
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
-                                        eprintln!("ioquake3: UI ESC event: {error}");
+                                        eprintln!("ioquake3-rs: UI ESC event: {error}");
                                     }
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     drain_ui_sounds(runtime, &mut audio, &paks);
@@ -7309,7 +7308,7 @@ pub(crate) fn run_window(
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
-                                        eprintln!("ioquake3: UI in-game menu: {error}");
+                                        eprintln!("ioquake3-rs: UI in-game menu: {error}");
                                     } else {
                                         video.ui_cursor.snap_to_vm_coords(
                                             UI_INGAME_CURSOR_X,
@@ -7415,7 +7414,7 @@ pub(crate) fn run_window(
                             && let Some(key) = q3_key_from_sym(sym)
                         {
                             if let Err(error) = runtime.key_event(key, i32::from(down)) {
-                                eprintln!("ioquake3: UI key event: {error}");
+                                eprintln!("ioquake3-rs: UI key event: {error}");
                             }
                             sync_host_cvars_to_console(&mut runtime.host, &mut console);
                             drain_ui_sounds(runtime, &mut audio, &paks);
@@ -7487,7 +7486,7 @@ pub(crate) fn run_window(
                             video.drawable_height,
                         );
                         if let Err(error) = video.ui_cursor.sync_to_vm(runtime) {
-                            eprintln!("ioquake3: UI mouse event: {error}");
+                            eprintln!("ioquake3-rs: UI mouse event: {error}");
                         }
                         drain_ui_sounds(runtime, &mut audio, &paks);
                     }
@@ -7514,7 +7513,7 @@ pub(crate) fn run_window(
                     }
                     if let Some(key) = q3_mouse_key(event.data_u8(16)) {
                         if let Err(error) = runtime.key_event(key, i32::from(down)) {
-                            eprintln!("ioquake3: UI mouse key: {error}");
+                            eprintln!("ioquake3-rs: UI mouse key: {error}");
                         }
                         sync_host_cvars_to_console(&mut runtime.host, &mut console);
                         drain_ui_sounds(runtime, &mut audio, &paks);
@@ -7682,7 +7681,7 @@ pub(crate) fn run_window(
             }
         }
         if let Some(error) = refresh_error {
-            eprintln!("ioquake3: UI refresh: {error}");
+            eprintln!("ioquake3-rs: UI refresh: {error}");
             ui_runtime = None;
             ui_fullscreen = false;
             if conn_state != ClientConnState::Active {
@@ -8406,7 +8405,7 @@ pub(crate) fn run_window(
             let stats = renderer.last_frame_stats();
             let title_text = match conn_state {
                 ClientConnState::Active => format!(
-                    "ioquake3 (Rust real 3D) - {} - {:.0} fps - HP {} AP {} - {} surfs / {} tris",
+                    "ioquake3-rs - {} - {:.0} fps - HP {} AP {} - {} surfs / {} tris",
                     map_world.map_name,
                     fps,
                     session.pm.ps.stats[STAT_HEALTH],
@@ -8416,10 +8415,10 @@ pub(crate) fn run_window(
                 ),
                 ClientConnState::Connecting => {
                     let target = sub.mp_target_display.as_deref().unwrap_or("server");
-                    format!("ioquake3 (Rust real 3D) - Connecting to {target} - {fps:.0} fps")
+                    format!("ioquake3-rs - Connecting to {target} - {fps:.0} fps")
                 }
                 ClientConnState::Disconnected => {
-                    format!("ioquake3 (Rust real 3D) - Main Menu - {fps:.0} fps")
+                    format!("ioquake3-rs - Main Menu - {fps:.0} fps")
                 }
             };
             let title = CString::new(title_text).unwrap_or_default();
@@ -8497,6 +8496,7 @@ pub(crate) fn run_window(
                 if mp.is_ready_to_render_world() {
                     mp.set_screen_size(video.width, video.height);
                     sync_mp_cgame_cvars(mp, &console);
+                    sync_mp_player_animations(mp, &paks);
                     mp.cgame_mut()
                         .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
                     let (pmove_fixed, pmove_msec) = mp.pmove_params();
@@ -9263,6 +9263,32 @@ fn sync_mp_cgame_cvars(mp: &mut MpWorldClient, console: &ConsoleState) {
     ]);
     cgame.set_marks_mode(MarksMode::from_cvar_int(console.cvar_int("cg_marks")));
     cgame.set_gibs_mode(GibsMode::from_cvar_int(console.cvar_int("cg_gibs")));
+}
+
+/// Ensure every player/bot model referenced by `CS_PLAYERS` has its authentic
+/// `models/players/<model>/animation.cfg` parsed and cached inside `CgRuntime` so remote
+/// players animate smoothly across all 25 Q3A sequences (`LEGS_RUN`, `LEGS_BACK`, etc.).
+fn sync_mp_player_animations(mp: &mut MpWorldClient, paks: &PakSet) {
+    let models = mp.cgame().active_player_model_names();
+    let cgame = mp.cgame_mut();
+    for model in models {
+        if cgame.has_player_animation_config(&model) {
+            continue;
+        }
+        let candidates = [
+            format!("models/players/{model}/animation.cfg"),
+            format!("models/players/characters/{model}/animation.cfg"),
+            "models/players/sarge/animation.cfg".to_owned(),
+        ];
+        for path in &candidates {
+            if let Ok(Some(bytes)) = paks.read_file(path) {
+                let text = String::from_utf8_lossy(&bytes);
+                if cgame.register_player_animation_cfg(&model, &text) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

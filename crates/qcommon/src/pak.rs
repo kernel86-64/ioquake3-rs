@@ -332,7 +332,7 @@ pub fn discover_game_basedir_with(
 
     err(
         "could not locate Quake III Arena game files (baseq3/pak0.pk3); \
-         run ioquake3 from your Quake III Arena folder, place the binary next to baseq3/, \
+         run ioquake3-rs from your Quake III Arena folder, place the binary next to baseq3/, \
          set Q3_BASEDIR, or pass --basedir <path> / +set fs_basepath <path>",
     )
 }

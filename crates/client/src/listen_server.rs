@@ -1046,7 +1046,7 @@ mod tests {
 
         let bsp = test_arena_bsp();
         let mut console = ConsoleState::new();
-        console.set_cvar_external("sv_hostname", "Wave5 Parity Host");
+        console.set_cvar_external("sv_hostname", "Vanilla Parity Host");
         console.set_cvar_external("sv_maxclients", "8");
         console.set_cvar_external("g_gametype", "0");
 
@@ -2644,5 +2644,80 @@ mod tests {
 
         assert_high_fps_bhop_parity(&bsp, &clip_map, "500fps bhop", 2);
         assert_high_fps_bhop_parity(&bsp, &clip_map, "1000fps bhop", 1);
+    }
+
+    #[test]
+    fn listen_server_machinegun_sustained_fire_rotates_sounds_without_gaps_125_to_1000fps() {
+        use ioq3_cgame::cg_weapons::CgameEffect;
+        use ioq3_game::bg_pmove::BUTTON_ATTACK;
+        use std::collections::HashSet;
+
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ioq3_qcommon::cm_load::ClipMap::load(&bsp).expect("parse clipmap");
+
+        for &(label, dt_ms) in &[("125fps", 8_i32), ("1000fps", 1_i32)] {
+            let (mut server, mut mp, mut renderer, mut sim_ms) =
+                connect_high_fps_test_pair(&bsp, "mg_fire_test");
+            let start_ms = sim_ms;
+            let mut shot_events: Vec<(i32, &'static str)> = Vec::new();
+
+            while sim_ms - start_ms < 2_000 {
+                sim_ms += dt_ms;
+                let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv");
+                let _ = mp.poll_incoming(sim_ms);
+
+                let cmd = UserCmd {
+                    buttons: BUTTON_ATTACK,
+                    weapon: 2, // WP_MACHINEGUN
+                    ..UserCmd::default()
+                };
+                let _ = mp.push_local_usercmd(cmd, sim_ms);
+                mp.flush_outgoing_packet(sim_ms);
+                let _ = server.poll_and_step(sim_ms, 0).expect("sv0");
+
+                let (pmove_fixed, pmove_msec) = mp.pmove_params();
+                let mut predictor =
+                    |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                     c: &UserCmd,
+                     clip: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                        run_pmove_step(ps, c, clip, pmove_fixed, pmove_msec);
+                    };
+                let _ = mp.render_world_predicted(sim_ms, &clip_map, &mut predictor, &mut renderer);
+
+                for effect in &mp.cgame().last_effects {
+                    if let CgameEffect::PlaySound { path, .. } = effect
+                        && path.contains("machgf")
+                    {
+                        shot_events.push((sim_ms - start_ms, *path));
+                    }
+                }
+            }
+            mp.disconnect();
+
+            assert!(
+                (17..=22).contains(&shot_events.len()),
+                "{label}: holding MG fire for 2s must emit ~20 steady shots (got {}: {shot_events:?})",
+                shot_events.len()
+            );
+            let distinct: HashSet<&str> = shot_events.iter().map(|&(_, p)| p).collect();
+            assert_eq!(
+                distinct.len(),
+                4,
+                "{label}: MG must rotate across all 4 machgf1b..4b.wav variants (got {distinct:?})"
+            );
+            for pair in shot_events.windows(2) {
+                let gap = pair[1].0 - pair[0].0;
+                assert!(
+                    (80..=130).contains(&gap),
+                    "{label}: MG shot spacing must stay ~100ms without stutter/double-fire (gap={gap}ms between {:?} and {:?}; all={shot_events:?})",
+                    pair[0],
+                    pair[1]
+                );
+                assert_ne!(
+                    pair[0].1, pair[1].1,
+                    "{label}: consecutive MG shots must not repeat the same machgf variant"
+                );
+            }
+        }
     }
 }

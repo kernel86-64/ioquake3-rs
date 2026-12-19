@@ -317,7 +317,7 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("protocol", "68", CVAR_ROM),
     (
         "version",
-        "ioq3 1.36-rust linux-x86_64",
+        "ioquake3-rs 1.36 linux-x86_64",
         CVAR_ROM | CVAR_SERVERINFO,
     ),
     ("developer", "0", CVAR_TEMP),
@@ -3292,7 +3292,9 @@ mod tests {
 
         console.execute_line("version");
         assert!(
-            line_texts(&console).iter().any(|l| l.contains("ioq3")),
+            line_texts(&console)
+                .iter()
+                .any(|l| l.contains("ioquake3-rs")),
             "version must print engine version string"
         );
         console.execute_line("userinfo");

@@ -252,7 +252,7 @@ where
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [+set fs_basepath DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
+                    "usage: ioquake3-rs [--basedir DIR] [+set fs_basepath DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -276,7 +276,7 @@ where
 
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let resolved_basedir = discover_game_basedir(options.basedir.as_deref())?;
-    eprintln!("ioquake3: using basedir {}", resolved_basedir.display());
+    eprintln!("ioquake3-rs: using basedir {}", resolved_basedir.display());
     let download_fallback_root = pak_downloader::default_download_fallback_root();
     let paks = Arc::new(ioq3_qcommon::pak::PakSet::open_with_extra_dirs(
         &resolved_basedir,
@@ -325,7 +325,7 @@ fn main() -> ExitCode {
     match run(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ioquake3: {error}");
+            eprintln!("ioquake3-rs: {error}");
             ExitCode::FAILURE
         }
     }
