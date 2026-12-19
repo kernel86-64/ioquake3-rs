@@ -7505,11 +7505,13 @@ pub(crate) fn run_window(
 
         // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
         let now = unsafe { SDL_GetTicks() };
-        let dt = if prev_ticks == 0 {
+        let raw_dt = if prev_ticks == 0 {
             0.016_f32
         } else {
-            ticks_to_seconds(now.wrapping_sub(prev_ticks)).min(0.1_f32)
+            ticks_to_seconds(now.wrapping_sub(prev_ticks))
         };
+        let dt = raw_dt.min(0.1_f32);
+        let audio_dt = raw_dt.min(0.25_f32);
         prev_ticks = now;
         console.update(now, dt * 1000.0_f32);
         let console_scale = console.cvar_float("con_scale").clamp(1.0, 4.0);
@@ -8310,7 +8312,7 @@ pub(crate) fn run_window(
             session.eye_height = pose.origin[2] - session.player[2];
             (pose.origin, pose.angles, pose.axis)
         };
-        audio.update(listener_eye, view_axis, dt);
+        audio.update(listener_eye, view_axis, audio_dt);
 
         if frame.is_multiple_of(15) {
             let stats = renderer.last_frame_stats();

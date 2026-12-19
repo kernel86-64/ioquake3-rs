@@ -55,8 +55,63 @@ const MIN_BUFFER_MS: u32 = 30;
 /// remaining buffered audio above 30 ms while topping up stays strictly under 60 ms.
 const TARGET_BUFFER_MS: u32 = 55;
 
-/// High-water latency cap in milliseconds (`60` ms) to prevent queue bloat.
+/// High-water latency cap in milliseconds (`60` ms) at normal interactive frame rates (40+ FPS).
 const MAX_BUFFER_MS: u32 = 60;
+
+/// Frame-time threshold (ms) above which the SDL2 audio queue expands dynamically so
+/// minimized or compositor-throttled frame rates (e.g. 15–21 FPS) never underrun music.
+const ADAPTIVE_FRAME_THRESHOLD_MS: f32 = 25.0;
+
+/// Maximum adaptive audio queue target (ms) under severe throttling (~10 FPS).
+const ADAPTIVE_MAX_TARGET_MS: u32 = 250;
+
+/// Tracks observed wall-clock frame intervals to keep SDL2 audio low-latency (30–60 ms)
+/// at 60+ FPS while expanding up to ~250 ms when minimized / throttled (15–21 FPS).
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveAudioBuffer {
+    observed_frame_ms: f32,
+}
+
+impl Default for AdaptiveAudioBuffer {
+    fn default() -> Self {
+        Self {
+            observed_frame_ms: 16.0,
+        }
+    }
+}
+
+impl AdaptiveAudioBuffer {
+    fn record_frame(&mut self, dt_seconds: f32) {
+        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return;
+        }
+        let dt_ms = (dt_seconds * 1000.0).clamp(1.0, 250.0);
+        // Fast attack on sudden FPS drops (minimized window), smooth decay on recovery.
+        self.observed_frame_ms = if dt_ms >= self.observed_frame_ms {
+            dt_ms
+        } else {
+            (self.observed_frame_ms * 0.96).max(dt_ms)
+        };
+    }
+
+    fn window_ms(self) -> (u32, u32, u32) {
+        if self.observed_frame_ms <= ADAPTIVE_FRAME_THRESHOLD_MS {
+            return (MIN_BUFFER_MS, TARGET_BUFFER_MS, MAX_BUFFER_MS);
+        }
+        let scaled = f64_to_u32_ceil(f64::from(self.observed_frame_ms) * 2.5);
+        let target = scaled
+            .saturating_add(30)
+            .clamp(TARGET_BUFFER_MS, ADAPTIVE_MAX_TARGET_MS);
+        let min = (target / 2).max(MIN_BUFFER_MS);
+        let max = target.saturating_add(15);
+        (min, target, max)
+    }
+
+    fn frames_to_queue(self, queued_frames: usize, sample_rate: u32) -> usize {
+        let (min_ms, target_ms, max_ms) = self.window_ms();
+        frames_to_queue_for_window(queued_frames, sample_rate, min_ms, target_ms, max_ms)
+    }
+}
 
 /// Minimum refill chunk when already above `MIN_BUFFER_MS` to avoid tiny queue writes.
 const MIN_REFILL_FRAMES: usize = 64;
@@ -602,6 +657,7 @@ pub(crate) struct ClientAudio {
     grenade_bounce_toggle: usize,
     footstep_counter: usize,
     lightning_firing: bool,
+    adaptive_buffer: AdaptiveAudioBuffer,
     last_mixed: Vec<i16>,
     pcm_bytes: Vec<u8>,
 }
@@ -630,6 +686,7 @@ impl ClientAudio {
             grenade_bounce_toggle: 0,
             footstep_counter: 0,
             lightning_firing: false,
+            adaptive_buffer: AdaptiveAudioBuffer::default(),
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
         }
@@ -656,6 +713,7 @@ impl ClientAudio {
             grenade_bounce_toggle: 0,
             footstep_counter: 0,
             lightning_firing: false,
+            adaptive_buffer: AdaptiveAudioBuffer::default(),
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
         }
@@ -1298,12 +1356,14 @@ impl ClientAudio {
             WaterState::Dry,
         );
 
+        self.adaptive_buffer.record_frame(dt_seconds);
         let sample_rate = self.sound.sample_rate();
         let frames = match self.device.as_ref() {
             Some(dev) => {
                 let queued_frames =
                     usize::try_from(dev.queued_bytes() / BYTES_PER_FRAME).unwrap_or(usize::MAX);
-                frames_to_queue_for_device(queued_frames, sample_rate)
+                self.adaptive_buffer
+                    .frames_to_queue(queued_frames, sample_rate)
             }
             None => frames_for_dt(dt_seconds, sample_rate),
         };
@@ -1719,10 +1779,27 @@ fn ms_to_frames(ms: u32, sample_rate: u32) -> usize {
 
 /// Compute how many stereo frames to mix and queue to keep SDL2's audio queue
 /// smoothly buffered between `MIN_BUFFER_MS` (30 ms) and `MAX_BUFFER_MS` (60 ms).
+#[cfg(test)]
 fn frames_to_queue_for_device(queued_frames: usize, sample_rate: u32) -> usize {
-    let min_frames = ms_to_frames(MIN_BUFFER_MS, sample_rate);
-    let target_frames = ms_to_frames(TARGET_BUFFER_MS, sample_rate);
-    let max_frames = ms_to_frames(MAX_BUFFER_MS, sample_rate);
+    frames_to_queue_for_window(
+        queued_frames,
+        sample_rate,
+        MIN_BUFFER_MS,
+        TARGET_BUFFER_MS,
+        MAX_BUFFER_MS,
+    )
+}
+
+fn frames_to_queue_for_window(
+    queued_frames: usize,
+    sample_rate: u32,
+    min_ms: u32,
+    target_ms: u32,
+    max_ms: u32,
+) -> usize {
+    let min_frames = ms_to_frames(min_ms, sample_rate);
+    let target_frames = ms_to_frames(target_ms, sample_rate);
+    let max_frames = ms_to_frames(max_ms, sample_rate);
 
     if queued_frames >= max_frames || queued_frames >= target_frames {
         return 0;
@@ -1734,6 +1811,23 @@ fn frames_to_queue_for_device(queued_frames: usize, sample_rate: u32) -> usize {
     }
 
     deficit.min(max_frames.saturating_sub(queued_frames))
+}
+
+fn f64_to_u32_ceil(v: f64) -> u32 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    let ceiled = v.ceil();
+    if ceiled >= f64::from(u32::MAX) {
+        return u32::MAX;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "v is verified finite, positive, and strictly below u32::MAX"
+    )]
+    let out = ceiled as u32;
+    out
 }
 
 fn frames_for_dt(dt_seconds: f32, sample_rate: u32) -> usize {
@@ -3609,5 +3703,64 @@ mod tests {
             audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
             assert_nonzero_stereo(&audio, label);
         }
+    }
+
+    #[test]
+    fn adaptive_buffer_prevents_underrun_when_minimized_at_21fps_and_15fps_and_recovers() {
+        let rate = OUTPUT_SAMPLE_RATE;
+        let period = usize::from(OUTPUT_SAMPLES);
+        let mut adaptive = AdaptiveAudioBuffer::default();
+
+        // At 60 FPS, stays strictly in the 30..=60 ms low-latency band.
+        adaptive.record_frame(1.0 / 60.0);
+        assert_eq!(
+            adaptive.window_ms(),
+            (MIN_BUFFER_MS, TARGET_BUFFER_MS, MAX_BUFFER_MS)
+        );
+        let mut queued = adaptive.frames_to_queue(0, rate);
+        let mut drain_accum = 0_usize;
+
+        // Drop suddenly to 21 FPS (48 ms/frame) with compositor jitter up to 75 ms,
+        // then down to 15 FPS (67 ms/frame): queue must expand and NEVER underrun.
+        for tick in 0..160_usize {
+            let dt = if tick < 80 {
+                if tick.is_multiple_of(7) {
+                    0.075_f32
+                } else {
+                    1.0 / 21.0
+                }
+            } else {
+                1.0 / 15.0
+            };
+            adaptive.record_frame(dt);
+            drain_accum += frames_for_dt(dt, rate);
+            while drain_accum >= period {
+                drain_accum -= period;
+                if tick >= 2 {
+                    assert!(
+                        queued >= period,
+                        "minimized audio queue underran at tick {tick} (dt={dt:.3}s, queued={queued}, period={period})"
+                    );
+                }
+                queued = queued.saturating_sub(period);
+            }
+            let add = adaptive.frames_to_queue(queued, rate);
+            queued += add;
+        }
+        let (_, target_low_fps, _) = adaptive.window_ms();
+        assert!(
+            target_low_fps >= 150 && target_low_fps <= ADAPTIVE_MAX_TARGET_MS,
+            "15 FPS adaptive target should sit in 150..={ADAPTIVE_MAX_TARGET_MS} ms, got {target_low_fps} ms"
+        );
+
+        // Return to 60 FPS: buffer smoothly decays back to the 30..=60 ms low-latency band.
+        for _ in 0..120 {
+            adaptive.record_frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            adaptive.window_ms(),
+            (MIN_BUFFER_MS, TARGET_BUFFER_MS, MAX_BUFFER_MS),
+            "returning to 60 FPS must restore low-latency 30..=60 ms audio window"
+        );
     }
 }
