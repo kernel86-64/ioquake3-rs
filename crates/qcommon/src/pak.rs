@@ -17,8 +17,169 @@ use crate::files::{is_ext, path_cmp};
 use crate::filters::com_filter_path;
 use crate::md4;
 
-/// Default local Quake III asset directory.
+/// Local test fixture path used only by developer asset integration tests.
+///
+/// Production binaries (`ioquake3`, `ioq3ded`) do **not** use this constant; they call
+/// [`discover_game_basedir`] to locate `baseq3/` from `--basedir`/`+set fs_basepath`,
+/// `Q3_BASEDIR`, the current working directory, the executable's directory, or standard
+/// user/system Quake III paths.
 pub const DEFAULT_BASEDIR: &str = "/mnt/TOSHIBA2TB/Games/q3a/baseq3";
+
+fn dir_has_file_ci(dir: &Path, target_name: &str) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target_name))
+                && entry.path().is_file()
+        })
+    })
+}
+
+fn dir_has_any_pk3(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
+                && entry.path().is_file()
+        })
+    })
+}
+
+/// Resolve a candidate game directory so passing either the Quake III install root
+/// (`/path/to/q3a`) or its `baseq3` subfolder (`/path/to/q3a/baseq3`) opens the base
+/// game archives and loose `baseq3/` assets cleanly.
+#[must_use]
+pub fn resolve_game_basedir(basedir: &Path) -> PathBuf {
+    if !dir_has_file_ci(basedir, "pak0.pk3") {
+        let baseq3 = basedir.join("baseq3");
+        if baseq3.is_dir() && dir_has_any_pk3(&baseq3) {
+            return baseq3;
+        }
+    }
+    basedir.to_path_buf()
+}
+
+fn probe_game_dir(root: &Path) -> Option<PathBuf> {
+    let baseq3 = root.join("baseq3");
+    if baseq3.is_dir() && dir_has_any_pk3(&baseq3) {
+        return Some(baseq3);
+    }
+    if root.is_dir() && dir_has_file_ci(root, "pak0.pk3") {
+        return Some(root.to_path_buf());
+    }
+    None
+}
+
+/// Discover the Quake III Arena `baseq3` asset directory without any hardcoded machine paths,
+/// matching authentic ioquake3 (`FS_Startup` / `Sys_DefaultInstallPath` / `Sys_DefaultHomePath`):
+///
+/// 1. Explicit CLI override (`--basedir` or `+set fs_basepath`)
+/// 2. `Q3_BASEDIR` / `IOQ3_BASEDIR` environment variable
+/// 3. Current working directory (`./baseq3/` or `./pak0.pk3`)
+/// 4. Directory containing the running executable (`<exe_dir>/baseq3/` or `<exe_dir>/pak0.pk3`)
+/// 5. Standard user home paths (`~/.q3a/baseq3`, `$XDG_DATA_HOME/ioquake3/baseq3`, `~/.local/share/ioquake3/baseq3`)
+/// 6. Standard system install paths (`/usr/share/games/quake3/baseq3`, `/usr/local/share/games/quake3/baseq3`)
+///
+/// # Errors
+///
+/// Returns an [`AssetError`] if an explicit directory does not exist or if no candidate
+/// directory contains `.pk3` game assets.
+pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetError> {
+    let env_dir = std::env::var_os("Q3_BASEDIR")
+        .or_else(|| std::env::var_os("IOQ3_BASEDIR"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+
+    let mut standard_roots = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        standard_roots.push(home.join(".q3a"));
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            standard_roots.push(xdg.join("ioquake3"));
+        } else {
+            standard_roots.push(home.join(".local").join("share").join("ioquake3"));
+        }
+    }
+    standard_roots.push(PathBuf::from("/usr/share/games/quake3"));
+    standard_roots.push(PathBuf::from("/usr/local/share/games/quake3"));
+
+    discover_game_basedir_with(
+        explicit,
+        env_dir.as_deref(),
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        &standard_roots,
+    )
+}
+
+/// Deterministic, testable implementation of [`discover_game_basedir`].
+///
+/// # Errors
+///
+/// Returns an [`AssetError`] if no Quake III Arena asset directory could be found.
+pub fn discover_game_basedir_with(
+    explicit: Option<&Path>,
+    env_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    standard_roots: &[PathBuf],
+) -> Result<PathBuf, AssetError> {
+    if let Some(dir) = explicit {
+        let resolved = resolve_game_basedir(dir);
+        if resolved.is_dir() {
+            return Ok(resolved);
+        }
+        return err(format!(
+            "specified basedir {} does not exist (expected a folder containing pak0.pk3 or baseq3/pak0.pk3)",
+            dir.display()
+        ));
+    }
+
+    if let Some(dir) = env_dir {
+        let resolved = resolve_game_basedir(dir);
+        if resolved.is_dir() && dir_has_any_pk3(&resolved) {
+            return Ok(resolved);
+        }
+    }
+
+    if let Some(dir) = cwd
+        && let Some(found) = probe_game_dir(dir)
+    {
+        return Ok(found);
+    }
+
+    if let Some(dir) = exe_dir
+        && let Some(found) = probe_game_dir(dir)
+    {
+        return Ok(found);
+    }
+
+    for root in standard_roots {
+        if let Some(found) = probe_game_dir(root) {
+            return Ok(found);
+        }
+    }
+
+    err(
+        "could not locate Quake III Arena game files (baseq3/pak0.pk3); \
+         run ioquake3 from your Quake III Arena folder, place the binary next to baseq3/, \
+         set Q3_BASEDIR, or pass --basedir <path> / +set fs_basepath <path>",
+    )
+}
 
 /// Asset loading error.
 #[derive(Debug)]
@@ -1876,6 +2037,80 @@ textures/test/culled
             reopened.load_bsp("custom1").expect("reopened bsp"),
             b"CUSTOM_BSP",
             "open_with_extra_dirs loads downloads/baseq3/*.pk3"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_game_basedir_prefers_explicit_then_env_then_cwd_then_exe_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "ioq3_discover_basedir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cwd_game = root.join("cwd_game");
+        let exe_game = root.join("exe_game");
+        let env_game = root.join("env_game");
+        let explicit_game = root.join("explicit_game");
+        let empty_dir = root.join("empty");
+        for dir in [&cwd_game, &exe_game, &env_game, &explicit_game] {
+            let b = dir.join("baseq3");
+            fs::create_dir_all(&b).expect("create baseq3");
+            let pak = super::test_zip::make_stored_zip(&[("maps/q3dm1.bsp", b"BSP")]);
+            fs::write(b.join("pak0.pk3"), &pak).expect("write pak0.pk3");
+        }
+        fs::create_dir_all(&empty_dir).expect("create empty");
+
+        // 1. Explicit wins over everything.
+        assert_eq!(
+            discover_game_basedir_with(
+                Some(&explicit_game),
+                Some(&env_game),
+                Some(&cwd_game),
+                Some(&exe_game),
+                &[],
+            )
+            .expect("explicit"),
+            explicit_game.join("baseq3")
+        );
+
+        // 2. Env var wins over cwd and exe_dir.
+        assert_eq!(
+            discover_game_basedir_with(
+                None,
+                Some(&env_game),
+                Some(&cwd_game),
+                Some(&exe_game),
+                &[]
+            )
+            .expect("env"),
+            env_game.join("baseq3")
+        );
+
+        // 3. CWD containing baseq3/pak0.pk3 wins over exe_dir.
+        assert_eq!(
+            discover_game_basedir_with(None, None, Some(&cwd_game), Some(&exe_game), &[])
+                .expect("cwd"),
+            cwd_game.join("baseq3")
+        );
+
+        // 4. Executable directory containing baseq3/pak0.pk3 works when launched from elsewhere.
+        assert_eq!(
+            discover_game_basedir_with(None, None, Some(&empty_dir), Some(&exe_game), &[])
+                .expect("exe_dir"),
+            exe_game.join("baseq3")
+        );
+
+        // 5. Missing assets everywhere returns an actionable error.
+        let err = discover_game_basedir_with(None, None, Some(&empty_dir), Some(&empty_dir), &[])
+            .expect_err("must fail when no baseq3 exists");
+        assert!(
+            err.to_string().contains("baseq3/pak0.pk3"),
+            "error should explain how to supply game files: {err}"
         );
 
         let _ = fs::remove_dir_all(&root);

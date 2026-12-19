@@ -1,12 +1,11 @@
 //! Quake III Arena dedicated UDP server binary (`ioq3ded`) supporting both
 //! legacy protocol `68` (Quake III 1.32b/c cross-play) and `71` (ioquake3).
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+use ioq3_qcommon::pak::{PakSet, discover_game_basedir};
 use ioq3_server::dedicated::{DedicatedLaunchArgs, DedicatedServerRunner, PORT_FALLBACK_ATTEMPTS};
 use ioq3_server::sv_client::ProtocolCompat;
 use ioq3_server::sv_loopback::LocalServer;
@@ -163,11 +162,7 @@ fn run_native_server(
 }
 
 fn run_server(options: &BinOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let basedir = options
-        .launch
-        .basedir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_BASEDIR));
+    let basedir = discover_game_basedir(options.launch.basedir.as_deref())?;
     let map_name = options.launch.map.as_deref().unwrap_or("q3dm1");
     let paks = PakSet::open(&basedir)?;
 

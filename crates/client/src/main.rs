@@ -22,9 +22,11 @@ mod weapon_select;
 mod weapons;
 mod world_sim;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+use ioq3_qcommon::pak::discover_game_basedir;
 
 #[derive(Clone, Debug)]
 struct Options {
@@ -32,7 +34,7 @@ struct Options {
     height: u32,
     size_override: platform::CliOverride,
     frames: Option<u32>,
-    basedir: PathBuf,
+    basedir: Option<PathBuf>,
     map: String,
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
@@ -54,17 +56,24 @@ struct Options {
     protocol: i32,
 }
 
+fn parse_args() -> Result<Options, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "CLI flag parser lists all client options in one match"
 )]
-fn parse_args() -> Result<Options, String> {
+fn parse_args_from<I>(mut args: I) -> Result<Options, String>
+where
+    I: Iterator<Item = String>,
+{
     let mut options = Options {
         width: 1280,
         height: 720,
         size_override: platform::CliOverride::Default,
         frames: None,
-        basedir: PathBuf::from(ioq3_qcommon::pak::DEFAULT_BASEDIR),
+        basedir: None,
         map: "q3dm1".to_string(),
         pos: None,
         yaw: None,
@@ -85,7 +94,6 @@ fn parse_args() -> Result<Options, String> {
         connect: None,
         protocol: crate::net_client::PROTOCOL_LEGACY_VERSION,
     };
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
             args.next()
@@ -114,7 +122,23 @@ fn parse_args() -> Result<Options, String> {
                 );
             }
             "--basedir" => {
-                options.basedir = PathBuf::from(value("--basedir")?);
+                options.basedir = Some(PathBuf::from(value("--basedir")?));
+            }
+            "+set" => {
+                let cvar = value("+set")?;
+                let val = value(&format!("+set {cvar}"))?;
+                if cvar.eq_ignore_ascii_case("fs_basepath") {
+                    options.basedir = Some(PathBuf::from(val));
+                } else {
+                    let cmd = format!("set {cvar} \"{val}\"");
+                    match options.console_cmd.as_mut() {
+                        Some(existing) => {
+                            existing.push(';');
+                            existing.push_str(&cmd);
+                        }
+                        None => options.console_cmd = Some(cmd),
+                    }
+                }
             }
             "--map" => {
                 options.map = value("--map")?;
@@ -224,7 +248,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3 [--basedir DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
+                    "usage: ioquake3 [--basedir DIR] [+set fs_basepath DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -246,45 +270,9 @@ fn parse_args() -> Result<Options, String> {
     Ok(options)
 }
 
-fn dir_has_file_ci(dir: &Path, target_name: &str) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.filter_map(Result::ok).any(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(target_name))
-                && entry.path().is_file()
-        })
-    })
-}
-
-fn dir_has_any_pk3(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.filter_map(Result::ok).any(|entry| {
-            entry
-                .path()
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
-        })
-    })
-}
-
-/// Resolve `--basedir` so passing either the Q3A install root (`/path/to/q3a`) or
-/// its `baseq3` folder (`/path/to/q3a/baseq3`) opens the base game archives and
-/// loose `baseq3/music/` assets cleanly.
-fn resolve_game_basedir(basedir: &Path) -> PathBuf {
-    if !dir_has_file_ci(basedir, "pak0.pk3") {
-        let baseq3 = basedir.join("baseq3");
-        if baseq3.is_dir() && dir_has_any_pk3(&baseq3) {
-            return baseq3;
-        }
-    }
-    basedir.to_path_buf()
-}
-
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved_basedir = resolve_game_basedir(&options.basedir);
+    let resolved_basedir = discover_game_basedir(options.basedir.as_deref())?;
+    eprintln!("ioquake3: using basedir {}", resolved_basedir.display());
     let paks = Arc::new(ioq3_qcommon::pak::PakSet::open_with_extra_dirs(
         &resolved_basedir,
         &[std::path::Path::new(
@@ -343,6 +331,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ioq3_qcommon::pak::resolve_game_basedir;
 
     const EMPTY_ZIP_EOCD: [u8; 22] = [
         0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -375,5 +364,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_args_supports_default_discovery_and_fs_basepath() {
+        let default_opts = parse_args_from(std::iter::empty()).expect("default args");
+        assert!(
+            default_opts.basedir.is_none(),
+            "without --basedir or +set fs_basepath, basedir must be auto-discovered"
+        );
+
+        let set_opts = parse_args_from(
+            ["+set", "fs_basepath", "/games/q3a"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("+set fs_basepath");
+        assert_eq!(set_opts.basedir, Some(PathBuf::from("/games/q3a")));
     }
 }
