@@ -10,9 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use image::{ColorType, ImageFormat};
-use ioq3_cgame::cg_draw::HudToggle;
+use ioq3_cgame::cg_draw::{DEFAULT_CENTER_PRINT_TIME, HudToggle};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
-use ioq3_cgame::cg_runtime::{CgRuntime, CgRuntimeConfig, PredictionMode, ScoreboardVisibility};
+use ioq3_cgame::cg_runtime::{
+    CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, MarksMode, PredictionMode,
+    ScoreboardVisibility,
+};
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
 use ioq3_cgame::cg_view::{
     CameraMode, CgViewState, DEFAULT_BOB_PITCH, DEFAULT_BOB_ROLL, DEFAULT_BOB_UP, DEFAULT_FOV,
@@ -27,13 +30,13 @@ use ioq3_game::bg_pmove::{
     pmove,
 };
 use ioq3_game::bg_public::{
-    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, EV_EVENT_BITS, EV_FALL_FAR,
-    EV_FALL_MEDIUM, EV_FALL_SHORT, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL, EV_FOOTWADE,
-    EV_JUMP, EV_JUMP_PAD, EV_SWIM, EV_TAUNT, EV_WATER_CLEAR, EV_WATER_LEAVE, EV_WATER_TOUCH,
-    EV_WATER_UNDER, GT_FFA, GT_SINGLE_PLAYER, MINS_Z, PERS_TEAM, PLAYER_WIDTH, PM_DEAD,
-    PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED,
-    PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR,
-    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR,
+    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, EF_FIRING, EV_EVENT_BITS,
+    EV_FALL_FAR, EV_FALL_MEDIUM, EV_FALL_SHORT, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL,
+    EV_FOOTWADE, EV_JUMP, EV_JUMP_PAD, EV_SWIM, EV_TAUNT, EV_WATER_CLEAR, EV_WATER_LEAVE,
+    EV_WATER_TOUCH, EV_WATER_UNDER, GT_FFA, GT_SINGLE_PLAYER, MINS_Z, PERS_SCORE, PERS_TEAM,
+    PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED,
+    PMF_FOLLOW, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN,
+    Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR, WEAPON_FIRING,
 };
 use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
@@ -84,7 +87,7 @@ use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
 use crate::hud::{
     CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
     PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, PICKUP_ICON_POWERUP_BASE, POWERUP_ICON_COUNT,
-    SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
+    SCORE_NOT_PRESENT, WEAPON_COUNT, WEAPON_SELECT_TIME, draw_hud, fade_color,
 };
 use crate::item_models::{
     SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
@@ -1661,9 +1664,11 @@ impl ClientSubsystems {
                     screen_width: width_i32,
                     screen_height: height_i32,
                     fov,
+                    draw_2d: HudToggle::Disabled,
                     ..MpWorldConfig::default()
                 };
                 let mut mp = MpWorldClient::new(client, mp_cfg, renderer);
+                sync_mp_cgame_cvars(&mut mp, console);
 
                 // Fast-pump the loopback handshake (`getchallenge` -> `connect` ->
                 // `SVC_GAMESTATE` -> `CLC_MOVE` -> initial `SVC_SNAPSHOT`) so the local
@@ -5358,6 +5363,7 @@ fn apply_connect_command(
                 screen_width: width_i32,
                 screen_height: height_i32,
                 fov,
+                draw_2d: HudToggle::Disabled,
                 ..MpWorldConfig::default()
             };
             sub.mp_target_display = Some(if target == resolved.to_string() {
@@ -5365,7 +5371,9 @@ fn apply_connect_command(
             } else {
                 format!("{target} ({resolved})")
             });
-            sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
+            let mut mp = MpWorldClient::new(client, mp_cfg, renderer);
+            sync_mp_cgame_cvars(&mut mp, console);
+            sub.mp_client = Some(mp);
             *conn_state = ClientConnState::Connecting;
             clear_download_cvars(console);
             audio.stop_all();
@@ -6285,22 +6293,7 @@ fn step_multiplayer_network(
                 PredictionMode::Enabled
             },
         });
-        let cg_fov = console.cvar_float("cg_fov");
-        if cg_fov.is_finite() && cg_fov >= MIN_FOV {
-            mp.cgame_mut().view_config.fov = cg_fov.clamp(MIN_FOV, MAX_FOV);
-        }
-        mp.cgame_mut()
-            .set_hud_draw_2d(if console.cvar_int("cg_draw2D") != 0 {
-                HudToggle::Enabled
-            } else {
-                HudToggle::Disabled
-            });
-        mp.cgame_mut()
-            .set_camera_mode(if console.cvar_int("cg_thirdPerson") != 0 {
-                CameraMode::ThirdPerson
-            } else {
-                CameraMode::FirstPerson
-            });
+        sync_mp_cgame_cvars(mp, console);
         let poll = mp.poll_incoming(now_i32);
         sync_mp_player_state_to_session(mp, session);
         download_blocks = poll.download_blocks;
@@ -7888,7 +7881,16 @@ pub(crate) fn run_window(
             if let Some(listen) = sub.listen_server.as_mut() {
                 let _ = listen.poll_and_step(now_i32, 0);
             }
-            audio.reset_weapon_trigger_state();
+            update_mp_weapon_loop(
+                mp,
+                MpWeaponLoopInput {
+                    is_dead: mp_is_dead,
+                    firing,
+                    auto_fire: config.auto_fire,
+                    downloading: sub.pak_downloader.is_busy(),
+                },
+                &mut audio,
+            );
         } else if conn_state == ClientConnState::Active && sub.demo_player.is_none() {
             let force_respawn_secs = console.cvar_int("g_forcerespawn");
             let current_gametype = console.cvar_int("g_gametype");
@@ -8418,6 +8420,7 @@ pub(crate) fn run_window(
             } else if let Some(mp) = sub.mp_client.as_mut() {
                 if mp.is_ready_to_render_world() {
                     mp.set_screen_size(video.width, video.height);
+                    sync_mp_cgame_cvars(mp, &console);
                     mp.cgame_mut()
                         .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
                     let (pmove_fixed, pmove_msec) = mp.pmove_params();
@@ -8738,6 +8741,24 @@ pub(crate) fn run_window(
                     now_i32,
                 );
             }
+        } else if should_render_world
+            && external_world_rendered
+            && console.cvar_int("cg_draw2D") != 0
+            && let Some(mp) = sub.mp_client.as_ref()
+            && mp.is_ready_to_render_world()
+            && let Some((hud_snap, effective_time, local_model)) =
+                build_mp_hud_snapshot(mp, &console, fps, icon_mode, hud_scoreboard_state)
+        {
+            let mp_hud_assets =
+                resolve_mp_hud_assets(&hud_assets, &mut bot_assets, &mut renderer, &local_model);
+            draw_hud(
+                &mut renderer,
+                &mp_hud_assets,
+                &hud_snap,
+                video.width,
+                video.height,
+                effective_time,
+            );
         }
 
         // Authentic `SCR_DrawScreenField` (`cl_scrn.c`): wide aspect ratio screens clear
@@ -9146,6 +9167,365 @@ fn play_cgame_effects(
     }
 
     played
+}
+
+/// Synchronize live cgame rendering/viewmodel cvars (`cg_fov`, `cg_thirdPerson`, `cg_drawGun`,
+/// `cg_gunX`/`Y`/`Z`, `cg_marks`) into `MpWorldClient`'s embedded [`CgRuntime`], and keep its
+/// internal barebones 2D HUD disabled because `ioquake3` renders the full authentic 3D/2D
+/// [`hud::draw_hud`] and [`scoreboard::draw_scoreboard`] directly.
+fn sync_mp_cgame_cvars(mp: &mut MpWorldClient, console: &ConsoleState) {
+    let cgame = mp.cgame_mut();
+    let cg_fov = console.cvar_float("cg_fov");
+    if cg_fov.is_finite() && cg_fov >= MIN_FOV {
+        cgame.set_fov(cg_fov.clamp(MIN_FOV, MAX_FOV));
+    }
+    cgame.set_hud_draw_2d(HudToggle::Disabled);
+    cgame.set_camera_mode(if console.cvar_int("cg_thirdPerson") != 0 {
+        CameraMode::ThirdPerson
+    } else {
+        CameraMode::FirstPerson
+    });
+    cgame.set_draw_gun(CgDrawGunMode::from_cvar_int(console.cvar_int("cg_drawGun")));
+    cgame.set_gun_offset([
+        read_gun_axis_cvar(console, "cg_gunX", "cg_gun_x"),
+        read_gun_axis_cvar(console, "cg_gunY", "cg_gun_y"),
+        read_gun_axis_cvar(console, "cg_gunZ", "cg_gun_z"),
+    ]);
+    cgame.set_marks_mode(MarksMode::from_cvar_int(console.cvar_int("cg_marks")));
+}
+
+#[derive(Clone, Copy)]
+struct MpWeaponLoopInput {
+    is_dead: bool,
+    firing: bool,
+    auto_fire: AutoFireMode,
+    downloading: bool,
+}
+
+/// Update authentic Q3A continuous weapon loops (`fstrun.wav`, `lg_hum.wav`, `fsthum.wav`,
+/// `rg_hum.wav`, `bfg_hum.wav`) while active and alive in multiplayer / listen-server mode.
+fn update_mp_weapon_loop(mp: &MpWorldClient, input: MpWeaponLoopInput, audio: &mut ClientAudio) {
+    if mp.state() == NetSessionState::Active
+        && !input.downloading
+        && mp.is_ready_to_render_world()
+        && !input.is_dead
+        && let Some(ps) = mp
+            .cgame()
+            .last_predicted_ps
+            .as_ref()
+            .or_else(|| mp.current_player_state())
+            .copied()
+        && ps.persistant[PERS_TEAM] != TEAM_SPECTATOR
+        && ps.pm_type != PM_DEAD
+        && ps.pm_type != PM_INTERMISSION
+        && ps.pm_type != PM_SPINTERMISSION
+        && ps.stats[STAT_HEALTH] > 0
+        && let Some(slot) = usize::try_from(ps.weapon)
+            .ok()
+            .and_then(WeaponSlot::from_wp_id)
+            .or_else(|| WeaponSlot::from_wp_id(usize::from(mp.selected_wp_id())))
+    {
+        let wp_id = slot.wp_id();
+        let has_ammo = slot.has_infinite_ammo() || ps.ammo.get(wp_id).copied().unwrap_or(0) != 0;
+        let can_fire =
+            input.auto_fire == AutoFireMode::Enabled || (ps.pm_flags & PMF_RESPAWNED) == 0;
+        let is_firing = has_ammo
+            && ((ps.e_flags & EF_FIRING) != 0
+                || ps.weaponstate == WEAPON_FIRING
+                || (input.firing && can_fire));
+        let activity = if is_firing {
+            WeaponLoopActivity::Firing
+        } else {
+            WeaponLoopActivity::Ready
+        };
+        let loop_origin = mp
+            .cgame()
+            .last_refdef
+            .as_ref()
+            .map_or(ps.origin, |rd| rd.vieworg);
+        audio.update_weapon_loop(slot.index(), activity, loop_origin);
+    } else {
+        audio.reset_weapon_trigger_state();
+    }
+}
+
+/// Map a 1-based `bg_itemlist` item index from `CgRuntime::pickup_banner` to [`hud::HudSnapshot`]'s
+/// `pickup_icon_slot` space (weapon `0..9`, health `9`, armor `10`, powerup `11 + PW_*`).
+const fn mp_pickup_icon_slot(item_index: i32) -> Option<usize> {
+    match item_index {
+        1..=3 => Some(PICKUP_ICON_ARMOR),
+        4..=7 | 27 => Some(PICKUP_ICON_HEALTH),
+        8 => Some(WeaponSlot::Gauntlet.index()),
+        9 | 18 => Some(WeaponSlot::Shotgun.index()),
+        10 | 19 => Some(WeaponSlot::Machinegun.index()),
+        11 | 20 => Some(WeaponSlot::GrenadeLauncher.index()),
+        12 | 23 => Some(WeaponSlot::RocketLauncher.index()),
+        13 | 22 => Some(WeaponSlot::LightningGun.index()),
+        14 | 24 => Some(WeaponSlot::Railgun.index()),
+        15 | 21 => Some(WeaponSlot::PlasmaGun.index()),
+        16 | 25 => Some(WeaponSlot::Bfg10k.index()),
+        28 => Some(PICKUP_ICON_POWERUP_BASE + 1),
+        29 => Some(PICKUP_ICON_POWERUP_BASE + 2),
+        30 => Some(PICKUP_ICON_POWERUP_BASE + 3),
+        31 => Some(PICKUP_ICON_POWERUP_BASE + 4),
+        32 => Some(PICKUP_ICON_POWERUP_BASE + 5),
+        33 => Some(PICKUP_ICON_POWERUP_BASE + 6),
+        _ => None,
+    }
+}
+
+/// Resolve the local player's 3D head model and skin into a copy of `base` [`HudAssets`],
+/// falling back cleanly to the default Sarge head when unavailable.
+fn resolve_mp_hud_assets<R: RefExport>(
+    base: &HudAssets,
+    bot_assets: &mut BotModelAssets,
+    renderer: &mut R,
+    model_spec: &str,
+) -> HudAssets {
+    let mut effective = *base;
+    let trimmed = model_spec.trim();
+    if !trimmed.is_empty()
+        && let Some(rig) = bot_assets.ensure_rig(renderer, trimmed)
+        && rig.parts.head_model.is_valid()
+    {
+        effective.head_model = rig.parts.head_model;
+        if rig.parts.head_skin.is_valid() {
+            effective.head_skin = rig.parts.head_skin;
+        }
+    }
+    effective
+}
+
+struct MpHudWeapons {
+    owned_weapons_mask: u16,
+    weapon_ammo: [i32; WEAPON_COUNT],
+    selected_weapon: usize,
+    ammo: i32,
+}
+
+fn extract_mp_hud_weapons(
+    mp: &MpWorldClient,
+    cgame: &CgRuntime,
+    ps: &PlayerState,
+    effective_time: i32,
+) -> MpHudWeapons {
+    let mut owned_weapons_mask = 0_u16;
+    let raw_weapons = ps.stats[STAT_WEAPONS];
+    for slot in WeaponSlot::ALL {
+        if (raw_weapons & slot.wp_bit()) != 0 {
+            owned_weapons_mask |= 1_u16 << slot.index();
+        }
+    }
+    let weapon_ammo: [i32; WEAPON_COUNT] = std::array::from_fn(|slot_idx| {
+        WeaponSlot::from_index(slot_idx).map_or(0, |slot| {
+            if slot.has_infinite_ammo() {
+                -1
+            } else {
+                ps.ammo.get(slot.wp_id()).copied().unwrap_or(0)
+            }
+        })
+    });
+    let active_slot = usize::try_from(ps.weapon)
+        .ok()
+        .and_then(WeaponSlot::from_wp_id)
+        .or_else(|| WeaponSlot::from_wp_id(usize::from(mp.selected_wp_id())))
+        .unwrap_or(WeaponSlot::Machinegun);
+    let select_bar_active = cgame.weapon_select > 0
+        && fade_color(
+            cgame.weapon_select_time_ms,
+            WEAPON_SELECT_TIME,
+            effective_time,
+        )
+        .is_some();
+    let selected_weapon =
+        if select_bar_active && let Some(sel_slot) = WeaponSlot::from_wp_id(cgame.weapon_select) {
+            sel_slot.index()
+        } else {
+            active_slot.index()
+        };
+    let ammo = if active_slot.has_infinite_ammo() {
+        -1
+    } else {
+        ps.ammo.get(active_slot.wp_id()).copied().unwrap_or(0)
+    };
+    MpHudWeapons {
+        owned_weapons_mask,
+        weapon_ammo,
+        selected_weapon,
+        ammo,
+    }
+}
+
+fn mp_hud_scores_and_limit(
+    cgame: &CgRuntime,
+    ps: &PlayerState,
+    console: &ConsoleState,
+) -> (i32, i32, i32, i32) {
+    let is_spectator = ps.persistant[PERS_TEAM] == TEAM_SPECTATOR;
+    let gametype = cgame.scoreboard.gametype;
+    let (score, score1, score2) = if gametype.is_team_game() {
+        let local_team_score = match ps.persistant[PERS_TEAM] {
+            2 => cgame.scores2,
+            _ => cgame.scores1,
+        };
+        (local_team_score, cgame.scores1, cgame.scores2)
+    } else {
+        let local_score = if is_spectator {
+            cgame.scores1
+        } else {
+            ps.persistant[PERS_SCORE]
+        };
+        (local_score, cgame.scores1, cgame.scores2)
+    };
+    let fraglimit = if gametype.is_team_game() && cgame.server_info.capturelimit > 0 {
+        cgame.server_info.capturelimit
+    } else if cgame.server_info.fraglimit > 0 {
+        cgame.server_info.fraglimit
+    } else {
+        console.cvar_int("fraglimit").max(0)
+    };
+    (score, score1, score2, fraglimit)
+}
+
+fn mp_hud_crosshair_config(
+    console: &ConsoleState,
+    ps: &PlayerState,
+) -> (usize, f32, CrosshairMode) {
+    let is_spectator = ps.persistant[PERS_TEAM] == TEAM_SPECTATOR;
+    let draw_crosshair_cvar = console.cvar_int("cg_drawCrosshair");
+    let crosshair_size_cvar = console.cvar_float("cg_crosshairSize");
+    let crosshair_mode =
+        if draw_crosshair_cvar == 0 || (is_spectator && (ps.pm_flags & PMF_FOLLOW) == 0) {
+            CrosshairMode::Hidden
+        } else if console.cvar_int("cg_crosshairHealth") != 0 {
+            CrosshairMode::HealthColored
+        } else {
+            CrosshairMode::Static
+        };
+    let index = usize::try_from(draw_crosshair_cvar.max(0)).unwrap_or(0) % CROSSHAIR_COUNT;
+    let size = if crosshair_size_cvar.is_finite() && crosshair_size_cvar > 0.0 {
+        crosshair_size_cvar
+    } else {
+        24.0
+    };
+    (index, size, crosshair_mode)
+}
+
+fn mp_hud_local_model(cgame: &CgRuntime, ps: &PlayerState, console: &ConsoleState) -> String {
+    usize::try_from(ps.client_num)
+        .ok()
+        .and_then(|idx| cgame.client_info(idx))
+        .map(|ci| ci.model.as_str())
+        .filter(|m| !m.is_empty())
+        .map_or_else(
+            || {
+                let cvar_model = console.cvar_string("model");
+                if cvar_model.trim().is_empty() {
+                    DEFAULT_PLAYER_MODEL.to_owned()
+                } else {
+                    cvar_model
+                }
+            },
+            str::to_owned,
+        )
+}
+
+/// Build an authentic Q3A [`HudSnapshot`] from [`MpWorldClient`]'s predicted/snapshot
+/// [`PlayerState`], returning `(snapshot, effective_time_ms, local_model_spec)`.
+///
+/// All timestamps (`powerups`, `pickup_time_ms`, `weapon_select_time_ms`, `match_time_ms`, and
+/// `center_print` expiration) stay strictly in the cgame server-time domain (`effective_time`).
+fn build_mp_hud_snapshot(
+    mp: &MpWorldClient,
+    console: &ConsoleState,
+    fps: f32,
+    icon_mode: HudIconMode,
+    scoreboard_state: HudScoreboardState,
+) -> Option<(HudSnapshot, i32, String)> {
+    const MP_DAMAGE_FLASH_MS: i32 = 500;
+
+    let cgame = mp.cgame();
+    let ps = cgame
+        .last_predicted_ps
+        .as_ref()
+        .or_else(|| cgame.snapshots.snap.as_ref().map(|s| &s.ps))?;
+    let effective_time = if cgame.snapshots.time > 0 {
+        cgame.snapshots.time
+    } else {
+        mp.last_frame_report()
+            .map_or(ps.command_time, |report| report.render_time_ms)
+    };
+
+    let weapons = extract_mp_hud_weapons(mp, cgame, ps, effective_time);
+    let is_spectator = ps.persistant[PERS_TEAM] == TEAM_SPECTATOR;
+    let (score, score1, score2, fraglimit) = mp_hud_scores_and_limit(cgame, ps, console);
+    let (pickup_name, pickup_icon_slot, pickup_time_ms) =
+        cgame
+            .pickup_banner
+            .as_ref()
+            .map_or((None, None, 0), |banner| {
+                (
+                    Some(banner.name.clone()),
+                    mp_pickup_icon_slot(banner.item_index),
+                    banner.start_time_ms,
+                )
+            });
+    let center_print = cgame.active_center_print.as_ref().and_then(|banner| {
+        let elapsed = effective_time.saturating_sub(banner.start_time_ms);
+        (0..DEFAULT_CENTER_PRINT_TIME)
+            .contains(&elapsed)
+            .then(|| banner.text.clone())
+    });
+
+    let damage_elapsed = effective_time.saturating_sub(cgame.view.damage_time);
+    let damage_flash_alpha = if cgame.view.damage_time > 0
+        && (0..MP_DAMAGE_FLASH_MS).contains(&damage_elapsed)
+        && cgame.view.damage_value > 0.0
+    {
+        let time_frac = 1.0_f32 - int_to_f32(damage_elapsed) / int_to_f32(MP_DAMAGE_FLASH_MS);
+        let intensity = (cgame.view.damage_value / 25.0_f32).clamp(0.25, 1.0);
+        (time_frac * intensity).clamp(0.0, 1.0)
+    } else {
+        0.0_f32
+    };
+
+    let (crosshair_index, crosshair_size, crosshair_mode) = mp_hud_crosshair_config(console, ps);
+    let local_model = mp_hud_local_model(cgame, ps, console);
+
+    let hud_snap = HudSnapshot {
+        health: ps.stats[STAT_HEALTH],
+        armor: ps.stats[STAT_ARMOR],
+        ammo: weapons.ammo,
+        selected_weapon: weapons.selected_weapon,
+        owned_weapons_mask: weapons.owned_weapons_mask,
+        weapon_ammo: weapons.weapon_ammo,
+        weapon_select_time_ms: cgame.weapon_select_time_ms,
+        score,
+        score1,
+        score2,
+        fraglimit,
+        match_time_ms: effective_time
+            .saturating_sub(cgame.level_start_time_ms)
+            .max(0),
+        fps,
+        pickup_name,
+        pickup_icon_slot,
+        pickup_time_ms,
+        damage_flash_alpha,
+        hit_confirm_alpha: 0.0,
+        center_print,
+        crosshair_index,
+        crosshair_size,
+        crosshair_mode,
+        icon_mode,
+        draw_status: !is_spectator && console.cvar_int("cg_drawStatus") != 0,
+        draw_fps: console.cvar_int("cg_drawFPS") != 0,
+        draw_timer: console.cvar_int("cg_drawTimer") != 0,
+        scoreboard_state,
+        powerups: ps.powerups,
+    };
+
+    Some((hud_snap, effective_time, local_model))
 }
 
 /// Sync the server-authoritative multiplayer [`PlayerState`] into `session` so window HUD
@@ -13767,5 +14147,207 @@ mod tests {
         assert_eq!(normalize_swap_interval(1), 1);
         assert_eq!(normalize_swap_interval(2), 2);
         assert_eq!(normalize_swap_interval(9), 2);
+    }
+
+    #[test]
+    fn mp_cgame_cvar_sync_disables_internal_hud_and_forwards_viewmodel_cvars() {
+        let udp = UdpClientSession::connect("127.0.0.1:27960", ClientUserInfo::default(), 1_000)
+            .expect("connect synthetic UDP session");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(udp, MpWorldConfig::default(), &mut renderer);
+
+        let mut console = ConsoleState::new();
+        for cmd in [
+            "set cg_draw2D 1",
+            "set cg_drawGun 2",
+            "set cg_gunX 3.5",
+            "set cg_gunY -1.5",
+            "set cg_gunZ 2.0",
+            "set cg_fov 105",
+            "set cg_thirdPerson 1",
+            "set cg_marks 0",
+        ] {
+            console.execute_line(cmd);
+        }
+
+        sync_mp_cgame_cvars(&mut mp, &console);
+        assert_eq!(
+            mp.cgame().hud_config.draw_2d,
+            HudToggle::Disabled,
+            "hosted CgRuntime must keep barebones 2D HUD disabled even when cg_draw2D is 1"
+        );
+        assert_eq!(mp.cgame().draw_gun, CgDrawGunMode::StaticFrame0);
+        assert_eq!(mp.cgame().gun_offset, [3.5, -1.5, 2.0]);
+        assert!((mp.cgame().view_config.fov - 105.0).abs() < 1e-4);
+        assert_eq!(mp.cgame().view_config.third_person, CameraMode::ThirdPerson);
+        assert_eq!(mp.cgame().marks_mode, MarksMode::Disabled);
+    }
+
+    fn setup_populated_mp_hud_fixture(
+        server_time: i32,
+    ) -> (MpWorldClient, ConsoleState, Q3Renderer<MockGl>) {
+        use ioq3_cgame::cg_public::{CgameGameState, CgameSnapshot};
+        use ioq3_cgame::cg_runtime::{CenterPrintBanner, PickupBanner};
+        use ioq3_cgame::cg_snapshot::{
+            CS_LEVEL_START_TIME, CS_PLAYERS, CS_SCORES1, CS_SCORES2, CS_SERVERINFO,
+        };
+        use ioq3_cgame::cg_view::PmovePredictor;
+        use ioq3_game::bg_public::{WP_GAUNTLET, WP_LIGHTNING, WP_MACHINEGUN, WP_RAILGUN};
+
+        struct NoOpMpPred;
+        impl PmovePredictor for NoOpMpPred {
+            fn step(&mut self, _ps: &mut PlayerState, _cmd: &UserCmd, _clip: Option<&ClipMap>) {}
+        }
+
+        let udp = UdpClientSession::connect("127.0.0.1:27960", ClientUserInfo::default(), 1_000)
+            .expect("connect synthetic UDP session");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(
+            udp,
+            MpWorldConfig {
+                draw_2d: HudToggle::Disabled,
+                ..MpWorldConfig::default()
+            },
+            &mut renderer,
+        );
+        let mut console = ConsoleState::new();
+        for cmd in [
+            "set cg_draw2D 1",
+            "set cg_drawFPS 1",
+            "set cg_drawTimer 1",
+            "set cg_draw3dIcons 1",
+            "set cg_drawIcons 1",
+            "set model visor/blue",
+        ] {
+            console.execute_line(cmd);
+        }
+
+        let mut gs = CgameGameState::new();
+        assert!(gs.set_configstring(CS_SERVERINFO, r"\mapname\q3dm17\g_gametype\0\fraglimit\25"));
+        assert!(gs.set_configstring(CS_LEVEL_START_TIME, "40000"));
+        assert!(gs.set_configstring(CS_SCORES1, "12"));
+        assert!(gs.set_configstring(CS_SCORES2, "8"));
+        assert!(gs.set_configstring(CS_PLAYERS, r"n\Ranger\t\0\model\visor/blue"));
+        mp.cgame_mut().ingest_gamestate(&gs);
+
+        let mut ps = PlayerState {
+            client_num: 0,
+            command_time: server_time,
+            pm_type: PM_NORMAL,
+            weapon: i32::try_from(WP_RAILGUN).expect("railgun id"),
+            ..PlayerState::default()
+        };
+        ps.stats[STAT_HEALTH] = 125;
+        ps.stats[STAT_ARMOR] = 75;
+        ps.stats[STAT_WEAPONS] =
+            (1 << WP_GAUNTLET) | (1 << WP_MACHINEGUN) | (1 << WP_LIGHTNING) | (1 << WP_RAILGUN);
+        ps.ammo[WP_GAUNTLET] = -1;
+        ps.ammo[WP_MACHINEGUN] = 88;
+        ps.ammo[WP_LIGHTNING] = 100;
+        ps.ammo[WP_RAILGUN] = 9;
+        ps.persistant[PERS_SCORE] = 12;
+        for (pw, rem) in [
+            (PW_QUAD, 22_000),
+            (PW_BATTLESUIT, 15_000),
+            (PW_HASTE, 8_000),
+            (PW_INVIS, 5_000),
+            (PW_REGEN, 12_000),
+            (PW_FLIGHT, 19_000),
+        ] {
+            ps.powerups[pw] = server_time + rem;
+        }
+        mp.cgame_mut().ingest_parsed_snapshot(CgameSnapshot {
+            server_time,
+            ps,
+            ..CgameSnapshot::default()
+        });
+        let mut pred = NoOpMpPred;
+        let _ = mp
+            .cgame_mut()
+            .draw_active_frame(server_time, &[], None, &mut pred, &mut renderer);
+
+        mp.cgame_mut()
+            .select_weapon(WP_LIGHTNING, server_time - 200);
+        mp.cgame_mut().pickup_banner = Some(PickupBanner {
+            item_index: 28,
+            name: "Quad Damage".to_owned(),
+            icon: QHandle::INVALID,
+            start_time_ms: server_time - 300,
+        });
+        mp.cgame_mut().active_center_print = Some(CenterPrintBanner {
+            text: "FIGHT!".to_owned(),
+            start_time_ms: server_time - 500,
+        });
+        (mp, console, renderer)
+    }
+
+    #[test]
+    fn mp_hud_snapshot_populates_3d_head_armor_ammo_fps_powerups_and_weapon_bar() {
+        let server_time = 50_000_i32;
+        let (mp, console, mut renderer) = setup_populated_mp_hud_fixture(server_time);
+
+        let (snap, effective_time, local_model) = build_mp_hud_snapshot(
+            &mp,
+            &console,
+            125.0,
+            HudIconMode::Models3D,
+            HudScoreboardState::Closed,
+        )
+        .expect("MP HUD snapshot built from predicted player state");
+
+        assert_eq!(
+            (effective_time, local_model.as_str()),
+            (server_time, "visor/blue")
+        );
+        assert_eq!((snap.health, snap.armor, snap.ammo), (125, 75, 9));
+        assert_eq!(snap.selected_weapon, WeaponSlot::LightningGun.index());
+        assert_eq!(snap.weapon_select_time_ms, server_time - 200);
+        assert_ne!(
+            snap.owned_weapons_mask & (1_u16 << WeaponSlot::Railgun.index()),
+            0
+        );
+        assert_ne!(
+            snap.owned_weapons_mask & (1_u16 << WeaponSlot::LightningGun.index()),
+            0
+        );
+        assert_eq!(snap.weapon_ammo[WeaponSlot::Gauntlet.index()], -1);
+        assert_eq!(snap.weapon_ammo[WeaponSlot::Machinegun.index()], 88);
+        assert!(snap.draw_fps && (snap.fps - 125.0).abs() < 1e-4);
+        assert!(snap.draw_timer && snap.match_time_ms == 10_000);
+        assert_eq!(snap.icon_mode, HudIconMode::Models3D);
+        assert_eq!(
+            (snap.score, snap.score1, snap.score2, snap.fraglimit),
+            (12, 12, 8, 25)
+        );
+        assert_eq!(snap.pickup_name.as_deref(), Some("Quad Damage"));
+        assert_eq!(snap.pickup_icon_slot, Some(PICKUP_ICON_POWERUP_BASE + 1));
+        assert_eq!(snap.center_print.as_deref(), Some("FIGHT!"));
+        for pw in [
+            PW_QUAD,
+            PW_BATTLESUIT,
+            PW_HASTE,
+            PW_INVIS,
+            PW_REGEN,
+            PW_FLIGHT,
+        ] {
+            assert!(snap.powerups[pw] > effective_time);
+        }
+
+        let mut base_hud_assets = HudAssets::register(&mut renderer);
+        base_hud_assets.head_model = QHandle(9001);
+        base_hud_assets.head_skin = QHandle(9002);
+        base_hud_assets.armor_model = QHandle(9003);
+        base_hud_assets.ammo_models[WeaponSlot::LightningGun.index()] = QHandle(9004);
+        let mut bot_assets = BotModelAssets::register(&mut renderer);
+        let resolved = resolve_mp_hud_assets(
+            &base_hud_assets,
+            &mut bot_assets,
+            &mut renderer,
+            &local_model,
+        );
+        assert_eq!(resolved.head_model, base_hud_assets.head_model);
+        renderer.begin_frame(StereoFrame::Center);
+        draw_hud(&mut renderer, &resolved, &snap, 640, 480, effective_time);
+        let _ = renderer.end_frame();
     }
 }

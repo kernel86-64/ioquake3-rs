@@ -22,7 +22,8 @@ use ioq3_qcommon::entity_state::{EntityState, Trajectory as WireTrajectory};
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{
-    AXIS_DEFAULT, angles_to_axis, lerp_angle, matrix_multiply, vector_length_squared, vector_ma,
+    AXIS_DEFAULT, angle_mod, angles_to_axis, lerp_angle, matrix_multiply, vector_length_squared,
+    vector_ma,
 };
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::types::{
@@ -35,7 +36,9 @@ use crate::cg_draw::{
     SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
 };
 use crate::cg_effects::{FeedbackSound, PlayerFeedbackState};
-use crate::cg_ents::{PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN};
+use crate::cg_ents::{
+    EF_FIRING, PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN, position_rotated_entity_on_tag,
+};
 use crate::cg_localents::{
     ExplosionKind, ExplosionParams, LocalEntityEvent, LocalEntityFlags, LocalEntityPool,
     MarkPolyPool, SmokePuffParams, Trajectory as LocalTrajectory, TrajectoryType,
@@ -50,15 +53,16 @@ use crate::cg_snapshot::{
 };
 use crate::cg_view::{
     CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV, DF_FIXED_FOV,
-    FixedFovMode, InterpolateAngleMode, PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW,
-    PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity, StepSmoothingMode, ViewConfig,
-    ZoomState, build_damage_blend_entity, calc_view_values, effective_camera_mode,
+    FixedFovMode, InterpolateAngleMode, MAX_FOV, MIN_FOV, PM_DEAD, PM_INTERMISSION,
+    PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity,
+    StepSmoothingMode, ViewConfig, ZoomState, build_damage_blend_entity, calc_view_values,
+    effective_camera_mode,
 };
 use crate::cg_weapons::{
     CgameEffect, EV_EVENT_BITS, EV_FIRE_WEAPON, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL,
-    EV_FOOTWADE, EV_SWIM, WEAPON_VISUAL_TABLE, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN,
-    WP_RAILGUN, WP_ROCKET_LAUNCHER, apply_view_weapon_offset, calculate_weapon_position,
-    dispatch_entity_event,
+    EV_FOOTWADE, EV_SWIM, ViewWeaponTransform, WEAPON_VISUAL_TABLE, WP_BFG, WP_GAUNTLET,
+    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER,
+    WP_SHOTGUN, apply_view_weapon_offset, calculate_weapon_position, dispatch_entity_event,
 };
 use crate::cl_parse::{ClientMessageParser, ParseOutcome};
 
@@ -113,6 +117,53 @@ const TR_LINEAR_STOP: i32 = 3;
 /// Maximum bounded fallback extrapolation window (ms) for `TR_INTERPOLATE` entities when
 /// `next_snap` has not arrived yet (e.g., transient packet jitter).
 const MAX_ENTITY_EXTRAPOLATE_MS: i32 = 100;
+
+/// Weapon state constants matching `weaponstate_t` in `bg_public.h`.
+const WEAPON_RAISING: i32 = 1;
+const WEAPON_DROPPING: i32 = 2;
+const WEAPON_FIRING: i32 = 3;
+
+/// Muzzle flash visible window in milliseconds (`MUZZLE_FLASH_TIME`).
+const MUZZLE_FLASH_TIME_MS: i32 = 40;
+
+/// Machinegun / Gauntlet / BFG barrel spin rate in degrees per millisecond (`SPIN_SPEED`).
+const BARREL_SPIN_SPEED: f32 = 0.9;
+
+/// Barrel spin-down inertia coast duration in milliseconds (`COAST_TIME`).
+const BARREL_COAST_TIME_MS: i32 = 1_000;
+
+/// Hand attack animation frame count (`TORSO_ATTACK` mapped to `*_hand.md3` frames `1..=6`).
+const HAND_ATTACK_FRAMES: i32 = 6;
+
+/// Hand attack frame duration in milliseconds (15 fps -> 66.67 ms/frame, 400 ms total).
+const HAND_ATTACK_FRAME_MS: f32 = 1000.0 / 15.0;
+
+/// First hand drop frame (`TORSO_DROP` mapped via `CG_MapTorsoToWeaponFrame`: frames `6..=10`).
+const HAND_DROP_FIRST_FRAME: i32 = 6;
+
+/// Number of hand drop frames (`6..=10`).
+const HAND_DROP_FRAMES: i32 = 5;
+
+/// Total weapon drop duration in milliseconds (`bg_pmove.c`: 200 ms).
+const HAND_DROP_DURATION_MS: i32 = 200;
+
+/// First hand raise frame (`TORSO_RAISE` mapped via `CG_MapTorsoToWeaponFrame`: frames `11..=15`).
+const HAND_RAISE_FIRST_FRAME: i32 = 11;
+
+/// Number of hand raise frames (`11..=15` -> `0`).
+const HAND_RAISE_FRAMES: i32 = 5;
+
+/// Total weapon raise duration in milliseconds (`bg_pmove.c`: 250 ms).
+const HAND_RAISE_DURATION_MS: i32 = 250;
+
+/// Railgun core glow recharge window in milliseconds (`CG_AddPlayerWeapon`).
+const RAILGUN_REFIRE_MS: i32 = 1_500;
+
+/// Base railgun entity glow RGB (`c1RGBA` cyan default).
+const RAIL_GLOW_RGB: [f32; 3] = [0.25, 0.80, 1.0];
+
+/// Fallback hand tag-carrier MD3 when a weapon has no dedicated `*_hand.md3`.
+const FALLBACK_HAND_MODEL: &str = "models/weapons2/shotgun/shotgun_hand.md3";
 
 // ---------------------------------------------------------------------------
 // Public configuration, telemetry, and state types
@@ -187,6 +238,55 @@ pub enum ScoreboardVisibility {
     Visible,
 }
 
+/// First-person view weapon display mode (`cg_drawGun` in `cg_weapons.c`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum DrawGunMode {
+    /// `cg_drawGun 0`: hide first-person weapon viewmodel completely.
+    Hidden,
+    /// `cg_drawGun 1`: normal right-handed animated bobbing viewmodel (default).
+    #[default]
+    Normal,
+    /// `cg_drawGun 2`: static frame-0 non-bobbing viewmodel.
+    StaticFrame0,
+    /// `cg_drawGun 3`: centered lateral offset.
+    Center,
+}
+
+impl DrawGunMode {
+    /// Parse a `cg_drawGun` integer cvar value.
+    #[must_use]
+    pub const fn from_cvar_int(value: i32) -> Self {
+        match value {
+            0 => Self::Hidden,
+            2 => Self::StaticFrame0,
+            3 => Self::Center,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Controls whether persistent world impact mark polygons are rendered (`cg_marks`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum MarksMode {
+    /// Submit persistent impact marks (`cg_marks != 0`, default).
+    #[default]
+    Enabled,
+    /// Skip submitting persistent impact marks (`cg_marks 0`).
+    Disabled,
+}
+
+impl MarksMode {
+    /// Parse a `cg_marks` integer cvar value.
+    #[must_use]
+    pub const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 /// Active center-screen banner populated by `cp` reliable server commands.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CenterPrintBanner {
@@ -232,11 +332,197 @@ pub struct ClientPlayerInfo {
 }
 
 /// Registered first-person viewmodel handles for a single weapon (`weaponInfo_t`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ViewWeaponHandles {
     hand: QHandle,
     weapon: QHandle,
     barrel: QHandle,
+    flash: QHandle,
+    flash_dlight_color: [f32; 3],
+}
+
+/// Whether the view weapon's spinning barrel trigger is currently active.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BarrelTrigger {
+    #[default]
+    Idle,
+    Firing,
+}
+
+/// Interpolated MD3 hand animation frame triple (`hand.oldframe`, `hand.frame`, `hand.backlerp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HandFrameLerp {
+    old_frame: i32,
+    frame: i32,
+    backlerp: f32,
+}
+
+/// Persistent first-person view-weapon animation state (recoil, drop/raise, barrel spin, muzzle flash).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ViewWeaponAnimState {
+    last_weapon: i32,
+    last_weaponstate: i32,
+    last_weapon_time: i32,
+    fire_start_ms: Option<i32>,
+    muzzle_flash_time_ms: Option<i32>,
+    rail_fire_ms: Option<i32>,
+    barrel_time_ms: i32,
+    barrel_angle: f32,
+    barrel_spinning: bool,
+    barrel_active: bool,
+}
+
+impl ViewWeaponAnimState {
+    const fn record_fire(&mut self, weapon: i32, now_ms: i32) {
+        self.fire_start_ms = Some(now_ms);
+        self.muzzle_flash_time_ms = Some(now_ms);
+        if weapon == WP_RAILGUN {
+            self.rail_fire_ms = Some(now_ms);
+        }
+    }
+
+    fn sync_from_ps(&mut self, ps: &PlayerState, now_ms: i32) {
+        if ps.weapon != self.last_weapon {
+            self.barrel_spinning = false;
+            self.barrel_active = false;
+            self.muzzle_flash_time_ms = None;
+            if ps.weaponstate != WEAPON_FIRING {
+                self.fire_start_ms = None;
+            }
+        }
+
+        if ps.weaponstate == WEAPON_FIRING {
+            let entered_firing = self.last_weaponstate != WEAPON_FIRING;
+            let refired = ps.weapon_time > self.last_weapon_time;
+            if (entered_firing || refired || self.fire_start_ms.is_none())
+                && self.muzzle_flash_time_ms != Some(now_ms)
+            {
+                self.record_fire(ps.weapon, now_ms);
+            }
+        }
+
+        self.last_weapon = ps.weapon;
+        self.last_weaponstate = ps.weaponstate;
+        self.last_weapon_time = ps.weapon_time;
+    }
+
+    fn hand_frames(&self, ps: &PlayerState, now_ms: i32) -> HandFrameLerp {
+        match ps.weaponstate {
+            WEAPON_DROPPING => {
+                let elapsed = HAND_DROP_DURATION_MS
+                    .saturating_sub(ps.weapon_time)
+                    .clamp(0, HAND_DROP_DURATION_MS - 1);
+                let frame_ms = i32_to_f32(HAND_DROP_DURATION_MS) / i32_to_f32(HAND_DROP_FRAMES);
+                let pos = i32_to_f32(elapsed) / frame_ms;
+                let step = f32_to_i32_floor(pos).clamp(0, HAND_DROP_FRAMES - 1);
+                let frac = (pos - i32_to_f32(step)).clamp(0.0, 1.0);
+                let old_frame = HAND_DROP_FIRST_FRAME + step;
+                let frame = (old_frame + 1).min(HAND_DROP_FIRST_FRAME + HAND_DROP_FRAMES - 1);
+                return HandFrameLerp {
+                    old_frame,
+                    frame,
+                    backlerp: 1.0 - frac,
+                };
+            }
+            WEAPON_RAISING => {
+                let elapsed = HAND_RAISE_DURATION_MS
+                    .saturating_sub(ps.weapon_time)
+                    .clamp(0, HAND_RAISE_DURATION_MS - 1);
+                let frame_ms = i32_to_f32(HAND_RAISE_DURATION_MS) / i32_to_f32(HAND_RAISE_FRAMES);
+                let pos = i32_to_f32(elapsed) / frame_ms;
+                let step = f32_to_i32_floor(pos).clamp(0, HAND_RAISE_FRAMES - 1);
+                let frac = (pos - i32_to_f32(step)).clamp(0.0, 1.0);
+                let old_frame = HAND_RAISE_FIRST_FRAME + step;
+                let frame = if step + 1 < HAND_RAISE_FRAMES {
+                    old_frame + 1
+                } else {
+                    0
+                };
+                return HandFrameLerp {
+                    old_frame,
+                    frame,
+                    backlerp: 1.0 - frac,
+                };
+            }
+            _ => {}
+        }
+
+        let attack_total_ms = i32_to_f32(HAND_ATTACK_FRAMES) * HAND_ATTACK_FRAME_MS;
+        if let Some(start_ms) = self.fire_start_ms {
+            let elapsed_ms = now_ms.saturating_sub(start_ms);
+            if elapsed_ms >= 0 && i32_to_f32(elapsed_ms) < attack_total_ms {
+                return attack_hand_lerp(elapsed_ms);
+            }
+        }
+
+        if ps.weaponstate == WEAPON_FIRING && ps.weapon_time > 0 {
+            let refire_ms = weapon_refire_ms(ps.weapon);
+            let elapsed_ms = refire_ms.saturating_sub(ps.weapon_time).clamp(0, refire_ms);
+            if i32_to_f32(elapsed_ms) < attack_total_ms {
+                return attack_hand_lerp(elapsed_ms);
+            }
+        }
+
+        HandFrameLerp::default()
+    }
+
+    fn update_barrel_spin(&mut self, now_ms: i32, trigger: BarrelTrigger) -> f32 {
+        let is_firing = trigger == BarrelTrigger::Firing;
+        if !self.barrel_active {
+            if !is_firing {
+                return self.barrel_angle;
+            }
+            self.barrel_active = true;
+            self.barrel_spinning = true;
+            self.barrel_time_ms = now_ms;
+            return self.barrel_angle;
+        }
+
+        let delta = now_ms.saturating_sub(self.barrel_time_ms).max(0);
+        let angle = if self.barrel_spinning {
+            self.barrel_angle + i32_to_f32(delta) * BARREL_SPIN_SPEED
+        } else {
+            let clamped = delta.min(BARREL_COAST_TIME_MS);
+            let coast_frac =
+                i32_to_f32(BARREL_COAST_TIME_MS - clamped) / i32_to_f32(BARREL_COAST_TIME_MS);
+            let speed = f32::midpoint(BARREL_SPIN_SPEED, coast_frac);
+            self.barrel_angle + i32_to_f32(clamped) * speed
+        };
+
+        if self.barrel_spinning != is_firing {
+            self.barrel_time_ms = now_ms;
+            self.barrel_angle = angle_mod(angle);
+            self.barrel_spinning = is_firing;
+        }
+
+        angle
+    }
+
+    fn is_muzzle_flash_active(&self, ps: &PlayerState, now_ms: i32) -> bool {
+        let continuous_weapon = ps.weapon == WP_LIGHTNING || ps.weapon == WP_GAUNTLET;
+        if continuous_weapon && ((ps.e_flags & EF_FIRING) != 0 || ps.weaponstate == WEAPON_FIRING) {
+            return true;
+        }
+        self.muzzle_flash_time_ms.is_some_and(|start_ms| {
+            let elapsed = now_ms.saturating_sub(start_ms);
+            (0..=MUZZLE_FLASH_TIME_MS).contains(&elapsed)
+        })
+    }
+
+    fn railgun_shader_rgba(&self, now_ms: i32) -> [u8; 4] {
+        let charge = match self.rail_fire_ms {
+            Some(fire_ms) if now_ms >= fire_ms && now_ms - fire_ms < RAILGUN_REFIRE_MS => {
+                (i32_to_f32(now_ms - fire_ms) / i32_to_f32(RAILGUN_REFIRE_MS)).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        [
+            float_to_u8(RAIL_GLOW_RGB[0] * charge),
+            float_to_u8(RAIL_GLOW_RGB[1] * charge),
+            float_to_u8(RAIL_GLOW_RGB[2] * charge),
+            255,
+        ]
+    }
 }
 
 /// Number of indexed weapon slots (`0` = `WP_NONE`, `1..=9` = base Q3A weapons).
@@ -356,7 +642,14 @@ pub struct CgRuntime {
     pub aspect_mode: AspectMode,
     /// Registered shaders for explosions, rail trails, bullet impacts, and blood blends.
     pub effect_media: CgEffectMedia,
+    /// First-person view-weapon visibility and animation mode (`cg_drawGun`).
+    pub draw_gun: DrawGunMode,
+    /// First-person view-weapon manual offset `[cg_gunX, cg_gunY, cg_gunZ]`.
+    pub gun_offset: [f32; 3],
+    /// Whether persistent world impact mark polygons are rendered (`cg_marks`).
+    pub marks_mode: MarksMode,
     view_weapons: [ViewWeaponHandles; NUM_VIEW_WEAPONS],
+    view_weapon_anim: ViewWeaponAnimState,
     /// Registered model handles corresponding to `CS_MODELS + i` (`0..MAX_MODELS`).
     pub game_models: Vec<QHandle>,
     /// Lazily registered inline BSP brush submodel handles (`*1`, `*2`, ...).
@@ -415,16 +708,20 @@ impl CgRuntime {
     pub fn init(config: CgRuntimeConfig, renderer: &mut impl RefExport) -> Self {
         let hud_media = CgHudMedia::register(renderer);
         let effect_media = CgEffectMedia::register(renderer);
+        let fallback_hand = renderer.register_model(FALLBACK_HAND_MODEL);
         let mut view_weapons = [ViewWeaponHandles::default(); NUM_VIEW_WEAPONS];
         for spec in WEAPON_VISUAL_TABLE {
             if let Ok(wp_idx) = usize::try_from(spec.weapon_id)
                 && let Some(slot) = view_weapons.get_mut(wp_idx)
             {
-                slot.hand = renderer.register_model(spec.hand_model);
+                let hand = renderer.register_model(spec.hand_model);
+                slot.hand = if hand.is_valid() { hand } else { fallback_hand };
                 slot.weapon = renderer.register_model(spec.weapon_model);
                 slot.barrel = spec
                     .barrel_model
                     .map_or(QHandle::INVALID, |path| renderer.register_model(path));
+                slot.flash = renderer.register_model(spec.flash_model);
+                slot.flash_dlight_color = spec.flash_dlight_color;
             }
         }
 
@@ -469,7 +766,11 @@ impl CgRuntime {
             prediction_mode: PredictionMode::Enabled,
             aspect_mode: AspectMode::Stretch,
             effect_media,
+            draw_gun: DrawGunMode::Normal,
+            gun_offset: [0.0; 3],
+            marks_mode: MarksMode::Enabled,
             view_weapons,
+            view_weapon_anim: ViewWeaponAnimState::default(),
             game_models: vec![QHandle::INVALID; MAX_MODELS],
             inline_models: Vec::new(),
             server_info: ServerInfo::default(),
@@ -521,6 +822,29 @@ impl CgRuntime {
         self.view_config.third_person = mode;
     }
 
+    /// Update base horizontal field of view in degrees (`cg_fov`), clamping finite values to
+    /// [`MIN_FOV`]..=[`MAX_FOV`].
+    pub const fn set_fov(&mut self, fov: f32) {
+        if fov.is_finite() {
+            self.view_config.fov = fov.clamp(MIN_FOV, MAX_FOV);
+        }
+    }
+
+    /// Set the first-person view-weapon display mode (`cg_drawGun`).
+    pub const fn set_draw_gun(&mut self, mode: DrawGunMode) {
+        self.draw_gun = mode;
+    }
+
+    /// Set the first-person view-weapon manual offset `[cg_gunX, cg_gunY, cg_gunZ]`.
+    pub const fn set_gun_offset(&mut self, offset: [f32; 3]) {
+        self.gun_offset = offset;
+    }
+
+    /// Enable or disable persistent world impact mark rendering (`cg_marks`).
+    pub const fn set_marks_mode(&mut self, mode: MarksMode) {
+        self.marks_mode = mode;
+    }
+
     /// Select the virtual 640x480 HUD projection mode (`Stretch` vs `PreserveAspect`).
     pub const fn set_aspect_mode(&mut self, mode: AspectMode) {
         self.aspect_mode = mode;
@@ -565,6 +889,7 @@ impl CgRuntime {
     pub fn ingest_gamestate(&mut self, gamestate: &CgameGameState) {
         self.configstrings = ConfigStringTable::from_game_state(gamestate);
         self.ps_transitions = PlayerFeedbackState::new();
+        self.view_weapon_anim = ViewWeaponAnimState::default();
         self.last_predicted_ps = None;
         self.refresh_from_configstrings();
     }
@@ -940,7 +1265,11 @@ impl CgRuntime {
         let local_ent_events =
             self.local_entities
                 .add_local_entities(effective_time, clip, &mut counting);
-        let marks_drawn = self.marks.add_marks(effective_time, &mut counting);
+        let marks_drawn = if self.marks_mode == MarksMode::Enabled {
+            self.marks.add_marks(effective_time, &mut counting)
+        } else {
+            0
+        };
 
         counting.render_scene(refdef);
         (counting.entities_submitted, marks_drawn, local_ent_events)
@@ -993,6 +1322,7 @@ impl CgRuntime {
         self.last_effects.clear();
         self.last_local_events.clear();
         self.ps_transitions = PlayerFeedbackState::new();
+        self.view_weapon_anim = ViewWeaponAnimState::default();
         self.last_predicted_ps = None;
         self.initialized = false;
     }
@@ -1172,6 +1502,7 @@ impl CgRuntime {
                 self.pickup_banner = None;
                 self.intermission = 0;
                 self.view.reset_transitions();
+                self.view_weapon_anim = ViewWeaponAnimState::default();
                 self.predict.mark_teleport();
                 self.snapshots.next_frame_teleport = true;
             }
@@ -1282,6 +1613,9 @@ impl CgRuntime {
         );
 
         if event == EV_FIRE_WEAPON {
+            if local_client_num == Some(entity_num) {
+                self.view_weapon_anim.record_fire(weapon, effective_time);
+            }
             let local_has_quad = local_client_num == Some(entity_num)
                 && self.snapshots.snap.as_ref().is_some_and(|s| {
                     usize::try_from(PW_QUAD).is_ok_and(|idx| {
@@ -1367,16 +1701,18 @@ impl CgRuntime {
             entity_num,
         );
 
-        if (event & !EV_EVENT_BITS) == EV_FIRE_WEAPON
-            && usize::try_from(PW_QUAD).is_ok_and(|idx| {
+        if (event & !EV_EVENT_BITS) == EV_FIRE_WEAPON {
+            self.view_weapon_anim
+                .record_fire(predicted_ps.weapon, effective_time);
+            if usize::try_from(PW_QUAD).is_ok_and(|idx| {
                 predicted_ps.powerups.get(idx).copied().unwrap_or(0) > effective_time
-            })
-        {
-            self.last_effects.push(CgameEffect::PlaySound {
-                path: "sound/items/damage3.wav",
-                origin,
-                entity_num,
-            });
+            }) {
+                self.last_effects.push(CgameEffect::PlaySound {
+                    path: "sound/items/damage3.wav",
+                    origin,
+                    entity_num,
+                });
+            }
         }
 
         for effect in effects {
@@ -1727,14 +2063,59 @@ impl CgRuntime {
             .unwrap_or(QHandle::INVALID)
     }
 
-    fn add_view_weapon(
+    fn submit_weapon_with_powerups(
         &self,
+        ent: &RefEntity,
+        powerups_mask: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if (powerups_mask & (1_i32 << PW_INVIS)) != 0 && self.effect_media.invis_shader.is_valid() {
+            let mut invis_ent = *ent;
+            invis_ent.custom_shader = self.effect_media.invis_shader;
+            renderer.add_ref_entity_to_scene(&invis_ent);
+            return;
+        }
+
+        renderer.add_ref_entity_to_scene(ent);
+
+        if (powerups_mask & (1_i32 << PW_BATTLESUIT)) != 0 {
+            let shader = if self.effect_media.battle_weapon_shader.is_valid() {
+                self.effect_media.battle_weapon_shader
+            } else {
+                self.effect_media.battle_suit_shader
+            };
+            if shader.is_valid() {
+                let mut battle_ent = *ent;
+                battle_ent.custom_shader = shader;
+                renderer.add_ref_entity_to_scene(&battle_ent);
+            }
+        }
+
+        if (powerups_mask & (1_i32 << PW_QUAD)) != 0 {
+            let shader = if self.effect_media.quad_weapon_shader.is_valid() {
+                self.effect_media.quad_weapon_shader
+            } else {
+                self.effect_media.quad_shader
+            };
+            if shader.is_valid() {
+                let mut quad_ent = *ent;
+                quad_ent.custom_shader = shader;
+                renderer.add_ref_entity_to_scene(&quad_ent);
+            }
+        }
+    }
+
+    fn add_view_weapon(
+        &mut self,
         ps: &PlayerState,
         refdef: &RefDef,
         effective_time: i32,
         renderer: &mut impl RefExport,
     ) {
-        if ps.pm_type == PM_DEAD
+        self.view_weapon_anim.sync_from_ps(ps, effective_time);
+
+        if self.draw_gun == DrawGunMode::Hidden
+            || ps.pm_type == PM_DEAD
             || ps.pm_type == PM_INTERMISSION
             || ps.pm_type == PM_SPINTERMISSION
             || ps.persistant[PERS_TEAM] == TEAM_SPECTATOR
@@ -1753,24 +2134,43 @@ impl CgRuntime {
             return;
         }
 
-        let xform = calculate_weapon_position(
-            refdef.vieworg,
-            self.view.refdef_view_angles,
-            self.view.bob_cycle,
-            self.view.bob_frac_sin,
-            self.view.xyspeed,
-            self.view.land_time,
-            self.view.land_change,
-            effective_time,
-        );
+        let xform = if self.draw_gun == DrawGunMode::StaticFrame0 {
+            ViewWeaponTransform {
+                origin: refdef.vieworg,
+                angles: self.view.refdef_view_angles,
+            }
+        } else {
+            calculate_weapon_position(
+                refdef.vieworg,
+                self.view.refdef_view_angles,
+                self.view.bob_cycle,
+                self.view.bob_frac_sin,
+                self.view.xyspeed,
+                self.view.land_time,
+                self.view.land_change,
+                effective_time,
+            )
+        };
         let hand_origin = apply_view_weapon_offset(
             xform.origin,
             refdef.viewaxis,
-            [0.0, 0.0, 0.0],
+            self.gun_offset,
             self.view_config.fov,
         );
         let hand_axis = angles_to_axis(&xform.angles);
+        let hand_lerp = if self.draw_gun == DrawGunMode::StaticFrame0 {
+            HandFrameLerp::default()
+        } else {
+            self.view_weapon_anim.hand_frames(ps, effective_time)
+        };
         let renderfx = RF_DEPTHHACK | RF_FIRST_PERSON | RF_MINLIGHT;
+        let powerups_mask = powerups_bitmask_from_ps(ps, effective_time);
+
+        let shader_rgba = if ps.weapon == WP_RAILGUN {
+            self.view_weapon_anim.railgun_shader_rgba(effective_time)
+        } else {
+            [255, 255, 255, 255]
+        };
 
         let mut gun = RefEntity {
             re_type: RefEntityType::Model,
@@ -1779,40 +2179,131 @@ impl CgRuntime {
             oldorigin: hand_origin,
             axis: hand_axis,
             renderfx,
-            shader_rgba: [255, 255, 255, 255],
+            shader_rgba,
             ..RefEntity::default()
         };
         if handles.hand.is_valid()
-            && let Some(tag) = renderer.lerp_tag(handles.hand, 0, 0, 0.0, "tag_weapon")
+            && let Some(tag) = renderer.lerp_tag(
+                handles.hand,
+                hand_lerp.old_frame,
+                hand_lerp.frame,
+                1.0 - hand_lerp.backlerp,
+                "tag_weapon",
+            )
         {
-            let mut origin = hand_origin;
-            for axis_i in 0..3 {
-                origin = vector_ma(&origin, tag.origin[axis_i], &hand_axis[axis_i]);
+            let mut origin = vector_ma(&hand_origin, tag.origin[0], &hand_axis[0]);
+            if self.draw_gun != DrawGunMode::Center {
+                origin = vector_ma(&origin, tag.origin[1], &hand_axis[1]);
             }
+            origin = vector_ma(&origin, tag.origin[2], &hand_axis[2]);
             gun.origin = origin;
             gun.oldorigin = origin;
             gun.axis = matrix_multiply(&tag.axis, &hand_axis);
+            gun.backlerp = hand_lerp.backlerp;
         }
-        renderer.add_ref_entity_to_scene(&gun);
+        self.submit_weapon_with_powerups(&gun, powerups_mask, renderer);
 
-        if handles.barrel.is_valid()
-            && let Some(tag) = renderer.lerp_tag(handles.weapon, 0, 0, 0.0, "tag_barrel")
+        self.submit_view_weapon_barrel(
+            ps,
+            handles,
+            &gun,
+            renderfx,
+            powerups_mask,
+            effective_time,
+            renderer,
+        );
+        self.submit_view_weapon_muzzle_flash(ps, handles, &gun, renderfx, effective_time, renderer);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper attaching spinning barrel onto the rendered view weapon"
+    )]
+    fn submit_view_weapon_barrel(
+        &mut self,
+        ps: &PlayerState,
+        handles: ViewWeaponHandles,
+        gun: &RefEntity,
+        renderfx: i32,
+        powerups_mask: i32,
+        effective_time: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if !handles.barrel.is_valid() {
+            return;
+        }
+        let trigger = if (ps.e_flags & EF_FIRING) != 0 || ps.weaponstate == WEAPON_FIRING {
+            BarrelTrigger::Firing
+        } else {
+            BarrelTrigger::Idle
+        };
+        let spin_deg = self
+            .view_weapon_anim
+            .update_barrel_spin(effective_time, trigger);
+        let mut barrel = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: handles.barrel,
+            axis: angles_to_axis(&[0.0, 0.0, spin_deg]),
+            renderfx,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        let _ = position_rotated_entity_on_tag(
+            &mut barrel,
+            gun,
+            handles.weapon,
+            "tag_barrel",
+            renderer,
+        );
+        barrel.oldorigin = barrel.origin;
+        self.submit_weapon_with_powerups(&barrel, powerups_mask, renderer);
+    }
+
+    fn submit_view_weapon_muzzle_flash(
+        &self,
+        ps: &PlayerState,
+        handles: ViewWeaponHandles,
+        gun: &RefEntity,
+        renderfx: i32,
+        effective_time: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if !handles.flash.is_valid()
+            || !self
+                .view_weapon_anim
+                .is_muzzle_flash_active(ps, effective_time)
         {
-            let mut origin = gun.origin;
-            for axis_i in 0..3 {
-                origin = vector_ma(&origin, tag.origin[axis_i], &gun.axis[axis_i]);
-            }
-            let barrel = RefEntity {
-                re_type: RefEntityType::Model,
-                h_model: handles.barrel,
-                origin,
-                oldorigin: origin,
-                axis: matrix_multiply(&tag.axis, &gun.axis),
-                renderfx,
-                shader_rgba: [255, 255, 255, 255],
-                ..RefEntity::default()
-            };
-            renderer.add_ref_entity_to_scene(&barrel);
+            return;
+        }
+        let mut flash = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: handles.flash,
+            axis: angles_to_axis(&[0.0, 0.0, flash_roll_jitter(effective_time)]),
+            renderfx,
+            shader_rgba: if ps.weapon == WP_RAILGUN {
+                [
+                    float_to_u8(RAIL_GLOW_RGB[0]),
+                    float_to_u8(RAIL_GLOW_RGB[1]),
+                    float_to_u8(RAIL_GLOW_RGB[2]),
+                    255,
+                ]
+            } else {
+                [255, 255, 255, 255]
+            },
+            ..RefEntity::default()
+        };
+        let _ =
+            position_rotated_entity_on_tag(&mut flash, gun, handles.weapon, "tag_flash", renderer);
+        flash.oldorigin = flash.origin;
+        renderer.add_ref_entity_to_scene(&flash);
+
+        let c = handles.flash_dlight_color;
+        if c[0] > 0.0 || c[1] > 0.0 || c[2] > 0.0 {
+            renderer.add_light_to_scene(
+                flash.origin,
+                muzzle_flash_dlight_intensity(effective_time),
+                c,
+            );
         }
     }
 
@@ -2364,6 +2855,58 @@ const fn item_pickup_icon(media: &CgHudMedia, item_index: i32) -> QHandle {
     }
 }
 
+fn attack_hand_lerp(elapsed_ms: i32) -> HandFrameLerp {
+    let pos = i32_to_f32(elapsed_ms.max(0)) / HAND_ATTACK_FRAME_MS;
+    let step = f32_to_i32_floor(pos).clamp(0, HAND_ATTACK_FRAMES - 1);
+    let frac = (pos - i32_to_f32(step)).clamp(0.0, 1.0);
+    let old_frame = 1 + step;
+    let frame = if step + 1 < HAND_ATTACK_FRAMES {
+        old_frame + 1
+    } else {
+        0
+    };
+    HandFrameLerp {
+        old_frame,
+        frame,
+        backlerp: 1.0 - frac,
+    }
+}
+
+const fn weapon_refire_ms(weapon: i32) -> i32 {
+    match weapon {
+        WP_LIGHTNING => 50,
+        WP_MACHINEGUN | WP_PLASMAGUN => 100,
+        WP_BFG => 200,
+        WP_GRENADE_LAUNCHER | WP_ROCKET_LAUNCHER => 800,
+        WP_SHOTGUN => 1_000,
+        WP_RAILGUN => 1_500,
+        // `WP_GAUNTLET` and unknown weapons default to 400 ms.
+        _ => 400,
+    }
+}
+
+fn powerups_bitmask_from_ps(ps: &PlayerState, now_ms: i32) -> i32 {
+    let mut mask = 0_i32;
+    for (slot, &until) in ps.powerups.iter().enumerate() {
+        if until > now_ms {
+            mask |= 1_i32 << slot;
+        }
+    }
+    mask
+}
+
+fn flash_roll_jitter(now_ms: i32) -> f32 {
+    let hash = now_ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let bucket = ((hash >> 16) & 255) - 128;
+    i32_to_f32(bucket) / 128.0 * 10.0
+}
+
+fn muzzle_flash_dlight_intensity(now_ms: i32) -> f32 {
+    let hash = now_ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let jitter = (hash >> 16) & 31;
+    300.0 + i32_to_f32(jitter)
+}
+
 fn quad_dlight_intensity(now_ms: i32) -> f32 {
     let hash = now_ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
     let jitter = (hash >> 16) & 31;
@@ -2399,6 +2942,25 @@ fn powerup_wearoff_crossed(powerups: &[i32; 16], old_time_ms: i32, now_ms: i32) 
 )]
 const fn i32_to_f32(value: i32) -> f32 {
     value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "clamped frame index fits comfortably in i32"
+)]
+const fn f32_to_i32_floor(value: f32) -> i32 {
+    value.floor() as i32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "color channel is clamped to 0.0..=255.0 before narrowing to u8"
+)]
+fn float_to_u8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 #[expect(

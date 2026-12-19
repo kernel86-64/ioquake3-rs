@@ -1433,3 +1433,432 @@ fn pers_hits_increment_emits_hit_feedback_sound_once_per_hit() {
         runtime.last_effects
     );
 }
+
+#[derive(Clone, Debug)]
+struct RecordedLerpTag {
+    model: ioq3_renderer::types::QHandle,
+    start_frame: i32,
+    end_frame: i32,
+    frac: f32,
+    tag_name: String,
+}
+
+#[derive(Default)]
+struct ViewWeaponSpyRenderer {
+    next_handle: i32,
+    models: std::collections::HashMap<String, ioq3_renderer::types::QHandle>,
+    shaders: std::collections::HashMap<String, ioq3_renderer::types::QHandle>,
+    entities: Vec<ioq3_renderer::types::RefEntity>,
+    lights: Vec<([f32; 3], f32, [f32; 3])>,
+    lerp_tags: std::cell::RefCell<Vec<RecordedLerpTag>>,
+}
+
+impl ViewWeaponSpyRenderer {
+    fn alloc_handle(&mut self) -> ioq3_renderer::types::QHandle {
+        self.next_handle += 1;
+        ioq3_renderer::types::QHandle(self.next_handle)
+    }
+
+    fn model_handle(&self, name: &str) -> ioq3_renderer::types::QHandle {
+        self.models
+            .get(name)
+            .copied()
+            .unwrap_or(ioq3_renderer::types::QHandle::INVALID)
+    }
+
+    fn shader_handle(&self, name: &str) -> ioq3_renderer::types::QHandle {
+        self.shaders
+            .get(name)
+            .copied()
+            .unwrap_or(ioq3_renderer::types::QHandle::INVALID)
+    }
+}
+
+impl RefExport for ViewWeaponSpyRenderer {
+    fn begin_registration(&mut self) -> ioq3_renderer::types::GlConfig {
+        ioq3_renderer::types::GlConfig::default()
+    }
+    fn register_model(&mut self, name: &str) -> ioq3_renderer::types::QHandle {
+        if let Some(&existing) = self.models.get(name) {
+            return existing;
+        }
+        let h = self.alloc_handle();
+        self.models.insert(name.to_owned(), h);
+        h
+    }
+    fn register_skin(&mut self, _name: &str) -> ioq3_renderer::types::QHandle {
+        ioq3_renderer::types::QHandle::INVALID
+    }
+    fn register_shader(&mut self, name: &str) -> ioq3_renderer::types::QHandle {
+        if let Some(&existing) = self.shaders.get(name) {
+            return existing;
+        }
+        let h = self.alloc_handle();
+        self.shaders.insert(name.to_owned(), h);
+        h
+    }
+    fn register_shader_no_mip(&mut self, name: &str) -> ioq3_renderer::types::QHandle {
+        self.register_shader(name)
+    }
+    fn load_world(&mut self, _name: &str) {}
+    fn end_registration(&mut self) {}
+    fn clear_scene(&mut self) {
+        self.entities.clear();
+        self.lights.clear();
+        self.lerp_tags.borrow_mut().clear();
+    }
+    fn add_ref_entity_to_scene(&mut self, entity: &ioq3_renderer::types::RefEntity) {
+        self.entities.push(*entity);
+    }
+    fn add_poly_to_scene(&mut self, _shader: ioq3_renderer::types::QHandle, _verts: &[PolyVert]) {}
+    fn light_for_point(&self, _point: [f32; 3]) -> Option<ioq3_renderer::types::EntityLight> {
+        None
+    }
+    fn add_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+        self.lights.push((org, intensity, rgb));
+    }
+    fn add_additive_light_to_scene(&mut self, _org: [f32; 3], _intensity: f32, _rgb: [f32; 3]) {}
+    fn render_scene(&mut self, _refdef: &ioq3_renderer::types::RefDef) {}
+    fn set_color(&mut self, _rgba: Option<[f32; 4]>) {}
+    fn draw_stretch_pic(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+        _s1: f32,
+        _t1: f32,
+        _s2: f32,
+        _t2: f32,
+        _shader: ioq3_renderer::types::QHandle,
+    ) {
+    }
+    fn begin_frame(&mut self, _stereo_frame: StereoFrame) {}
+    fn end_frame(&mut self) -> (i32, i32) {
+        (0, 0)
+    }
+    fn mark_fragments(
+        &self,
+        _points: &[[f32; 3]],
+        _projection: [f32; 3],
+        _max_points: usize,
+        _max_fragments: usize,
+    ) -> (Vec<[f32; 3]>, Vec<ioq3_renderer::types::MarkFragment>) {
+        (Vec::new(), Vec::new())
+    }
+    fn lerp_tag(
+        &self,
+        model: ioq3_renderer::types::QHandle,
+        start_frame: i32,
+        end_frame: i32,
+        frac: f32,
+        tag_name: &str,
+    ) -> Option<ioq3_renderer::types::Orientation> {
+        self.lerp_tags.borrow_mut().push(RecordedLerpTag {
+            model,
+            start_frame,
+            end_frame,
+            frac,
+            tag_name: tag_name.to_owned(),
+        });
+        let origin = match tag_name {
+            "tag_weapon" => [12.0, -4.0, -3.0],
+            "tag_barrel" => [8.0, 0.0, 0.0],
+            "tag_flash" => [18.0, 0.0, 1.0],
+            _ => [0.0, 0.0, 0.0],
+        };
+        Some(ioq3_renderer::types::Orientation {
+            origin,
+            axis: ioq3_qcommon::q_math::AXIS_DEFAULT,
+        })
+    }
+    fn model_bounds(&self, _model: ioq3_renderer::types::QHandle) -> Option<([f32; 3], [f32; 3])> {
+        None
+    }
+    fn remap_shader(&mut self, _old_shader: &str, _new_shader: &str, _time_offset: &str) {}
+    fn in_pvs(&self, _p1: [f32; 3], _p2: [f32; 3]) -> bool {
+        true
+    }
+}
+
+fn setup_view_weapon_spy() -> (CgRuntime, ViewWeaponSpyRenderer) {
+    let mut renderer = ViewWeaponSpyRenderer::default();
+    let mut runtime = CgRuntime::init(
+        CgRuntimeConfig {
+            draw_2d: HudToggle::Disabled,
+            ..CgRuntimeConfig::default()
+        },
+        &mut renderer,
+    );
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+    (runtime, renderer)
+}
+
+fn find_hand_tag(
+    renderer: &ViewWeaponSpyRenderer,
+    hand_model: ioq3_renderer::types::QHandle,
+) -> Option<RecordedLerpTag> {
+    renderer
+        .lerp_tags
+        .borrow()
+        .iter()
+        .find(|t| t.model == hand_model && t.tag_name == "tag_weapon")
+        .cloned()
+}
+
+fn find_base_barrel_axis(
+    renderer: &ViewWeaponSpyRenderer,
+    barrel_model: ioq3_renderer::types::QHandle,
+) -> Option<[[f32; 3]; 3]> {
+    renderer
+        .entities
+        .iter()
+        .find(|e| {
+            e.h_model == barrel_model && e.custom_shader == ioq3_renderer::types::QHandle::INVALID
+        })
+        .map(|e| e.axis)
+}
+
+#[test]
+fn add_view_weapon_animates_hand_spins_barrel_flashes_muzzle_and_applies_quad() {
+    use ioq3_cgame::cg_ents::{EF_FIRING, PW_QUAD};
+    use ioq3_cgame::cg_weapons::WP_MACHINEGUN;
+
+    const WEAPON_READY: i32 = 0;
+    const WEAPON_FIRING: i32 = 3;
+
+    let (mut runtime, mut renderer) = setup_view_weapon_spy();
+    let mut predictor = NoOpPredictor;
+
+    let mg_hand = renderer.model_handle("models/weapons2/machinegun/machinegun_hand.md3");
+    let mg_barrel = renderer.model_handle("models/weapons2/machinegun/machinegun_barrel.md3");
+    let mg_flash = renderer.model_handle("models/weapons2/machinegun/machinegun_flash.md3");
+    let quad_weapon_shader = renderer.shader_handle("powerups/quadWeapon");
+
+    // 1. Idle Machinegun: hand frame 0, no muzzle flash.
+    let mut ps = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 50);
+    ps.weapon = WP_MACHINEGUN;
+    ps.weaponstate = WEAPON_READY;
+    ps.weapon_time = 0;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+    let idle_tag = find_hand_tag(&renderer, mg_hand).expect("idle machinegun hand tag");
+    assert_eq!((idle_tag.start_frame, idle_tag.end_frame), (0, 0));
+    assert!(!renderer.entities.iter().any(|e| e.h_model == mg_flash));
+
+    // 2. Firing Machinegun with PW_QUAD: hand attack frames (1..=6), spinning barrel,
+    //    muzzle flash + dlight, and powerups/quadWeapon shell on both gun and barrel.
+    ps.command_time = 1050;
+    ps.weaponstate = WEAPON_FIRING;
+    ps.weapon_time = 100;
+    ps.e_flags = EF_FIRING;
+    ps.powerups[usize::try_from(PW_QUAD).expect("quad index")] = 10_000;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1050,
+        ps,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1050, &[], None, &mut predictor, &mut renderer);
+
+    let fire_tag_1 = find_hand_tag(&renderer, mg_hand).expect("firing machinegun hand tag");
+    assert!((1..=6).contains(&fire_tag_1.start_frame));
+    assert!(renderer.entities.iter().any(|e| e.h_model == mg_flash));
+    assert!(
+        renderer
+            .lights
+            .iter()
+            .any(|&(_, intensity, rgb)| intensity >= 300.0 && rgb[0] > 0.5 && rgb[1] > 0.5)
+    );
+    let quad_passes = renderer
+        .entities
+        .iter()
+        .filter(|e| e.custom_shader == quad_weapon_shader)
+        .count();
+    assert_eq!(quad_passes, 2);
+    let barrel_axis_t1 = find_base_barrel_axis(&renderer, mg_barrel).expect("barrel at t1");
+
+    // 3. Advance 30ms while still firing: barrel roll rotates and hand animation advances.
+    ps.command_time = 1080;
+    ps.weapon_time = 70;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1080,
+        ps,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1080, &[], None, &mut predictor, &mut renderer);
+
+    let barrel_axis_t2 = find_base_barrel_axis(&renderer, mg_barrel).expect("barrel at t2");
+    let axis_diff = (barrel_axis_t2[1][2] - barrel_axis_t1[1][2]).abs()
+        + (barrel_axis_t2[2][1] - barrel_axis_t1[2][1]).abs();
+    assert!(
+        axis_diff > 0.05,
+        "machinegun barrel must spin (diff={axis_diff})"
+    );
+    let fire_tag_2 = find_hand_tag(&renderer, mg_hand).expect("firing machinegun hand tag at t2");
+    assert!(
+        fire_tag_2.frac > fire_tag_1.frac || fire_tag_2.start_frame > fire_tag_1.start_frame,
+        "hand attack animation must advance: t1={fire_tag_1:?}, t2={fire_tag_2:?}"
+    );
+}
+
+#[test]
+fn add_view_weapon_gauntlet_spins_barrel_and_drop_raise_animate_hand() {
+    use ioq3_cgame::cg_ents::EF_FIRING;
+    use ioq3_cgame::cg_weapons::{WP_GAUNTLET, WP_MACHINEGUN};
+
+    const WEAPON_READY: i32 = 0;
+    const WEAPON_RAISING: i32 = 1;
+    const WEAPON_DROPPING: i32 = 2;
+
+    let (mut runtime, mut renderer) = setup_view_weapon_spy();
+    let mut predictor = NoOpPredictor;
+
+    let mg_hand = renderer.model_handle("models/weapons2/machinegun/machinegun_hand.md3");
+    let gaunt_barrel = renderer.model_handle("models/weapons2/gauntlet/gauntlet_barrel.md3");
+    let gaunt_flash = renderer.model_handle("models/weapons2/gauntlet/gauntlet_flash.md3");
+
+    // 1. Gauntlet firing: spins gauntlet_barrel and shows continuous gauntlet_flash.
+    let mut ps_gaunt1 = make_player_state(0, 1200, [0.0, 0.0, 24.0], 100, 50);
+    ps_gaunt1.weapon = WP_GAUNTLET;
+    ps_gaunt1.weaponstate = WEAPON_READY;
+    ps_gaunt1.e_flags = EF_FIRING;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1200,
+        ps: ps_gaunt1,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1200, &[], None, &mut predictor, &mut renderer);
+    let gaunt_axis_1 = renderer
+        .entities
+        .iter()
+        .find(|e| e.h_model == gaunt_barrel)
+        .expect("gauntlet barrel rendered")
+        .axis;
+    assert!(renderer.entities.iter().any(|e| e.h_model == gaunt_flash));
+
+    let mut ps_gaunt2 = ps_gaunt1;
+    ps_gaunt2.command_time = 1240;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1240,
+        ps: ps_gaunt2,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1240, &[], None, &mut predictor, &mut renderer);
+    let gaunt_axis_2 = renderer
+        .entities
+        .iter()
+        .find(|e| e.h_model == gaunt_barrel)
+        .expect("gauntlet barrel rendered at t2")
+        .axis;
+    let gaunt_diff = (gaunt_axis_2[1][2] - gaunt_axis_1[1][2]).abs()
+        + (gaunt_axis_2[2][1] - gaunt_axis_1[2][1]).abs();
+    assert!(
+        gaunt_diff > 0.05,
+        "gauntlet barrel must spin (diff={gaunt_diff})"
+    );
+
+    // 2. Weapon drop/raise states drive drop (6..=10) and raise (11..=15) hand frames.
+    let mut ps_drop = ps_gaunt1;
+    ps_drop.command_time = 1300;
+    ps_drop.weapon = WP_MACHINEGUN;
+    ps_drop.weaponstate = WEAPON_DROPPING;
+    ps_drop.weapon_time = 100;
+    ps_drop.e_flags = 0;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1300,
+        ps: ps_drop,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1300, &[], None, &mut predictor, &mut renderer);
+    let drop_tag = renderer
+        .lerp_tags
+        .borrow()
+        .iter()
+        .find(|t| t.model == mg_hand && t.tag_name == "tag_weapon")
+        .cloned()
+        .expect("dropping hand tag");
+    assert!((6..=10).contains(&drop_tag.start_frame));
+
+    let mut ps_raise = ps_drop;
+    ps_raise.command_time = 1350;
+    ps_raise.weaponstate = WEAPON_RAISING;
+    ps_raise.weapon_time = 125;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1350,
+        ps: ps_raise,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1350, &[], None, &mut predictor, &mut renderer);
+    let raise_tag = renderer
+        .lerp_tags
+        .borrow()
+        .iter()
+        .find(|t| t.model == mg_hand && t.tag_name == "tag_weapon")
+        .cloned()
+        .expect("raising hand tag");
+    assert!((11..=15).contains(&raise_tag.start_frame));
+}
+
+#[test]
+fn add_view_weapon_respects_drawgun_modes_and_marks_toggle() {
+    use ioq3_cgame::cg_ents::EF_FIRING;
+    use ioq3_cgame::cg_runtime::{DrawGunMode, MarksMode};
+    use ioq3_cgame::cg_weapons::WP_MACHINEGUN;
+
+    const WEAPON_FIRING: i32 = 3;
+
+    let (mut runtime, mut renderer) = setup_view_weapon_spy();
+    let mut predictor = NoOpPredictor;
+
+    let mg_hand = renderer.model_handle("models/weapons2/machinegun/machinegun_hand.md3");
+    let mg_weapon = renderer.model_handle("models/weapons2/machinegun/machinegun.md3");
+    let mg_barrel = renderer.model_handle("models/weapons2/machinegun/machinegun_barrel.md3");
+    let mg_flash = renderer.model_handle("models/weapons2/machinegun/machinegun_flash.md3");
+
+    let mut ps_fire = make_player_state(0, 1400, [0.0, 0.0, 24.0], 100, 50);
+    ps_fire.weapon = WP_MACHINEGUN;
+    ps_fire.weaponstate = WEAPON_FIRING;
+    ps_fire.weapon_time = 100;
+    ps_fire.e_flags = EF_FIRING;
+
+    // cg_drawGun == 2 locks frame-0 non-bobbing even during WEAPON_FIRING.
+    runtime.set_draw_gun(DrawGunMode::StaticFrame0);
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1400,
+        ps: ps_fire,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1400, &[], None, &mut predictor, &mut renderer);
+    let static_tag = renderer
+        .lerp_tags
+        .borrow()
+        .iter()
+        .find(|t| t.model == mg_hand && t.tag_name == "tag_weapon")
+        .cloned()
+        .expect("static frame-0 hand tag");
+    assert_eq!((static_tag.start_frame, static_tag.end_frame), (0, 0));
+
+    // cg_drawGun == 0 hides weapon, barrel, and muzzle flash completely.
+    runtime.set_draw_gun(DrawGunMode::Hidden);
+    runtime.set_marks_mode(MarksMode::Disabled);
+    ps_fire.command_time = 1450;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1450,
+        ps: ps_fire,
+        ..CgameSnapshot::default()
+    });
+    let report = runtime.draw_active_frame(1450, &[], None, &mut predictor, &mut renderer);
+    assert!(
+        !renderer
+            .entities
+            .iter()
+            .any(|e| e.h_model == mg_weapon || e.h_model == mg_barrel || e.h_model == mg_flash),
+        "cg_drawGun 0 must hide gun, barrel, and muzzle flash"
+    );
+    assert_eq!(report.marks_drawn, 0, "cg_marks 0 must draw 0 impact marks");
+}
