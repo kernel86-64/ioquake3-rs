@@ -1178,7 +1178,7 @@ impl VideoHostState {
 }
 
 /// Normalize `r_swapInterval` to SDL2's supported swap-interval range (`-1..=2`),
-/// matching ioquake3's `r_swapInterval` cvar (default `"0"` = VSync OFF).
+/// matching ioquake3's `r_swapInterval` cvar (default `"0"` = vertical sync OFF).
 const fn normalize_swap_interval(raw: i32) -> i32 {
     if raw < -1 {
         -1
@@ -1924,6 +1924,32 @@ fn read_gun_axis_cvar(console: &ConsoleState, canonical: &str, alias: &str) -> f
     if p == 0.0 { s } else { p }
 }
 
+fn tracer_config_from_console(console: &ConsoleState) -> TracerConfig {
+    let tracer_chance_raw = console.cvar_float("cg_tracerChance");
+    let chance = if tracer_chance_raw.is_finite() {
+        tracer_chance_raw.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_TRACER_CHANCE
+    };
+    let tracer_width_raw = console.cvar_float("cg_tracerWidth");
+    let width = if tracer_width_raw.is_finite() {
+        tracer_width_raw.clamp(0.0, 32.0)
+    } else {
+        DEFAULT_TRACER_WIDTH
+    };
+    let tracer_length_raw = console.cvar_float("cg_tracerLength");
+    let length = if tracer_length_raw.is_finite() {
+        tracer_length_raw.clamp(0.0, 2_048.0)
+    } else {
+        DEFAULT_TRACER_LENGTH
+    };
+    TracerConfig {
+        chance,
+        width,
+        length,
+    }
+}
+
 fn sync_live_cvars(
     console: &ConsoleState,
     renderer: &mut Q3Renderer<SystemGl>,
@@ -1994,24 +2020,6 @@ fn sync_live_cvars(
     if music_vol.is_finite() {
         audio.set_music_volume(music_vol.clamp(0.0, 1.0));
     }
-    let tracer_chance_raw = console.cvar_float("cg_tracerChance");
-    let tracer_chance = if tracer_chance_raw.is_finite() {
-        tracer_chance_raw.clamp(0.0, 1.0)
-    } else {
-        DEFAULT_TRACER_CHANCE
-    };
-    let tracer_width_raw = console.cvar_float("cg_tracerWidth");
-    let tracer_width = if tracer_width_raw.is_finite() {
-        tracer_width_raw.clamp(0.0, 32.0)
-    } else {
-        DEFAULT_TRACER_WIDTH
-    };
-    let tracer_length_raw = console.cvar_float("cg_tracerLength");
-    let tracer_length = if tracer_length_raw.is_finite() {
-        tracer_length_raw.clamp(0.0, 2_048.0)
-    } else {
-        DEFAULT_TRACER_LENGTH
-    };
     LiveCvarState {
         cg_fov,
         draw_gun,
@@ -2024,11 +2032,7 @@ fn sync_live_cvars(
         autoswitch,
         gamma,
         swap_interval,
-        tracer_config: TracerConfig {
-            chance: tracer_chance,
-            width: tracer_width,
-            length: tracer_length,
-        },
+        tracer_config: tracer_config_from_console(console),
         view_config: offline_view_config_from_console(console),
     }
 }
@@ -5464,6 +5468,7 @@ fn sync_video_size_to_subsystems(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "applies full vid_restart across SDL2 window, renderer, world BSP, audio, UI VM, and console"
 )]
 fn apply_vid_restart(
@@ -6556,6 +6561,7 @@ fn step_multiplayer_network(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "loads a new map world, resets gameplay session, and populates single-player arena bots"
 )]
 fn apply_start_map_command(

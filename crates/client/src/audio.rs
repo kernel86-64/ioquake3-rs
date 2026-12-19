@@ -1817,17 +1817,7 @@ fn f64_to_u32_ceil(v: f64) -> u32 {
     if !v.is_finite() || v <= 0.0 {
         return 0;
     }
-    let ceiled = v.ceil();
-    if ceiled >= f64::from(u32::MAX) {
-        return u32::MAX;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "v is verified finite, positive, and strictly below u32::MAX"
-    )]
-    let out = ceiled as u32;
-    out
+    u32::try_from(f64_to_usize_trunc(v.ceil())).unwrap_or(u32::MAX)
 }
 
 fn frames_for_dt(dt_seconds: f32, sample_rate: u32) -> usize {
@@ -3749,7 +3739,7 @@ mod tests {
         }
         let (_, target_low_fps, _) = adaptive.window_ms();
         assert!(
-            target_low_fps >= 150 && target_low_fps <= ADAPTIVE_MAX_TARGET_MS,
+            (150..=ADAPTIVE_MAX_TARGET_MS).contains(&target_low_fps),
             "15 FPS adaptive target should sit in 150..={ADAPTIVE_MAX_TARGET_MS} ms, got {target_low_fps} ms"
         );
 

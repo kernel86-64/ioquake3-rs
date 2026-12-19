@@ -38,8 +38,7 @@ use crate::shader::{
     GLS_DSTBLEND_SRC_COLOR, GLS_DSTBLEND_ZERO, GLS_SRCBLEND_BITS, GLS_SRCBLEND_DST_COLOR,
     GLS_SRCBLEND_ONE, GLS_SRCBLEND_SRC_ALPHA, GLS_SRCBLEND_ZERO, LIGHTMAP_2D, LIGHTMAP_NONE,
     MipMode, RgbGen, SURF_NODLIGHT, SURF_NODRAW, SURF_SKY, Shader, ShaderError, ShaderRegistry,
-    ShaderSort,
-    ShaderStage, TextureBundle,
+    ShaderSort, ShaderStage, TextureBundle,
 };
 use crate::sky::{SkyBoxFace, SkyCloudMesh};
 use crate::tess::{DlightBackfaceMode, FogEyePosition, ShaderCommands};
@@ -1927,8 +1926,12 @@ impl<G: GlApi> Q3Renderer<G> {
                 if dl_indices.is_empty() {
                     continue;
                 }
-                let is_additive = self.scene.lights.get(dl_idx).is_some_and(|l| l.additive);
-                let state_bits = dlight_pass_state_bits(is_additive);
+                let blend_mode = if self.scene.lights.get(dl_idx).is_some_and(|l| l.additive) {
+                    DlightBlendMode::Additive
+                } else {
+                    DlightBlendMode::Modulate
+                };
+                let state_bits = dlight_pass_state_bits(blend_mode);
                 self.gl.draw_single_stage(
                     state_bits,
                     shader.cull_type,
@@ -2569,15 +2572,25 @@ fn select_bundle_image_name(bundle: &TextureBundle, shader_time: f32) -> &str {
     bundle.image_names[idx].as_str()
 }
 
+/// Dynamic light pass blending mode (`dlight_t::additive` in `tr_shade.c`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DlightBlendMode {
+    /// Standard `RE_AddLightToScene`: `GL_DST_COLOR + GL_ONE` (`dst * (1 + dlight)`).
+    Modulate,
+    /// Explicit `RE_AddAdditiveLightToScene`: `GL_ONE + GL_ONE`.
+    Additive,
+}
+
 /// Authentic `ProjectDlightTexture` (`code/renderergl1/tr_shade.c:547-552`) blend state:
 /// standard dynamic lights (`RE_AddLightToScene`, e.g. Quad Damage & weapon flashes)
 /// modulate existing surface color via `GL_DST_COLOR + GL_ONE` (`dst * (1 + dlight)`),
 /// while explicit additive lights (`RE_AddAdditiveLightToScene`) use `GL_ONE + GL_ONE`.
-const fn dlight_pass_state_bits(additive: bool) -> u32 {
-    if additive {
-        GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL
-    } else {
-        GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL
+const fn dlight_pass_state_bits(mode: DlightBlendMode) -> u32 {
+    match mode {
+        DlightBlendMode::Additive => GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL,
+        DlightBlendMode::Modulate => {
+            GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL
+        }
     }
 }
 
@@ -3142,12 +3155,12 @@ mod tests {
         use crate::gl_state::{GL_DST_COLOR, GL_ONE};
 
         assert_eq!(
-            dlight_pass_state_bits(false),
+            dlight_pass_state_bits(DlightBlendMode::Modulate),
             GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL,
             "standard RE_AddLightToScene (e.g. Quad Damage) must use DST_COLOR | ONE"
         );
         assert_eq!(
-            dlight_pass_state_bits(true),
+            dlight_pass_state_bits(DlightBlendMode::Additive),
             GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL,
             "explicit RE_AddAdditiveLightToScene must use ONE | ONE"
         );
@@ -3168,13 +3181,9 @@ mod tests {
             .shaders
             .get(usize::try_from(shader_handle.raw()).unwrap_or(0))
             .clone();
-        assert!(
-            shader.sort <= ShaderSort::Opaque.as_f32(),
-            "world wall shader must be opaque so ProjectDlightTexture applies (got {})",
-            shader.sort
-        );
-        let light_sample = LightSample::default();
-        let setup_quad = |r: &mut Q3Renderer<MockGl>| {
+        assert!(shader.sort <= ShaderSort::Opaque.as_f32());
+
+        let render_dlight_quad = |r: &mut Q3Renderer<MockGl>, dlights: &[DLight]| {
             r.tess.clear();
             r.tess.xyz = vec![
                 [0.0, -32.0, -32.0],
@@ -3188,58 +3197,40 @@ mod tests {
             r.tess.vertex_colors = vec![[255, 255, 255, 255]; 4];
             r.tess.indices = vec![0, 1, 2, 0, 2, 3];
             r.tess.dlight_bits = 1;
+            r.gl_state_mut().gl_mut().clear_calls();
+            r.render_tess_stages(
+                &shader,
+                LIGHTMAP_NONE,
+                0,
+                [64.0, 0.0, 0.0],
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [255, 255, 255, 255],
+                [0.0, 0.0],
+                &LightSample::default(),
+                dlights,
+            );
         };
 
         // 1. Standard Quad Damage dlight (`add_light_to_scene`) -> GL_DST_COLOR, GL_ONE.
         renderer.clear_scene();
         renderer.add_light_to_scene([32.0, 0.0, 0.0], 200.0, [0.2, 0.2, 1.0]);
         let std_dlights = vec![renderer.scene.lights[0].to_dlight()];
-        setup_quad(&mut renderer);
-        renderer.gl_state_mut().gl_mut().clear_calls();
-        renderer.render_tess_stages(
-            &shader,
-            LIGHTMAP_NONE,
-            0,
-            [64.0, 0.0, 0.0],
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [255, 255, 255, 255],
-            [0.0, 0.0],
-            &light_sample,
-            &std_dlights,
-        );
+        render_dlight_quad(&mut renderer, &std_dlights);
         let calls = renderer.gl_state().gl().calls();
-        assert!(
-            calls.contains(&GlCall::BlendFunc {
-                src: GL_DST_COLOR,
-                dst: GL_ONE,
-            }),
-            "standard dlight pass must set glBlendFunc(GL_DST_COLOR, GL_ONE)"
-        );
-        assert!(
-            !calls.contains(&GlCall::BlendFunc {
-                src: GL_ONE,
-                dst: GL_ONE,
-            }),
-            "standard dlight pass must NOT use pure additive glBlendFunc(GL_ONE, GL_ONE)"
-        );
+        assert!(calls.contains(&GlCall::BlendFunc {
+            src: GL_DST_COLOR,
+            dst: GL_ONE,
+        }));
+        assert!(!calls.contains(&GlCall::BlendFunc {
+            src: GL_ONE,
+            dst: GL_ONE,
+        }));
 
         // 2. Explicit additive dlight (`add_additive_light_to_scene`) -> GL_ONE, GL_ONE.
         renderer.clear_scene();
         renderer.add_additive_light_to_scene([32.0, 0.0, 0.0], 200.0, [0.2, 0.2, 1.0]);
         let add_dlights = vec![renderer.scene.lights[0].to_dlight()];
-        setup_quad(&mut renderer);
-        renderer.gl_state_mut().gl_mut().clear_calls();
-        renderer.render_tess_stages(
-            &shader,
-            LIGHTMAP_NONE,
-            0,
-            [64.0, 0.0, 0.0],
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [255, 255, 255, 255],
-            [0.0, 0.0],
-            &light_sample,
-            &add_dlights,
-        );
+        render_dlight_quad(&mut renderer, &add_dlights);
         assert!(
             renderer
                 .gl_state()
@@ -3248,8 +3239,7 @@ mod tests {
                 .contains(&GlCall::BlendFunc {
                     src: GL_ONE,
                     dst: GL_ONE,
-                }),
-            "additive dlight pass must set glBlendFunc(GL_ONE, GL_ONE)"
+                })
         );
 
         // 3. `r_dynamiclight 0` skips dlight projection entirely.
@@ -3257,19 +3247,7 @@ mod tests {
         assert_eq!(renderer.dynamic_lights(), DynamicLightMode::Disabled);
         renderer.clear_scene();
         renderer.add_light_to_scene([32.0, 0.0, 0.0], 200.0, [0.2, 0.2, 1.0]);
-        setup_quad(&mut renderer);
-        renderer.gl_state_mut().gl_mut().clear_calls();
-        renderer.render_tess_stages(
-            &shader,
-            LIGHTMAP_NONE,
-            0,
-            [64.0, 0.0, 0.0],
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            [255, 255, 255, 255],
-            [0.0, 0.0],
-            &light_sample,
-            &std_dlights,
-        );
+        render_dlight_quad(&mut renderer, &std_dlights);
         assert!(
             !renderer
                 .gl_state()
@@ -3278,8 +3256,7 @@ mod tests {
                 .contains(&GlCall::BlendFunc {
                     src: GL_DST_COLOR,
                     dst: GL_ONE,
-                }),
-            "r_dynamiclight 0 must skip dlight pass"
+                })
         );
     }
 }
