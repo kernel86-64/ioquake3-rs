@@ -17,9 +17,9 @@ use ioq3_q3ui::ui_vm::{UiGlConfig, UiVmHost, UiVmRuntime};
 use ioq3_qcommon::pak::{AssetError, PakSet, normalize_fs_game, resolve_writable_gamedir};
 use ioq3_renderer::Q3Renderer;
 use ioq3_renderer::gl_state::GlApi;
-use ioq3_renderer::types::QHandle;
 
 use crate::console::ConsoleState;
+use crate::ui_3d_scene::UiAssetCache;
 
 /// `UIMENU_MAIN` (`code/ui/ui_public.h`).
 pub(crate) const UIMENU_MAIN_ID: i32 = 1;
@@ -80,7 +80,7 @@ pub(crate) struct ModReloadTargets<'a, G: GlApi> {
     pub(crate) write_gamedir: &'a mut PathBuf,
     pub(crate) renderer: &'a mut Q3Renderer<G>,
     pub(crate) ui_runtime: &'a mut Option<UiVmRuntime<'static>>,
-    pub(crate) ui_shaders: &'a mut Vec<Option<QHandle>>,
+    pub(crate) ui_assets: &'a mut UiAssetCache,
     pub(crate) ui_fullscreen: &'a mut bool,
     pub(crate) gl_config: &'a UiGlConfig,
     pub(crate) console: &'a mut ConsoleState,
@@ -338,7 +338,7 @@ pub(crate) fn apply_mod_switch<G: GlApi>(
             restarted.host.key_bindings = saved_bindings;
             *targets.ui_fullscreen = restarted.is_fullscreen().is_ok_and(|v| v != 0);
             *targets.ui_runtime = Some(restarted);
-            targets.ui_shaders.clear();
+            targets.ui_assets.clear();
             ui_restarted = true;
             ui_used_base_fallback = used_fallback;
         } else {
@@ -573,7 +573,7 @@ mod tests {
         write_gamedir: PathBuf,
         renderer: Q3Renderer<MockGl>,
         ui_runtime: Option<UiVmRuntime<'static>>,
-        ui_shaders: Vec<Option<QHandle>>,
+        ui_assets: UiAssetCache,
         ui_fullscreen: bool,
         gl_config: UiGlConfig,
         console: ConsoleState,
@@ -602,7 +602,7 @@ mod tests {
                 paks,
                 renderer,
                 ui_runtime: Some(initial_ui),
-                ui_shaders: Vec::new(),
+                ui_assets: UiAssetCache::new(),
                 ui_fullscreen: false,
                 gl_config,
                 console,
@@ -615,7 +615,7 @@ mod tests {
                 write_gamedir: &mut self.write_gamedir,
                 renderer: &mut self.renderer,
                 ui_runtime: &mut self.ui_runtime,
-                ui_shaders: &mut self.ui_shaders,
+                ui_assets: &mut self.ui_assets,
                 ui_fullscreen: &mut self.ui_fullscreen,
                 gl_config: &self.gl_config,
                 console: &mut self.console,

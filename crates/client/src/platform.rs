@@ -6362,7 +6362,7 @@ fn apply_game_restart_command(
     session: &mut GameplaySession,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'static>>,
-    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_assets: &mut UiAssetCache,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
@@ -6376,7 +6376,7 @@ fn apply_game_restart_command(
         write_gamedir: &mut sub.write_gamedir,
         renderer,
         ui_runtime,
-        ui_shaders,
+        ui_assets,
         ui_fullscreen,
         gl_config: &sub.gl_config,
         console,
@@ -7094,7 +7094,7 @@ fn apply_extended_host_command(
                 session,
                 sub,
                 ui_runtime,
-                ui_shaders,
+                ui_assets,
                 ui_fullscreen,
                 console,
                 audio,
@@ -10255,7 +10255,10 @@ pub(crate) fn run_window(
                 let rect = letterbox_4_3_rect(vw, vh);
                 let _ = renderer.draw_cinematic_frame(rect, cin.frame_tick(), cw, ch, rgba);
             }
-        } else if let Some(runtime) = ui_runtime.as_ref() {
+        } else if let Some(runtime) = ui_runtime.as_mut() {
+            for (old_shader, new_shader, time_offset) in runtime.host.drain_shader_remaps() {
+                renderer.remap_shader(&old_shader, &new_shader, &time_offset);
+            }
             ensure_ui_assets(runtime, &mut renderer, &mut ui_assets);
             draw_ui_layer(
                 runtime,

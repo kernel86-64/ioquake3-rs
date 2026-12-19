@@ -617,18 +617,6 @@ fn read_f32_at(image: &[u8], offset: usize) -> Option<f32> {
     Some(f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_vec3(image: &[u8], ptr: i32, mask: u32) -> Option<[f32; 3]> {
-    if ptr == 0 {
-        return None;
-    }
-    let base = masked(ptr, mask);
-    Some([
-        read_f32_at(image, base)?,
-        read_f32_at(image, base.checked_add(4)?)?,
-        read_f32_at(image, base.checked_add(8)?)?,
-    ])
-}
-
 fn write_f32_at(image: &mut [u8], offset: usize, value: f32) {
     if let Some(dst) = image.get_mut(offset..offset.saturating_add(4)) {
         dst.copy_from_slice(&value.to_ne_bytes());
