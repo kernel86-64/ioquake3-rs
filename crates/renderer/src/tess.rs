@@ -56,7 +56,7 @@ pub struct ShaderCommands {
     pub stage_tex_coords: Vec<[f32; 2]>,
     pub dlight_bits: u32,
     pub fog_num: usize,
-    pub shader_time: f32,
+    pub shader_time: f64,
 }
 
 impl ShaderCommands {
@@ -379,8 +379,8 @@ impl ShaderCommands {
         _view_org: [f32; 3],
         view_axis: [[f32; 3]; 3],
     ) {
-        let time_f64 = f64::from(self.shader_time);
-        let time_ms = f32_to_i32_trunc(self.shader_time * 1000.0);
+        let time_f64 = self.shader_time;
+        let time_ms = f64_to_i32_trunc(self.shader_time * 1000.0);
 
         for deform in deforms {
             match *deform {
@@ -502,7 +502,7 @@ impl ShaderCommands {
         self.stage_colors.resize(num_verts, [255, 255, 255, 255]);
         self.stage_tex_coords.resize(num_verts, [0.0, 0.0]);
 
-        let time_f64 = f64::from(self.shader_time);
+        let time_f64 = self.shader_time;
         self.compute_stage_rgb(stage, tables, noise, time_f64, entity_rgba, entity_light);
         self.compute_stage_alpha(stage, tables, time_f64, view_org, entity_rgba);
         self.compute_stage_tex_coords(stage, tables, time_f64, view_org, entity_tex_coord);
@@ -1011,6 +1011,18 @@ fn rail_side_vector(start: [f32; 3], end: [f32; 3], dir: [f32; 3], view_org: [f3
         right = perpendicular_vector(&dir);
     }
     right
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "clamped finite millisecond shader time matches Q3 tr_shade.c int truncation"
+)]
+fn f64_to_i32_trunc(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 fn f32_to_i32_trunc(value: f32) -> i32 {

@@ -160,7 +160,11 @@ fn tess_clear_resets_all_buffers_and_state() {
     );
     assert_eq!(tess.dlight_bits, 0, "dlight_bits should reset");
     assert_eq!(tess.fog_num, 0, "fog_num should reset");
-    assert_approx(tess.shader_time, 0.0, 1e-6, "shader_time should reset");
+    assert!(
+        tess.shader_time.abs() < 1e-12,
+        "shader_time should reset (got {})",
+        tess.shader_time
+    );
 }
 
 #[test]

@@ -739,7 +739,7 @@ fn draw_status_bar_3d_models<R: RefExport>(
 
     let mut ammo = false;
     if show_ammo && assets.ammo_models[slot].is_valid() {
-        let yaw = 90.0 + 20.0 * (i32_to_f32(now_ms) / 1000.0).sin();
+        let yaw = f64_to_f32(90.0 + 20.0 * (f64::from(now_ms) * 0.001).sin());
         draw_3d_model(
             renderer,
             layout.rect_center_bottom(ammo_icon_x, STATUS_BAR_Y, ICON_SIZE, ICON_SIZE),
@@ -755,9 +755,9 @@ fn draw_status_bar_3d_models<R: RefExport>(
     let mut drew_head = false;
     if assets.head_model.is_valid() {
         let origin = head_origin_from_bounds(renderer.model_bounds(assets.head_model));
-        let t = i32_to_f32(now_ms) / 1000.0;
-        let yaw = 180.0 + 20.0 * (t * 0.6).sin() + head.damage_kick * 35.0;
-        let pitch = 5.0 * (t * 0.43).cos();
+        let t = f64::from(now_ms) * 0.001;
+        let yaw = f64_to_f32(180.0 + 20.0 * (t * 0.6).sin()) + head.damage_kick * 35.0;
+        let pitch = f64_to_f32(5.0 * (t * 0.43).cos());
         draw_3d_model(
             renderer,
             layout.rect_center_bottom(head.x, head.y, head.size, head.size),
@@ -1698,6 +1698,15 @@ pub(crate) fn draw_string<R: RefExport>(
             }
         }
     }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "small bounded HUD model angles narrowed from f64 trig to f32"
+)]
+const fn f64_to_f32(value: f64) -> f32 {
+    value as f32
 }
 
 #[expect(
@@ -3022,5 +3031,62 @@ mod tests {
                 .any(|p| p.shader == assets_pickup.powerup_icons[1] && p.x < 32.0),
             "Quad pickup banner must render icons/quad on bottom-left"
         );
+    }
+
+    #[test]
+    fn high_uptime_server_time_keeps_3d_head_and_ammo_angles_smooth() {
+        let base_ms = 1_500_000_000_i32;
+        let snap = HudSnapshot {
+            health: 100,
+            armor: 50,
+            ammo: 25,
+            selected_weapon: 2,
+            icon_mode: HudIconMode::Models3D,
+            draw_status: true,
+            ..HudSnapshot::default()
+        };
+
+        let mut head_axes = Vec::new();
+        let mut ammo_axes = Vec::new();
+        for frame in 0..8_i32 {
+            let mut spy = RecordingRefExport::new();
+            let assets = HudAssets::register(&mut spy);
+            draw_hud(&mut spy, &assets, &snap, 640, 480, base_ms + frame * 16);
+            let head_ent = spy
+                .scenes
+                .iter()
+                .flat_map(|s| s.entities.iter())
+                .find(|e| e.h_model == assets.head_model)
+                .expect("3D head entity submitted");
+            let ammo_ent = spy
+                .scenes
+                .iter()
+                .flat_map(|s| s.entities.iter())
+                .find(|e| e.h_model == assets.ammo_models[2])
+                .expect("3D ammo entity submitted");
+            head_axes.push(head_ent.axis[0]);
+            ammo_axes.push(ammo_ent.axis[0]);
+        }
+
+        for (idx, pair) in head_axes.windows(2).enumerate() {
+            let diff = ((pair[1][0] - pair[0][0]).powi(2)
+                + (pair[1][1] - pair[0][1]).powi(2)
+                + (pair[1][2] - pair[0][2]).powi(2))
+            .sqrt();
+            assert!(
+                diff > 1e-4,
+                "3D HUD head must animate smoothly on every 16ms frame at 1.5e9ms uptime (frame {idx} froze: diff={diff})"
+            );
+        }
+        for (idx, pair) in ammo_axes.windows(2).enumerate() {
+            let diff = ((pair[1][0] - pair[0][0]).powi(2)
+                + (pair[1][1] - pair[0][1]).powi(2)
+                + (pair[1][2] - pair[0][2]).powi(2))
+            .sqrt();
+            assert!(
+                diff > 1e-4,
+                "3D HUD ammo icon must animate smoothly on every 16ms frame at 1.5e9ms uptime (frame {idx} froze: diff={diff})"
+            );
+        }
     }
 }

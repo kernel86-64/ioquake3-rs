@@ -1361,9 +1361,9 @@ pub fn add_missile(
     }
 
     let spin_deg = if s1.pos.tr_type == TR_STATIONARY {
-        i32_to_f32(s1.time)
+        i32_to_f32(s1.time.rem_euclid(360))
     } else {
-        i32_to_f32(now_ms / 4)
+        i32_to_f32((now_ms / 4).rem_euclid(360))
     };
     rotate_around_direction(&mut axis, spin_deg);
 

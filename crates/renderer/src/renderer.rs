@@ -858,7 +858,7 @@ impl<G: GlApi> Q3Renderer<G> {
         let width = self.gl_config.vid_width;
         let height = self.gl_config.vid_height;
         self.gl.set_2d_view(width, height);
-        let shader_time = i32_to_f32(self.last_time_ms) * 0.001;
+        let shader_time = f64::from(self.last_time_ms) * 0.001;
 
         for cmd in cmds {
             match cmd {
@@ -978,7 +978,7 @@ impl<G: GlApi> Q3Renderer<G> {
         &mut self,
         bundle: &TextureBundle,
         lightmap_index: i32,
-        shader_time: f32,
+        shader_time: f64,
         mip: MipmapFilter,
         picmip: PicmipPolicy,
     ) -> u32 {
@@ -1010,7 +1010,7 @@ impl<G: GlApi> Q3Renderer<G> {
         shader_handle: QHandle,
         rect: [f32; 4],
         uv: [f32; 4],
-        shader_time: f32,
+        shader_time: f64,
     ) {
         let shader = self.resolve_shader_by_handle(shader_handle).clone();
         if shader.stages.is_empty() {
@@ -1029,7 +1029,7 @@ impl<G: GlApi> Q3Renderer<G> {
         ];
 
         self.tess.clear();
-        self.tess.shader_time = shader_time - f64_to_f32(shader.time_offset);
+        self.tess.shader_time = shader_time - shader.time_offset;
         self.tess.xyz.extend_from_slice(&[
             [x, y, 0.0],
             [x + w, y, 0.0],
@@ -1664,9 +1664,8 @@ impl<G: GlApi> Q3Renderer<G> {
         } else {
             self.scene.entities.get(ent_num).copied()
         };
-        let ent_shader_time = ent.map_or(0.0, |e| e.shader_time);
-        self.tess.shader_time =
-            i32_to_f32(time_ms) * 0.001 - ent_shader_time - f64_to_f32(shader.time_offset);
+        let ent_shader_time = ent.map_or(0.0_f64, |e| f64::from(e.shader_time));
+        self.tess.shader_time = f64::from(time_ms) * 0.001 - ent_shader_time - shader.time_offset;
         self.tess.fog_num = usize::from(ds.key.fog_index);
         self.tess.dlight_bits = dlight_bits;
         let entity_rgba = ent.map_or([255, 255, 255, 255], |e| e.shader_rgba);
@@ -2140,8 +2139,7 @@ impl<G: GlApi> Q3Renderer<G> {
             );
             if !cloud_mesh.vertices.is_empty() && !cloud_mesh.indices.is_empty() {
                 self.tess.clear();
-                self.tess.shader_time =
-                    i32_to_f32(time_ms) * 0.001 - f64_to_f32(shader.time_offset);
+                self.tess.shader_time = f64::from(time_ms) * 0.001 - shader.time_offset;
                 for v in &cloud_mesh.vertices {
                     self.tess.xyz.push(v.xyz);
                     self.tess.normal.push([0.0, 0.0, -1.0]);
@@ -2603,15 +2601,17 @@ fn normalize_texture_name(name: &str) -> String {
     normalize_asset_path(strip_image_extension(name))
 }
 
-fn select_bundle_image_name(bundle: &TextureBundle, shader_time: f32) -> &str {
+fn select_bundle_image_name(bundle: &TextureBundle, shader_time: f64) -> &str {
     if bundle.image_names.is_empty() {
         return "";
     }
     if bundle.image_names.len() == 1 || bundle.image_animation_speed <= 0.0 {
         return bundle.image_names[0].as_str();
     }
-    let raw_index = f32_to_usize_floor(shader_time * bundle.image_animation_speed);
-    let idx = raw_index % bundle.image_names.len();
+    let idx = f64_to_usize_mod(
+        shader_time * f64::from(bundle.image_animation_speed),
+        bundle.image_names.len(),
+    );
     bundle.image_names[idx].as_str()
 }
 
@@ -2772,15 +2772,6 @@ fn i32_to_f32(value: i32) -> f32 {
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
-    reason = "shader time_offset f64 narrowed to f32 matching Q3 tr_shade.c"
-)]
-fn f64_to_f32(value: f64) -> f32 {
-    value as f32
-}
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "clamped [0.0, 255.0] sort tier converted to u8"
 )]
@@ -2808,13 +2799,15 @@ fn float_color_to_u8(channel: f32) -> u8 {
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "non-negative shader animation frame index clamped before usize conversion"
+    clippy::cast_precision_loss,
+    reason = "periodic animMap frame index reduced modulo frame_count in f64 before usize conversion"
 )]
-fn f32_to_usize_floor(value: f32) -> usize {
-    if !value.is_finite() || value <= 0.0 {
+fn f64_to_usize_mod(value: f64, modulus: usize) -> usize {
+    if !value.is_finite() || modulus <= 1 {
         return 0;
     }
-    value.floor().min(1_000_000.0) as usize
+    let rem = value.floor().rem_euclid(modulus as f64);
+    (rem as usize) % modulus
 }
 
 fn usize_to_u16_sat(value: usize) -> u16 {
@@ -3300,6 +3293,77 @@ mod tests {
                     src: GL_DST_COLOR,
                     dst: GL_ONE,
                 })
+        );
+    }
+
+    #[test]
+    fn high_uptime_server_time_keeps_scroll_and_anim_map_smooth() {
+        let mut shaders = ShaderRegistry::new();
+        shaders.load_shader_text(
+            "scripts/high_uptime_test.shader",
+            "textures/test/scroll_anim\n{\n    {\n        animMap 10 tex0 tex1 tex2 tex3\n        tcMod scroll 0.5 0.25\n    }\n}\n",
+        );
+        let mut renderer =
+            Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(EmptyAssets), 640, 480);
+        let handle = renderer.register_shader_internal(
+            "textures/test/scroll_anim",
+            LIGHTMAP_NONE,
+            MipMode::MipMap,
+        );
+        let shader = renderer
+            .shaders
+            .get(usize::try_from(handle.raw()).unwrap_or(0))
+            .clone();
+        let stage = &shader.stages[0];
+
+        // Simulate an internet server with 17.3 days of uptime (~1.5e9 ms).
+        // Old `f32` `shader_time` quantized to 128ms steps (7.8 FPS slideshow) and
+        // `f32_to_usize_floor` clamped at 1_000_000.0 freezing `animMap` forever.
+        let base_ms = 1_500_000_000_i32;
+
+        // 1. `tcMod scroll` must advance smoothly on every single 16 ms frame.
+        let mut u_samples = Vec::new();
+        for frame in 0..8_i32 {
+            let t_ms = base_ms + frame * 16;
+            renderer.tess.clear();
+            renderer.tess.shader_time = f64::from(t_ms) * 0.001 - shader.time_offset;
+            renderer.tess.xyz.push([0.0, 0.0, 0.0]);
+            renderer.tess.normal.push([0.0, 0.0, 1.0]);
+            renderer.tess.tex_coords.push([0.0, 0.0]);
+            renderer.tess.lightmap_coords.push([0.0, 0.0]);
+            renderer.tess.vertex_colors.push([255, 255, 255, 255]);
+            renderer.tess.evaluate_stage(
+                stage,
+                &renderer.wave_tables,
+                &renderer.noise,
+                [0.0; 3],
+                [255, 255, 255, 255],
+                [0.0, 0.0],
+                &LightSample::default(),
+            );
+            u_samples.push(renderer.tess.stage_tex_coords[0][0]);
+        }
+        for pair in u_samples.windows(2) {
+            let delta = (pair[1] - pair[0]).rem_euclid(1.0);
+            assert!(
+                (delta - 0.008).abs() < 1e-4,
+                "tcMod scroll must advance by 0.5 * 0.016 = 0.008 every 16ms at 1.5e9ms uptime (got {delta} between {} and {})",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // 2. `animMap 10 tex0 tex1 tex2 tex3` must cycle through all 4 frames at 1.5e9 ms uptime.
+        let frames: Vec<&str> = (0..4_i32)
+            .map(|step| {
+                let st = f64::from(base_ms + step * 100) * 0.001;
+                select_bundle_image_name(&stage.bundle[0], st)
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            vec!["tex0", "tex1", "tex2", "tex3"],
+            "animMap must cycle cleanly without freezing at 1.5e9 ms server uptime"
         );
     }
 }

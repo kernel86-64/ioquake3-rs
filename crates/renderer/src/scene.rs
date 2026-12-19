@@ -394,16 +394,26 @@ impl SceneState {
 fn portal_camera_rotation(ent: &RefEntity, time_ms: i32) -> f32 {
     if ent.oldframe != 0 {
         if ent.frame != 0 {
-            (i32_to_f32(time_ms) / 1000.0) * i32_to_f32(ent.frame)
+            let deg = (f64::from(time_ms) * 0.001 * f64::from(ent.frame)).rem_euclid(360.0);
+            f64_to_f32(deg)
         } else {
-            let bob = (i32_to_f32(time_ms) * 0.003).sin();
-            i32_to_f32(ent.skin_num) + bob * 4.0
+            let bob = (f64::from(time_ms) * 0.003).sin();
+            f64_to_f32(f64::from(ent.skin_num) + bob * 4.0)
         }
     } else if ent.skin_num != 0 {
         i32_to_f32(ent.skin_num)
     } else {
         0.0
     }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "reduced periodic portal rotation angle narrowed from f64 to f32"
+)]
+const fn f64_to_f32(value: f64) -> f32 {
+    value as f32
 }
 
 fn negate(v: [f32; 3]) -> [f32; 3] {
