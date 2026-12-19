@@ -9,15 +9,16 @@ use std::time::Duration;
 use ioq3_game::bg_misc::{TR_LINEAR, TR_STATIONARY};
 use ioq3_game::bg_pmove::BUTTON_ATTACK;
 use ioq3_game::bg_public::{
-    CONTENTS_SOLID, EF_NODRAW, EF_TELEPORT_BIT, ET_EVENTS, ET_MISSILE, ET_PLAYER, ET_PUSH_TRIGGER,
+    CONTENTS_SOLID, EF_NODRAW, EF_TELEPORT_BIT, ET_EVENTS, ET_MISSILE, ET_MOVER, ET_PLAYER, ET_PORTAL, ET_PUSH_TRIGGER,
     ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_JUMP_PAD, EV_MISSILE_HIT,
     EV_MISSILE_MISS, EV_PLAYER_TELEPORT_IN, EV_PLAYER_TELEPORT_OUT, EV_RAILTRAIL, EV_SHOTGUN,
-    EVENT_VALID_MSEC, GT_CTF, GT_FFA, GT_TEAM, MAX_PS_EVENTS, PERS_SCORE, PM_DEAD, PM_INTERMISSION,
+    EVENT_VALID_MSEC, GT_CTF, GT_FFA, GT_TEAM, MAX_PS_EVENTS, PERS_HITS, PERS_SCORE, PM_DEAD, PM_INTERMISSION,
     PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH, STAT_WEAPONS, WP_GAUNTLET, WP_MACHINEGUN,
     WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_client::angle_to_short;
 use ioq3_game::g_main::ExitReason;
+use ioq3_game::g_mover::MoverState;
 use ioq3_game::g_spawn::parse_entity_lump;
 use ioq3_game::g_team::Team;
 use ioq3_game::g_trigger::TELEPORT_PUSH_SPEED;
@@ -44,7 +45,9 @@ use ioq3_server::sv_native_game::{
     NativeDedicatedRunner, NativeGameBackend, NativeGameConfig, NativeGameEvent,
     PROTOCOL_LEGACY_68, PROTOCOL_MODERN_71, ServerGameBackend, spawn_native_local_server,
 };
-use ioq3_server::sv_snapshot::{ClientSnapshot, read_snapshot_from_msg, write_snapshot_to_msg};
+use ioq3_server::sv_snapshot::{
+    ClientSnapshot, SVF_PORTAL, read_snapshot_from_msg, write_snapshot_to_msg,
+};
 use ioq3_server::sv_world::SOLID_BMODEL;
 
 // ============================================================================
@@ -3548,4 +3551,357 @@ fn temp_events_teleporter_out_and_in_flashes() {
             .any(|e| e.state.e_type >= ET_EVENTS),
         "teleport temp events must expire after EVENT_VALID_MSEC"
     );
+}
+
+
+fn vec3_approx_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    (a[0] - b[0]).abs() < 1.0e-3 && (a[1] - b[1]).abs() < 1.0e-3 && (a[2] - b[2]).abs() < 1.0e-3
+}
+
+fn synthetic_mover_portal_bsp() -> Vec<u8> {
+    let ents = concat!(
+        "{\n\"classname\" \"worldspawn\"\n\"message\" \"Mover & Portal Arena\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"0 0 24\"\n\"angle\" \"0\"\n\"spawnflags\" \"1\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"160 0 24\"\n\"angle\" \"180\"\n}\n",
+        "{\n\"classname\" \"func_door\"\n\"model\" \"*1\"\n\"angle\" \"90\"\n\"speed\" \"200\"\n\"wait\" \"1\"\n\"lip\" \"8\"\n}\n",
+        "{\n\"classname\" \"func_plat\"\n\"model\" \"*2\"\n\"height\" \"64\"\n\"speed\" \"200\"\n}\n",
+        "{\n\"classname\" \"func_bobbing\"\n\"model\" \"*3\"\n\"origin\" \"200 100 64\"\n\"height\" \"32\"\n\"speed\" \"4\"\n}\n",
+        "{\n\"classname\" \"func_rotating\"\n\"model\" \"*4\"\n\"origin\" \"-200 100 64\"\n\"speed\" \"90\"\n}\n",
+        "{\n\"classname\" \"misc_portal_surface\"\n\"origin\" \"-120 -120 48\"\n}\n",
+        "{\n\"classname\" \"misc_portal_surface\"\n\"origin\" \"120 -120 48\"\n\"target\" \"cam1\"\n}\n",
+        "{\n\"classname\" \"misc_portal_camera\"\n\"targetname\" \"cam1\"\n\"origin\" \"0 200 96\"\n\"target\" \"cam1_aim\"\n\"roll\" \"180\"\n\"spawnflags\" \"1\"\n}\n",
+        "{\n\"classname\" \"target_position\"\n\"targetname\" \"cam1_aim\"\n\"origin\" \"0 0 64\"\n}\n",
+    );
+    let inline_models = [
+        ([-32.0, -32.0, 0.0], [32.0, 32.0, 96.0]),
+        ([240.0, -32.0, 0.0], [304.0, 32.0, 64.0]),
+        ([-16.0, -16.0, -16.0], [16.0, 16.0, 16.0]),
+        ([-24.0, -24.0, -24.0], [24.0, 24.0, 24.0]),
+    ];
+    build_synthetic_arena_bsp(ents, &inline_models)
+}
+
+#[test]
+fn synthetic_bsp_exports_movers_and_portals() {
+    let bsp = synthetic_mover_portal_bsp();
+    let cfg = NativeGameConfig {
+        map_name: "mover_portal_test".to_owned(),
+        max_clients: 4,
+        ..NativeGameConfig::default()
+    };
+    let game = must_ok(NativeGameBackend::from_bsp_bytes(&bsp, cfg.clone()), "load");
+
+    assert_eq!(game.mover_count(), 4, "must load all 4 func_* movers");
+    assert_eq!(game.portal_count(), 2, "must load mirror + remote portal");
+
+    let snap = game.snapshot_entities();
+    let movers: Vec<_> = snap.iter().filter(|e| e.state.e_type == ET_MOVER).collect();
+    assert_eq!(
+        movers.len(),
+        4,
+        "snapshot_entities must export all 4 ET_MOVERs"
+    );
+    for (idx, m) in movers.iter().enumerate() {
+        assert_eq!(
+            m.state.solid, SOLID_BMODEL,
+            "mover {idx} must set solid = SOLID_BMODEL"
+        );
+        let expected_model = i32::try_from(idx + 1).unwrap_or(1);
+        assert_eq!(
+            m.state.modelindex, expected_model,
+            "mover {idx} must set inline modelindex *{expected_model}"
+        );
+    }
+
+    let portals: Vec<_> = snap
+        .iter()
+        .filter(|e| e.state.e_type == ET_PORTAL)
+        .collect();
+    assert_eq!(
+        portals.len(),
+        2,
+        "snapshot_entities must export both ET_PORTALs"
+    );
+    for p in &portals {
+        assert_ne!(
+            p.sv_flags & SVF_PORTAL,
+            0,
+            "ET_PORTAL must carry SVF_PORTAL flag"
+        );
+        assert!(
+            vec3_approx_eq(p.state.pos.tr_base, p.state.origin),
+            "ET_PORTAL must mirror origin into pos.tr_base for CG_Portal lerpOrigin"
+        );
+    }
+    let mirror = must_some(
+        portals
+            .iter()
+            .find(|p| vec3_approx_eq(p.state.origin, p.state.origin2)),
+        "mirror portal must have origin2 == origin",
+    );
+    assert!(
+        vec3_approx_eq(mirror.state.origin, [-120.0, -120.0, 48.0]),
+        "mirror portal origin mismatch"
+    );
+    let remote = must_some(
+        portals
+            .iter()
+            .find(|p| !vec3_approx_eq(p.state.origin, p.state.origin2)),
+        "remote portal must link to misc_portal_camera",
+    );
+    assert!(
+        vec3_approx_eq(remote.state.origin, [120.0, -120.0, 48.0]),
+        "remote portal origin mismatch"
+    );
+    assert!(
+        vec3_approx_eq(remote.state.origin2, [0.0, 200.0, 96.0]),
+        "remote portal camera origin mismatch"
+    );
+    assert_eq!(remote.state.client_num, 128, "roll=180 encodes as 128");
+    assert_eq!(remote.state.frame, 25, "spawnflags=1 slowrotate -> 25");
+    assert_eq!(remote.state.powerups, 1, "sway enabled -> powerups=1");
+
+    let mut server = must_ok(
+        spawn_native_local_server("mover_portal_test", &bsp, LocalServerConfig::default(), cfg),
+        "spawn server",
+    );
+    let _ = server.run_frame(50);
+    assert_eq!(
+        server
+            .baselines()
+            .iter()
+            .filter(|e| e.e_type == ET_MOVER && e.solid == SOLID_BMODEL && e.modelindex > 0)
+            .count(),
+        4,
+        "NativeLocalServer baselines must preserve SOLID_BMODEL for all 4 movers"
+    );
+}
+
+#[test]
+fn synthetic_bsp_door_motion_and_pers_hits() {
+    let bsp = synthetic_mover_portal_bsp();
+    let cfg = NativeGameConfig {
+        map_name: "mover_portal_test".to_owned(),
+        max_clients: 4,
+        ..NativeGameConfig::default()
+    };
+    let mut game = must_ok(NativeGameBackend::from_bsp_bytes(&bsp, cfg), "load");
+
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            r"\name\DoorTester\model\sarge",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect p0",
+    );
+    let _ = game.client_begin(0);
+    let _ = game.run_frame(50);
+    assert_eq!(
+        game.movers()[0].mover_state,
+        MoverState::OneToTwo,
+        "player inside door trigger must open func_door (Pos1 -> OneToTwo)"
+    );
+    let _ = game.run_frame(400);
+    assert_eq!(
+        game.movers()[0].mover_state,
+        MoverState::Pos2,
+        "func_door must reach Pos2 after travel duration"
+    );
+    assert!(
+        game.movers()[0].current_origin[1] > 10.0,
+        "opened door must move along +Y (angle 90), got {:?}",
+        game.movers()[0].current_origin
+    );
+
+    let _ = must_ok(
+        game.client_connect(
+            1,
+            r"\name\TargetDummy\model\visor",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect p1",
+    );
+    let _ = game.client_begin(1);
+    let p0 = *must_some(game.player_state(0), "p0 ps");
+    let p1 = *must_some(game.player_state(1), "p1 ps");
+    let before_hits = p0.persistant[PERS_HITS];
+    for step in 1..=6 {
+        let t = 400 + step * 50;
+        let cmd = aim_cmd_toward(
+            p0.origin,
+            p0.viewheight,
+            p0.delta_angles,
+            [p1.origin[0], p1.origin[1], p1.origin[2] + 16.0],
+            WP_MACHINEGUN,
+            BUTTON_ATTACK,
+            t,
+        );
+        let _ = game.client_think(0, cmd);
+        let _ = game.run_frame(t);
+    }
+    let after_hits = must_some(game.player_state(0), "p0 ps after hit").persistant[PERS_HITS];
+    assert!(
+        after_hits > before_hits,
+        "dealing weapon damage must increment attacker PERS_HITS ({before_hits} -> {after_hits})"
+    );
+}
+
+#[test]
+fn real_bsp_q3dm0_exports_movers_and_portals() {
+    let Some(bsp_dm0) = load_real_bsp("q3dm0") else {
+        return;
+    };
+    let cfg = NativeGameConfig {
+        map_name: "q3dm0".to_owned(),
+        max_clients: 8,
+        ..NativeGameConfig::default()
+    };
+    let game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp_dm0, cfg.clone()),
+        "load q3dm0",
+    );
+    let max_model = i32::try_from(game.clip_map().models.len()).unwrap_or(1);
+    let snap = game.snapshot_entities();
+
+    let movers: Vec<_> = snap.iter().filter(|e| e.state.e_type == ET_MOVER).collect();
+    assert!(
+        movers.len() >= 4,
+        "q3dm0 must export at least 4 inline brush movers (2 func_door + 2 func_rotating), got {}",
+        movers.len()
+    );
+    for m in &movers {
+        assert_eq!(
+            m.state.solid, SOLID_BMODEL,
+            "q3dm0 ET_MOVER {} must have SOLID_BMODEL",
+            m.number
+        );
+        assert!(
+            m.state.modelindex > 0 && m.state.modelindex < max_model,
+            "q3dm0 ET_MOVER {} must have valid inline modelindex in 1..{max_model}, got {}",
+            m.number,
+            m.state.modelindex
+        );
+    }
+
+    let portals: Vec<_> = snap
+        .iter()
+        .filter(|e| e.state.e_type == ET_PORTAL)
+        .collect();
+    assert_eq!(
+        portals.len(),
+        2,
+        "q3dm0 must export both mirror and remote camera ET_PORTAL entities"
+    );
+    assert!(
+        portals
+            .iter()
+            .any(|p| vec3_approx_eq(p.state.origin, p.state.origin2)),
+        "q3dm0 must include its mirror ET_PORTAL"
+    );
+    assert!(
+        portals
+            .iter()
+            .any(|p| !vec3_approx_eq(p.state.origin, p.state.origin2) && p.state.client_num == 128),
+        "q3dm0 must include its remote camera ET_PORTAL with roll=180 (client_num=128)"
+    );
+
+    let mut server = must_ok(
+        spawn_native_local_server("q3dm0", &bsp_dm0, LocalServerConfig::default(), cfg),
+        "spawn q3dm0 server",
+    );
+    let _ = server.run_frame(50);
+    let bmodel_count = server
+        .baselines()
+        .iter()
+        .filter(|e| e.e_type == ET_MOVER && e.solid == SOLID_BMODEL && e.modelindex > 0)
+        .count();
+    assert_eq!(
+        bmodel_count,
+        movers.len(),
+        "NativeLocalServer baselines must preserve SOLID_BMODEL for every q3dm0 mover"
+    );
+    let baseline_portals = server
+        .baselines()
+        .iter()
+        .filter(|e| e.e_type == ET_PORTAL)
+        .count();
+    assert_eq!(
+        baseline_portals, 2,
+        "NativeLocalServer baselines must include both q3dm0 ET_PORTAL entities"
+    );
+}
+
+#[test]
+fn real_bsp_q3dm7_and_q3dm6_mover_and_portal_export() {
+    if let Some(bsp_dm7) = load_real_bsp("q3dm7") {
+        let cfg = NativeGameConfig {
+            map_name: "q3dm7".to_owned(),
+            max_clients: 8,
+            ..NativeGameConfig::default()
+        };
+        let game = must_ok(
+            NativeGameBackend::from_bsp_bytes(&bsp_dm7, cfg),
+            "load q3dm7",
+        );
+        let max_model = i32::try_from(game.clip_map().models.len()).unwrap_or(1);
+        let snap = game.snapshot_entities();
+
+        let movers: Vec<_> = snap.iter().filter(|e| e.state.e_type == ET_MOVER).collect();
+        assert!(
+            movers.len() >= 3,
+            "q3dm7 must export its func_door and func_button ET_MOVERs, got {}",
+            movers.len()
+        );
+        for m in &movers {
+            assert_eq!(m.state.solid, SOLID_BMODEL, "q3dm7 mover SOLID_BMODEL");
+            assert!(
+                m.state.modelindex > 0 && m.state.modelindex < max_model,
+                "q3dm7 mover modelindex in 1..{max_model}, got {}",
+                m.state.modelindex
+            );
+        }
+
+        let portals: Vec<_> = snap
+            .iter()
+            .filter(|e| e.state.e_type == ET_PORTAL)
+            .collect();
+        assert_eq!(
+            portals.len(),
+            1,
+            "q3dm7 must export its remote camera ET_PORTAL"
+        );
+        assert!(
+            !vec3_approx_eq(portals[0].state.origin, portals[0].state.origin2),
+            "q3dm7 portal must point to its remote misc_portal_camera"
+        );
+    }
+
+    if let Some(bsp_dm6) = load_real_bsp("q3dm6") {
+        let cfg = NativeGameConfig {
+            map_name: "q3dm6".to_owned(),
+            max_clients: 8,
+            ..NativeGameConfig::default()
+        };
+        let game = must_ok(
+            NativeGameBackend::from_bsp_bytes(&bsp_dm6, cfg),
+            "load q3dm6",
+        );
+        assert_eq!(
+            game.jump_pad_count(),
+            3,
+            "q3dm6 must retain its 3 trigger_push jump pads"
+        );
+        let dm6_movers = game
+            .snapshot_entities()
+            .into_iter()
+            .filter(|e| e.state.e_type == ET_MOVER)
+            .count();
+        assert_eq!(
+            dm6_movers, 0,
+            "q3dm6 has no func_* movers (only trigger_push), so ET_MOVER count must be 0"
+        );
+    }
 }

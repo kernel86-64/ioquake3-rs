@@ -15,23 +15,23 @@ use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
 };
 use ioq3_game::bg_misc::{
-    BG_NUM_ITEMS, TR_INTERPOLATE, TR_STATIONARY, bg_itemlist, bg_player_touches_item, delta,
-    item_index,
+    BG_NUM_ITEMS, TR_INTERPOLATE, TR_SINE, TR_STATIONARY, bg_itemlist, bg_player_touches_item,
+    delta, item_index,
 };
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
-    EF_NODRAW, ET_EVENTS, ET_ITEM, ET_PLAYER, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH,
-    EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GRENADE_BOUNCE,
-    EV_MISSILE_HIT, EV_MISSILE_MISS, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC,
-    HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID,
-    MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
-    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT,
-    PERS_GAUNTLET_FRAG_COUNT, PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD,
-    PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT,
-    PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH,
-    STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
-    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    EF_NODRAW, ET_EVENTS, ET_ITEM, ET_MOVER, ET_PLAYER, ET_PORTAL, ET_TELEPORT_TRIGGER,
+    EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON,
+    EV_GRENADE_BOUNCE, EV_MISSILE_HIT, EV_MISSILE_MISS, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0,
+    EVENT_VALID_MSEC, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON,
+    MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
+    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
+    PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
+    PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS,
+    PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG,
+    WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN,
+    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
@@ -65,8 +65,14 @@ use ioq3_game::g_main::{
 use ioq3_game::g_missile::{
     MissileSpec, MissileStepOutcome, fire_bfg, fire_grenade, fire_plasma, fire_rocket, step_missile,
 };
+use ioq3_game::g_mover::{
+    MoverState, init_func_bobbing, init_func_door, init_func_plat, init_func_rotating,
+    run_mover_step, set_mover_state,
+};
+use ioq3_game::g_session::{PortalSurfaceSpec, resolve_portal_surfaces};
 use ioq3_game::g_spawn::{
-    SpawnVars, parse_entity_lump, should_spawn_entity_for_gametype, spawn_map_entities_for_gametype,
+    SpawnVars, parse_entity_lump, should_spawn_entity_for_gametype, spawn_float, spawn_int,
+    spawn_map_entities_for_gametype, spawn_vector,
 };
 use ioq3_game::g_team::{
     CtfMapEntities, CtfSpawnPoint, CtfTouchOutcome, FlagCarryState, FlagStatus, FragBonusContext,
@@ -78,7 +84,7 @@ use ioq3_game::g_trigger::{
     TeleportOutcome, TriggerHurtState, TriggerPushOutcome, aim_at_target, entity_abs_bounds,
     spawn_trigger_entity, trigger_hurt_touch, trigger_push_touch, trigger_teleport_touch,
 };
-use ioq3_game::g_utils::GEntity;
+use ioq3_game::g_utils::{GEntity, set_movedir};
 use ioq3_game::g_weapon::{
     DEFAULT_SHOTGUN_DAMAGE, GAUNTLET_DAMAGE, GAUNTLET_DISTANCE, LIGHTNING_DAMAGE,
     MACHINEGUN_DAMAGE, MACHINEGUN_SPREAD, MACHINEGUN_TEAM_DAMAGE, RAILGUN_DAMAGE, SURF_NOIMPACT,
@@ -135,7 +141,7 @@ use crate::sv_main::{
     is_oob_packet, parse_oob_packet, sv_netchan_encode,
 };
 use crate::sv_snapshot::{
-    ClientSnapshot, SNAPFLAG_NOT_ACTIVE, SNAPFLAG_RATE_DELAYED, SNAPFLAG_SERVERCOUNT,
+    ClientSnapshot, SNAPFLAG_NOT_ACTIVE, SNAPFLAG_RATE_DELAYED, SNAPFLAG_SERVERCOUNT, SVF_PORTAL,
     build_client_snapshot, write_snapshot_to_msg,
 };
 use crate::sv_world::SOLID_BMODEL;
@@ -840,6 +846,8 @@ pub struct NativeGameBackend {
     teleporter_indices: Vec<usize>,
     hurt_triggers: Vec<(usize, TriggerHurtState)>,
     items: Vec<GEntity>,
+    movers: Vec<GEntity>,
+    portals: Vec<EntityState>,
     item_rules: ItemRules,
     items_configstring: String,
     nav_nodes: Vec<NavNode>,
@@ -917,6 +925,8 @@ impl NativeGameBackend {
             &mut triggers,
             config.max_clients.saturating_add(items.len()),
         );
+        let movers = build_map_movers(&clip_map, &raw_vars);
+        let portals = build_map_portals(&raw_vars);
         let items_configstring = build_items_configstring(&items);
         let nav_nodes = build_navigation_graph(
             &clip_map,
@@ -948,6 +958,8 @@ impl NativeGameBackend {
             teleporter_indices: triggers.teleporter_indices,
             hurt_triggers: triggers.hurt_triggers,
             items,
+            movers,
+            portals,
             item_rules,
             items_configstring,
             nav_nodes,
@@ -1008,6 +1020,25 @@ impl NativeGameBackend {
         &self.items
     }
 
+    /// Number of loaded inline brush mover entities (`func_door`, `func_plat`,
+    /// `func_bobbing`, `func_rotating`, `func_static`, `func_button`, `func_pendulum`).
+    #[must_use]
+    pub fn mover_count(&self) -> usize {
+        self.movers.len()
+    }
+
+    /// Borrow all loaded inline brush mover entities.
+    #[must_use]
+    pub fn movers(&self) -> &[GEntity] {
+        &self.movers
+    }
+
+    /// Number of resolved `misc_portal_surface` portal/mirror entities.
+    #[must_use]
+    pub fn portal_count(&self) -> usize {
+        self.portals.len()
+    }
+
     /// Re-filter and re-spawn map entities, triggers, items, and CTF flags for `gametype`
     /// (called on `map_restart` when `g_gametype` changes).
     pub fn reload_entities_for_gametype(&mut self, gametype_raw: i32) {
@@ -1055,6 +1086,8 @@ impl NativeGameBackend {
             &mut triggers,
             self.config.max_clients.saturating_add(self.items.len()),
         );
+        self.movers = build_map_movers(&self.clip_map, &raw_vars);
+        self.portals = build_map_portals(&raw_vars);
         self.items_configstring = build_items_configstring(&self.items);
         self.nav_nodes = build_navigation_graph(
             &self.clip_map,
@@ -2587,6 +2620,11 @@ impl NativeGameBackend {
             && let Some(Some(att)) = self.slots.get_mut(att_idx)
         {
             att.accuracy_hits = att.accuracy_hits.saturating_add(1);
+            if on_same_team(self.gametype.as_i32(), att.team, victim_team) {
+                att.ps.persistant[PERS_HITS] = att.ps.persistant[PERS_HITS].wrapping_sub(1);
+            } else {
+                att.ps.persistant[PERS_HITS] = att.ps.persistant[PERS_HITS].wrapping_add(1);
+            }
         }
 
         let mut dropped_flag_info = None;
@@ -2999,6 +3037,124 @@ impl NativeGameBackend {
             if ent.inuse && ent.nextthink > 0 && self.level_time_ms >= ent.nextthink {
                 let _ = respawn_item(ent);
             }
+        }
+    }
+
+    fn step_movers(&mut self) {
+        if self.movers.is_empty() {
+            return;
+        }
+        let alive_bounds: Vec<([f32; 3], [f32; 3])> = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|c| c.in_world && c.team != Team::Spectator && c.ps.stats[STAT_HEALTH] > 0)
+            .map(|c| {
+                (
+                    vector_add(&c.ps.origin, &PLAYER_MINS),
+                    vector_add(&c.ps.origin, &PLAYER_MAXS),
+                )
+            })
+            .collect();
+
+        let now_ms = self.level_time_ms;
+        for mover in &mut self.movers {
+            if !mover.inuse {
+                continue;
+            }
+            let touch_bounds = match mover.classname.as_str() {
+                "func_door" if mover.targetname.is_empty() && !mover.takedamage => {
+                    let abs_min = vector_add(&mover.origin, &mover.mins);
+                    let abs_max = vector_add(&mover.origin, &mover.maxs);
+                    Some((
+                        [abs_min[0] - 60.0, abs_min[1] - 60.0, abs_min[2] - 8.0],
+                        [abs_max[0] + 60.0, abs_max[1] + 60.0, abs_max[2] + 8.0],
+                    ))
+                }
+                "func_plat" if mover.targetname.is_empty() => {
+                    let abs_min = vector_add(&mover.current_origin, &mover.mins);
+                    let abs_max = vector_add(&mover.current_origin, &mover.maxs);
+                    Some((
+                        [abs_min[0] - 4.0, abs_min[1] - 4.0, abs_min[2] - 8.0],
+                        [abs_max[0] + 4.0, abs_max[1] + 4.0, abs_max[2] + 32.0],
+                    ))
+                }
+                _ => None,
+            };
+
+            if let Some((trig_min, trig_max)) = touch_bounds
+                && alive_bounds
+                    .iter()
+                    .any(|(p_min, p_max)| bounds_intersect(p_min, p_max, &trig_min, &trig_max))
+            {
+                match mover.mover_state {
+                    MoverState::Pos1 => {
+                        set_mover_state(mover, MoverState::OneToTwo, now_ms);
+                    }
+                    MoverState::Pos2 if mover.wait > 0.0 => {
+                        mover.nextthink =
+                            now_ms.wrapping_add(f64_to_i32_trunc(f64::from(mover.wait)));
+                    }
+                    MoverState::OneToTwo | MoverState::TwoToOne | MoverState::Pos2 => {}
+                }
+            }
+
+            run_mover_step(mover, now_ms);
+            mover.s.origin = mover.current_origin;
+            mover.s.angles = mover.current_angles;
+        }
+    }
+
+    fn push_mover_and_portal_entities(
+        &self,
+        out: &mut Vec<NativeWorldEntity>,
+        next_ent_num: &mut usize,
+        max_ents: usize,
+    ) {
+        // Inline brush movers (`ET_MOVER`: doors, plats, bobbing, rotating, static, buttons, pendulums).
+        for mover in &self.movers {
+            if *next_ent_num >= max_ents {
+                break;
+            }
+            let ent_num = *next_ent_num;
+            *next_ent_num += 1;
+            if !mover.inuse || (mover.s.e_flags & EF_NODRAW) != 0 {
+                continue;
+            }
+            let mut state = mover.s;
+            state.number = i32::try_from(ent_num).unwrap_or(0);
+            state.e_type = ET_MOVER;
+            state.solid = SOLID_BMODEL;
+            state.origin = mover.current_origin;
+            state.angles = mover.current_angles;
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: mover.mins,
+                maxs: mover.maxs,
+                contents: CONTENTS_SOLID,
+                sv_flags: 0,
+            });
+        }
+
+        // Portal & mirror surfaces (`ET_PORTAL`).
+        for portal in &self.portals {
+            if *next_ent_num >= max_ents {
+                break;
+            }
+            let ent_num = *next_ent_num;
+            *next_ent_num += 1;
+            let mut state = *portal;
+            state.number = i32::try_from(ent_num).unwrap_or(0);
+            state.e_type = ET_PORTAL;
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: [0.0; 3],
+                maxs: [0.0; 3],
+                contents: 0,
+                sv_flags: SVF_PORTAL,
+            });
         }
     }
 
@@ -3931,6 +4087,7 @@ impl ServerGameBackend for NativeGameBackend {
         self.respawn_ready_players(&mut effects);
         self.expire_powerups_and_flags(&mut effects);
         self.respawn_ready_items();
+        self.step_movers();
         self.step_ai_bots(&mut effects);
         self.step_missiles(&mut effects);
         for client in self.slots.iter_mut().flatten() {
@@ -4048,7 +4205,10 @@ impl ServerGameBackend for NativeGameBackend {
         // 3. Active brush triggers (`ET_PUSH_TRIGGER` / `ET_TELEPORT_TRIGGER`).
         self.append_trigger_snapshot_entities(&mut out, max_ents, &mut next_ent_num);
 
-        // 4. Active in-flight missiles.
+        // 4. Inline brush movers (`ET_MOVER`) and portal/mirror surfaces (`ET_PORTAL`).
+        self.push_mover_and_portal_entities(&mut out, &mut next_ent_num, max_ents);
+
+        // 5. Active in-flight missiles.
         for missile in &self.missiles {
             if next_ent_num >= max_ents {
                 break;
@@ -5260,8 +5420,8 @@ impl NativeLocalServer {
             }
             seen[ent.number] = true;
             if let Some(sv_ent) = self.world.entities.get_mut(ent.number) {
-                sv_ent.origin = ent.state.pos.tr_base;
-                sv_ent.angles = ent.state.apos.tr_base;
+                sv_ent.origin = ent.state.origin;
+                sv_ent.angles = ent.state.angles;
                 sv_ent.mins = ent.mins;
                 sv_ent.maxs = ent.maxs;
                 sv_ent.contents = ent.contents;
@@ -6437,6 +6597,209 @@ fn build_map_items(clip_map: &ClipMap, spawned: &[GEntity], prng_seed: &mut i32)
         }
     }
     items
+}
+
+fn parse_inline_brush_model(clip_map: &ClipMap, model: &str) -> Option<(i32, [f32; 3], [f32; 3])> {
+    let rest = model.strip_prefix('*')?;
+    let model_idx = parse_cvar_int(rest);
+    if model_idx <= 0 {
+        return None;
+    }
+    let idx = usize::try_from(model_idx).ok()?;
+    let cmod = clip_map.models.get(idx)?;
+    Some((model_idx, cmod.mins, cmod.maxs))
+}
+
+fn init_func_button(ent: &mut GEntity, vars: &SpawnVars) {
+    if ent.speed == 0.0 {
+        ent.speed = 40.0;
+    }
+    if ent.wait == 0.0 {
+        ent.wait = 1.0;
+    }
+    ent.wait *= 1000.0;
+
+    let (lip, _) = spawn_float(vars, "lip", "4");
+    ent.pos1 = ent.origin;
+    ent.movedir = set_movedir(&mut ent.angles);
+    ent.s.angles = ent.angles;
+
+    let abs_movedir = [
+        ent.movedir[0].abs(),
+        ent.movedir[1].abs(),
+        ent.movedir[2].abs(),
+    ];
+    let size = vector_subtract(&ent.maxs, &ent.mins);
+    let distance = dot_product(&abs_movedir, &size) - lip;
+    ent.pos2 = vector_ma(&ent.pos1, distance, &ent.movedir);
+
+    if ent.health != 0 {
+        ent.takedamage = true;
+    }
+
+    ent.mover_state = MoverState::Pos1;
+    ent.s.e_type = ET_MOVER;
+    ent.current_origin = ent.pos1;
+    ent.s.pos.tr_type = TR_STATIONARY;
+    ent.s.pos.tr_base = ent.pos1;
+    let move_vec = vector_subtract(&ent.pos2, &ent.pos1);
+    let dist = vector_length(&move_vec);
+    ent.s.pos.tr_delta = vector_scale(&move_vec, ent.speed);
+    ent.s.pos.tr_duration = f64_to_i32_trunc(f64::from(dist * 1000.0 / ent.speed)).max(1);
+}
+
+fn init_func_pendulum(ent: &mut GEntity, vars: &SpawnVars) {
+    let (speed, _) = spawn_float(vars, "speed", "30");
+    let (damage, _) = spawn_int(vars, "dmg", "2");
+    let (phase, _) = spawn_float(vars, "phase", "0");
+    ent.speed = speed;
+    ent.damage = damage;
+
+    let length = ent.mins[2].abs().max(8.0);
+    let freq = (DEFAULT_GRAVITY / (3.0 * length)).sqrt() / std::f32::consts::TAU;
+    let duration = f64_to_i32_trunc(1000.0 / f64::from(freq)).max(1);
+
+    ent.mover_state = MoverState::Pos1;
+    ent.s.e_type = ET_MOVER;
+    ent.current_origin = ent.origin;
+    ent.s.pos.tr_type = TR_STATIONARY;
+    ent.s.pos.tr_base = ent.origin;
+    ent.s.pos.tr_duration = duration;
+
+    ent.s.apos.tr_type = TR_SINE;
+    ent.s.apos.tr_base = ent.angles;
+    ent.s.apos.tr_duration = duration;
+    ent.s.apos.tr_time = f64_to_i32_trunc(f64::from(duration) * f64::from(phase));
+    ent.s.apos.tr_delta = [0.0, 0.0, speed];
+    ent.current_angles = ent.angles;
+}
+
+fn parse_mover_entity(clip_map: &ClipMap, vars: &SpawnVars) -> Option<GEntity> {
+    let classname = vars.get("classname")?;
+    let canonical = classname.to_ascii_lowercase();
+    if !matches!(
+        canonical.as_str(),
+        "func_door"
+            | "func_plat"
+            | "func_bobbing"
+            | "func_rotating"
+            | "func_static"
+            | "func_button"
+            | "func_pendulum"
+    ) {
+        return None;
+    }
+
+    let model = vars.get("model")?;
+    let (model_index, mins, maxs) = parse_inline_brush_model(clip_map, model)?;
+    let (origin, _) = spawn_vector(vars, "origin", "0 0 0");
+    let angles = if vars.get("angles").is_some() {
+        spawn_vector(vars, "angles", "0 0 0").0
+    } else {
+        [0.0, spawn_float(vars, "angle", "0").0, 0.0]
+    };
+
+    let mut ent = GEntity {
+        inuse: true,
+        classname: canonical,
+        model: model.to_owned(),
+        origin,
+        angles,
+        mins,
+        maxs,
+        spawnflags: spawn_int(vars, "spawnflags", "0").0,
+        speed: spawn_float(vars, "speed", "0").0,
+        wait: spawn_float(vars, "wait", "0").0,
+        health: spawn_int(vars, "health", "0").0,
+        damage: spawn_int(vars, "dmg", "0").0,
+        target: vars.get("target").unwrap_or("").to_owned(),
+        targetname: vars.get("targetname").unwrap_or("").to_owned(),
+        team: vars.get("team").unwrap_or("").to_owned(),
+        current_origin: origin,
+        current_angles: angles,
+        ..GEntity::default()
+    };
+    ent.s.origin = origin;
+    ent.s.angles = angles;
+    ent.s.pos.tr_base = origin;
+    ent.s.apos.tr_base = angles;
+
+    match ent.classname.as_str() {
+        "func_door" => {
+            init_func_door(&mut ent, vars);
+            ent.s.apos.tr_base = ent.angles;
+            ent.current_angles = ent.angles;
+        }
+        "func_plat" => {
+            init_func_plat(&mut ent, vars);
+            ent.s.apos.tr_base = ent.angles;
+            ent.current_angles = ent.angles;
+        }
+        "func_bobbing" => {
+            init_func_bobbing(&mut ent, vars);
+        }
+        "func_rotating" => {
+            init_func_rotating(&mut ent);
+        }
+        "func_static" => {
+            ent.s.e_type = ET_MOVER;
+            ent.s.pos.tr_type = TR_STATIONARY;
+            ent.s.pos.tr_base = ent.origin;
+            ent.current_origin = ent.origin;
+        }
+        "func_button" => {
+            init_func_button(&mut ent, vars);
+            ent.s.apos.tr_base = ent.angles;
+            ent.current_angles = ent.angles;
+        }
+        "func_pendulum" => {
+            init_func_pendulum(&mut ent, vars);
+        }
+        _ => return None,
+    }
+
+    ent.s.e_type = ET_MOVER;
+    ent.s.modelindex = model_index;
+    ent.s.solid = SOLID_BMODEL;
+    ent.s.origin = ent.current_origin;
+    ent.s.angles = ent.current_angles;
+    Some(ent)
+}
+
+fn build_map_movers(clip_map: &ClipMap, raw_vars: &[SpawnVars]) -> Vec<GEntity> {
+    raw_vars
+        .iter()
+        .filter_map(|vars| parse_mover_entity(clip_map, vars))
+        .collect()
+}
+
+fn portal_spec_to_entity_state(spec: PortalSurfaceSpec) -> EntityState {
+    let mut state = EntityState {
+        e_type: ET_PORTAL,
+        origin: spec.origin,
+        origin2: spec.camera_origin,
+        angles: spec.camera_angles,
+        frame: f64_to_i32_trunc(f64::from(spec.roll_speed)),
+        powerups: i32::from(spec.sway_enabled),
+        client_num: f64_to_i32_trunc(f64::from(spec.camera_angles[2]) / 360.0 * 256.0),
+        ..EntityState::default()
+    };
+    state.pos.tr_type = TR_STATIONARY;
+    state.pos.tr_base = spec.origin;
+    state.apos.tr_type = TR_STATIONARY;
+    state.apos.tr_base = spec.camera_angles;
+    if !spec.is_mirror() {
+        let (forward, _, _) = angle_vectors(&spec.camera_angles);
+        state.event_parm = dir_to_byte(Some(&forward));
+    }
+    state
+}
+
+fn build_map_portals(raw_vars: &[SpawnVars]) -> Vec<EntityState> {
+    resolve_portal_surfaces(raw_vars)
+        .into_iter()
+        .map(portal_spec_to_entity_state)
+        .collect()
 }
 
 fn build_items_configstring(items: &[GEntity]) -> String {

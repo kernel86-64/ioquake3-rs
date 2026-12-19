@@ -302,6 +302,16 @@ pub(crate) enum MpFreelook {
     Disabled,
 }
 
+/// Whether the local player is currently holding `+zoom` (`CG_ZoomDown_f` / `CG_ZoomUp_f`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MpZoomState {
+    /// Normal unzoomed field of view (`-zoom`).
+    #[default]
+    Normal,
+    /// Zoomed in toward `cg_zoomfov` (`+zoom`).
+    Zoomed,
+}
+
 /// Live networking and prediction cvar snapshot synchronized into [`MpWorldClient`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MpNetCvars {
@@ -726,6 +736,24 @@ impl MpWorldClient {
         let h = height.max(1);
         self.cgame.view_config.screen_width = w;
         self.cgame.view_config.screen_height = h;
+    }
+
+    /// Synchronize `+zoom` / `-zoom` state and `cg_zoomfov` into the embedded
+    /// [`CgRuntime`] (`CG_ZoomDown_f` / `CG_ZoomUp_f`).
+    ///
+    /// Transitions smoothly over `ZOOM_TIME` (150 ms) in the synchronized server clock domain
+    /// when `state` changes, without resetting the transition timer on held frames.
+    pub(crate) fn set_zoom(&mut self, state: MpZoomState, zoom_fov: f32, now_ms: i32) {
+        if zoom_fov.is_finite() && zoom_fov > 0.0 {
+            self.cgame.view_config.zoom_fov = zoom_fov.clamp(1.0, 160.0);
+        }
+        let zoom_time_ms = self.server_time_ms(now_ms);
+        let mut zoom = self.cgame.view_config.zoom_state;
+        match state {
+            MpZoomState::Zoomed => zoom.zoom_down(zoom_time_ms),
+            MpZoomState::Normal => zoom.zoom_up(zoom_time_ms),
+        }
+        self.cgame.set_zoom_state(zoom);
     }
 
     /// Poll incoming UDP packets at `now_ms`, track handshake attempt progress,
@@ -4329,5 +4357,123 @@ mod tests {
 
         drive_c_ioq3ded_kill_and_respawn(&mut client, start_wall, initial_spawn_count);
         client.disconnect();
+    }
+
+    #[test]
+    fn set_zoom_smoothly_transitions_fov_to_zoomfov_and_back() {
+        use super::{CS_SERVERINFO, MpZoomState};
+
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind dummy server");
+        let server_addr = server_sock.local_addr().expect("dummy addr");
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            1_000,
+        )
+        .expect("connect");
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let cfg = MpWorldConfig {
+            screen_width: 640,
+            screen_height: 480,
+            fov: 90.0,
+            ..MpWorldConfig::default()
+        };
+        let mut client = MpWorldClient::new(session, cfg, &mut renderer);
+        let clip = ClipMap::default();
+        let mut pred = noop_predictor;
+
+        // Seed an active cgame snapshot so draw_active_frame evaluates calc_view_values.
+        let mut gs = ioq3_cgame::cg_public::CgameGameState::default();
+        let _ = gs.set_configstring(CS_SERVERINFO, r"\mapname\q3dm1\g_gametype\0");
+        client.cgame.ingest_gamestate(&gs);
+
+        let mut ps = PlayerState::default();
+        ps.stats[STAT_HEALTH] = 100;
+        ps.viewheight = 26;
+        client
+            .cgame
+            .ingest_parsed_snapshot(ioq3_cgame::cg_public::CgameSnapshot {
+                server_time: 1_000,
+                ps,
+                ..ioq3_cgame::cg_public::CgameSnapshot::default()
+            });
+        // Feed a future snapshot at t=2_000 so snapshot timeline advances cleanly through 1000..=1600.
+        client
+            .cgame
+            .ingest_parsed_snapshot(ioq3_cgame::cg_public::CgameSnapshot {
+                server_time: 2_000,
+                ps,
+                ..ioq3_cgame::cg_public::CgameSnapshot::default()
+            });
+
+        let mut render_fov = |cl: &mut MpWorldClient, t: i32, r: &mut Q3Renderer<MockGl>| -> f32 {
+            r.begin_frame(StereoFrame::Center);
+            let _ = cl.render_world(t, &[], &clip, &mut pred, r);
+            let _ = r.end_frame();
+            cl.cgame
+                .last_refdef
+                .as_ref()
+                .expect("render_world must populate last_refdef")
+                .fov_x
+        };
+
+        // Baseline unzoomed FOV on 4:3 (640x480) = 90.0 degrees.
+        client.set_zoom(MpZoomState::Normal, 22.5, 1_000);
+        let base_fov = render_fov(&mut client, 1_000, &mut renderer);
+        assert!(
+            (base_fov - 90.0).abs() < 0.1,
+            "baseline FOV should be ~90.0 deg, got {base_fov}"
+        );
+
+        // Press +zoom at t = 1000 ms (cg_zoomfov = 22.5).
+        client.set_zoom(MpZoomState::Zoomed, 22.5, 1_000);
+
+        // Mid-transition at t = 1075 ms (half of ZOOM_TIME = 150 ms):
+        // holding +zoom must not restart the zoom timer.
+        client.set_zoom(MpZoomState::Zoomed, 22.5, 1_075);
+        let mid_in_fov = render_fov(&mut client, 1_075, &mut renderer);
+        assert!(
+            mid_in_fov < base_fov - 10.0 && mid_in_fov > 22.5 + 10.0,
+            "mid zoom-in FOV at +75ms must interpolate smoothly between 90 and 22.5, got {mid_in_fov}"
+        );
+
+        // Fully zoomed at t = 1200 ms (>= 150 ms elapsed).
+        client.set_zoom(MpZoomState::Zoomed, 22.5, 1_200);
+        let full_zoom_fov = render_fov(&mut client, 1_200, &mut renderer);
+        assert!(
+            (full_zoom_fov - 22.5).abs() < 0.1,
+            "fully zoomed FOV should reach cg_zoomfov (22.5), got {full_zoom_fov}"
+        );
+        assert!(
+            client.cgame.view.zoom_sensitivity < 0.5,
+            "zoomed mouse sensitivity should scale down, got {}",
+            client.cgame.view.zoom_sensitivity
+        );
+
+        // Release -zoom at t = 1200 ms.
+        client.set_zoom(MpZoomState::Normal, 22.5, 1_200);
+
+        // Mid zoom-out at t = 1275 ms (+75 ms after release).
+        client.set_zoom(MpZoomState::Normal, 22.5, 1_275);
+        let mid_out_fov = render_fov(&mut client, 1_275, &mut renderer);
+        assert!(
+            mid_out_fov > full_zoom_fov + 10.0 && mid_out_fov < base_fov - 10.0,
+            "mid zoom-out FOV at +75ms must interpolate smoothly back toward 90, got {mid_out_fov}"
+        );
+
+        // Fully unzoomed at t = 1400 ms (>= 150 ms elapsed).
+        client.set_zoom(MpZoomState::Normal, 22.5, 1_400);
+        let restored_fov = render_fov(&mut client, 1_400, &mut renderer);
+        assert!(
+            (restored_fov - 90.0).abs() < 0.1,
+            "restored FOV after -zoom should return to ~90.0 deg, got {restored_fov}"
+        );
+        assert!(
+            (client.cgame.view.zoom_sensitivity - 1.0).abs() < 1.0e-5,
+            "unzoomed mouse sensitivity should return to 1.0, got {}",
+            client.cgame.view.zoom_sensitivity
+        );
     }
 }

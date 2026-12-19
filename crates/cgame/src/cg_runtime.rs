@@ -34,7 +34,7 @@ use crate::cg_draw::{
     AspectMode, CgHudMedia, GameType, HudDrawConfig, HudDrawStats, HudToggle, PlayerHudData,
     SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
 };
-use crate::cg_effects::PlayerFeedbackState;
+use crate::cg_effects::{FeedbackSound, PlayerFeedbackState};
 use crate::cg_ents::{PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN};
 use crate::cg_localents::{
     ExplosionKind, ExplosionParams, LocalEntityEvent, LocalEntityFlags, LocalEntityPool,
@@ -1326,6 +1326,17 @@ impl CgRuntime {
                     ps_ev.parm,
                     effective_time,
                 );
+                dispatched += 1;
+            }
+        }
+
+        for &sound in &ps_transition.sounds {
+            if matches!(sound, FeedbackSound::HitBeep | FeedbackSound::HitTeam) {
+                self.last_effects.push(CgameEffect::PlaySound {
+                    path: sound.sound_path(),
+                    origin: predicted_ps.origin,
+                    entity_num: predicted_ps.client_num,
+                });
                 dispatched += 1;
             }
         }

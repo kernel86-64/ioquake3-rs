@@ -1340,3 +1340,96 @@ fn multiplayer_local_and_remote_fall_and_footstep_events_emit_play_sound() {
         runtime.last_effects
     );
 }
+
+#[test]
+fn pers_hits_increment_emits_hit_feedback_sound_once_per_hit() {
+    use ioq3_cgame::cg_effects::PERS_HITS;
+
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+
+    let mut predictor = NoOpPredictor;
+
+    // Frame 1: establish initial snapshot with PERS_HITS == 0.
+    let ps1 = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0);
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps: ps1,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+    assert!(
+        !runtime.last_effects.iter().any(|eff| matches!(
+            eff,
+            CgameEffect::PlaySound {
+                path: "sound/feedback/hit.wav",
+                ..
+            }
+        )),
+        "initial frame with PERS_HITS == 0 must not emit hit.wav"
+    );
+
+    // Frame 2: server reports enemy hit (PERS_HITS: 0 -> 1).
+    let mut ps2 = make_player_state(0, 1050, [0.0, 0.0, 24.0], 100, 0);
+    ps2.persistant[PERS_HITS] = 1;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1050,
+        ps: ps2,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1050, &[], None, &mut predictor, &mut renderer);
+    let hit_count = runtime
+        .last_effects
+        .iter()
+        .filter(|eff| {
+            matches!(
+                eff,
+                CgameEffect::PlaySound {
+                    path: "sound/feedback/hit.wav",
+                    entity_num: 0,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        hit_count, 1,
+        "PERS_HITS increment must emit sound/feedback/hit.wav exactly once, got {:?}",
+        runtime.last_effects
+    );
+
+    // Frame 3: steady frame with PERS_HITS unchanged at 1 -> must NOT replay hit.wav.
+    let _ = runtime.draw_active_frame(1070, &[], None, &mut predictor, &mut renderer);
+    assert!(
+        !runtime.last_effects.iter().any(|eff| matches!(
+            eff,
+            CgameEffect::PlaySound {
+                path: "sound/feedback/hit.wav",
+                ..
+            }
+        )),
+        "unchanged PERS_HITS must not replay sound/feedback/hit.wav"
+    );
+
+    // Frame 4: friendly fire hit decreases PERS_HITS (1 -> 0) -> emits hit_teammate.wav.
+    let ps4 = make_player_state(0, 1100, [0.0, 0.0, 24.0], 100, 0);
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1100,
+        ps: ps4,
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1100, &[], None, &mut predictor, &mut renderer);
+    assert!(
+        runtime.last_effects.iter().any(|eff| matches!(
+            eff,
+            CgameEffect::PlaySound {
+                path: "sound/feedback/hit_teammate.wav",
+                entity_num: 0,
+                ..
+            }
+        )),
+        "decreased PERS_HITS must emit sound/feedback/hit_teammate.wav, got {:?}",
+        runtime.last_effects
+    );
+}
