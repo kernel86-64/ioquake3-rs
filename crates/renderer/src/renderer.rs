@@ -996,12 +996,12 @@ impl<G: GlApi> Q3Renderer<G> {
                     px[3] = color_u8[3];
                 }
             }
+            // Preserve each stage's parsed blend bits (matching `RB_StretchPic` / `RB_IterateStagesGeneric`):
+            // implicit `LIGHTMAP_2D` shaders already carry `SRC_ALPHA | ONE_MINUS_SRC_ALPHA`,
+            // while explicit opaque 2D shaders (e.g., `console` stage 0 with `blendFunc GL_ONE GL_ZERO`,
+            // `menuback`) intentionally leave blend bits 0 so `GL_BLEND` is disabled and non-255
+            // texture alpha channels (such as `gfx/misc/console01.tga`) do not bleed through.
             let state_bits = (stage.state_bits | GLS_DEPTHTEST_DISABLE) & !GLS_DEPTHMASK_TRUE;
-            let state_bits = if (state_bits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS)) == 0 {
-                state_bits | GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA
-            } else {
-                state_bits
-            };
             self.gl.draw_single_stage(
                 state_bits,
                 CullType::TwoSided,
@@ -1476,7 +1476,11 @@ impl<G: GlApi> Q3Renderer<G> {
                                 .as_ref()
                                 .and_then(|sk| sk.shader_for_surface(&surf.name))
                             {
-                                self.register_shader(skin_shader)
+                                self.register_shader_internal(
+                                    skin_shader,
+                                    LIGHTMAP_NONE,
+                                    MipMode::MipMap,
+                                )
                             } else {
                                 surface_shaders
                                     .get(surf_idx)
@@ -2191,7 +2195,7 @@ impl<G: GlApi> RefExport for Q3Renderer<G> {
     }
 
     fn register_shader(&mut self, name: &str) -> QHandle {
-        self.register_shader_internal(name, LIGHTMAP_NONE, MipMode::MipMap)
+        self.register_shader_internal(name, LIGHTMAP_2D, MipMode::MipMap)
     }
 
     fn register_shader_no_mip(&mut self, name: &str) -> QHandle {

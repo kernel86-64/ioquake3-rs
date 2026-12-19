@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
 use ioq3_qcommon::q_math::angle_vectors;
-use ioq3_renderer::gl_state::{GlCall, MipmapFilter, MockGl, TextureWrapMode};
+use ioq3_renderer::gl_state::{
+    GL_BLEND, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GlCall, MipmapFilter, MockGl,
+    TextureWrapMode,
+};
 use ioq3_renderer::image_proc::RgbaImageData;
 use ioq3_renderer::{
     MemoryAssets, PolyVert, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_DEPTHHACK, RefDef, RefEntity,
@@ -853,4 +856,95 @@ fn real_pak0_tracer_poly_and_lightning_render_bright_additive_geometry() {
         c,
         GlCall::DrawArraysStage { xyz, indices, .. } if xyz.len() == 16 && indices.len() == 24
     )));
+}
+
+#[test]
+fn stretch_pic_console_shader_stage0_disables_blend_for_opaque_backdrop() {
+    // Authentic `scripts/gfx.shader` `console` definition: stage 0 uses `blendFunc GL_ONE GL_ZERO`
+    // (opaque, ignoring `console01.tga`'s non-255 alpha channel) and stage 1 uses `blendFunc add`.
+    let mut assets = MemoryAssets::new();
+    assets.insert(
+        "gfx/misc/console01.tga",
+        encode_uncompressed_tga_rgba(8, 8, [64, 48, 32, 200]),
+    );
+    assets.insert(
+        "gfx/misc/console02.tga",
+        encode_uncompressed_tga_rgba(8, 8, [120, 40, 20, 255]),
+    );
+    assets.insert(
+        "gfx/2d/implicit_icon.tga",
+        encode_uncompressed_tga_rgba(8, 8, [255, 255, 255, 128]),
+    );
+
+    let mut shaders = ioq3_renderer::shader::ShaderRegistry::new();
+    shaders.load_shader_text(
+        "scripts/gfx.shader",
+        r"
+        console
+        {
+            nopicmip
+            nomipmaps
+            {
+                map gfx/misc/console01.tga
+                blendFunc GL_ONE GL_ZERO
+                tcMod scroll .02 0
+                tcmod scale 2 1
+            }
+            {
+                map gfx/misc/console02.tga
+                blendFunc add
+                tcMod turb 0 .1 0 .1
+                tcMod scale 2 1
+                tcmod scroll 0.2 .1
+            }
+        }
+        ",
+    );
+
+    let mut renderer = Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(assets), 640, 480);
+    let console_shader = renderer.register_shader_no_mip("console");
+    let implicit_icon = renderer.register_shader_no_mip("gfx/2d/implicit_icon");
+    assert!(console_shader.is_valid());
+    assert!(implicit_icon.is_valid());
+
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.set_color(Some([1.0, 1.0, 1.0, 1.0]));
+    renderer.draw_stretch_pic(0.0, 0.0, 640.0, 240.0, 0.0, 0.0, 1.0, 1.0, console_shader);
+    renderer.draw_stretch_pic(16.0, 16.0, 32.0, 32.0, 0.0, 0.0, 1.0, 1.0, implicit_icon);
+    let _ = renderer.end_frame();
+
+    let calls = renderer.gl_state().gl().calls();
+    let mut blend_enabled = false;
+    let mut blend_func = (0_u32, 0_u32);
+    let mut draw_states = Vec::new();
+    for call in calls {
+        match *call {
+            GlCall::Enable(GL_BLEND) => blend_enabled = true,
+            GlCall::Disable(GL_BLEND) => blend_enabled = false,
+            GlCall::BlendFunc { src, dst } => blend_func = (src, dst),
+            GlCall::DrawArraysStage { .. } => draw_states.push((blend_enabled, blend_func)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        draw_states.len(),
+        3,
+        "expected 2 console stages + 1 implicit 2D icon stage, got {draw_states:?}"
+    );
+    assert!(
+        !draw_states[0].0,
+        "console stage 0 (`blendFunc GL_ONE GL_ZERO`) must disable GL_BLEND so console01.tga renders 100% opaque"
+    );
+    assert!(
+        draw_states[1].0 && draw_states[1].1 == (GL_ONE, GL_ONE),
+        "console stage 1 (`blendFunc add`) must enable additive (GL_ONE, GL_ONE) blending, got {:?}",
+        draw_states[1]
+    );
+    assert!(
+        draw_states[2].0 && draw_states[2].1 == (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA),
+        "implicit LIGHTMAP_2D shader must keep standard (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA) blending, got {:?}",
+        draw_states[2]
+    );
 }

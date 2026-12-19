@@ -1383,9 +1383,16 @@ impl ClientSubsystems {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum NotifyVisibility {
-    Show,
-    Hide,
+enum ConsoleLayerMode {
+    /// Active gameplay (`CA_ACTIVE`, no UI catcher): drop-down console uses
+    /// `console.display_frac()` and closed console renders floating notify lines.
+    ActiveGameplay,
+    /// UI or connecting screen is active: drop-down console uses `console.display_frac()`
+    /// when open; notify lines are suppressed.
+    OverlayOnly,
+    /// Disconnected without UI catcher (`CA_DISCONNECTED`, `!(catcher & KEYCATCH_UI)`):
+    /// renders the solid console full-screen (`frac = 1.0`), matching `Con_DrawConsole`.
+    DisconnectedFullscreen,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -3036,7 +3043,7 @@ fn draw_colored_glyphs<R: RefExport>(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "console overlay renderer draws backdrop, separator, scrollback, prompt, cursor, and notify toast"
+    reason = "console overlay renderer draws solid console backdrop, separator, scrollback, prompt, cursor, and notify lines"
 )]
 fn draw_console_layer<R: RefExport>(
     renderer: &mut R,
@@ -3047,18 +3054,24 @@ fn draw_console_layer<R: RefExport>(
     width: i32,
     height: i32,
     now_ms: u32,
-    notify_mode: NotifyVisibility,
+    layer_mode: ConsoleLayerMode,
 ) {
+    const MAX_NOTIFY_LINES: usize = 4;
+
     let scale = console.cvar_float("con_scale").clamp(1.0, 4.0);
     let char_w = SMALLCHAR_WIDTH * scale;
     let char_h = SMALLCHAR_HEIGHT * scale;
     let width_f = int_to_f32(width);
-    let frac = console.display_frac();
+    let frac = match layer_mode {
+        ConsoleLayerMode::DisconnectedFullscreen => 1.0,
+        ConsoleLayerMode::ActiveGameplay | ConsoleLayerMode::OverlayOnly => console.display_frac(),
+    };
     if frac > 0.0 {
         let lines_px = frac_to_px(frac, height);
         if lines_px > 0 {
             let lines_f = int_to_f32(lines_px);
-            renderer.set_color(Some([1.0, 1.0, 1.0, 0.94]));
+            // Authentic `Con_DrawSolidConsole`: opaque `console` shader (`[1, 1, 1, 1]`).
+            renderer.set_color(Some([1.0, 1.0, 1.0, 1.0]));
             renderer.draw_stretch_pic(
                 0.0,
                 0.0,
@@ -3159,28 +3172,17 @@ fn draw_console_layer<R: RefExport>(
             return;
         }
     }
-    if !console.is_open() && notify_mode == NotifyVisibility::Show {
-        let notify = console.notify_lines(now_ms, 8);
+    // Authentic `Con_DrawNotify`: floating colored glyphs at top-left (`x = char_w, y = 0`),
+    // up to 4 lines, with ZERO background rectangle behind them.
+    if !console.is_open() && layer_mode == ConsoleLayerMode::ActiveGameplay {
+        let notify = console.notify_lines(now_ms, MAX_NOTIFY_LINES);
         if !notify.is_empty() {
-            let rows = notify.len();
-            renderer.set_color(Some([0.0, 0.0, 0.0, 0.35]));
-            renderer.draw_stretch_pic(
-                0.0,
-                0.0,
-                width_f,
-                usize_to_f32(rows) * char_h + 8.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                white_shader,
-            );
             for (index, line) in notify.iter().enumerate() {
                 draw_colored_glyphs(
                     renderer,
                     line,
                     char_w,
-                    4.0 + usize_to_f32(index) * char_h,
+                    usize_to_f32(index) * char_h,
                     char_w,
                     char_h,
                     font_shader,
@@ -7080,6 +7082,17 @@ pub(crate) fn run_window(
             }
         }
 
+        let console_layer_mode = match conn_state {
+            ClientConnState::Disconnected if !ui_fullscreen && !ui_captures_input => {
+                ConsoleLayerMode::DisconnectedFullscreen
+            }
+            ClientConnState::Active if !ui_fullscreen && !ui_captures_input => {
+                ConsoleLayerMode::ActiveGameplay
+            }
+            ClientConnState::Disconnected
+            | ClientConnState::Connecting
+            | ClientConnState::Active => ConsoleLayerMode::OverlayOnly,
+        };
         draw_console_layer(
             &mut renderer,
             &console,
@@ -7089,11 +7102,7 @@ pub(crate) fn run_window(
             video.width,
             video.height,
             now,
-            if ui_fullscreen || conn_state == ClientConnState::Disconnected {
-                NotifyVisibility::Hide
-            } else {
-                NotifyVisibility::Show
-            },
+            console_layer_mode,
         );
 
         let _ = renderer.end_frame();
@@ -7263,10 +7272,22 @@ mod tests {
         assert_eq!(q3_mouse_key(9), None);
     }
 
-    #[derive(Default)]
     struct RecordingUiRenderer {
         shaders: Vec<String>,
         pics: Vec<(f32, f32, f32, f32, QHandle)>,
+        pic_colors: Vec<[f32; 4]>,
+        current_color: [f32; 4],
+    }
+
+    impl Default for RecordingUiRenderer {
+        fn default() -> Self {
+            Self {
+                shaders: Vec::new(),
+                pics: Vec::new(),
+                pic_colors: Vec::new(),
+                current_color: [1.0, 1.0, 1.0, 1.0],
+            }
+        }
     }
 
     impl RecordingUiRenderer {
@@ -7330,7 +7351,9 @@ mod tests {
         fn add_additive_light_to_scene(&mut self, _org: [f32; 3], _intensity: f32, _rgb: [f32; 3]) {
         }
         fn render_scene(&mut self, _refdef: &RefDef) {}
-        fn set_color(&mut self, _rgba: Option<[f32; 4]>) {}
+        fn set_color(&mut self, rgba: Option<[f32; 4]>) {
+            self.current_color = rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        }
         fn draw_stretch_pic(
             &mut self,
             x: f32,
@@ -7344,6 +7367,7 @@ mod tests {
             shader: QHandle,
         ) {
             self.pics.push((x, y, w, h, shader));
+            self.pic_colors.push(self.current_color);
         }
         fn begin_frame(&mut self, _stereo_frame: StereoFrame) {}
         fn end_frame(&mut self) -> (i32, i32) {
@@ -9441,6 +9465,173 @@ mod tests {
             console.cvar_int("r_fullscreen"),
             0,
             "explicit CLI windowed startup must sync r_fullscreen=0 so frame 1 stays windowed"
+        );
+    }
+
+    #[test]
+    fn draw_console_notify_emits_zero_backdrop_quad_and_draws_at_top_left() {
+        let mut renderer = RecordingUiRenderer::default();
+        let console_shader = renderer.register_shader_no_mip("console");
+        let font_shader = renderer.register_shader_no_mip("gfx/2d/bigchars");
+        let white_shader = renderer.register_shader_no_mip("white");
+
+        let mut console = ConsoleState::new();
+        console.update(1000, 0.0);
+        console.print("LineOne\n");
+        console.print("LineTwo\n");
+
+        draw_console_layer(
+            &mut renderer,
+            &console,
+            console_shader,
+            font_shader,
+            white_shader,
+            640,
+            480,
+            1500,
+            ConsoleLayerMode::ActiveGameplay,
+        );
+
+        assert!(
+            !renderer.pics.is_empty(),
+            "notify lines must emit floating font glyph quads"
+        );
+        assert!(
+            renderer.pics.iter().all(|pic| pic.4 == font_shader),
+            "Con_DrawNotify must emit ONLY font glyph quads — ZERO white_shader backdrop rectangle"
+        );
+        assert!(
+            !renderer.pics.iter().any(|pic| pic.4 == white_shader),
+            "Con_DrawNotify must never draw a semi-transparent white_shader strip behind notify text"
+        );
+        assert!(
+            !renderer.pics.iter().any(|pic| pic.4 == console_shader),
+            "closed console notify overlay must not draw console_shader"
+        );
+        // Authentic `Con_DrawNotify`: starts at `x = SMALLCHAR_WIDTH (8.0), y = 0.0`.
+        let first = renderer.pics[0];
+        assert!(
+            (first.0 - SMALLCHAR_WIDTH).abs() < 1e-3 && first.1.abs() < 1e-3,
+            "first notify glyph must start at (8.0, 0.0), got ({}, {})",
+            first.0,
+            first.1
+        );
+
+        // Notify lines must be suppressed in OverlayOnly mode (e.g., UI menu / connecting).
+        let mut suppressed = RecordingUiRenderer::default();
+        let cs = suppressed.register_shader_no_mip("console");
+        let fs = suppressed.register_shader_no_mip("gfx/2d/bigchars");
+        let ws = suppressed.register_shader_no_mip("white");
+        draw_console_layer(
+            &mut suppressed,
+            &console,
+            cs,
+            fs,
+            ws,
+            640,
+            480,
+            1500,
+            ConsoleLayerMode::OverlayOnly,
+        );
+        assert!(
+            suppressed.pics.is_empty(),
+            "OverlayOnly mode with closed console must suppress notify lines"
+        );
+    }
+
+    #[test]
+    fn draw_solid_console_is_fully_opaque_half_screen_in_game_and_full_screen_when_disconnected() {
+        let mut renderer = RecordingUiRenderer::default();
+        let console_shader = renderer.register_shader_no_mip("console");
+        let font_shader = renderer.register_shader_no_mip("gfx/2d/bigchars");
+        let white_shader = renderer.register_shader_no_mip("white");
+
+        let mut console = ConsoleState::new();
+        console.open();
+        console.update(1000, 1000.0);
+
+        draw_console_layer(
+            &mut renderer,
+            &console,
+            console_shader,
+            font_shader,
+            white_shader,
+            640,
+            480,
+            1000,
+            ConsoleLayerMode::ActiveGameplay,
+        );
+
+        let console_bg_idx = renderer
+            .pics
+            .iter()
+            .position(|pic| pic.4 == console_shader)
+            .expect("open solid console must draw console_shader backdrop");
+        let bg_pic = renderer.pics[console_bg_idx];
+        let bg_color = renderer.pic_colors[console_bg_idx];
+        assert_eq!(
+            bg_color,
+            [1.0, 1.0, 1.0, 1.0],
+            "Con_DrawSolidConsole must draw console_shader at full opacity (alpha == 1.0)"
+        );
+        assert!(
+            (bg_pic.2 - 640.0).abs() < 1e-3 && (bg_pic.3 - 240.0).abs() < 1e-3,
+            "in-game open console must cover top half-screen (640x240), got {}x{}",
+            bg_pic.2,
+            bg_pic.3
+        );
+
+        // Authentic 2px red separator bar directly after console background.
+        let red_bar_idx = renderer
+            .pics
+            .iter()
+            .enumerate()
+            .find_map(|(i, pic)| {
+                (pic.4 == white_shader
+                    && (pic.2 - 640.0).abs() < 1e-3
+                    && (pic.3 - 2.0).abs() < 1e-3)
+                    .then_some(i)
+            })
+            .expect("open solid console must draw 2px red separator bar");
+        assert_eq!(
+            renderer.pic_colors[red_bar_idx],
+            [1.0, 0.0, 0.0, 1.0],
+            "console bottom separator bar must be solid red [1, 0, 0, 1]"
+        );
+
+        // Disconnected without UI catcher (`CA_DISCONNECTED`): full-screen solid console (`frac = 1.0`).
+        let mut disc_renderer = RecordingUiRenderer::default();
+        let d_console = disc_renderer.register_shader_no_mip("console");
+        let d_font = disc_renderer.register_shader_no_mip("gfx/2d/bigchars");
+        let d_white = disc_renderer.register_shader_no_mip("white");
+        let closed_console = ConsoleState::new();
+        draw_console_layer(
+            &mut disc_renderer,
+            &closed_console,
+            d_console,
+            d_font,
+            d_white,
+            640,
+            480,
+            1000,
+            ConsoleLayerMode::DisconnectedFullscreen,
+        );
+        let d_bg_idx = disc_renderer
+            .pics
+            .iter()
+            .position(|pic| pic.4 == d_console)
+            .expect("DisconnectedFullscreen must draw full-screen console_shader");
+        assert_eq!(
+            disc_renderer.pic_colors[d_bg_idx],
+            [1.0, 1.0, 1.0, 1.0],
+            "DisconnectedFullscreen console_shader must be fully opaque"
+        );
+        assert!(
+            (disc_renderer.pics[d_bg_idx].2 - 640.0).abs() < 1e-3
+                && (disc_renderer.pics[d_bg_idx].3 - 480.0).abs() < 1e-3,
+            "DisconnectedFullscreen console must cover full screen (640x480), got {}x{}",
+            disc_renderer.pics[d_bg_idx].2,
+            disc_renderer.pics[d_bg_idx].3
         );
     }
 }
