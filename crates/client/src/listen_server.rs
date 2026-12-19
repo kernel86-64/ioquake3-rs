@@ -129,13 +129,6 @@ impl ListenServerConfig {
             DEFAULT_SV_FPS
         };
 
-        let effective_cheats =
-            if allow_cheats == CheatPolicy::Enabled || console.cvar_int("sv_cheats") != 0 {
-                CheatPolicy::Enabled
-            } else {
-                CheatPolicy::Disabled
-            };
-
         let password = normalize_optional_secret(&console.cvar_string("g_password"));
         let rcon_password = normalize_optional_secret(&console.cvar_string("rconPassword"));
         let fs_game = console.cvar_string("fs_game").trim().to_owned();
@@ -153,7 +146,7 @@ impl ListenServerConfig {
             time_limit_minutes,
             capture_limit,
             sv_fps,
-            allow_cheats: effective_cheats,
+            allow_cheats,
             // Native listen server does not ship a pure pak checksum manifest; keep
             // `sv_pure 0` so vanilla Quake III 1.32c LAN clients are never kicked
             // for unpure paks when joining.
@@ -666,6 +659,7 @@ mod tests {
 
         let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
         cfg.base_port = 0; // ephemeral port for deterministic parallel test runs
+        assert_eq!(cfg.allow_cheats, CheatPolicy::Disabled);
         assert!(
             cfg.host_player_name.is_none(),
             "from_console must not register a fake local_host shadow entry"

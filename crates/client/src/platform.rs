@@ -1746,6 +1746,7 @@ impl ClientSubsystems {
     ) {
         // Release any previous listen socket before probing so port 27960 is reused.
         self.listen_server = None;
+        console.set_cvar_external("sv_cheats", allow_cheats.as_cvar_str());
         let cfg = ListenServerConfig::from_console(console, allow_cheats);
         match ListenServer::start(&map_world.map_name, &map_world.bsp_bytes, &cfg) {
             Ok(listen) => {
@@ -6323,6 +6324,15 @@ fn finalize_mp_gamestate_load(
         mp.send_reliable_command(&cp_cmd);
         console.print("Sent pure server checksums (cp).\n");
     }
+    let server_cheats_enabled = usize::try_from(CS_SYSTEMINFO)
+        .ok()
+        .and_then(|idx| mp.cgame().configstrings.get(idx))
+        .and_then(|sys| {
+            ioq3_qcommon::q_shared::info_value_for_key(sys.as_bytes(), b"sv_cheats").ok()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|val| val.trim().parse::<i32>().unwrap_or(0) != 0);
+    console.set_cvar_external("sv_cheats", if server_cheats_enabled { "1" } else { "0" });
     if !gs.map_name.is_empty() {
         let already_loaded_for_host = server_origin == MpServerOrigin::LocalListenServer
             && map_world.map_name.eq_ignore_ascii_case(&gs.map_name);
