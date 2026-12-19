@@ -12,7 +12,7 @@ pub mod cg_snapshot;
 pub mod cg_view;
 pub mod cg_vm;
 pub mod cg_weapons;
-pub mod cin;
+pub use ioq3_qcommon::roq as cin;
 pub mod cl_avi;
 pub mod cl_demo_rec;
 pub mod cl_input;

@@ -48,6 +48,7 @@ use crate::types::{
     RDF_HYPERSPACE, RDF_NOWORLDMODEL, REFENTITYNUM_WORLD, RF_DEPTHHACK, RF_FIRST_PERSON,
     RF_THIRD_PERSON, RefDef, RefEntity, RefEntityType, RefExport, StereoFrame,
 };
+use crate::video_map_player::VideoMapPlayer;
 use crate::world::{RenderWorld, VisibleSurface, WorldError, WorldSurface};
 
 const DEFAULT_ZNEAR: f32 = 4.0;
@@ -313,6 +314,7 @@ pub struct Q3Renderer<G: GlApi> {
     dlight_tex_id: u32,
     fog_tex_id: u32,
     cinematic_tex: VideoMapTexture,
+    video_maps: VideoMapPlayer,
     draw_color_2d: [f32; 4],
     map_overbright_bits: u8,
     overbright_bits: u8,
@@ -336,6 +338,7 @@ impl<G: GlApi + fmt::Debug> fmt::Debug for Q3Renderer<G> {
             .field("skins", &self.skins.len())
             .field("textures", &self.textures.len())
             .field("lightmaps", &self.lightmap_tex_ids.len())
+            .field("video_maps", &self.video_maps.active_count())
             .field("frame_count", &self.frame_count)
             .finish_non_exhaustive()
     }
@@ -374,6 +377,7 @@ impl<G: GlApi> Q3Renderer<G> {
     pub fn set_assets(&mut self, paks: Arc<PakSet>) -> Result<(), ShaderError> {
         self.shaders.reload_shader_texts_from_pak_set(&paks)?;
         self.assets = Box::new(paks);
+        self.video_maps.clear_missing();
         Ok(())
     }
 
@@ -451,6 +455,7 @@ impl<G: GlApi> Q3Renderer<G> {
             dlight_tex_id,
             fog_tex_id,
             cinematic_tex: VideoMapTexture::new("*cinematic"),
+            video_maps: VideoMapPlayer::new(),
             draw_color_2d: [1.0, 1.0, 1.0, 1.0],
             map_overbright_bits: DEFAULT_MAP_OVERBRIGHT_BITS,
             overbright_bits: DEFAULT_WINDOWED_OVERBRIGHT_BITS,
@@ -689,6 +694,8 @@ impl<G: GlApi> Q3Renderer<G> {
                 self.gl.delete_texture(tex_id);
             }
         }
+        // Reset active world `videoMap` decoders and release their GL textures.
+        self.video_maps.clear(&mut self.gl);
 
         let exists_cache: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
         let assets = self.assets.as_ref();
@@ -746,6 +753,12 @@ impl<G: GlApi> Q3Renderer<G> {
     #[must_use]
     pub const fn shaders(&self) -> &ShaderRegistry {
         &self.shaders
+    }
+
+    /// Access the live in-world `videoMap` `RoQ` stream player.
+    #[must_use]
+    pub const fn video_maps(&self) -> &VideoMapPlayer {
+        &self.video_maps
     }
 
     /// Number of currently cached GL textures (`imagelist` / `gfxinfo`).
@@ -984,6 +997,22 @@ impl<G: GlApi> Q3Renderer<G> {
     ) -> u32 {
         if bundle.is_lightmap {
             return self.lightmap_tex_id(lightmap_index);
+        }
+        if bundle.is_video_map {
+            let video_name = bundle
+                .video_map_name
+                .as_deref()
+                .or_else(|| bundle.image_names.first().map(String::as_str))
+                .unwrap_or("");
+            return self
+                .video_maps
+                .resolve_texture_id(
+                    video_name,
+                    self.last_time_ms,
+                    self.assets.as_ref(),
+                    &mut self.gl,
+                )
+                .unwrap_or(self.default_tex_id);
         }
         let image_name = select_bundle_image_name(bundle, shader_time);
         if image_name.is_empty() {
@@ -2339,6 +2368,7 @@ impl<G: GlApi> RefExport for Q3Renderer<G> {
         // (such as `ui.qvm` menu background + 3D `banner5` + console) preserves exact order.
         self.flush_2d();
         self.last_time_ms = refdef.time;
+        self.video_maps.advance_all(&mut self.gl, refdef.time);
 
         let view = self.build_main_view_parms(refdef);
         let clear_mode = if (refdef.rdflags & RDF_NOWORLDMODEL) != 0 {
@@ -3365,5 +3395,188 @@ mod tests {
             vec!["tex0", "tex1", "tex2", "tex3"],
             "animMap must cycle cleanly without freezing at 1.5e9 ms server uptime"
         );
+    }
+
+    fn build_test_video_map_roq(fps: u16, frames_yuv: &[(u8, u8, u8)]) -> Vec<u8> {
+        use ioq3_qcommon::roq::{Quad8Op, RoqCodebook2x2, RoqCodebook4x4, RoqEncoder};
+
+        let mut enc = RoqEncoder::new(fps);
+        enc.push_quad_info(16, 16).expect("valid 16x16 quad info");
+        let two: Vec<RoqCodebook2x2> = frames_yuv
+            .iter()
+            .map(|&(y, u, v)| RoqCodebook2x2::solid(y, u, v))
+            .collect();
+        let four: Vec<RoqCodebook4x4> = (0..frames_yuv.len())
+            .map(|idx| RoqCodebook4x4::uniform(u8::try_from(idx).expect("idx fits u8")))
+            .collect();
+        enc.push_codebook(&two, &four).expect("valid codebook");
+        for idx in 0..frames_yuv.len() {
+            let quads = [Quad8Op::Sld(u8::try_from(idx).expect("idx fits u8")); 4];
+            enc.push_quad_vq(0, 0, &quads).expect("valid VQ frame");
+        }
+        enc.finish()
+    }
+
+    fn make_monitor_refdef(time_ms: i32) -> RefDef {
+        RefDef {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+            fov_x: 90.0,
+            fov_y: 73.74,
+            vieworg: [0.0, 0.0, 0.0],
+            viewaxis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            time: time_ms,
+            rdflags: RDF_NOWORLDMODEL,
+            areamask: [0; 32],
+            text: Default::default(),
+        }
+    }
+
+    fn make_monitor_poly() -> [PolyVert; 4] {
+        [
+            PolyVert {
+                xyz: [100.0, -32.0, -32.0],
+                st: [0.0, 1.0],
+                modulate: [255, 255, 255, 255],
+            },
+            PolyVert {
+                xyz: [100.0, 32.0, -32.0],
+                st: [1.0, 1.0],
+                modulate: [255, 255, 255, 255],
+            },
+            PolyVert {
+                xyz: [100.0, 32.0, 32.0],
+                st: [1.0, 0.0],
+                modulate: [255, 255, 255, 255],
+            },
+            PolyVert {
+                xyz: [100.0, -32.0, 32.0],
+                st: [0.0, 0.0],
+                modulate: [255, 255, 255, 255],
+            },
+        ]
+    }
+
+    #[test]
+    fn video_map_shader_animates_skips_same_frame_loops_and_resets_on_world_load() {
+        use ioq3_qcommon::roq::RoqYuvTables;
+
+        let frames_yuv = [(210, 128, 240), (170, 32, 32), (130, 240, 128)];
+        let yuv = RoqYuvTables::new();
+        let expected_rgba: Vec<[u8; 4]> = frames_yuv
+            .iter()
+            .map(|&(y, u, v)| yuv.yuv_to_rgba(y, u, v))
+            .collect();
+
+        let mut assets = MemoryAssets::new();
+        assets.insert(
+            "video/arena_screen.roq",
+            build_test_video_map_roq(10, &frames_yuv),
+        );
+
+        let mut shaders = ShaderRegistry::new();
+        shaders.load_shader_text(
+            "scripts/video_test.shader",
+            "textures/monitors/arena\n{\n    {\n        videoMap arena_screen.roq\n    }\n}\n",
+        );
+
+        let mut renderer =
+            Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(assets), 640, 480);
+        let shader_handle = renderer.register_shader("textures/monitors/arena");
+        let poly = make_monitor_poly();
+
+        let render_at = |r: &mut Q3Renderer<MockGl>, t_ms: i32| -> Vec<[u8; 4]> {
+            r.gl_state_mut().gl_mut().clear_calls();
+            r.clear_scene();
+            r.add_poly_to_scene(shader_handle, &poly);
+            r.render_scene(&make_monitor_refdef(t_ms));
+            r.gl_state()
+                .gl()
+                .calls()
+                .iter()
+                .filter_map(|call| match call {
+                    GlCall::TexImage2dRgba { level: 0, rgba, .. } if rgba.len() >= 4 => {
+                        Some([rgba[0], rgba[1], rgba[2], rgba[3]])
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Frame 0 at t = 1000 ms uploads frame 0 pixel data.
+        assert_eq!(render_at(&mut renderer, 1_000), vec![expected_rgba[0]]);
+        assert_eq!(renderer.video_maps().active_count(), 1);
+        assert_eq!(
+            renderer.video_maps().uploaded_frames("arena_screen.roq"),
+            Some(1)
+        );
+
+        // Same timestamp and intra-frame timestamp (+40 ms < 100 ms): zero GL uploads.
+        assert!(
+            render_at(&mut renderer, 1_000).is_empty(),
+            "same refdef.time must skip redundant GL texture upload"
+        );
+        assert!(
+            render_at(&mut renderer, 1_040).is_empty(),
+            "intra-frame refdef.time must skip redundant GL texture upload"
+        );
+
+        // Advance through frame 1, frame 2, and loop past EOF back to frame 0.
+        assert_eq!(render_at(&mut renderer, 1_100), vec![expected_rgba[1]]);
+        assert_eq!(render_at(&mut renderer, 1_200), vec![expected_rgba[2]]);
+        assert_eq!(
+            render_at(&mut renderer, 1_300),
+            vec![expected_rgba[0]],
+            "videoMap stream must loop seamlessly past EOF back to frame 0"
+        );
+        assert_eq!(
+            renderer.video_maps().uploaded_frames("arena_screen.roq"),
+            Some(4)
+        );
+
+        // Loading a new world map resets active world videoMap decoders.
+        let _ = renderer.load_world_bytes(&[]);
+        assert_eq!(
+            renderer.video_maps().active_count(),
+            0,
+            "load_world_bytes must clear active videoMap decoders"
+        );
+    }
+
+    #[test]
+    fn missing_video_map_shader_degrades_gracefully_to_default_texture() {
+        let mut shaders = ShaderRegistry::new();
+        shaders.load_shader_text(
+            "scripts/missing_video.shader",
+            "textures/monitors/missing\n{\n    {\n        videoMap nonexistent_clip.roq\n    }\n}\n",
+        );
+
+        let mut renderer =
+            Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(EmptyAssets), 640, 480);
+        let shader_handle = renderer.register_shader("textures/monitors/missing");
+        let default_tex = renderer.default_tex_id();
+        let poly = make_monitor_poly();
+
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.clear_scene();
+        renderer.add_poly_to_scene(shader_handle, &poly);
+        renderer.render_scene(&make_monitor_refdef(500));
+
+        let calls = renderer.gl_state().gl().calls();
+        let uploads = calls
+            .iter()
+            .filter(|call| matches!(call, GlCall::TexImage2dRgba { .. }))
+            .count();
+        assert_eq!(
+            uploads, 0,
+            "missing videoMap asset must not upload any texture"
+        );
+        assert!(
+            calls.contains(&GlCall::BindTexture2d(default_tex)),
+            "missing videoMap shader must bind default_tex_id cleanly"
+        );
+        assert_eq!(renderer.video_maps().active_count(), 0);
     }
 }

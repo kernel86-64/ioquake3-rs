@@ -29,6 +29,7 @@ pub mod sky;
 pub mod sky_portal;
 pub mod tess;
 pub mod types;
+pub mod video_map_player;
 pub mod world;
 
 pub use renderer::{

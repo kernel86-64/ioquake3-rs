@@ -33,6 +33,7 @@ pub mod q3cpp;
 pub mod q_math;
 mod q_math_tables;
 pub mod q_shared;
+pub mod roq;
 pub mod sys;
 pub mod vfs;
 pub mod vm;
