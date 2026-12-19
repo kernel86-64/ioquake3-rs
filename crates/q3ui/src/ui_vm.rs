@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::vm::{Vm, VmError};
@@ -14,6 +15,7 @@ use ioq3_qcommon::vm::{Vm, VmError};
 use crate::server_browser::{
     DEFAULT_MAX_PING_MS, ServerBrowserState, ServerVisibility, StatusBufferMode,
 };
+use crate::ui_pc::{PC_TOKEN_STRUCT_SIZE, UiPrecompiler};
 
 /// Captured `UI_R_DrawStretchPic` call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +207,143 @@ pub struct UiClientState {
     pub message_string: String,
 }
 
+/// Default available hunk memory (64 MiB) reported by `UI_MEMORY_REMAINING` (syscall 52).
+///
+/// Must exceed `LOW_MEMORY` (`5 * 1024 * 1024`) checked by `code/q3_ui/ui_playermodel.c`
+/// so player models and UI assets load normally.
+pub const DEFAULT_UI_MEMORY_REMAINING: i32 = 64 * 1024 * 1024;
+
+/// Byte size of authentic ioquake3 `qtime_t` (`9 * sizeof(int)` in `code/qcommon/q_shared.h`).
+pub const QTIME_STRUCT_SIZE: usize = 36;
+
+/// Civil calendar breakdown serialized for `UI_REAL_TIME` (syscall 64),
+/// matching authentic ioquake3 `qtime_t` (`code/qcommon/q_shared.h`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UiRealTime {
+    /// Seconds after the minute (`0..=59`).
+    pub tm_sec: i32,
+    /// Minutes after the hour (`0..=59`).
+    pub tm_min: i32,
+    /// Hours since midnight (`0..=23`).
+    pub tm_hour: i32,
+    /// Day of the month (`1..=31`).
+    pub tm_mday: i32,
+    /// Months since January (`0..=11`).
+    pub tm_mon: i32,
+    /// Years since 1900.
+    pub tm_year: i32,
+    /// Days since Sunday (`0..=6`, Sunday = 0).
+    pub tm_wday: i32,
+    /// Days since January 1 (`0..=365`).
+    pub tm_yday: i32,
+    /// Daylight saving time flag (`0` for UTC).
+    pub tm_isdst: i32,
+}
+
+/// Convert Unix timestamp seconds (UTC) into a [`UiRealTime`] using Howard Hinnant's
+/// proleptic Gregorian `civil_from_days` algorithm.
+#[must_use]
+pub fn qtime_from_unix_secs(unix_secs: i64) -> UiRealTime {
+    const CUMULATIVE_DAYS: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let wday = (days + 4).rem_euclid(7);
+
+    // Howard Hinnant's `civil_from_days`: shift epoch from 1970-01-01 to 0000-03-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let mday = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + i64::from(month <= 2);
+
+    let is_leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+    let month_idx = usize::try_from(month - 1).unwrap_or(0);
+    let yday = CUMULATIVE_DAYS[month_idx] + i64::from(is_leap && month > 2) + (mday - 1);
+
+    let to_i32 = |v: i64| i32::try_from(v).unwrap_or(0);
+    UiRealTime {
+        tm_sec: to_i32(sec),
+        tm_min: to_i32(min),
+        tm_hour: to_i32(hour),
+        tm_mday: to_i32(mday),
+        tm_mon: to_i32(month - 1),
+        tm_year: to_i32(year - 1_900),
+        tm_wday: to_i32(wday),
+        tm_yday: to_i32(yday),
+        tm_isdst: 0,
+    }
+}
+
+/// Maximum concurrent embedded UI cinematic handles (`MAX_VIDEO_HANDLES`).
+pub const MAX_UI_CINEMATIC_HANDLES: usize = 16;
+/// Cinematic status `FMV_IDLE` (`code/qcommon/q_shared.h`).
+pub const FMV_IDLE: i32 = 0;
+/// Cinematic status `FMV_PLAY` (`code/qcommon/q_shared.h`).
+pub const FMV_PLAY: i32 = 1;
+/// Cinematic status `FMV_EOF` (`code/qcommon/q_shared.h`).
+pub const FMV_EOF: i32 = 2;
+
+/// Cinematic flag `CIN_system` (`code/qcommon/q_shared.h`).
+pub const CIN_SYSTEM: i32 = 1;
+/// Cinematic flag `CIN_loop` (`code/qcommon/q_shared.h`).
+pub const CIN_LOOP: i32 = 2;
+/// Cinematic flag `CIN_hold` (`code/qcommon/q_shared.h`).
+pub const CIN_HOLD: i32 = 4;
+/// Cinematic flag `CIN_silent` (`code/qcommon/q_shared.h`).
+pub const CIN_SILENT: i32 = 8;
+/// Cinematic flag `CIN_shader` (`code/qcommon/q_shared.h`).
+pub const CIN_SHADER: i32 = 16;
+
+/// Active or stopped UI embedded cinematic handle tracked by `UI_CIN_*` (syscalls `75..=79`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiCinematicSlot {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub flags: i32,
+    pub status: i32,
+    pub drawn_frames: u64,
+}
+
+/// Byte size of authentic ioquake3 `polyVert_t` (`code/renderercommon/tr_types.h`).
+pub const POLY_VERT_STRUCT_SIZE: usize = 24;
+/// Maximum vertices accepted per `UI_R_ADDPOLYTOSCENE` call.
+const MAX_UI_POLY_VERTS: usize = 256;
+
+/// Single polygon vertex captured from `UI_R_ADDPOLYTOSCENE` (syscall 23).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiPolyVert {
+    pub xyz: [f32; 3],
+    pub st: [f32; 2],
+    pub modulate: [u8; 4],
+}
+
+/// Captured polygon submission from `UI_R_ADDPOLYTOSCENE` (syscall 23).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiScenePoly {
+    pub shader: i32,
+    pub verts: Vec<UiPolyVert>,
+}
+
+/// Captured dynamic light submission from `UI_R_ADDLIGHTTOSCENE` (syscall 24).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiSceneLight {
+    pub origin: [f32; 3],
+    pub intensity: f32,
+    pub color: [f32; 3],
+}
+
 /// Captured `UI_S_STARTBACKGROUNDTRACK` / `UI_S_STOPBACKGROUNDTRACK` syscall event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiBackgroundTrackEvent {
@@ -240,6 +379,9 @@ pub struct UiVmHost {
     pub key_bindings: HashMap<i32, String>,
     pub entity_model: Option<i32>,
     pub server_browser: ServerBrowserState,
+    pub pending_shader_remaps: Vec<(String, String, String)>,
+    pub scene_lights: Vec<UiSceneLight>,
+    pub scene_polys: Vec<UiScenePoly>,
     cvar_defaults: HashMap<String, String>,
     cvar_handles: HashMap<i32, String>,
     dirty_cvars: Vec<String>,
@@ -251,6 +393,8 @@ pub struct UiVmHost {
     sound_handles: HashMap<String, i32>,
     pending_local_sounds: Vec<(String, i32)>,
     pending_background_tracks: Vec<UiBackgroundTrackEvent>,
+    cinematics: [Option<UiCinematicSlot>; MAX_UI_CINEMATIC_HANDLES],
+    precompiler: UiPrecompiler,
     next_skin: i32,
     color: Option<[f32; 4]>,
     cdkey: String,
@@ -478,6 +622,56 @@ fn write_glconfig(image: &mut [u8], ptr: i32, mask: u32, cfg: &UiGlConfig) {
         i32::from(cfg.stereo_enabled),
     );
     put_i32(slot, GLCONFIG_OFF_SMP_ACTIVE, i32::from(cfg.smp_active));
+}
+
+fn current_unix_secs() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+        Err(err) => -i64::try_from(err.duration().as_secs()).unwrap_or(0),
+    }
+}
+
+fn unix_secs_to_qvm_i32(unix_secs: i64) -> i32 {
+    let bytes = unix_secs.to_le_bytes();
+    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn write_qtime(image: &mut [u8], ptr: i32, mask: u32, qtime: &UiRealTime) {
+    if ptr == 0 {
+        return;
+    }
+    let base = masked(ptr, mask);
+    let Some(slot) = image.get_mut(base..base.saturating_add(QTIME_STRUCT_SIZE)) else {
+        return;
+    };
+    let fields = [
+        qtime.tm_sec,
+        qtime.tm_min,
+        qtime.tm_hour,
+        qtime.tm_mday,
+        qtime.tm_mon,
+        qtime.tm_year,
+        qtime.tm_wday,
+        qtime.tm_yday,
+        qtime.tm_isdst,
+    ];
+    for (idx, field) in fields.iter().enumerate() {
+        let off = idx * 4;
+        slot[off..off + 4].copy_from_slice(&field.to_le_bytes());
+    }
+}
+
+fn read_le_f32_at(bytes: &[u8], off: usize) -> Option<f32> {
+    let chunk = bytes.get(off..off + 4)?;
+    Some(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+}
+
+fn normalize_cinematic_name(raw_name: &str) -> String {
+    if raw_name.contains('/') || raw_name.contains('\\') {
+        raw_name.replace('\\', "/")
+    } else {
+        format!("video/{raw_name}")
+    }
 }
 
 fn write_client_state(image: &mut [u8], ptr: i32, mask: u32, state: &UiClientState) {
@@ -806,6 +1000,54 @@ impl UiVmHost {
         std::mem::take(&mut self.pending_background_tracks)
     }
 
+    /// Drain queued `(old_shader, new_shader, time_offset)` remaps from `UI_R_REMAP_SHADER`
+    /// (syscall 80).
+    pub fn drain_shader_remaps(&mut self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut self.pending_shader_remaps)
+    }
+
+    /// Drain recorded scene lights submitted via `UI_R_ADDLIGHTTOSCENE` (syscall 24).
+    pub fn drain_scene_lights(&mut self) -> Vec<UiSceneLight> {
+        std::mem::take(&mut self.scene_lights)
+    }
+
+    /// Drain recorded scene polygons submitted via `UI_R_ADDPOLYTOSCENE` (syscall 23).
+    pub fn drain_scene_polys(&mut self) -> Vec<UiScenePoly> {
+        std::mem::take(&mut self.scene_polys)
+    }
+
+    /// Inspect a UI embedded cinematic slot by 1-based handle (`1..=16`).
+    #[must_use]
+    pub fn cinematic(&self, handle: i32) -> Option<&UiCinematicSlot> {
+        let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
+        self.cinematics.get(idx)?.as_ref()
+    }
+
+    /// Return all currently playing (`status == FMV_PLAY`) cinematic slots with their 1-based handles.
+    #[must_use]
+    pub fn active_cinematics(&self) -> Vec<(i32, &UiCinematicSlot)> {
+        self.cinematics
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let active = slot.as_ref().filter(|s| s.status == FMV_PLAY)?;
+                let handle = i32::try_from(idx + 1).ok()?;
+                Some((handle, active))
+            })
+            .collect()
+    }
+
+    /// Borrow the `UI_PC_*` script precompiler state.
+    #[must_use]
+    pub const fn precompiler(&self) -> &UiPrecompiler {
+        &self.precompiler
+    }
+
+    /// Mutably borrow the `UI_PC_*` script precompiler state.
+    pub fn precompiler_mut(&mut self) -> &mut UiPrecompiler {
+        &mut self.precompiler
+    }
+
     /// Set a configstring slot exposed to `vm/ui.qvm` via `UI_GETCONFIGSTRING` (syscall 45).
     ///
     /// Out-of-range indices (`< 0` or `>= MAX_CONFIGSTRINGS`) are ignored. Setting an empty
@@ -904,6 +1146,204 @@ impl UiVmHost {
         image[base + 16..base + 16 + text.len()].copy_from_slice(&text);
     }
 
+    fn add_poly_to_scene(&mut self, parms: &[i32; 16], image: &[u8], mask: u32) {
+        let shader = parms[1];
+        let num_verts = usize::try_from(parms[2].max(0))
+            .unwrap_or(0)
+            .min(MAX_UI_POLY_VERTS);
+        let verts_ptr = parms[3];
+        if num_verts == 0 || verts_ptr == 0 {
+            return;
+        }
+        let base = masked(verts_ptr, mask);
+        let byte_len = num_verts.saturating_mul(POLY_VERT_STRUCT_SIZE);
+        let Some(slice) = image.get(base..base.saturating_add(byte_len)) else {
+            return;
+        };
+        let mut verts = Vec::with_capacity(num_verts);
+        for idx in 0..num_verts {
+            let off = idx * POLY_VERT_STRUCT_SIZE;
+            let (Some(px), Some(py), Some(pz), Some(tex_s), Some(tex_t)) = (
+                read_le_f32_at(slice, off),
+                read_le_f32_at(slice, off + 4),
+                read_le_f32_at(slice, off + 8),
+                read_le_f32_at(slice, off + 12),
+                read_le_f32_at(slice, off + 16),
+            ) else {
+                break;
+            };
+            let modulate = [
+                slice[off + 20],
+                slice[off + 21],
+                slice[off + 22],
+                slice[off + 23],
+            ];
+            verts.push(UiPolyVert {
+                xyz: [px, py, pz],
+                st: [tex_s, tex_t],
+                modulate,
+            });
+        }
+        if !verts.is_empty() {
+            self.scene_polys.push(UiScenePoly { shader, verts });
+        }
+    }
+
+    fn add_light_to_scene(&mut self, parms: &[i32; 16], image: &[u8], mask: u32) {
+        let org_ptr = parms[1];
+        if org_ptr == 0 {
+            return;
+        }
+        let base = masked(org_ptr, mask);
+        let Some(slice) = image.get(base..base.saturating_add(12)) else {
+            return;
+        };
+        let (Some(ox), Some(oy), Some(oz)) = (
+            read_le_f32_at(slice, 0),
+            read_le_f32_at(slice, 4),
+            read_le_f32_at(slice, 8),
+        ) else {
+            return;
+        };
+        self.scene_lights.push(UiSceneLight {
+            origin: [ox, oy, oz],
+            intensity: bits_f32(parms[2]),
+            color: [bits_f32(parms[3]), bits_f32(parms[4]), bits_f32(parms[5])],
+        });
+    }
+
+    fn cin_play(
+        &mut self,
+        parms: &[i32; 16],
+        image: &[u8],
+        mask: u32,
+        paks: Option<&PakSet>,
+    ) -> i32 {
+        let raw_name = read_cstr(image, parms[1], mask);
+        if raw_name.is_empty() {
+            return -1;
+        }
+        let name = normalize_cinematic_name(&raw_name);
+        let x = parms[2];
+        let y = parms[3];
+        let w = parms[4];
+        let h = parms[5];
+        let flags = parms[6];
+
+        if (flags & CIN_SYSTEM) == 0 {
+            for (idx, slot) in self.cinematics.iter().enumerate() {
+                if let Some(existing) = slot
+                    && existing.status != FMV_EOF
+                    && existing.name.eq_ignore_ascii_case(&name)
+                {
+                    return i32::try_from(idx + 1).unwrap_or(-1);
+                }
+            }
+        }
+
+        if let Some(set) = paks {
+            let exists = set.contains_file(&name)
+                || set.basedir().is_some_and(|dir| dir.join(&name).is_file());
+            if !exists {
+                return -1;
+            }
+        }
+
+        let slot_idx = self
+            .cinematics
+            .iter()
+            .position(Option::is_none)
+            .or_else(|| {
+                self.cinematics
+                    .iter()
+                    .position(|slot| slot.as_ref().is_some_and(|s| s.status == FMV_EOF))
+            });
+        let Some(idx) = slot_idx else {
+            return -1;
+        };
+        self.cinematics[idx] = Some(UiCinematicSlot {
+            name,
+            x,
+            y,
+            w,
+            h,
+            flags,
+            status: FMV_PLAY,
+            drawn_frames: 0,
+        });
+        i32::try_from(idx + 1).unwrap_or(-1)
+    }
+
+    fn cin_stop(&mut self, handle: i32) -> i32 {
+        if let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+            && let Some(Some(slot)) = self.cinematics.get_mut(idx)
+        {
+            slot.status = FMV_EOF;
+        }
+        FMV_EOF
+    }
+
+    fn cin_run(&self, handle: i32) -> i32 {
+        self.cinematic(handle).map_or(FMV_EOF, |slot| slot.status)
+    }
+
+    fn cin_draw(&mut self, handle: i32) {
+        if let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+            && let Some(Some(slot)) = self.cinematics.get_mut(idx)
+            && slot.status == FMV_PLAY
+        {
+            slot.drawn_frames = slot.drawn_frames.saturating_add(1);
+        }
+    }
+
+    fn cin_set_extents(&mut self, handle: i32, x: i32, y: i32, w: i32, h: i32) {
+        if let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+            && let Some(Some(slot)) = self.cinematics.get_mut(idx)
+        {
+            slot.x = x;
+            slot.y = y;
+            slot.w = w;
+            slot.h = h;
+        }
+    }
+
+    fn pc_read_token(
+        &mut self,
+        handle: i32,
+        token_ptr: i32,
+        image: &mut [u8],
+        mask: u32,
+        paks: Option<&PakSet>,
+    ) -> i32 {
+        let Some(token) = self.precompiler.read_token(handle, paks) else {
+            return 0;
+        };
+        if token_ptr != 0 {
+            let base = masked(token_ptr, mask);
+            if let Some(dst) = image.get_mut(base..base.saturating_add(PC_TOKEN_STRUCT_SIZE)) {
+                token.write_to_bytes(dst);
+            }
+        }
+        1
+    }
+
+    fn pc_source_file_and_line(
+        &self,
+        handle: i32,
+        file_ptr: i32,
+        line_ptr: i32,
+        image: &mut [u8],
+        mask: u32,
+    ) -> i32 {
+        let Some((filename, line)) = self.precompiler.source_file_and_line(handle) else {
+            return 0;
+        };
+        // `code/ui/ui_shared.c` passes `char filename[128]`.
+        write_str(image, file_ptr, mask, 128, filename);
+        write_i32(image, line_ptr, mask, line);
+        1
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "central UI trap dispatcher mirrors CL_UISystemCalls"
@@ -936,7 +1376,17 @@ impl UiVmHost {
                 }
                 0
             }
-            23 | 24 | 28 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
+            // UI_R_ADDPOLYTOSCENE (23)
+            23 => {
+                self.add_poly_to_scene(parms, image, mask);
+                0
+            }
+            // UI_R_ADDLIGHTTOSCENE (24)
+            24 => {
+                self.add_light_to_scene(parms, image, mask);
+                0
+            }
+            28 | 56 | 71 | 72 | 87 | 88 => 0,
             // UI_FS_GETFILELIST (17): list files in `dir` matching `extension` into NUL-separated `listbuf`.
             17 => {
                 let dir = read_cstr(image, parms[1], mask);
@@ -1048,7 +1498,33 @@ impl UiVmHost {
                 self.server_browser.remove_server(parms[1], &addr);
                 0
             }
-            75 => -1,
+            // UI_CIN_PLAYCINEMATIC (75)
+            75 => self.cin_play(parms, image, mask, paks),
+            // UI_CIN_STOPCINEMATIC (76)
+            76 => self.cin_stop(parms[1]),
+            // UI_CIN_RUNCINEMATIC (77)
+            77 => self.cin_run(parms[1]),
+            // UI_CIN_DRAWCINEMATIC (78)
+            78 => {
+                self.cin_draw(parms[1]);
+                0
+            }
+            // UI_CIN_SETEXTENTS (79)
+            79 => {
+                self.cin_set_extents(parms[1], parms[2], parms[3], parms[4], parms[5]);
+                0
+            }
+            // UI_R_REMAP_SHADER (80)
+            80 => {
+                let old_shader = read_cstr(image, parms[1], mask);
+                let new_shader = read_cstr(image, parms[2], mask);
+                let time_offset = read_cstr(image, parms[3], mask);
+                if !old_shader.is_empty() && !new_shader.is_empty() {
+                    self.pending_shader_remaps
+                        .push((old_shader, new_shader, time_offset));
+                }
+                0
+            }
             // UI_LAN_SERVERSTATUS
             82 => {
                 let addr = (parms[1] != 0).then(|| read_cstr(image, parms[1], mask));
@@ -1392,7 +1868,8 @@ impl UiVmHost {
                 }
                 0
             }
-            52 => 1024 * 1024,
+            // UI_MEMORY_REMAINING (52)
+            52 => DEFAULT_UI_MEMORY_REMAINING,
             53 => {
                 let key = self.cdkey.clone();
                 write_str(image, parms[1], mask, parms[2], &key);
@@ -1407,6 +1884,22 @@ impl UiVmHost {
                 self.fonts.push(name);
                 0
             }
+            // UI_PC_ADD_GLOBAL_DEFINE (57)
+            57 => {
+                let def = read_cstr(image, parms[1], mask);
+                i32::from(self.precompiler.add_global_define(&def))
+            }
+            // UI_PC_LOAD_SOURCE (58)
+            58 => {
+                let filename = read_cstr(image, parms[1], mask);
+                self.precompiler.load_source(&filename, paks)
+            }
+            // UI_PC_FREE_SOURCE (59)
+            59 => i32::from(self.precompiler.free_source(parms[1])),
+            // UI_PC_READ_TOKEN (60)
+            60 => self.pc_read_token(parms[1], parms[2], image, mask, paks),
+            // UI_PC_SOURCE_FILE_AND_LINE (61)
+            61 => self.pc_source_file_and_line(parms[1], parms[2], parms[3], image, mask),
             62 => {
                 self.pending_background_tracks
                     .push(UiBackgroundTrackEvent::Stop);
@@ -1418,6 +1911,15 @@ impl UiVmHost {
                 self.pending_background_tracks
                     .push(UiBackgroundTrackEvent::Start { intro, loop_track });
                 0
+            }
+            // UI_REAL_TIME (64)
+            64 => {
+                let now_secs = current_unix_secs();
+                if parms[1] != 0 {
+                    let qtime = qtime_from_unix_secs(now_secs);
+                    write_qtime(image, parms[1], mask, &qtime);
+                }
+                unix_secs_to_qvm_i32(now_secs)
             }
             81 => {
                 let key = read_cstr(image, parms[1], mask);
@@ -3304,5 +3806,580 @@ mod tests {
         parms[1] = 0;
         parms[2] = 16;
         assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+    }
+
+    const fn qtime_tuple(fields: [i32; 8]) -> UiRealTime {
+        UiRealTime {
+            tm_sec: fields[0],
+            tm_min: fields[1],
+            tm_hour: fields[2],
+            tm_mday: fields[3],
+            tm_mon: fields[4],
+            tm_year: fields[5],
+            tm_wday: fields[6],
+            tm_yday: fields[7],
+            tm_isdst: 0,
+        }
+    }
+
+    #[test]
+    fn ui_real_time_civil_date_math_handles_epoch_and_leap_years() {
+        let cases: &[(i64, [i32; 8])] = &[
+            // (unix_secs, [sec, min, hour, mday, mon, year-1900, wday, yday])
+            (0, [0, 0, 0, 1, 0, 70, 4, 0]), // 1970-01-01 00:00:00 (Thu)
+            (951_868_799, [59, 59, 23, 29, 1, 100, 2, 59]), // 2000-02-29 23:59:59 (400-yr leap)
+            (951_868_800, [0, 0, 0, 1, 2, 100, 3, 60]), // 2000-03-01 00:00:00
+            (1_009_802_096, [56, 34, 12, 31, 11, 101, 1, 364]), // 2001-12-31 12:34:56 (non-leap)
+            (1_709_217_005, [5, 30, 14, 29, 1, 124, 4, 59]), // 2024-02-29 14:30:05 (leap)
+            (1_735_603_200, [0, 0, 0, 31, 11, 124, 2, 365]), // 2024-12-31 00:00:00 (leap day 365)
+            (4_107_542_400, [0, 0, 0, 1, 2, 200, 1, 59]), // 2100-03-01 00:00:00 (100-yr non-leap)
+            (-58_038_300, [0, 15, 6, 29, 1, 68, 4, 59]), // 1968-02-29 06:15:00 (pre-epoch leap)
+        ];
+
+        for &(ts, expected) in cases {
+            assert_eq!(
+                qtime_from_unix_secs(ts),
+                qtime_tuple(expected),
+                "civil breakdown mismatch for unix timestamp {ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn ui_real_time_syscall_populates_qtime_struct() {
+        // Syscall 64 (UI_REAL_TIME): NULL pointer returns unix seconds without mutating memory.
+        let mut host = UiVmHost::new();
+        let mut image = vec![0x5A_u8; 256];
+        let mask = 0xff_u32;
+        let ts_null = call_sys(&mut host, &mut image, mask, &[64, 0]);
+        assert_ne!(
+            ts_null, 0,
+            "UI_REAL_TIME(NULL) must return non-zero timestamp"
+        );
+        assert_eq!(image[64], 0x5A, "UI_REAL_TIME(NULL) must not write memory");
+
+        // Syscall 64 with valid qtime_t pointer populates all 9 little-endian i32 fields.
+        let ts = call_sys(&mut host, &mut image, mask, &[64, 64]);
+        assert!(
+            ts > 1_500_000_000,
+            "UI_REAL_TIME timestamp should be modern: {ts}"
+        );
+        let second = read_le_i32(&image, 64);
+        let minute = read_le_i32(&image, 68);
+        let hour = read_le_i32(&image, 72);
+        let day_of_month = read_le_i32(&image, 76);
+        let month_index = read_le_i32(&image, 80);
+        let year_offset = read_le_i32(&image, 84);
+        let weekday = read_le_i32(&image, 88);
+        let day_of_year = read_le_i32(&image, 92);
+        let is_dst = read_le_i32(&image, 96);
+        assert!((0..=59).contains(&second), "tm_sec in 0..=59: {second}");
+        assert!((0..=59).contains(&minute), "tm_min in 0..=59: {minute}");
+        assert!((0..=23).contains(&hour), "tm_hour in 0..=23: {hour}");
+        assert!(
+            (1..=31).contains(&day_of_month),
+            "tm_mday in 1..=31: {day_of_month}"
+        );
+        assert!(
+            (0..=11).contains(&month_index),
+            "tm_mon in 0..=11: {month_index}"
+        );
+        assert!(year_offset >= 120, "tm_year >= 2020 - 1900: {year_offset}");
+        assert!((0..=6).contains(&weekday), "tm_wday in 0..=6: {weekday}");
+        assert!(
+            (0..=365).contains(&day_of_year),
+            "tm_yday in 0..=365: {day_of_year}"
+        );
+        assert_eq!(is_dst, 0, "UTC tm_isdst must be 0");
+        assert_eq!(
+            image[64 + QTIME_STRUCT_SIZE],
+            0x5A,
+            "bytes past qtime_t (36 bytes) must remain untouched"
+        );
+    }
+
+    #[test]
+    fn ui_memory_remaining_and_remap_shader_syscalls() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 512];
+        let mask = 0x1ff_u32;
+
+        // Syscall 52: UI_MEMORY_REMAINING returns 64 MiB (above Q3 LOW_MEMORY 5 MiB).
+        let mem = call_sys(&mut host, &mut image, mask, &[52]);
+        assert_eq!(
+            mem, DEFAULT_UI_MEMORY_REMAINING,
+            "UI_MEMORY_REMAINING must return 64 MiB"
+        );
+        assert!(
+            mem > 5 * 1024 * 1024,
+            "UI_MEMORY_REMAINING must exceed LOW_MEMORY (5 MiB)"
+        );
+
+        // Syscall 80: UI_R_REMAP_SHADER queues (old, new, time_offset) and drains cleanly.
+        let old_ptr = write_test_cstr(&mut image, 32, "textures/base_wall/metaltech");
+        let new_ptr = write_test_cstr(&mut image, 128, "textures/sfx/portal");
+        let time_ptr = write_test_cstr(&mut image, 224, "12.5");
+        assert_eq!(
+            call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[80, old_ptr, new_ptr, time_ptr]
+            ),
+            0,
+            "UI_R_REMAP_SHADER returns 0"
+        );
+        // Empty old or new shader is safely ignored.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[80, 0, new_ptr, time_ptr]),
+            0,
+            "UI_R_REMAP_SHADER with NULL old shader returns 0"
+        );
+        assert_eq!(
+            host.drain_shader_remaps(),
+            vec![(
+                "textures/base_wall/metaltech".to_owned(),
+                "textures/sfx/portal".to_owned(),
+                "12.5".to_owned(),
+            )],
+            "drain_shader_remaps returns queued remap entry"
+        );
+        assert!(
+            host.drain_shader_remaps().is_empty(),
+            "drain_shader_remaps clears queue"
+        );
+    }
+
+    #[test]
+    fn ui_cinematic_syscalls_manage_handles_extents_and_lifecycle() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 1024];
+        let mask = 0x3ff_u32;
+
+        // Play bare cinematic name -> normalized to `video/idlogo.roq` on handle 1.
+        let name1 = write_test_cstr(&mut image, 32, "idlogo.roq");
+        let h1 = call_sys(
+            &mut host,
+            &mut image,
+            mask,
+            &[75, name1, 10, 20, 320, 240, CIN_LOOP | CIN_SILENT],
+        );
+        assert_eq!(h1, 1, "first UI_CIN_PLAYCINEMATIC handle must be 1");
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[77, h1]),
+            FMV_PLAY,
+            "UI_CIN_RUNCINEMATIC reports FMV_PLAY for active slot"
+        );
+
+        // Non-system duplicate play returns the existing handle rather than leaking slots.
+        let h1_dup = call_sys(
+            &mut host,
+            &mut image,
+            mask,
+            &[75, name1, 0, 0, 0, 0, CIN_LOOP | CIN_SILENT],
+        );
+        assert_eq!(
+            h1_dup, h1,
+            "duplicate non-system play reuses existing handle"
+        );
+
+        // Update extents (79) and draw (78).
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[79, h1, 50, 60, 400, 300]),
+            0,
+            "UI_CIN_SETEXTENTS returns 0"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[78, h1]),
+            0,
+            "UI_CIN_DRAWCINEMATIC returns 0"
+        );
+        let slot1 = host.cinematic(h1).expect("slot 1 present");
+        assert_eq!(slot1.name, "video/idlogo.roq");
+        assert_eq!((slot1.x, slot1.y, slot1.w, slot1.h), (50, 60, 400, 300));
+        assert_eq!(slot1.flags, CIN_LOOP | CIN_SILENT);
+        assert_eq!(slot1.status, FMV_PLAY);
+        assert_eq!(slot1.drawn_frames, 1);
+
+        // Fill remaining 15 slots (`2..=16`); 17th must return -1.
+        for idx in 2..=MAX_UI_CINEMATIC_HANDLES {
+            let p = write_test_cstr(&mut image, 128, &format!("video/clip{idx}.roq"));
+            let handle = call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[75, p, 0, 0, 64, 64, CIN_SILENT],
+            );
+            assert_eq!(
+                handle,
+                i32::try_from(idx).unwrap_or(0),
+                "allocated sequential handle {idx}"
+            );
+        }
+        let overflow_name = write_test_cstr(&mut image, 128, "video/overflow.roq");
+        assert_eq!(
+            call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[75, overflow_name, 0, 0, 64, 64, CIN_SILENT]
+            ),
+            -1,
+            "17th concurrent cinematic must fail with -1"
+        );
+        assert_eq!(
+            host.active_cinematics().len(),
+            MAX_UI_CINEMATIC_HANDLES,
+            "all 16 slots active"
+        );
+
+        // Stop handle 1 -> transitions to FMV_EOF and allows slot reuse.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[76, h1]),
+            FMV_EOF,
+            "UI_CIN_STOPCINEMATIC returns FMV_EOF"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[77, h1]),
+            FMV_EOF,
+            "UI_CIN_RUNCINEMATIC returns FMV_EOF after stop"
+        );
+        let reused = call_sys(
+            &mut host,
+            &mut image,
+            mask,
+            &[75, overflow_name, 0, 0, 128, 96, CIN_SILENT],
+        );
+        assert_eq!(reused, 1, "stopped slot 1 is reused on next PlayCinematic");
+        assert_eq!(
+            host.cinematic(reused).map(|s| s.name.as_str()),
+            Some("video/overflow.roq")
+        );
+    }
+
+    fn build_test_pk3(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        let mut count = 0_u16;
+        for &(name, data) in entries {
+            let offset = u32::try_from(zip.len()).expect("zip offset fits u32");
+            let mut crc = 0xffff_ffff_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            crc = !crc;
+            let len = u32::try_from(data.len()).expect("entry len fits u32");
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).expect("name len fits u16");
+
+            zip.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            zip.extend_from_slice(&20_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&len.to_le_bytes());
+            zip.extend_from_slice(&len.to_le_bytes());
+            zip.extend_from_slice(&name_len.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(name_bytes);
+            zip.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+            count = count.checked_add(1).expect("entry count fits u16");
+        }
+        let cd_offset = u32::try_from(zip.len()).expect("cd offset fits u32");
+        let cd_size = u32::try_from(central.len()).expect("cd size fits u32");
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn ui_pc_syscalls_load_and_tokenize_menu_script_via_pakset() {
+        use std::fs;
+
+        use crate::ui_pc::{TT_NAME, TT_NUMBER, TT_PUNCTUATION, TT_STRING};
+
+        let unique = format!(
+            "ioq3_ui_pc_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let tmp_dir = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp pak dir");
+        let pk3_bytes = build_test_pk3(&[
+            (
+                "ui/menudef.h",
+                b"#define ITEM_TYPE_BUTTON 1\n#define WINDOW_STYLE_FILLED 1\n",
+            ),
+            (
+                "ui/sample.menu",
+                b"#include \"ui/menudef.h\"\n#define MENU_NAME \"team_main\"\n{\n  menuDef {\n    name MENU_NAME\n    type ITEM_TYPE_BUTTON\n    #ifdef MISSIONPACK\n    style WINDOW_STYLE_FILLED\n    #endif\n  }\n}\n",
+            ),
+        ]);
+        fs::write(tmp_dir.join("pak0.pk3"), pk3_bytes).expect("write test pak0.pk3");
+
+        let paks = PakSet::open(&tmp_dir).expect("open temp pakset");
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 8_192];
+        let mask = 0x1fff_u32;
+
+        let call_with_paks = |h: &mut UiVmHost, img: &mut [u8], args: &[i32]| -> i32 {
+            let mut parms = [0_i32; 16];
+            for (dst, &src) in parms.iter_mut().zip(args.iter()) {
+                *dst = src;
+            }
+            h.syscall(&mut parms, img, mask, Some(&paks))
+        };
+
+        // Syscall 57: UI_PC_ADD_GLOBAL_DEFINE("MISSIONPACK")
+        let def_ptr = write_test_cstr(&mut image, 64, "MISSIONPACK");
+        assert_eq!(
+            call_with_paks(&mut host, &mut image, &[57, def_ptr]),
+            1,
+            "UI_PC_ADD_GLOBAL_DEFINE succeeds"
+        );
+
+        // Syscall 58: UI_PC_LOAD_SOURCE("ui/sample.menu")
+        let path_ptr = write_test_cstr(&mut image, 128, "ui/sample.menu");
+        let handle = call_with_paks(&mut host, &mut image, &[58, path_ptr]);
+        assert_eq!(handle, 1, "UI_PC_LOAD_SOURCE returns handle 1");
+
+        // Syscall 60: UI_PC_READ_TOKEN reads every expanded token into pc_token_t at offset 1024.
+        let token_buf_addr = 1_024_i32;
+        let mut observed = Vec::new();
+        while call_with_paks(&mut host, &mut image, &[60, handle, token_buf_addr]) == 1 {
+            let tok_type = read_le_i32(&image, 1_024);
+            let tok_int = read_le_i32(&image, 1_032);
+            let token_text = read_cstr(&image, token_buf_addr + 16, mask);
+            observed.push((tok_type, tok_int, token_text));
+        }
+
+        assert_eq!(
+            observed,
+            vec![
+                (TT_PUNCTUATION, 0, "{".to_owned()),
+                (TT_NAME, 0, "menuDef".to_owned()),
+                (TT_PUNCTUATION, 0, "{".to_owned()),
+                (TT_NAME, 0, "name".to_owned()),
+                (TT_STRING, 0, "team_main".to_owned()),
+                (TT_NAME, 0, "type".to_owned()),
+                (TT_NUMBER, 1, "1".to_owned()),
+                (TT_NAME, 0, "style".to_owned()),
+                (TT_NUMBER, 1, "1".to_owned()),
+                (TT_PUNCTUATION, 0, "}".to_owned()),
+                (TT_PUNCTUATION, 0, "}".to_owned()),
+            ],
+            "UI_PC_READ_TOKEN must expand #include, #define, and #ifdef global define"
+        );
+
+        // Syscall 61: UI_PC_SOURCE_FILE_AND_LINE
+        assert_eq!(
+            call_with_paks(&mut host, &mut image, &[61, handle, 256, 512]),
+            1,
+            "UI_PC_SOURCE_FILE_AND_LINE succeeds for open handle"
+        );
+        assert_eq!(read_cstr(&image, 256, mask), "ui/sample.menu");
+
+        // Syscall 59: UI_PC_FREE_SOURCE
+        assert_eq!(
+            call_with_paks(&mut host, &mut image, &[59, handle]),
+            1,
+            "UI_PC_FREE_SOURCE returns 1"
+        );
+        assert_eq!(
+            call_with_paks(&mut host, &mut image, &[59, handle]),
+            0,
+            "double UI_PC_FREE_SOURCE returns 0"
+        );
+        assert!(
+            host.unhandled.is_empty(),
+            "UI_PC_* syscalls must not be marked unhandled: {:?}",
+            host.unhandled
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ui_scene_poly_and_light_syscalls_record_geometry_and_lights() {
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 1024];
+        let mask = 0x3ff_u32;
+
+        // Write 3 polyVert_t records (24 bytes each) at offset 64.
+        let verts_base = 64_usize;
+        let expected_verts = [
+            UiPolyVert {
+                xyz: [1.0, 2.0, 3.0],
+                st: [0.0, 0.0],
+                modulate: [255, 128, 64, 255],
+            },
+            UiPolyVert {
+                xyz: [4.0, 5.0, 6.0],
+                st: [1.0, 0.0],
+                modulate: [200, 100, 50, 255],
+            },
+            UiPolyVert {
+                xyz: [7.0, 8.0, 9.0],
+                st: [0.5, 1.0],
+                modulate: [10, 20, 30, 40],
+            },
+        ];
+        for (idx, vert) in expected_verts.iter().enumerate() {
+            let off = verts_base + idx * POLY_VERT_STRUCT_SIZE;
+            image[off..off + 4].copy_from_slice(&vert.xyz[0].to_le_bytes());
+            image[off + 4..off + 8].copy_from_slice(&vert.xyz[1].to_le_bytes());
+            image[off + 8..off + 12].copy_from_slice(&vert.xyz[2].to_le_bytes());
+            image[off + 12..off + 16].copy_from_slice(&vert.st[0].to_le_bytes());
+            image[off + 16..off + 20].copy_from_slice(&vert.st[1].to_le_bytes());
+            image[off + 20..off + 24].copy_from_slice(&vert.modulate);
+        }
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[23, 7, 3, 64]),
+            0,
+            "UI_R_ADDPOLYTOSCENE returns 0"
+        );
+        let polys = host.drain_scene_polys();
+        assert_eq!(polys.len(), 1, "one scene poly recorded");
+        assert_eq!(polys[0].shader, 7);
+        assert_eq!(polys[0].verts, expected_verts);
+
+        // Write vec3_t light origin at offset 256 and invoke syscall 24 (UI_R_ADDLIGHTTOSCENE).
+        let org_base = 256_usize;
+        image[org_base..org_base + 4].copy_from_slice(&10.0_f32.to_le_bytes());
+        image[org_base + 4..org_base + 8].copy_from_slice(&(-20.0_f32).to_le_bytes());
+        image[org_base + 8..org_base + 12].copy_from_slice(&30.5_f32.to_le_bytes());
+        assert_eq!(
+            call_sys(
+                &mut host,
+                &mut image,
+                mask,
+                &[
+                    24,
+                    256,
+                    f32_bits(250.0),
+                    f32_bits(1.0),
+                    f32_bits(0.5),
+                    f32_bits(0.25),
+                ]
+            ),
+            0,
+            "UI_R_ADDLIGHTTOSCENE returns 0"
+        );
+        let lights = host.drain_scene_lights();
+        assert_eq!(
+            lights,
+            vec![UiSceneLight {
+                origin: [10.0, -20.0, 30.5],
+                intensity: 250.0,
+                color: [1.0, 0.5, 0.25],
+            }],
+            "scene light matches exact origin, intensity, and RGB"
+        );
+    }
+
+    #[test]
+    fn real_missionpack_menus_txt_parses_via_ui_pc_syscalls() {
+        use std::path::Path;
+
+        use ioq3_qcommon::pak::DEFAULT_BASEDIR;
+
+        let Some(missionpack_dir) = Path::new(DEFAULT_BASEDIR)
+            .parent()
+            .map(|p| p.join("missionpack"))
+        else {
+            return;
+        };
+        if !missionpack_dir.is_dir() {
+            eprintln!("skipping real missionpack test: missionpack directory missing");
+            return;
+        }
+        let Ok(paks) = PakSet::open(&missionpack_dir) else {
+            return;
+        };
+        if !paks.contains_file("ui/menus.txt") {
+            return;
+        }
+
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 4_096];
+        let mask = 0xfff_u32;
+
+        let path_ptr = write_test_cstr(&mut image, 64, "ui/menus.txt");
+        let mut parms = [0_i32; 16];
+        parms[0] = 58;
+        parms[1] = path_ptr;
+        let handle = host.syscall(&mut parms, &mut image, mask, Some(&paks));
+        assert!(handle >= 1, "UI_PC_LOAD_SOURCE must open ui/menus.txt");
+
+        let mut menu_paths = Vec::new();
+        let mut saw_load_menu = false;
+        let tok_addr = 512_i32;
+        loop {
+            let mut read_parms = [0_i32; 16];
+            read_parms[0] = 60;
+            read_parms[1] = handle;
+            read_parms[2] = tok_addr;
+            if host.syscall(&mut read_parms, &mut image, mask, Some(&paks)) != 1 {
+                break;
+            }
+            let text = read_cstr(&image, tok_addr + 16, mask);
+            if text.eq_ignore_ascii_case("loadMenu") {
+                saw_load_menu = true;
+            } else if saw_load_menu
+                && Path::new(&text)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("menu"))
+            {
+                menu_paths.push(text);
+                saw_load_menu = false;
+            }
+        }
+        assert!(
+            menu_paths.iter().any(|p| p == "ui/main.menu")
+                && menu_paths.iter().any(|p| p == "ui/joinserver.menu"),
+            "missionpack ui/menus.txt should list main.menu and joinserver.menu, got {menu_paths:?}"
+        );
+
+        let mut free_parms = [0_i32; 16];
+        free_parms[0] = 59;
+        free_parms[1] = handle;
+        assert_eq!(
+            host.syscall(&mut free_parms, &mut image, mask, Some(&paks)),
+            1,
+            "UI_PC_FREE_SOURCE frees ui/menus.txt handle"
+        );
     }
 }

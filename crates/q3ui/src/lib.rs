@@ -14,5 +14,6 @@ pub mod ta_menu_parser;
 pub mod ta_menu_runtime;
 pub mod text;
 pub mod types;
+pub mod ui_pc;
 pub mod ui_players;
 pub mod ui_vm;
