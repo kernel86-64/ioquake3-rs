@@ -474,6 +474,17 @@ fn resolve_video_sizes(
                 policy: RenderSizePolicy::LockedToMode,
             }
         }
+    } else if r_mode == -2 {
+        let (dw, dh) = drawable.unwrap_or((target_w, target_h));
+        let dw = dw.max(1);
+        let dh = dh.max(1);
+        ResolvedVideoSizes {
+            render_w: dw,
+            render_h: dh,
+            drawable_w: dw,
+            drawable_h: dh,
+            policy: RenderSizePolicy::FollowDrawable,
+        }
     } else {
         let (dw, dh) = drawable.unwrap_or((target_w, target_h));
         ResolvedVideoSizes {
@@ -481,7 +492,7 @@ fn resolve_video_sizes(
             render_h: target_h,
             drawable_w: dw.max(1),
             drawable_h: dh.max(1),
-            policy: RenderSizePolicy::FollowDrawable,
+            policy: RenderSizePolicy::LockedToMode,
         }
     }
 }
@@ -9222,8 +9233,9 @@ mod tests {
             "fullscreen r_mode -2 must follow native desktop drawable"
         );
 
-        // Switching to windowed 800x600 while async WM drawable still briefly reports 1920x1080:
-        // render immediately becomes 800x600 while allowing subsequent resize events to follow.
+        // Switching to windowed 800x600 on a tiling WM (e.g. Hyprland/Sway) where the drawable
+        // stays at 1920x1080: explicit r_mode 4 MUST lock render resolution to 800x600 so
+        // compositor configure events do not snap it back to the tile size.
         let windowed_mode4 = resolve_video_sizes(
             FullscreenMode::Windowed,
             4,
@@ -9240,9 +9252,31 @@ mod tests {
                 render_h: 600,
                 drawable_w: 1920,
                 drawable_h: 1080,
+                policy: RenderSizePolicy::LockedToMode,
+            },
+            "windowed explicit r_mode 4 must stay locked to 800x600 under tiling WMs"
+        );
+
+        // Windowed r_mode -2 follows the WM drawable/tile dimensions dynamically.
+        let windowed_auto = resolve_video_sizes(
+            FullscreenMode::Windowed,
+            -2,
+            1280,
+            720,
+            1920,
+            1080,
+            Some((960, 1080)),
+        );
+        assert_eq!(
+            windowed_auto,
+            ResolvedVideoSizes {
+                render_w: 960,
+                render_h: 1080,
+                drawable_w: 960,
+                drawable_h: 1080,
                 policy: RenderSizePolicy::FollowDrawable,
             },
-            "windowed r_mode 4 must adopt 800x600 immediately and follow subsequent WM resizes"
+            "windowed r_mode -2 must follow WM tile/drawable size"
         );
     }
 
