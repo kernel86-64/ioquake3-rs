@@ -119,6 +119,8 @@ pub(crate) struct DownloadUiProgress {
     pub(crate) bytes_downloaded: u64,
     /// Total file size in bytes, if announced by the server.
     pub(crate) total_bytes: Option<u64>,
+    /// Client clock timestamp (`cls.realtime`, ms) when this file transfer started (`cl_downloadTime`).
+    pub(crate) started_at_ms: i32,
 }
 
 /// Outcome of evaluating missing paks and starting downloads upon `SVC_GAMESTATE`.
@@ -501,6 +503,7 @@ struct HttpTransferState {
     cancel: Arc<AtomicBool>,
     bytes_downloaded: u64,
     total_bytes: Option<u64>,
+    started_at_ms: i32,
 }
 
 impl std::fmt::Debug for HttpTransferState {
@@ -522,6 +525,7 @@ struct UdpTransferState {
     expected_block: i32,
     bytes_downloaded: u64,
     total_bytes: Option<u64>,
+    started_at_ms: i32,
     last_activity_ms: i32,
 }
 
@@ -595,6 +599,19 @@ impl PakDownloadManager {
     #[must_use]
     pub(crate) const fn is_busy(&self) -> bool {
         !matches!(self.state, ManagerState::Idle)
+    }
+
+    /// Map name from the saved gamestate while downloads or post-download reload are active.
+    #[must_use]
+    pub(crate) fn saved_map_name(&self) -> Option<&str> {
+        let name = match &self.state {
+            ManagerState::Idle => return None,
+            ManagerState::Downloading(active) => active.saved_gamestate.map_name.as_str(),
+            ManagerState::AwaitingPostDownloadGamestate {
+                saved_gamestate, ..
+            } => saved_gamestate.map_name.as_str(),
+        };
+        (!name.is_empty()).then_some(name)
     }
 
     /// True while an HTTP download is in flight (allows keeping the download alive if the
@@ -738,8 +755,13 @@ impl PakDownloadManager {
         let mut logs = vec![format!("Need paks: {}", missing_list.join(", "))];
 
         let first_transfer = if let Some(base_url) = http_base_url.as_deref() {
-            match start_http_transfer(&first_pak, base_url, basedir.as_deref(), &self.fallback_dir)
-            {
+            match start_http_transfer(
+                &first_pak,
+                base_url,
+                basedir.as_deref(),
+                &self.fallback_dir,
+                now_ms,
+            ) {
                 Ok(http) => {
                     logs.push(format!(
                         "Downloading {} via HTTP ({})",
@@ -1107,21 +1129,24 @@ impl PakDownloadManager {
                 remote_rel_path: String::new(),
                 bytes_downloaded: 0,
                 total_bytes: None,
+                started_at_ms: 0,
             }),
             ManagerState::Downloading(active) => {
-                let (transport, remote_rel_path, bytes_downloaded, total_bytes) =
+                let (transport, remote_rel_path, bytes_downloaded, total_bytes, started_at_ms) =
                     match &active.current {
                         ActiveTransfer::Http(http) => (
                             DownloadTransport::Http,
                             http.pak.remote_rel_path.clone(),
                             http.bytes_downloaded,
                             http.total_bytes,
+                            http.started_at_ms,
                         ),
                         ActiveTransfer::Udp(udp) => (
                             DownloadTransport::Udp,
                             udp.pak.remote_rel_path.clone(),
                             udp.bytes_downloaded,
                             udp.total_bytes,
+                            udp.started_at_ms,
                         ),
                     };
                 let index_suffix = if active.total_paks > 1 {
@@ -1146,6 +1171,7 @@ impl PakDownloadManager {
                     remote_rel_path,
                     bytes_downloaded,
                     total_bytes,
+                    started_at_ms,
                 })
             }
         }
@@ -1198,6 +1224,7 @@ fn start_next_pak(
             base_url,
             active.download_basedir.as_deref(),
             &active.fallback_dir,
+            now_ms,
         ) {
             Ok(http) => {
                 let log = format!(
@@ -1239,6 +1266,7 @@ fn start_http_transfer(
     base_url: &str,
     basedir: Option<&Path>,
     fallback_root: &Path,
+    now_ms: i32,
 ) -> Result<HttpTransferState, String> {
     let pak_filename = format!("{}.pk3", pak.pak_stem);
     let url = build_pak_download_url(base_url, &pak.game_dir, &pak_filename)
@@ -1276,6 +1304,7 @@ fn start_http_transfer(
         cancel,
         bytes_downloaded: 0,
         total_bytes: None,
+        started_at_ms: now_ms,
     })
 }
 
@@ -1299,6 +1328,7 @@ fn start_udp_transfer(
         expected_block: 0,
         bytes_downloaded: 0,
         total_bytes: None,
+        started_at_ms: now_ms,
         last_activity_ms: now_ms,
     })
 }

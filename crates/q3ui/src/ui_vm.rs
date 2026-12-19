@@ -126,6 +126,85 @@ impl Default for UiGlConfig {
     }
 }
 
+/// Byte size of authentic ioquake3 `uiClientState_t` (`code/ui/ui_public.h`).
+pub const UI_CLIENT_STATE_STRUCT_SIZE: usize = 3_084;
+/// `MAX_STRING_CHARS` for `uiClientState_t` string fields (`code/qcommon/q_shared.h`).
+const UI_CLIENT_STATE_STRING_LEN: usize = 1_024;
+
+const UI_CLIENT_STATE_OFF_CONN_STATE: usize = 0;
+const UI_CLIENT_STATE_OFF_CONNECT_PACKET_COUNT: usize = 4;
+const UI_CLIENT_STATE_OFF_CLIENT_NUM: usize = 8;
+const UI_CLIENT_STATE_OFF_SERVERNAME: usize = 12;
+const UI_CLIENT_STATE_OFF_UPDATE_INFO_STRING: usize = 1_036;
+const UI_CLIENT_STATE_OFF_MESSAGE_STRING: usize = 2_060;
+
+/// Maximum configstring table slots (`MAX_CONFIGSTRINGS`, `code/qcommon/q_shared.h`).
+pub const MAX_CONFIGSTRINGS: usize = 1_024;
+/// `CS_SERVERINFO` (`code/qcommon/q_shared.h`).
+pub const CS_SERVERINFO: i32 = 0;
+/// `CS_SYSTEMINFO` (`code/qcommon/q_shared.h`).
+pub const CS_SYSTEMINFO: i32 = 1;
+/// `CS_MOTD` (`code/game/bg_public.h`).
+pub const CS_MOTD: i32 = 4;
+
+/// Authentic Quake III Arena `connstate_t` (`code/qcommon/q_shared.h`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(i32)]
+pub enum UiConnState {
+    /// `CA_UNINITIALIZED = 0`.
+    Uninitialized = 0,
+    /// `CA_DISCONNECTED = 1` — not talking to a server.
+    #[default]
+    Disconnected = 1,
+    /// `CA_AUTHORIZING = 2` — legacy CD-key authorization state.
+    Authorizing = 2,
+    /// `CA_CONNECTING = 3` — sending `getchallenge` packets to the server.
+    Connecting = 3,
+    /// `CA_CHALLENGING = 4` — sending `connect` packets with challenge to the server.
+    Challenging = 4,
+    /// `CA_CONNECTED = 5` — `netchan_t` established, awaiting gamestate or downloading paks.
+    Connected = 5,
+    /// `CA_LOADING = 6` — loading cgame / map assets.
+    Loading = 6,
+    /// `CA_PRIMED = 7` — got gamestate, waiting for first snapshot.
+    Primed = 7,
+    /// `CA_ACTIVE = 8` — game views displayed.
+    Active = 8,
+    /// `CA_CINEMATIC = 9` — playing a cinematic or static pic.
+    Cinematic = 9,
+}
+
+impl UiConnState {
+    /// Convert to the exact integer wire value of `connstate_t` (`code/qcommon/q_shared.h`).
+    #[must_use]
+    pub const fn as_raw(self) -> i32 {
+        match self {
+            Self::Uninitialized => 0,
+            Self::Disconnected => 1,
+            Self::Authorizing => 2,
+            Self::Connecting => 3,
+            Self::Challenging => 4,
+            Self::Connected => 5,
+            Self::Loading => 6,
+            Self::Primed => 7,
+            Self::Active => 8,
+            Self::Cinematic => 9,
+        }
+    }
+}
+
+/// Client connection snapshot serialized for `UI_GETCLIENTSTATE` (syscall 44),
+/// matching authentic ioquake3 `uiClientState_t` (`code/ui/ui_public.h`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiClientState {
+    pub conn_state: UiConnState,
+    pub connect_packet_count: i32,
+    pub client_num: i32,
+    pub servername: String,
+    pub update_info_string: String,
+    pub message_string: String,
+}
+
 /// Captured `UI_S_STARTBACKGROUNDTRACK` / `UI_S_STOPBACKGROUNDTRACK` syscall event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiBackgroundTrackEvent {
@@ -152,6 +231,8 @@ pub struct UiVmHost {
     pub overstrike: i32,
     pub time_ms: i32,
     pub gl_config: UiGlConfig,
+    pub client_state: UiClientState,
+    pub configstrings: HashMap<i32, String>,
     pub argv: Vec<Vec<u8>>,
     pub unhandled: Vec<i32>,
     pub keys_down: HashSet<i32>,
@@ -370,6 +451,40 @@ fn write_glconfig(image: &mut [u8], ptr: i32, mask: u32, cfg: &UiGlConfig) {
     put_i32(slot, GLCONFIG_OFF_SMP_ACTIVE, i32::from(cfg.smp_active));
 }
 
+fn write_client_state(image: &mut [u8], ptr: i32, mask: u32, state: &UiClientState) {
+    if ptr == 0 {
+        return;
+    }
+    let base = masked(ptr, mask);
+    let Some(slot) = image.get_mut(base..base.saturating_add(UI_CLIENT_STATE_STRUCT_SIZE)) else {
+        return;
+    };
+    slot.fill(0);
+
+    slot[UI_CLIENT_STATE_OFF_CONN_STATE..UI_CLIENT_STATE_OFF_CONN_STATE + 4]
+        .copy_from_slice(&state.conn_state.as_raw().to_le_bytes());
+    slot[UI_CLIENT_STATE_OFF_CONNECT_PACKET_COUNT..UI_CLIENT_STATE_OFF_CONNECT_PACKET_COUNT + 4]
+        .copy_from_slice(&state.connect_packet_count.to_le_bytes());
+    slot[UI_CLIENT_STATE_OFF_CLIENT_NUM..UI_CLIENT_STATE_OFF_CLIENT_NUM + 4]
+        .copy_from_slice(&state.client_num.to_le_bytes());
+
+    write_cstr_slot(
+        &mut slot[UI_CLIENT_STATE_OFF_SERVERNAME
+            ..UI_CLIENT_STATE_OFF_SERVERNAME + UI_CLIENT_STATE_STRING_LEN],
+        &state.servername,
+    );
+    write_cstr_slot(
+        &mut slot[UI_CLIENT_STATE_OFF_UPDATE_INFO_STRING
+            ..UI_CLIENT_STATE_OFF_UPDATE_INFO_STRING + UI_CLIENT_STATE_STRING_LEN],
+        &state.update_info_string,
+    );
+    write_cstr_slot(
+        &mut slot[UI_CLIENT_STATE_OFF_MESSAGE_STRING
+            ..UI_CLIENT_STATE_OFF_MESSAGE_STRING + UI_CLIENT_STATE_STRING_LEN],
+        &state.message_string,
+    );
+}
+
 fn key_to_string(key: i32) -> String {
     match key {
         9 => "TAB".to_string(),
@@ -543,6 +658,38 @@ impl UiVmHost {
         std::mem::take(&mut self.pending_background_tracks)
     }
 
+    /// Set a configstring slot exposed to `vm/ui.qvm` via `UI_GETCONFIGSTRING` (syscall 45).
+    ///
+    /// Out-of-range indices (`< 0` or `>= MAX_CONFIGSTRINGS`) are ignored. Setting an empty
+    /// string clears the slot so `UI_GETCONFIGSTRING` returns `0` (`qfalse`), matching
+    /// authentic ioquake3 `GetConfigString` (`code/client/cl_ui.c`).
+    pub fn set_configstring(&mut self, index: i32, value: impl Into<String>) {
+        let max_cs = i32::try_from(MAX_CONFIGSTRINGS).unwrap_or(1_024);
+        if index < 0 || index >= max_cs {
+            return;
+        }
+        let text = value.into();
+        if text.is_empty() {
+            self.configstrings.remove(&index);
+        } else {
+            self.configstrings.insert(index, text);
+        }
+    }
+
+    /// Clear all configstrings exposed via `UI_GETCONFIGSTRING`.
+    pub fn clear_configstrings(&mut self) {
+        self.configstrings.clear();
+    }
+
+    /// Look up a populated configstring slot.
+    #[must_use]
+    pub fn configstring(&self, index: i32) -> Option<&str> {
+        self.configstrings
+            .get(&index)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
     fn register_sound(&mut self, name: String) -> i32 {
         if name.is_empty() {
             return 0;
@@ -637,7 +784,7 @@ impl UiVmHost {
                 }
                 0
             }
-            17 | 23 | 24 | 28 | 35 | 45 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
+            17 | 23 | 24 | 28 | 35 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
             // UI_LAN_GETPINGQUEUECOUNT
             46 => self.server_browser.get_ping_queue_count(),
             // UI_LAN_CLEARPING
@@ -956,15 +1103,29 @@ impl UiVmHost {
                 write_glconfig(image, parms[1], mask, &self.gl_config);
                 0
             }
+            // UI_GETCLIENTSTATE
             44 => {
-                if parms[1] == 0 {
+                write_client_state(image, parms[1], mask, &self.client_state);
+                0
+            }
+            // UI_GETCONFIGSTRING
+            45 => {
+                let index = parms[1];
+                let buf_ptr = parms[2];
+                let buf_size = parms[3];
+                let max_cs = i32::try_from(MAX_CONFIGSTRINGS).unwrap_or(1_024);
+                if index < 0 || index >= max_cs {
                     return 0;
                 }
-                let base = masked(parms[1], mask);
-                if let Some(slice) = image.get_mut(base..base.saturating_add(3_084)) {
-                    slice.fill(0);
+                if let Some(value) = self.configstrings.get(&index).filter(|v| !v.is_empty()) {
+                    write_str(image, buf_ptr, mask, buf_size, value);
+                    1
+                } else {
+                    if buf_size > 0 {
+                        write_str(image, buf_ptr, mask, buf_size, "");
+                    }
+                    0
                 }
-                0
             }
             50 => {
                 let key = read_cstr(image, parms[2], mask).to_ascii_lowercase();
@@ -1302,6 +1463,29 @@ impl<'a> UiVmRuntime<'a> {
         args[0] = dx;
         args[1] = dy;
         self.call(4, &args)
+    }
+
+    /// `UI_DRAW_CONNECT_SCREEN` (export 9).
+    ///
+    /// When `overlay` is `false`, `vm/ui.qvm` draws the full Q3A connecting screen
+    /// (`menuback` background, optional `CS_SERVERINFO` map title, `Connecting to ...`,
+    /// handshake status or active download progress, server message, and MOTD).
+    /// When `overlay` is `true`, the background is skipped so the text overlays the
+    /// cgame loading screen (`CA_LOADING` / `CA_PRIMED`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors authentic ioquake3 UI_DrawConnectScreen(qboolean overlay)"
+    )]
+    pub fn draw_connect_screen(&mut self, overlay: bool) -> Result<i32, VmError> {
+        self.host.draws.clear();
+        self.host.entity_model = None;
+        let mut args = [0_i32; 12];
+        args[0] = i32::from(overlay);
+        self.call(9, &args)
     }
 }
 
@@ -2116,5 +2300,536 @@ mod tests {
                 runtime.host.draws.len(),
             );
         }
+    }
+
+    #[test]
+    fn ui_getclientstate_serializes_exact_c_layout_and_clamps_strings() {
+        let mut host = UiVmHost::new();
+        host.client_state = UiClientState {
+            conn_state: UiConnState::Challenging,
+            connect_packet_count: 7,
+            client_num: 3,
+            servername: "45.32.237.139:9000".to_owned(),
+            update_info_string: "\\motd\\Welcome".to_owned(),
+            message_string: "Server is full.".to_owned(),
+        };
+
+        let mut image = vec![0x5A_u8; 8_192];
+        let mask = 0x1fff_u32;
+        let base = 64_usize;
+        let ptr = i32::try_from(base).unwrap_or(0);
+
+        // Null pointer is a safe no-op.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[44, 0]),
+            0,
+            "UI_GETCLIENTSTATE with NULL pointer must return 0"
+        );
+        assert_eq!(
+            image[base], 0x5A,
+            "UI_GETCLIENTSTATE with NULL pointer must not modify memory"
+        );
+
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[44, ptr]),
+            0,
+            "UI_GETCLIENTSTATE must return 0"
+        );
+        assert_eq!(
+            read_le_i32(&image, base),
+            4,
+            "connState (CA_CHALLENGING=4) at offset 0"
+        );
+        assert_eq!(
+            read_le_i32(&image, base + 4),
+            7,
+            "connectPacketCount at offset 4"
+        );
+        assert_eq!(read_le_i32(&image, base + 8), 3, "clientNum at offset 8");
+        assert_eq!(
+            read_cstr(&image, ptr + 12, mask),
+            "45.32.237.139:9000",
+            "servername at offset 12"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 1_036, mask),
+            "\\motd\\Welcome",
+            "updateInfoString at offset 1036"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 2_060, mask),
+            "Server is full.",
+            "messageString at offset 2060"
+        );
+        assert_eq!(image[base + 1_035], 0, "servername slot NUL-padded");
+        assert_eq!(image[base + 2_059], 0, "updateInfoString slot NUL-padded");
+        assert_eq!(image[base + 3_083], 0, "messageString slot NUL-padded");
+        assert_eq!(
+            image[base + UI_CLIENT_STATE_STRUCT_SIZE],
+            0x5A,
+            "bytes past uiClientState_t (3084 bytes) must not be overwritten"
+        );
+
+        // Overlong strings are clamped to 1023 bytes + NUL without overflowing adjacent fields.
+        host.client_state.servername = "S".repeat(1_400);
+        host.client_state.update_info_string = "U".repeat(1_400);
+        host.client_state.message_string = "M".repeat(1_400);
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[44, ptr]),
+            0,
+            "UI_GETCLIENTSTATE with overlong strings returns 0"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 12, mask).len(),
+            1_023,
+            "servername clamped to MAX_STRING_CHARS - 1"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 1_036, mask).len(),
+            1_023,
+            "updateInfoString clamped to MAX_STRING_CHARS - 1"
+        );
+        assert_eq!(
+            read_cstr(&image, ptr + 2_060, mask).len(),
+            1_023,
+            "messageString clamped to MAX_STRING_CHARS - 1"
+        );
+        assert_eq!(
+            image[base + UI_CLIENT_STATE_STRUCT_SIZE],
+            0x5A,
+            "clamped overlong strings must not overwrite past struct end"
+        );
+    }
+
+    #[test]
+    fn ui_getconfigstring_handles_bounds_empty_and_truncation() {
+        let mut host = UiVmHost::new();
+        host.set_configstring(CS_SERVERINFO, "\\mapname\\q3dm17\\sv_hostname\\Arena");
+        host.set_configstring(CS_SYSTEMINFO, "\\sv_pure\\1");
+        host.set_configstring(CS_MOTD, "Frag on!");
+
+        let mut image = vec![0xCC_u8; 2_048];
+        let mask = 0x7ff_u32;
+
+        // Out-of-bounds indices return 0 (qfalse).
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, -1, 64, 128]),
+            0,
+            "negative configstring index must return 0"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, 1_024, 64, 128]),
+            0,
+            "index == MAX_CONFIGSTRINGS must return 0"
+        );
+
+        // Missing slot writes empty string and returns 0.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, 9, 64, 128]),
+            0,
+            "missing configstring must return 0"
+        );
+        assert_eq!(
+            read_cstr(&image, 64, mask),
+            "",
+            "missing configstring writes NUL terminator"
+        );
+
+        // Populated slots return 1 (qtrue) and copy full text.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, CS_SERVERINFO, 64, 128]),
+            1,
+            "CS_SERVERINFO must return 1"
+        );
+        assert_eq!(
+            read_cstr(&image, 64, mask),
+            "\\mapname\\q3dm17\\sv_hostname\\Arena",
+            "CS_SERVERINFO text must match"
+        );
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, CS_MOTD, 256, 64]),
+            1,
+            "CS_MOTD must return 1"
+        );
+        assert_eq!(read_cstr(&image, 256, mask), "Frag on!", "CS_MOTD text");
+
+        // Truncates cleanly to buf_size - 1 + NUL.
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, CS_SERVERINFO, 512, 9]),
+            1,
+            "truncated CS_SERVERINFO still returns 1"
+        );
+        assert_eq!(
+            read_cstr(&image, 512, mask),
+            "\\mapname",
+            "CS_SERVERINFO truncated to buf_size - 1"
+        );
+
+        // Setting empty string removes the slot so subsequent queries return 0.
+        host.set_configstring(CS_SERVERINFO, "");
+        assert_eq!(
+            call_sys(&mut host, &mut image, mask, &[45, CS_SERVERINFO, 64, 128]),
+            0,
+            "cleared CS_SERVERINFO must return 0"
+        );
+    }
+
+    /// Authentic `propMap[128][3]` from `code/q3_ui/ui_atoms.c` (`menu/art/font1_prop`).
+    const PROP_FONT_GLYPHS: &[(u8, i32, i32, i32)] = &[
+        (b'!', 11, 122, 7),
+        (b'"', 154, 181, 14),
+        (b'#', 55, 122, 17),
+        (b'$', 79, 122, 18),
+        (b'%', 101, 122, 23),
+        (b'&', 153, 122, 18),
+        (b'\'', 9, 93, 7),
+        (b'(', 207, 122, 8),
+        (b')', 230, 122, 9),
+        (b'*', 177, 122, 18),
+        (b'+', 30, 152, 18),
+        (b',', 85, 181, 7),
+        (b'-', 34, 93, 11),
+        (b'.', 110, 181, 6),
+        (b'/', 130, 152, 14),
+        (b'0', 22, 64, 17),
+        (b'1', 41, 64, 12),
+        (b'2', 58, 64, 17),
+        (b'3', 78, 64, 18),
+        (b'4', 98, 64, 19),
+        (b'5', 120, 64, 18),
+        (b'6', 141, 64, 18),
+        (b'7', 204, 64, 16),
+        (b'8', 162, 64, 17),
+        (b'9', 182, 64, 18),
+        (b':', 59, 181, 7),
+        (b';', 35, 181, 7),
+        (b'<', 203, 152, 14),
+        (b'=', 56, 93, 14),
+        (b'>', 228, 152, 14),
+        (b'?', 177, 181, 18),
+        (b'@', 28, 122, 22),
+        (b'A', 5, 4, 18),
+        (b'B', 27, 4, 18),
+        (b'C', 48, 4, 18),
+        (b'D', 69, 4, 17),
+        (b'E', 90, 4, 13),
+        (b'F', 106, 4, 13),
+        (b'G', 121, 4, 18),
+        (b'H', 143, 4, 17),
+        (b'I', 164, 4, 8),
+        (b'J', 175, 4, 16),
+        (b'K', 195, 4, 18),
+        (b'L', 216, 4, 12),
+        (b'M', 230, 4, 23),
+        (b'N', 6, 34, 18),
+        (b'O', 27, 34, 18),
+        (b'P', 48, 34, 18),
+        (b'Q', 68, 34, 18),
+        (b'R', 90, 34, 17),
+        (b'S', 110, 34, 18),
+        (b'T', 130, 34, 14),
+        (b'U', 146, 34, 18),
+        (b'V', 166, 34, 19),
+        (b'W', 185, 34, 29),
+        (b'X', 215, 34, 18),
+        (b'Y', 234, 34, 18),
+        (b'Z', 5, 64, 14),
+        (b'[', 60, 152, 7),
+        (b'\\', 106, 151, 13),
+        (b']', 83, 152, 7),
+        (b'^', 128, 122, 17),
+        (b'_', 4, 152, 21),
+    ];
+
+    fn decode_prop_font_text(host: &UiVmHost) -> String {
+        let font_handles: Vec<i32> = host
+            .shaders
+            .iter()
+            .enumerate()
+            .filter(|&(_, name)| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("font1_prop") && !lower.contains("glo")
+            })
+            .map(|(idx, _)| i32::try_from(idx + 1).unwrap_or(0))
+            .collect();
+        if font_handles.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut prev_pos: Option<(f32, f32)> = None;
+        for draw in &host.draws {
+            if !font_handles.contains(&draw.shader) {
+                continue;
+            }
+            // Skip black dropshadow pass (`UI_DROPSHADOW` draws `[0, 0, 0, a]` at x+2, y+2).
+            if draw.color[0] == 0.0 && draw.color[1] == 0.0 && draw.color[2] == 0.0 {
+                continue;
+            }
+            if let Some((last_right, last_y)) = prev_pos {
+                if (draw.y - last_y).abs() > 2.0 {
+                    out.push('\n');
+                } else if draw.x - last_right > draw.h * 0.25 {
+                    out.push(' ');
+                }
+            }
+            prev_pos = Some((draw.x + draw.w, draw.y));
+            let s_px = (draw.s0 * 256.0).round();
+            let t_px = (draw.t0 * 256.0).round();
+            let w_px = ((draw.s1 - draw.s0) * 256.0).round();
+            if let Some(&(ch, _, _, _)) = PROP_FONT_GLYPHS.iter().find(|&&(_, gx, gy, gw)| {
+                (f32::from(i16::try_from(gx).unwrap_or(0)) - s_px).abs() <= 1.0
+                    && (f32::from(i16::try_from(gy).unwrap_or(0)) - t_px).abs() <= 1.0
+                    && (f32::from(i16::try_from(gw).unwrap_or(0)) - w_px).abs() <= 1.0
+            }) {
+                out.push(char::from(ch));
+            }
+        }
+        out
+    }
+
+    fn open_stock_paks(basedir: &std::path::Path) -> PakSet {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+
+        #[cfg(unix)]
+        {
+            let stock_names: Vec<String> = (0..=8)
+                .map(|idx| format!("pak{idx}.pk3"))
+                .filter(|name| basedir.join(name).is_file())
+                .collect();
+            if !stock_names.is_empty() {
+                let unique = format!(
+                    "ioq3_stock_paks_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                );
+                let tmp_dir = std::env::temp_dir().join(unique);
+                let _ = fs::remove_dir_all(&tmp_dir);
+                if fs::create_dir_all(&tmp_dir).is_ok() {
+                    let mut linked = true;
+                    for name in &stock_names {
+                        if symlink(basedir.join(name), tmp_dir.join(name)).is_err() {
+                            linked = false;
+                            break;
+                        }
+                    }
+                    let opened = if linked {
+                        PakSet::open(&tmp_dir).ok()
+                    } else {
+                        None
+                    };
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    if let Some(paks) = opened {
+                        return paks;
+                    }
+                }
+            }
+        }
+        PakSet::open(basedir).expect("open baseq3 pak set")
+    }
+
+    fn open_real_ui_qvm_for_connect_test() -> Option<UiVmRuntime<'static>> {
+        use std::path::Path;
+
+        use ioq3_qcommon::pak::DEFAULT_BASEDIR;
+
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real ui.qvm connect screen test: assets directory missing");
+            return None;
+        }
+        let paks = Arc::new(open_stock_paks(basedir));
+        let qvm = paks
+            .read_file("vm/ui.qvm")
+            .expect("read vm/ui.qvm")
+            .expect("vm/ui.qvm missing");
+
+        let mut runtime = UiVmRuntime::with_shared_paks(&qvm, paks).expect("load vm/ui.qvm");
+        runtime.set_vid_size(1280, 720);
+        assert_eq!(runtime.init(0), Ok(0), "UI_INIT succeeds");
+        assert_eq!(
+            runtime.set_active_menu(0),
+            Ok(0),
+            "UIMENU_NONE closes menus before connecting"
+        );
+        Some(runtime)
+    }
+
+    #[test]
+    fn real_ui_qvm_draw_connect_screen_renders_handshake_and_loading_states() {
+        let Some(mut runtime) = open_real_ui_qvm_for_connect_test() else {
+            return;
+        };
+
+        // 1. CA_CONNECTING: authentic menuback + Connecting to + Awaiting challenge + server message + MOTD.
+        runtime.host.client_state = UiClientState {
+            conn_state: UiConnState::Connecting,
+            connect_packet_count: 3,
+            client_num: 0,
+            servername: "45.32.237.139:9000".to_owned(),
+            update_info_string: "\\motd\\WELCOME TO ARENA".to_owned(),
+            message_string: "SERVER USES PROTOCOL 71".to_owned(),
+        };
+        runtime.host.clear_configstrings();
+        runtime.set_time_ms(1_000);
+        assert_eq!(runtime.refresh(1_000), Ok(0), "UI_REFRESH updates realtime");
+        assert_eq!(
+            runtime.draw_connect_screen(false),
+            Ok(0),
+            "UI_DRAW_CONNECT_SCREEN(false) in CA_CONNECTING"
+        );
+        assert!(
+            runtime.host.unhandled.is_empty(),
+            "connect screen must not emit unhandled syscalls: {:?}",
+            runtime.host.unhandled
+        );
+
+        let bg = runtime
+            .host
+            .draws
+            .iter()
+            .find(|d| {
+                runtime
+                    .host
+                    .shader_name(d.shader)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("menuback"))
+            })
+            .expect("connect screen must draw authentic menuback background");
+        let is_full_stretch =
+            bg.x.abs() < 1.0 && (bg.w - 1280.0).abs() < 1.0 && (bg.h - 720.0).abs() < 1.0;
+        let is_pillarboxed =
+            (bg.x - 160.0).abs() < 1.0 && (bg.w - 960.0).abs() < 1.0 && (bg.h - 720.0).abs() < 1.0;
+        assert!(
+            bg.y.abs() < 1.0 && (is_full_stretch || is_pillarboxed),
+            "menuback should fill screen or be 4:3 pillarboxed on 1280x720, got x={} y={} w={} h={}",
+            bg.x,
+            bg.y,
+            bg.w,
+            bg.h
+        );
+
+        let text_connecting = decode_prop_font_text(&runtime.host);
+        for expected in [
+            "CONNECTING TO 45.32.237.139:9000",
+            "AWAITING CHALLENGE...3",
+            "SERVER USES PROTOCOL 71",
+            "WELCOME TO ARENA",
+        ] {
+            assert!(
+                text_connecting.contains(expected),
+                "CA_CONNECTING connect screen missing {expected:?}; decoded:\n{text_connecting}"
+            );
+        }
+        assert!(
+            !text_connecting.contains("LOADING"),
+            "CA_CONNECTING without CS_SERVERINFO must not draw Loading header; decoded:\n{text_connecting}"
+        );
+
+        // 2. CA_CHALLENGING: "Awaiting connection...N".
+        runtime.host.client_state.conn_state = UiConnState::Challenging;
+        runtime.host.client_state.connect_packet_count = 2;
+        assert_eq!(runtime.refresh(2_000), Ok(0));
+        assert_eq!(runtime.draw_connect_screen(false), Ok(0));
+        let text_challenging = decode_prop_font_text(&runtime.host);
+        assert!(
+            text_challenging.contains("AWAITING CONNECTION...2"),
+            "CA_CHALLENGING missing 'Awaiting connection...2'; decoded:\n{text_challenging}"
+        );
+
+        // 3. CA_CONNECTED (no download) + CS_SERVERINFO: "Loading q3dm17" + "Awaiting gamestate...".
+        runtime.host.client_state.conn_state = UiConnState::Connected;
+        runtime
+            .host
+            .set_configstring(CS_SERVERINFO, "\\mapname\\q3dm17\\sv_hostname\\Arena");
+        runtime.host.set_cvar_from_string("cl_downloadName", "");
+        assert_eq!(runtime.refresh(3_000), Ok(0));
+        assert_eq!(runtime.draw_connect_screen(false), Ok(0));
+        let text_connected = decode_prop_font_text(&runtime.host);
+        for expected in [
+            "LOADING Q3DM17",
+            "CONNECTING TO 45.32.237.139:9000",
+            "AWAITING GAMESTATE...",
+        ] {
+            assert!(
+                text_connected.contains(expected),
+                "CA_CONNECTED missing {expected:?}; decoded:\n{text_connected}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_ui_qvm_draw_connect_screen_renders_active_download_and_overlay() {
+        let Some(mut runtime) = open_real_ui_qvm_for_connect_test() else {
+            return;
+        };
+
+        runtime.host.client_state = UiClientState {
+            conn_state: UiConnState::Connected,
+            connect_packet_count: 1,
+            client_num: 0,
+            servername: "45.32.237.139:9000".to_owned(),
+            update_info_string: "\\motd\\WELCOME TO ARENA".to_owned(),
+            message_string: String::new(),
+        };
+        runtime
+            .host
+            .set_configstring(CS_SERVERINFO, "\\mapname\\q3dm17\\sv_hostname\\Arena");
+        runtime
+            .host
+            .set_cvar_from_string("cl_downloadName", "baseq3/q3wcp9.pk3");
+        runtime
+            .host
+            .set_cvar_from_string("cl_downloadSize", "3145728");
+        runtime
+            .host
+            .set_cvar_from_string("cl_downloadCount", "1572864");
+        runtime.host.set_cvar_from_string("cl_downloadTime", "1000");
+        runtime.set_time_ms(6_000);
+        assert_eq!(runtime.refresh(6_000), Ok(0));
+        assert_eq!(runtime.draw_connect_screen(false), Ok(0));
+
+        let text_download = decode_prop_font_text(&runtime.host);
+        for expected in [
+            "LOADING Q3DM17",
+            "CONNECTING TO 45.32.237.139:9000",
+            "DOWNLOADING:",
+            "Q3WCP9.PK3 (50%)",
+            "ESTIMATED TIME LEFT:",
+            "5 SEC",
+            "(1.50 MB OF 3.00 MB COPIED)",
+            "TRANSFER RATE:",
+            "307 KB/SEC",
+        ] {
+            assert!(
+                text_download.contains(expected),
+                "active download connect screen missing {expected:?}; decoded:\n{text_download}"
+            );
+        }
+
+        // Overlay mode (`overlay = true`) omits `menuback` while keeping Loading + Connecting text.
+        runtime.host.client_state.conn_state = UiConnState::Loading;
+        assert_eq!(runtime.refresh(7_000), Ok(0));
+        assert_eq!(runtime.draw_connect_screen(true), Ok(0));
+        assert!(
+            !runtime.host.draws.iter().any(|d| {
+                runtime
+                    .host
+                    .shader_name(d.shader)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("menuback"))
+            }),
+            "overlay=true must skip menuback background"
+        );
+        let text_overlay = decode_prop_font_text(&runtime.host);
+        assert!(
+            text_overlay.contains("LOADING Q3DM17")
+                && text_overlay.contains("CONNECTING TO 45.32.237.139:9000"),
+            "overlay=true must still render map title and server name; decoded:\n{text_overlay}"
+        );
+        assert!(
+            runtime.host.unhandled.is_empty(),
+            "no unhandled syscalls across download/overlay connect screen states: {:?}",
+            runtime.host.unhandled
+        );
     }
 }

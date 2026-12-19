@@ -26,7 +26,10 @@ use ioq3_game::g_client::SPAWN_HEALTH_BONUS;
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::server_browser::ServerBrowserState;
-use ioq3_q3ui::ui_vm::{UiBackgroundTrackEvent, UiGlConfig, UiVmHost, UiVmRuntime};
+use ioq3_q3ui::ui_vm::{
+    CS_MOTD, CS_SERVERINFO, CS_SYSTEMINFO, UiBackgroundTrackEvent, UiClientState, UiConnState,
+    UiGlConfig, UiVmHost, UiVmRuntime,
+};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 use ioq3_qcommon::msg::UserCmd;
@@ -3019,6 +3022,149 @@ fn sync_console_cvars_to_host(console: &ConsoleState, host: &mut UiVmHost) {
     }
 }
 
+fn clear_download_cvars(console: &mut ConsoleState) {
+    console.set_cvar_external("cl_downloadName", "");
+    console.set_cvar_external("cl_downloadSize", "0");
+    console.set_cvar_external("cl_downloadCount", "0");
+    console.set_cvar_external("cl_downloadTime", "0");
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DownloadActivity {
+    Idle,
+    Active,
+}
+
+fn map_mp_ui_conn_state(
+    conn_state: ClientConnState,
+    mp_state: Option<NetSessionState>,
+    download_activity: DownloadActivity,
+) -> UiConnState {
+    match conn_state {
+        ClientConnState::Disconnected => UiConnState::Disconnected,
+        ClientConnState::Active => UiConnState::Active,
+        ClientConnState::Connecting => {
+            if download_activity == DownloadActivity::Active {
+                // `ui_connect.c` draws `UI_DisplayDownloadInfo` (or `"Awaiting gamestate..."`
+                // while waiting for the post-`donedl` gamestate) inside `case CA_CONNECTED:`.
+                return UiConnState::Connected;
+            }
+            match mp_state {
+                // Authentic Q3A `connstate_t`:
+                // CA_CONNECTING (3) = sending `getchallenge` -> "Awaiting challenge...N"
+                // CA_CHALLENGING (4) = sending `connect` -> "Awaiting connection...N"
+                // CA_CONNECTED (5) = netchan established -> "Awaiting gamestate..."
+                // CA_LOADING (6) = gamestate parsed, loading map / awaiting first snapshot
+                Some(NetSessionState::Challenging) | None => UiConnState::Connecting,
+                Some(NetSessionState::Connecting) => UiConnState::Challenging,
+                Some(NetSessionState::Connected) => UiConnState::Connected,
+                Some(NetSessionState::Active) => UiConnState::Loading,
+                Some(NetSessionState::Disconnected) => UiConnState::Disconnected,
+            }
+        }
+    }
+}
+
+fn sync_ui_client_state_and_configstrings(
+    conn_state: ClientConnState,
+    mp_client: Option<&MpWorldClient>,
+    mp_target_display: Option<&str>,
+    pak_downloader: &PakDownloadManager,
+    console: &ConsoleState,
+    host: &mut UiVmHost,
+) {
+    let dl_progress = pak_downloader.progress_ui();
+    let download_activity = if pak_downloader.is_busy() {
+        DownloadActivity::Active
+    } else {
+        DownloadActivity::Idle
+    };
+    let ui_conn = map_mp_ui_conn_state(
+        conn_state,
+        mp_client.map(MpWorldClient::state),
+        download_activity,
+    );
+
+    let (connect_packet_count, client_num, servername, message_string) = match conn_state {
+        ClientConnState::Disconnected => (0, 0, String::new(), String::new()),
+        ClientConnState::Connecting => {
+            let count = mp_client.map_or(0, |mp| {
+                i32::try_from(mp.session().connect_packet_count()).unwrap_or(i32::MAX)
+            });
+            let cnum = mp_client.map_or(0, |mp| mp.parser().client_num);
+            let server = mp_target_display.unwrap_or("server").to_owned();
+            let msg = mp_client
+                .and_then(|mp| mp.session().last_server_message())
+                .unwrap_or("")
+                .to_owned();
+            (count, cnum, server, msg)
+        }
+        ClientConnState::Active => {
+            if let Some(mp) = mp_client {
+                (
+                    0,
+                    mp.parser().client_num,
+                    mp_target_display.unwrap_or("server").to_owned(),
+                    String::new(),
+                )
+            } else {
+                (0, 0, "localhost".to_owned(), String::new())
+            }
+        }
+    };
+
+    let motd_cvar = console.cvar_string("cl_motdString");
+    let update_info_string = if motd_cvar.is_empty() {
+        String::new()
+    } else {
+        format!("\\motd\\{motd_cvar}")
+    };
+
+    host.client_state = UiClientState {
+        conn_state: ui_conn,
+        connect_packet_count,
+        client_num,
+        servername,
+        update_info_string,
+        message_string,
+    };
+
+    host.clear_configstrings();
+    if conn_state != ClientConnState::Disconnected {
+        if let Some(mp) = mp_client {
+            let table = &mp.cgame().configstrings;
+            for cs_idx in [CS_SERVERINFO, CS_SYSTEMINFO, CS_MOTD] {
+                if let Ok(idx) = usize::try_from(cs_idx)
+                    && let Some(val) = table.get(idx)
+                    && !val.is_empty()
+                {
+                    host.set_configstring(cs_idx, val);
+                }
+            }
+        } else if let Some(map_name) = pak_downloader.saved_map_name() {
+            host.set_configstring(CS_SERVERINFO, format!("\\mapname\\{map_name}"));
+        }
+    }
+
+    if let Some(progress) = dl_progress
+        .as_ref()
+        .filter(|p| !p.remote_rel_path.is_empty())
+    {
+        host.set_cvar_from_string("cl_downloadName", &progress.remote_rel_path);
+        host.set_cvar_from_string(
+            "cl_downloadSize",
+            &progress.total_bytes.unwrap_or(0).to_string(),
+        );
+        host.set_cvar_from_string("cl_downloadCount", &progress.bytes_downloaded.to_string());
+        host.set_cvar_from_string("cl_downloadTime", &progress.started_at_ms.to_string());
+    } else {
+        host.set_cvar_from_string("cl_downloadName", "");
+        host.set_cvar_from_string("cl_downloadSize", "0");
+        host.set_cvar_from_string("cl_downloadCount", "0");
+        host.set_cvar_from_string("cl_downloadTime", "0");
+    }
+}
+
 fn drain_ui_sounds(runtime: &mut UiVmRuntime<'_>, audio: &mut ClientAudio, paks: &PakSet) {
     for (path, channel_raw) in runtime.host.take_pending_local_sounds() {
         let channel = SoundChannelKind::from_raw(channel_raw);
@@ -4332,6 +4478,8 @@ fn return_to_main_menu(
     *conn_state = ClientConnState::Disconnected;
     audio.stop_all();
     if let Some(runtime) = ui_runtime.as_mut() {
+        runtime.host.client_state = UiClientState::default();
+        runtime.host.clear_configstrings();
         let _ = runtime.set_active_menu(UIMENU_MAIN);
         drain_ui_sounds(runtime, audio, paks);
         *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
@@ -4687,9 +4835,11 @@ fn apply_connect_command(
             });
             sub.mp_client = Some(MpWorldClient::new(client, mp_cfg, renderer));
             *conn_state = ClientConnState::Connecting;
+            clear_download_cvars(console);
             audio.stop_all();
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
+                runtime.host.clear_configstrings();
                 let _ = runtime.set_active_menu(UIMENU_NONE);
                 discard_ui_sounds(runtime);
                 *ui_fullscreen = false;
@@ -5542,6 +5692,7 @@ fn step_multiplayer_network(
             "cl_downloadSize",
             &progress.total_bytes.unwrap_or(0).to_string(),
         );
+        console.set_cvar_external("cl_downloadTime", &progress.started_at_ms.to_string());
     }
 
     for ev in dl_events {
@@ -5564,7 +5715,7 @@ fn step_multiplayer_network(
                 needs_reconnect,
             } => {
                 hot_load_downloaded_paks(&downloaded_paths, paks, renderer, ui_runtime, console);
-                console.set_cvar_external("cl_downloadName", "");
+                clear_download_cvars(console);
                 if needs_reconnect {
                     console.print("^2Downloads complete. Reconnecting to server...\n");
                     reconnect_after_download = true;
@@ -5588,7 +5739,7 @@ fn step_multiplayer_network(
                 reason,
                 saved_gamestate,
             } => {
-                console.set_cvar_external("cl_downloadName", "");
+                clear_download_cvars(console);
                 console.print(&format!("^1Download failed: {reason}\n"));
                 let map_present = !saved_gamestate.map_name.is_empty()
                     && paks.contains_file(&format!("maps/{}.bsp", saved_gamestate.map_name));
@@ -5634,7 +5785,7 @@ fn step_multiplayer_network(
 
     if should_disconnect {
         sub.disconnect_all_and_sync(console);
-        console.set_cvar_external("cl_downloadName", "");
+        clear_download_cvars(console);
         return_to_main_menu(conn_state, ui_runtime, ui_fullscreen, audio, paks, console);
         console.open();
     } else if *conn_state == ClientConnState::Connecting
@@ -6286,7 +6437,7 @@ pub(crate) fn run_window(
                             }
                             EscMenuAction::CancelConnect => {
                                 sub.disconnect_all_and_sync(&mut console);
-                                console.set_cvar_external("cl_downloadName", "");
+                                clear_download_cvars(&mut console);
                                 console.print("Disconnected.\n");
                                 return_to_main_menu(
                                     &mut conn_state,
@@ -6568,6 +6719,14 @@ pub(crate) fn run_window(
         let mut refresh_error = None;
         if let Some(runtime) = ui_runtime.as_mut() {
             sync_console_cvars_to_host(&console, &mut runtime.host);
+            sync_ui_client_state_and_configstrings(
+                conn_state,
+                sub.mp_client.as_ref(),
+                sub.mp_target_display.as_deref(),
+                &sub.pak_downloader,
+                &console,
+                &mut runtime.host,
+            );
             runtime.set_time_ms(now_i32);
             match runtime.refresh(now_i32) {
                 Ok(_) => {
@@ -7202,30 +7361,6 @@ pub(crate) fn run_window(
         }
         renderer.begin_frame(StereoFrame::Center);
 
-        if conn_state == ClientConnState::Connecting && !ui_fullscreen {
-            let target_label = sub.mp_target_display.as_deref().unwrap_or("server");
-            let phase_status = sub.mp_client.as_ref().map_or_else(
-                || "Connecting...".to_owned(),
-                MpWorldClient::connect_phase_status,
-            );
-            let server_msg = sub
-                .mp_client
-                .as_ref()
-                .and_then(|mp| mp.session().last_server_message());
-            let dl_progress = sub.pak_downloader.progress_ui();
-            draw_connecting_screen(
-                &mut renderer,
-                target_label,
-                &phase_status,
-                server_msg,
-                dl_progress.as_ref(),
-                font_shader,
-                white_shader,
-                video.width,
-                video.height,
-            );
-        }
-
         let should_render_world = conn_state
             .should_render_world(UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen)));
         let mut external_world_rendered = false;
@@ -7566,6 +7701,55 @@ pub(crate) fn run_window(
                 white_shader,
             );
             renderer.set_color(None);
+        }
+
+        // Authentic `SCR_DrawScreenField` (`cl_scrn.c`): while connecting (`CA_CONNECTING`..
+        // `CA_LOADING`), drive `vm/ui.qvm` (`UI_REFRESH` + `UI_DRAW_CONNECT_SCREEN(qfalse)`).
+        // Fall back to `draw_connecting_screen` only when `--no-ui` is active (no `ui.qvm`).
+        if conn_state == ClientConnState::Connecting && !ui_fullscreen {
+            let rendered_via_ui_vm = if let Some(runtime) = ui_runtime.as_mut() {
+                sync_console_cvars_to_host(&console, &mut runtime.host);
+                sync_ui_client_state_and_configstrings(
+                    conn_state,
+                    sub.mp_client.as_ref(),
+                    sub.mp_target_display.as_deref(),
+                    &sub.pak_downloader,
+                    &console,
+                    &mut runtime.host,
+                );
+                runtime.set_time_ms(now_i32);
+                let ok =
+                    runtime.refresh(now_i32).is_ok() && runtime.draw_connect_screen(false).is_ok();
+                if !ok {
+                    runtime.host.draws.clear();
+                }
+                ok
+            } else {
+                false
+            };
+            if !rendered_via_ui_vm {
+                let target_label = sub.mp_target_display.as_deref().unwrap_or("server");
+                let phase_status = sub.mp_client.as_ref().map_or_else(
+                    || "Connecting...".to_owned(),
+                    MpWorldClient::connect_phase_status,
+                );
+                let server_msg = sub
+                    .mp_client
+                    .as_ref()
+                    .and_then(|mp| mp.session().last_server_message());
+                let dl_progress = sub.pak_downloader.progress_ui();
+                draw_connecting_screen(
+                    &mut renderer,
+                    target_label,
+                    &phase_status,
+                    server_msg,
+                    dl_progress.as_ref(),
+                    font_shader,
+                    white_shader,
+                    video.width,
+                    video.height,
+                );
+            }
         }
 
         if should_render_world && scoreboard_open && console.cvar_int("cg_draw2D") != 0 {
@@ -9339,6 +9523,7 @@ mod tests {
             remote_rel_path: "baseq3/q3wcp9.pk3".to_owned(),
             bytes_downloaded: 1_310_720,
             total_bytes: Some(3_145_728),
+            started_at_ms: 1_000,
         };
         renderer.begin_frame(StereoFrame::Center);
         draw_connecting_screen(
@@ -9361,6 +9546,143 @@ mod tests {
         assert!(
             dl_stats.cmds_2d_drawn > 20,
             "download overlay must draw panel, progress bar, filename, and percentage"
+        );
+    }
+
+    #[test]
+    fn authentic_ui_connect_screen_state_mapping() {
+        assert_eq!(
+            map_mp_ui_conn_state(ClientConnState::Disconnected, None, DownloadActivity::Idle),
+            UiConnState::Disconnected,
+            "Disconnected maps to CA_DISCONNECTED (1)"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(
+                ClientConnState::Active,
+                Some(NetSessionState::Active),
+                DownloadActivity::Idle
+            ),
+            UiConnState::Active,
+            "Active maps to CA_ACTIVE (8)"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(
+                ClientConnState::Connecting,
+                Some(NetSessionState::Challenging),
+                DownloadActivity::Idle
+            ),
+            UiConnState::Connecting,
+            "NetSessionState::Challenging (getchallenge) maps to CA_CONNECTING (3)"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(
+                ClientConnState::Connecting,
+                Some(NetSessionState::Connecting),
+                DownloadActivity::Idle
+            ),
+            UiConnState::Challenging,
+            "NetSessionState::Connecting (connect pkt) maps to CA_CHALLENGING (4)"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(
+                ClientConnState::Connecting,
+                Some(NetSessionState::Connected),
+                DownloadActivity::Idle
+            ),
+            UiConnState::Connected,
+            "NetSessionState::Connected maps to CA_CONNECTED (5)"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(
+                ClientConnState::Connecting,
+                Some(NetSessionState::Active),
+                DownloadActivity::Idle
+            ),
+            UiConnState::Loading,
+            "gamestate received while still Connecting maps to CA_LOADING (6)"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(
+                ClientConnState::Connecting,
+                Some(NetSessionState::Active),
+                DownloadActivity::Active
+            ),
+            UiConnState::Connected,
+            "active pak download forces CA_CONNECTED (5) so ui.qvm runs UI_DisplayDownloadInfo"
+        );
+        assert_eq!(
+            map_mp_ui_conn_state(ClientConnState::Connecting, None, DownloadActivity::Active),
+            UiConnState::Connected,
+            "disconnected HTTP download (sv_wwwDlDisconnected=1) stays CA_CONNECTED (5)"
+        );
+        assert_eq!(
+            ClientConnState::Connecting
+                .handle_escape(ConsoleVisibility::Closed, UiCatcherState::Inactive),
+            EscMenuAction::CancelConnect,
+            "ESC on connect screen must cancel connection and return to UIMENU_MAIN"
+        );
+        assert_eq!(
+            ClientConnState::Connecting
+                .handle_escape(ConsoleVisibility::Open, UiCatcherState::Inactive),
+            EscMenuAction::CloseConsole,
+            "ESC with console open over connect screen closes console first"
+        );
+    }
+
+    #[test]
+    fn authentic_ui_connect_screen_renders_widescreen_via_ui_qvm() {
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            return;
+        }
+        let real_paks = PakSet::open(basedir).expect("open baseq3 pak set");
+        let gl_cfg = UiGlConfig {
+            vid_width: 1280,
+            vid_height: 720,
+            window_aspect: 1280.0 / 720.0,
+            ..UiGlConfig::default()
+        };
+        let console = ConsoleState::new();
+        let Some(mut runtime) =
+            open_ui_runtime_with_console(&real_paks, gl_cfg, Some(&console), UIMENU_NONE)
+        else {
+            return;
+        };
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 1280, 720);
+        let white = renderer.register_shader("white");
+        let mut ui_shaders = Vec::new();
+        let cursor = UiCursorState::centered(1280, 720);
+
+        runtime.host.client_state = UiClientState {
+            conn_state: UiConnState::Connecting,
+            connect_packet_count: 1,
+            client_num: 0,
+            servername: "45.32.237.139:9000".to_owned(),
+            update_info_string: String::new(),
+            message_string: String::new(),
+        };
+        runtime.set_time_ms(1_500);
+        assert_eq!(runtime.refresh(1_500), Ok(0));
+        assert_eq!(runtime.draw_connect_screen(false), Ok(0));
+
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.set_color(Some([0.0, 0.0, 0.0, 1.0]));
+        renderer.draw_stretch_pic(0.0, 0.0, 1280.0, 720.0, 0.0, 0.0, 0.0, 0.0, white);
+        renderer.set_color(None);
+        ensure_ui_shaders(&runtime, &mut renderer, &mut ui_shaders);
+        draw_ui_layer(&runtime, &ui_shaders, white, &cursor, &mut renderer);
+        let _ = renderer.end_frame();
+
+        let stats = renderer.last_frame_stats();
+        assert_eq!(
+            stats.draw_surfs_rendered, 0,
+            "authentic ui.qvm connect screen must not render 3D map surfaces"
+        );
+        assert!(
+            stats.cmds_2d_drawn > 50,
+            "authentic ui.qvm connect screen should emit menuback + proportional text quads, got {}",
+            stats.cmds_2d_drawn
         );
     }
 
