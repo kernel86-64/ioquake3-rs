@@ -2,10 +2,11 @@
 
 use crate::bg_misc::bg_itemlist;
 use crate::bg_public::{
-    ET_ITEM, ET_PUSH_TRIGGER, GT_CTF, GT_FFA, GT_MAX_GAME_TYPE, GT_SINGLE_PLAYER, GT_TEAM,
-    IT_POWERUP,
+    ET_ITEM, ET_PUSH_TRIGGER, ET_TELEPORT_TRIGGER, GT_CTF, GT_FFA, GT_MAX_GAME_TYPE,
+    GT_SINGLE_PLAYER, GT_TEAM, IT_POWERUP,
 };
 use crate::g_mover::{init_func_bobbing, init_func_door, init_func_plat, init_func_rotating};
+use crate::g_trigger::{TRIGGER_HURT_DEFAULT_DAMAGE, init_target_push, init_trigger_multiple};
 use crate::g_utils::{GEntity, set_origin};
 
 const FL_NO_BOTS: i32 = 0x0000_2000;
@@ -303,7 +304,7 @@ fn call_spawn(ent: &mut GEntity, vars: &SpawnVars) -> bool {
     }
 
     match ent.classname.as_str() {
-        "worldspawn" | "info_player_intermission" | "misc_teleporter_dest" => true,
+        "worldspawn" | "info_player_intermission" | "trigger_always" => true,
         "info_player_start" => {
             "info_player_deathmatch".clone_into(&mut ent.classname);
             spawn_player_spot(ent, vars);
@@ -317,7 +318,31 @@ fn call_spawn(ent: &mut GEntity, vars: &SpawnVars) -> bool {
             ent.s.e_type = ET_PUSH_TRIGGER;
             true
         }
-        "target_position" => {
+        "trigger_teleport" => {
+            ent.s.e_type = ET_TELEPORT_TRIGGER;
+            true
+        }
+        "trigger_hurt" => {
+            if ent.damage == 0 {
+                ent.damage = TRIGGER_HURT_DEFAULT_DAMAGE;
+            }
+            true
+        }
+        "trigger_multiple" => {
+            init_trigger_multiple(ent, vars, None);
+            true
+        }
+        "target_push" => {
+            set_origin(ent, ent.origin);
+            init_target_push(ent, 0);
+            true
+        }
+        "target_position"
+        | "info_notnull"
+        | "info_camp"
+        | "target_location"
+        | "misc_teleporter_dest"
+        | "target_teleporter" => {
             set_origin(ent, ent.origin);
             true
         }
@@ -414,7 +439,9 @@ pub fn should_spawn_entity_for_gametype(vars: &SpawnVars, gametype: i32) -> bool
 }
 
 /// Parses `entity_string` and spawns all recognized entities allowed for `gametype`
-/// (`worldspawn`, `info_player_*`, `trigger_push`, `target_position`,
+/// (`worldspawn`, `info_player_*`, `info_notnull`, `info_camp`, `trigger_push`,
+/// `trigger_teleport`, `trigger_hurt`, `trigger_multiple`, `trigger_always`,
+/// `target_position`, `target_location`, `target_teleporter`, `target_push`,
 /// `misc_teleporter_dest`, `func_plat`, `func_door`, `func_bobbing`,
 /// `func_rotating`, and `bg_misc::bg_itemlist()` items).
 #[must_use]

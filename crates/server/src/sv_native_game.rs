@@ -20,15 +20,15 @@ use ioq3_game::bg_misc::{
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
-    EF_NODRAW, ET_ITEM, ET_PLAYER, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_USE_ITEM0,
-    HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID,
-    MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
-    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_IMPRESSIVE_COUNT,
-    PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES,
-    PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD,
-    PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET,
-    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
-    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    EF_NODRAW, ET_EVENTS, ET_ITEM, ET_PLAYER, ET_TELEPORT_TRIGGER, EV_FALL_FAR, EV_FALL_MEDIUM,
+    EV_FIRE_WEAPON, EV_USE_ITEM0, EVENT_VALID_MSEC, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH,
+    IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS,
+    PERS_ASSIST_COUNT, PERS_CAPTURES, PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT,
+    PERS_GAUNTLET_FRAG_COUNT, PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD,
+    PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT,
+    PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH,
+    STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
+    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
@@ -71,8 +71,9 @@ use ioq3_game::g_team::{
     pick_team, team_check_hurt_carrier, team_frag_bonuses, touch_flag,
 };
 use ioq3_game::g_trigger::{
-    JumpPadEventStatus, TriggerHurtState, TriggerPushOutcome, aim_at_target, entity_abs_bounds,
-    spawn_trigger_entity, trigger_hurt_touch, trigger_push_touch, trigger_teleport_touch,
+    CONTENTS_TRIGGER, JumpPadEventStatus, TRIGGER_TELEPORT_SPECTATOR, TeleportEffects,
+    TriggerHurtState, TriggerPushOutcome, aim_at_target, entity_abs_bounds, spawn_trigger_entity,
+    trigger_hurt_touch, trigger_push_touch, trigger_teleport_touch,
 };
 use ioq3_game::g_utils::GEntity;
 use ioq3_game::g_weapon::{
@@ -134,6 +135,7 @@ use crate::sv_snapshot::{
     ClientSnapshot, SNAPFLAG_NOT_ACTIVE, SNAPFLAG_RATE_DELAYED, SNAPFLAG_SERVERCOUNT,
     build_client_snapshot, write_snapshot_to_msg,
 };
+use crate::sv_world::SOLID_BMODEL;
 
 /// Legacy Quake III Arena 1.32b/c network protocol version (`68`).
 pub const PROTOCOL_LEGACY_68: i32 = PROTOCOL_VERSION;
@@ -535,6 +537,12 @@ struct ActiveMissile {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct ActiveTempEvent {
+    state: EntityState,
+    expires_at_ms: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct ShotContext {
     attacker: usize,
     attacker_i32: i32,
@@ -823,6 +831,7 @@ pub struct NativeGameBackend {
     nav_nodes: Vec<NavNode>,
     slots: Vec<Option<NativeClient>>,
     missiles: Vec<ActiveMissile>,
+    temp_events: Vec<ActiveTempEvent>,
     level_time_ms: i32,
     level_start_time_ms: i32,
     ended: Option<ExitReason>,
@@ -887,8 +896,12 @@ impl NativeGameBackend {
                 ),
             };
 
-        let triggers = build_world_triggers(&clip_map, &raw_vars, &spawned, &mut prng_seed);
+        let mut triggers = build_world_triggers(&clip_map, &raw_vars, &spawned, &mut prng_seed);
         let items = build_map_items(&clip_map, &spawned, &mut prng_seed);
+        assign_trigger_snapshot_numbers(
+            &mut triggers,
+            config.max_clients.saturating_add(items.len()),
+        );
         let items_configstring = build_items_configstring(&items);
         let nav_nodes = build_navigation_graph(
             &clip_map,
@@ -925,6 +938,7 @@ impl NativeGameBackend {
             nav_nodes,
             slots,
             missiles: Vec::new(),
+            temp_events: Vec::new(),
             level_time_ms: 0,
             level_start_time_ms: 0,
             ended: None,
@@ -1018,8 +1032,13 @@ impl NativeGameBackend {
         self.ctf_flags = ctf_flags;
         self.team_game = team_game;
 
-        let triggers = build_world_triggers(&self.clip_map, &raw_vars, &spawned, &mut prng_seed);
+        let mut triggers =
+            build_world_triggers(&self.clip_map, &raw_vars, &spawned, &mut prng_seed);
         self.items = build_map_items(&self.clip_map, &spawned, &mut prng_seed);
+        assign_trigger_snapshot_numbers(
+            &mut triggers,
+            self.config.max_clients.saturating_add(self.items.len()),
+        );
         self.items_configstring = build_items_configstring(&self.items);
         self.nav_nodes = build_navigation_graph(
             &self.clip_map,
@@ -1134,6 +1153,7 @@ impl NativeGameBackend {
         self.level_start_time_ms = new_level_time_ms;
         self.ended = None;
         self.missiles.clear();
+        self.temp_events.clear();
         self.team_game.red_score = 0;
         self.team_game.blue_score = 0;
         for item in &mut self.items {
@@ -1722,7 +1742,18 @@ impl NativeGameBackend {
         let player_min = vector_add(&origin, &PLAYER_MINS);
         let player_max = vector_add(&origin, &PLAYER_MAXS);
 
-        // 1. Jump pads (`trigger_push`).
+        self.process_jump_pads_for_slot(slot, player_min, player_max);
+        self.process_teleporters_for_slot(slot, player_min, player_max, team, cmd_angles);
+        self.process_hurt_triggers_for_slot(slot, player_min, player_max, effects);
+    }
+
+    fn process_jump_pads_for_slot(
+        &mut self,
+        slot: usize,
+        player_min: [f32; 3],
+        player_max: [f32; 3],
+    ) {
+        let mut touched_jump_pad = false;
         for &ent_idx in &self.jump_pad_indices {
             let Some(trigger) = self.world_entities.get(ent_idx) else {
                 continue;
@@ -1735,14 +1766,34 @@ impl NativeGameBackend {
                 && let Some(Some(client)) = self.slots.get_mut(slot)
                 && let TriggerPushOutcome::Pushed { event_status, .. } =
                     trigger_push_touch(trigger, &mut client.ps)
-                && event_status == JumpPadEventStatus::Emitted
             {
-                self.events
-                    .push(NativeGameEvent::JumpPadLaunch { client_num: slot });
+                touched_jump_pad = true;
+                client.ps.ground_entity_num = ENTITYNUM_NONE;
+                if event_status == JumpPadEventStatus::Emitted {
+                    self.events
+                        .push(NativeGameEvent::JumpPadLaunch { client_num: slot });
+                }
             }
         }
+        // Match `G_TouchTriggers` (`code/game/g_active.c`): clear jump-pad debounce once
+        // the player leaves all jump-pad volumes so subsequent uses emit `EV_JUMP_PAD` again.
+        if !touched_jump_pad
+            && let Some(Some(client)) = self.slots.get_mut(slot)
+            && client.ps.jumppad_frame != client.ps.pmove_framecount
+        {
+            client.ps.jumppad_frame = 0;
+            client.ps.jumppad_ent = 0;
+        }
+    }
 
-        // 2. Teleporters (`trigger_teleport`).
+    fn process_teleporters_for_slot(
+        &mut self,
+        slot: usize,
+        player_min: [f32; 3],
+        player_max: [f32; 3],
+        team: Team,
+        cmd_angles: [i32; 3],
+    ) {
         for &ent_idx in &self.teleporter_indices {
             let Some(trigger) = self.world_entities.get(ent_idx) else {
                 continue;
@@ -1753,29 +1804,48 @@ impl NativeGameBackend {
             let (tmin, tmax) = entity_abs_bounds(trigger);
             if bounds_intersect(&player_min, &player_max, &tmin, &tmax) {
                 let mut prng = self.prng_seed;
-                let teleported = if let Some(Some(client)) = self.slots.get_mut(slot) {
-                    trigger_teleport_touch(
+                let teleport_outcome = if let Some(Some(client)) = self.slots.get_mut(slot) {
+                    let outcome = trigger_teleport_touch(
                         trigger,
                         &self.world_entities,
                         &mut client.ps,
                         cmd_angles,
                         team.to_i32(),
                         &mut prng,
-                    )
-                    .is_some()
+                    );
+                    if outcome.is_some() {
+                        client.ps.ground_entity_num = ENTITYNUM_NONE;
+                    }
+                    outcome
                 } else {
-                    false
+                    None
                 };
                 self.prng_seed = prng;
-                if teleported {
+                if let Some(outcome) = teleport_outcome {
+                    if let TeleportEffects::Standard {
+                        out_event,
+                        in_event,
+                    } = outcome.effects
+                    {
+                        let slot_i32 = i32::try_from(slot).unwrap_or(0);
+                        self.spawn_temp_event(outcome.source_origin, out_event, slot_i32);
+                        self.spawn_temp_event(outcome.destination_origin, in_event, slot_i32);
+                    }
                     self.events
                         .push(NativeGameEvent::Teleported { client_num: slot });
                     break;
                 }
             }
         }
+    }
 
-        // 3. Hurt triggers (`trigger_hurt`).
+    fn process_hurt_triggers_for_slot(
+        &mut self,
+        slot: usize,
+        player_min: [f32; 3],
+        player_max: [f32; 3],
+        effects: &mut NativeGameSideEffects,
+    ) {
         let mut hurt_requests = Vec::new();
         for (ent_idx, hurt_state) in &mut self.hurt_triggers {
             let Some(trigger) = self.world_entities.get(*ent_idx) else {
@@ -1808,6 +1878,113 @@ impl NativeGameBackend {
         }
         for req in hurt_requests {
             self.apply_damage(req, effects);
+        }
+    }
+
+    fn spawn_temp_event(&mut self, origin: [f32; 3], event: i32, client_num: i32) {
+        let mut state = EntityState {
+            e_type: ET_EVENTS + event,
+            event,
+            client_num,
+            origin,
+            ..EntityState::default()
+        };
+        state.pos.tr_base = origin;
+        self.temp_events.push(ActiveTempEvent {
+            state,
+            expires_at_ms: self.level_time_ms.saturating_add(EVENT_VALID_MSEC),
+        });
+    }
+
+    fn append_trigger_snapshot_entities(
+        &self,
+        out: &mut Vec<NativeWorldEntity>,
+        max_ents: usize,
+        next_ent_num: &mut usize,
+    ) {
+        // Export active brush triggers (`ET_PUSH_TRIGGER` and non-spectator
+        // `ET_TELEPORT_TRIGGER`) matching `SP_trigger_push` / `SP_trigger_teleport`
+        // so clients can run `CG_TouchTriggerPrediction` against `SOLID_BMODEL` submodels.
+        for &idx in self
+            .jump_pad_indices
+            .iter()
+            .chain(self.teleporter_indices.iter())
+        {
+            let Some(trigger) = self.world_entities.get(idx) else {
+                continue;
+            };
+            if !trigger.inuse || trigger.s.modelindex <= 0 {
+                continue;
+            }
+            if trigger.s.e_type == ET_TELEPORT_TRIGGER
+                && (trigger.spawnflags & TRIGGER_TELEPORT_SPECTATOR) != 0
+            {
+                continue;
+            }
+            let Ok(ent_num) = usize::try_from(trigger.s.number) else {
+                continue;
+            };
+            if ent_num >= max_ents {
+                continue;
+            }
+            *next_ent_num = (*next_ent_num).max(ent_num.saturating_add(1));
+            let mut state = trigger.s;
+            state.number = i32::try_from(ent_num).unwrap_or(0);
+            state.solid = SOLID_BMODEL;
+            state.origin = trigger.current_origin;
+            state.pos.tr_base = trigger.current_origin;
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: trigger.mins,
+                maxs: trigger.maxs,
+                contents: CONTENTS_TRIGGER,
+                sv_flags: 0,
+            });
+        }
+    }
+
+    fn append_dynamic_snapshot_entities(
+        &self,
+        out: &mut Vec<NativeWorldEntity>,
+        max_ents: usize,
+        next_ent_num: &mut usize,
+    ) {
+        for missile in &self.missiles {
+            if *next_ent_num >= max_ents {
+                break;
+            }
+            let ent_num = *next_ent_num;
+            *next_ent_num += 1;
+            let mut state = missile.ent.s;
+            state.number = i32::try_from(ent_num).unwrap_or(0);
+            state.origin = missile.ent.current_origin;
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: [-4.0; 3],
+                maxs: [4.0; 3],
+                contents: 0,
+                sv_flags: 0,
+            });
+        }
+
+        for temp in &self.temp_events {
+            if *next_ent_num >= max_ents {
+                break;
+            }
+            let ent_num = *next_ent_num;
+            *next_ent_num += 1;
+            let mut state = temp.state;
+            state.number = i32::try_from(ent_num).unwrap_or(0);
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: [0.0; 3],
+                maxs: [0.0; 3],
+                contents: 0,
+                sv_flags: 0,
+            });
         }
     }
 
@@ -3638,6 +3815,8 @@ impl ServerGameBackend for NativeGameBackend {
         self.respawn_ready_items();
         self.step_ai_bots(&mut effects);
         self.step_missiles(&mut effects);
+        self.temp_events
+            .retain(|ev| self.level_time_ms < ev.expires_at_ms);
         for client in self.slots.iter_mut().flatten() {
             if client.ps.external_event != 0 {
                 client.cached_event = client.ps.external_event;
@@ -3750,26 +3929,9 @@ impl ServerGameBackend for NativeGameBackend {
             });
         }
 
-        // 3. Active in-flight missiles.
-        for missile in &self.missiles {
-            if next_ent_num >= max_ents {
-                break;
-            }
-            let ent_num = next_ent_num;
-            next_ent_num += 1;
-            let mut state = missile.ent.s;
-            state.number = i32::try_from(ent_num).unwrap_or(0);
-            state.origin = missile.ent.current_origin;
-            out.push(NativeWorldEntity {
-                number: ent_num,
-                state,
-                mins: [-4.0; 3],
-                maxs: [4.0; 3],
-                contents: 0,
-                sv_flags: 0,
-            });
-        }
-
+        // 3. Active brush triggers, missiles, and freestanding temp event entities.
+        self.append_trigger_snapshot_entities(&mut out, max_ents, &mut next_ent_num);
+        self.append_dynamic_snapshot_entities(&mut out, max_ents, &mut next_ent_num);
         out
     }
 
@@ -4973,6 +5135,8 @@ impl NativeLocalServer {
                 sv_ent.maxs = ent.maxs;
                 sv_ent.contents = ent.contents;
                 sv_ent.sv_flags = ent.sv_flags;
+                sv_ent.bmodel = ent.state.solid == SOLID_BMODEL;
+                sv_ent.model_index = ent.state.modelindex;
             }
             self.world.link_entity(cm, ent.number);
             if let Some(sv_ent) = self.world.entities.get(ent.number) {
@@ -6032,6 +6196,47 @@ impl NativeDedicatedRunner {
 // Pure BSP Spawning, Navigation & Utility Helpers
 // ============================================================================
 
+fn is_trigger_entity_classname(classname: &str) -> bool {
+    matches!(
+        classname,
+        "trigger_push"
+            | "target_push"
+            | "trigger_teleport"
+            | "trigger_hurt"
+            | "trigger_multiple"
+            | "trigger_always"
+            | "func_timer"
+    )
+}
+
+fn assign_trigger_snapshot_numbers(triggers: &mut WorldTriggers, base_ent_num: usize) {
+    let max_ents = usize::try_from(MAX_GENTITIES).unwrap_or(MAX_GENTITIES_USIZE);
+    let mut next_ent_num = base_ent_num;
+    for &idx in triggers
+        .jump_pad_indices
+        .iter()
+        .chain(triggers.teleporter_indices.iter())
+    {
+        let Some(trigger) = triggers.entities.get_mut(idx) else {
+            continue;
+        };
+        if !trigger.inuse || trigger.s.modelindex <= 0 {
+            continue;
+        }
+        if trigger.s.e_type == ET_TELEPORT_TRIGGER
+            && (trigger.spawnflags & TRIGGER_TELEPORT_SPECTATOR) != 0
+        {
+            continue;
+        }
+        if next_ent_num >= max_ents {
+            break;
+        }
+        trigger.s.number = i32::try_from(next_ent_num).unwrap_or(0);
+        trigger.s.solid = SOLID_BMODEL;
+        next_ent_num += 1;
+    }
+}
+
 fn build_world_triggers(
     clip_map: &ClipMap,
     raw_vars: &[SpawnVars],
@@ -6064,15 +6269,17 @@ fn build_world_triggers(
     // Add target entities (`target_position`, `info_notnull`, `misc_teleporter_dest`, etc.)
     // so `aim_at_target` and `trigger_teleport_touch` resolve targets accurately.
     for ent in spawned {
-        if ent.inuse && !ent.targetname.is_empty() {
+        if ent.inuse && !ent.targetname.is_empty() && !is_trigger_entity_classname(&ent.classname) {
             entities.push(ent.clone());
         }
     }
 
-    // Compute parabolic jump-pad launch velocities via `AimAtTarget`.
+    // Compute parabolic jump-pad launch velocities via `AimAtTarget`, dropping any
+    // degenerate or orphan triggers freed by `AimAtTarget` (`inuse = false`).
     for &jp_idx in &jump_pad_indices {
         let _ = aim_at_target(&mut entities, jp_idx, DEFAULT_GRAVITY, prng_seed);
     }
+    jump_pad_indices.retain(|&idx| entities.get(idx).is_some_and(|ent| ent.inuse));
 
     WorldTriggers {
         entities,

@@ -8,13 +8,17 @@ use std::time::Duration;
 
 use ioq3_game::bg_pmove::BUTTON_ATTACK;
 use ioq3_game::bg_public::{
-    CONTENTS_SOLID, EF_NODRAW, ET_MISSILE, ET_PLAYER, GT_FFA, GT_TEAM, PERS_SCORE, PM_DEAD,
-    PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH, STAT_WEAPONS, WP_GAUNTLET,
-    WP_MACHINEGUN, WP_ROCKET_LAUNCHER,
+    CONTENTS_SOLID, EF_NODRAW, EF_TELEPORT_BIT, ET_EVENTS, ET_MISSILE, ET_PLAYER, ET_PUSH_TRIGGER,
+    ET_TELEPORT_TRIGGER, EV_JUMP_PAD, EV_PLAYER_TELEPORT_IN, EV_PLAYER_TELEPORT_OUT,
+    EVENT_VALID_MSEC, GT_CTF, GT_FFA, GT_TEAM, MAX_PS_EVENTS, PERS_SCORE, PM_DEAD, PM_INTERMISSION,
+    PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH, STAT_WEAPONS, WP_GAUNTLET, WP_MACHINEGUN,
+    WP_ROCKET_LAUNCHER,
 };
 use ioq3_game::g_client::angle_to_short;
 use ioq3_game::g_main::ExitReason;
+use ioq3_game::g_spawn::parse_entity_lump;
 use ioq3_game::g_team::Team;
+use ioq3_game::g_trigger::TELEPORT_PUSH_SPEED;
 use ioq3_qcommon::entity_state::{ENTITYNUM_NONE, EntityState, GENTITYNUM_BITS, MAX_GENTITIES};
 use ioq3_qcommon::msg::{Msg, UserCmd, hash_key};
 use ioq3_qcommon::net::{MAX_MSGLEN, NetAdr, NetChan, NetSrc};
@@ -39,6 +43,7 @@ use ioq3_server::sv_native_game::{
     PROTOCOL_LEGACY_68, PROTOCOL_MODERN_71, ServerGameBackend, spawn_native_local_server,
 };
 use ioq3_server::sv_snapshot::{ClientSnapshot, read_snapshot_from_msg, write_snapshot_to_msg};
+use ioq3_server::sv_world::SOLID_BMODEL;
 
 // ============================================================================
 // Synthetic IBSP v46 Enclosed Arena Builder & Helpers
@@ -2559,4 +2564,421 @@ fn live_udp_vanilla_q3a_protocol68_spawn_physics_visibility_and_14_field_scores(
             "{label} scoreboard must contain both client 0 and client 1, got {c0} & {c1}"
         );
     }
+}
+
+// ============================================================================
+// 13. Real BSP Jump Pad (`info_notnull` + `target_position`) & Teleporter Audit
+// ============================================================================
+
+fn open_stock_paks_for_server() -> Option<PakSet> {
+    for candidate in [DEFAULT_BASEDIR, "baseq3", "../../baseq3"] {
+        let path = Path::new(candidate);
+        if path.is_dir()
+            && let Ok(paks) = PakSet::open(path)
+        {
+            return Some(paks);
+        }
+    }
+    None
+}
+
+const STOCK_PAK0_MAPS: [&str; 30] = [
+    "q3dm0",
+    "q3dm1",
+    "q3dm2",
+    "q3dm3",
+    "q3dm4",
+    "q3dm5",
+    "q3dm6",
+    "q3dm7",
+    "q3dm8",
+    "q3dm9",
+    "q3dm10",
+    "q3dm11",
+    "q3dm12",
+    "q3dm13",
+    "q3dm14",
+    "q3dm15",
+    "q3dm16",
+    "q3dm17",
+    "q3dm18",
+    "q3dm19",
+    "q3tourney1",
+    "q3tourney2",
+    "q3tourney3",
+    "q3tourney4",
+    "q3tourney5",
+    "q3tourney6",
+    "q3ctf1",
+    "q3ctf2",
+    "q3ctf3",
+    "q3ctf4",
+];
+
+fn latest_ps_event(ps: &ioq3_qcommon::player_state::PlayerState) -> i32 {
+    let idx =
+        usize::try_from((ps.event_sequence.wrapping_sub(1)) & (MAX_PS_EVENTS - 1)).unwrap_or(0);
+    ps.events[idx]
+}
+
+fn step_player_onto_jump_pad(
+    game: &mut NativeGameBackend,
+    pad_idx: usize,
+    cmd_time: &mut i32,
+    min_vz: f32,
+    map_label: &str,
+) {
+    let (jp_min, jp_max, jp_vel) = must_some(game.jump_pad_info(pad_idx), "jump_pad_info");
+    assert!(
+        jp_vel.iter().all(|v| v.is_finite()) && jp_vel[2] > min_vz,
+        "{map_label} jump pad {pad_idx} must have upward launch velocity > {min_vz}, got {jp_vel:?}"
+    );
+    let events_before = game.events().len();
+    let seq_before = must_some(game.player_state(0), "ps0 before pad").event_sequence;
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0 mut");
+        ps0.origin = [
+            f32::midpoint(jp_min[0], jp_max[0]),
+            f32::midpoint(jp_min[1], jp_max[1]),
+            f32::midpoint(jp_min[2], jp_max[2]),
+        ];
+        ps0.velocity = [0.0; 3];
+        ps0.ground_entity_num = 1022;
+    }
+    *cmd_time += 50;
+    let _ = game.run_frame(*cmd_time);
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: *cmd_time,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    let ps_after = *must_some(game.player_state(0), "ps0 after pad");
+    assert_eq!(
+        ps_after.velocity, jp_vel,
+        "{map_label} jump pad {pad_idx} must apply exact ballistic velocity"
+    );
+    assert_eq!(
+        ps_after.ground_entity_num, ENTITYNUM_NONE,
+        "{map_label} jump pad {pad_idx} must clear ground_entity_num to ENTITYNUM_NONE"
+    );
+    assert!(
+        ps_after.event_sequence > seq_before,
+        "{map_label} jump pad {pad_idx} must advance event_sequence"
+    );
+    assert_eq!(
+        latest_ps_event(&ps_after),
+        EV_JUMP_PAD,
+        "{map_label} jump pad {pad_idx} must emit EV_JUMP_PAD"
+    );
+    assert!(
+        game.events()[events_before..]
+            .iter()
+            .any(|ev| matches!(ev, NativeGameEvent::JumpPadLaunch { client_num: 0 })),
+        "{map_label} jump pad {pad_idx} must emit NativeGameEvent::JumpPadLaunch"
+    );
+}
+
+fn verify_q3dm17_teleporter(game: &mut NativeGameBackend, tp_idx: usize, cmd_time: &mut i32) {
+    let (tp_min, tp_max) = must_some(game.teleporter_bounds(tp_idx), "q3dm17 teleporter");
+    let portal_center = [
+        f32::midpoint(tp_min[0], tp_max[0]),
+        f32::midpoint(tp_min[1], tp_max[1]),
+        f32::midpoint(tp_min[2], tp_max[2]),
+    ];
+    let flags_before = must_some(game.player_state(0), "ps0 before tp").e_flags;
+    let cmd_angles = [0, angle_to_short(45.0), 0];
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0 mut");
+        ps0.origin = portal_center;
+        ps0.velocity = [0.0; 3];
+        ps0.ground_entity_num = 1022;
+    }
+    *cmd_time += 50;
+    let _ = game.run_frame(*cmd_time);
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: *cmd_time,
+            angles: cmd_angles,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    let ps = *must_some(game.player_state(0), "ps0 after q3dm17 tp");
+    let delta = vector_subtract(&ps.origin, &portal_center);
+    let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    assert!(
+        dist > 64.0,
+        "q3dm17 teleporter {tp_idx} must relocate player to misc_teleporter_dest (dist={dist:.1})"
+    );
+    assert_ne!(
+        (ps.e_flags ^ flags_before) & EF_TELEPORT_BIT,
+        0,
+        "q3dm17 teleporter {tp_idx} must toggle EF_TELEPORT_BIT"
+    );
+    assert_eq!(
+        ps.ground_entity_num, ENTITYNUM_NONE,
+        "q3dm17 teleporter {tp_idx} must clear ground_entity_num"
+    );
+    assert!(
+        (ps.viewangles[1] - 180.0).abs() < 1e-2,
+        "q3dm17 teleporter {tp_idx} dest yaw is 180 deg, got {:?}",
+        ps.viewangles
+    );
+    let expected_delta_yaw = angle_to_short(180.0).wrapping_sub(cmd_angles[1]);
+    assert_eq!(
+        ps.delta_angles[1], expected_delta_yaw,
+        "q3dm17 teleporter {tp_idx} must update ps.delta_angles relative to cmd.angles"
+    );
+    let speed = (ps.velocity[0] * ps.velocity[0]
+        + ps.velocity[1] * ps.velocity[1]
+        + ps.velocity[2] * ps.velocity[2])
+        .sqrt();
+    assert!(
+        (speed - TELEPORT_PUSH_SPEED).abs() < 1e-1,
+        "q3dm17 teleporter {tp_idx} must apply 400 u/s push, got {speed:.2}"
+    );
+
+    let snaps = game.snapshot_entities();
+    assert!(
+        snaps
+            .iter()
+            .any(|e| e.state.e_type == ET_EVENTS + EV_PLAYER_TELEPORT_OUT),
+        "q3dm17 teleporter {tp_idx} must emit EV_PLAYER_TELEPORT_OUT temp entity"
+    );
+    assert!(
+        snaps
+            .iter()
+            .any(|e| e.state.e_type == ET_EVENTS + EV_PLAYER_TELEPORT_IN),
+        "q3dm17 teleporter {tp_idx} must emit EV_PLAYER_TELEPORT_IN temp entity"
+    );
+
+    *cmd_time += EVENT_VALID_MSEC;
+    let _ = game.run_frame(*cmd_time);
+    assert!(
+        !game.snapshot_entities().iter().any(|e| {
+            e.state.e_type == ET_EVENTS + EV_PLAYER_TELEPORT_OUT
+                || e.state.e_type == ET_EVENTS + EV_PLAYER_TELEPORT_IN
+        }),
+        "teleport temp entities must expire after EVENT_VALID_MSEC"
+    );
+}
+
+#[test]
+fn real_q3dm6_all_three_jumppads_launch_emit_ev_jump_pad_and_export_push_triggers() {
+    let Some(paks) = open_stock_paks_for_server() else {
+        return;
+    };
+    let Ok(bsp) = paks.load_bsp("q3dm6") else {
+        return;
+    };
+
+    let cfg = NativeGameConfig {
+        map_name: "q3dm6".to_owned(),
+        gametype: GT_FFA,
+        ..NativeGameConfig::default()
+    };
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, cfg.clone()),
+        "load q3dm6 NativeGameBackend",
+    );
+    assert_eq!(
+        game.jump_pad_count(),
+        3,
+        "maps/q3dm6.bsp must resolve all 3 info_notnull trigger_push jump pads"
+    );
+
+    let push_snaps: Vec<_> = game
+        .snapshot_entities()
+        .into_iter()
+        .filter(|e| e.state.e_type == ET_PUSH_TRIGGER)
+        .collect();
+    assert_eq!(push_snaps.len(), 3, "all 3 q3dm6 ET_PUSH_TRIGGER exported");
+    for (i, snap) in push_snaps.iter().enumerate() {
+        let (_, _, jp_vel) = must_some(game.jump_pad_info(i), "q3dm6 jump_pad_info");
+        assert_eq!(snap.state.solid, SOLID_BMODEL);
+        assert!(snap.state.modelindex > 0);
+        assert_eq!(snap.state.origin2, jp_vel);
+    }
+
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\CampGroundsJumper",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect jumper",
+    );
+    let _ = game.client_begin(0);
+    let safe_spawn_origin = must_some(game.player_state(0), "initial ps0").origin;
+    let mut cmd_time = 0_i32;
+
+    for pad_idx in 0..3 {
+        step_player_onto_jump_pad(&mut game, pad_idx, &mut cmd_time, 500.0, "q3dm6");
+    }
+
+    // Leave all jump pads for one tick so jumppad_ent resets, then re-enter pad 0.
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0 mut");
+        ps0.origin = safe_spawn_origin;
+        ps0.velocity = [0.0; 3];
+    }
+    cmd_time += 50;
+    let _ = game.run_frame(cmd_time);
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: cmd_time,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    assert_eq!(
+        must_some(game.player_state(0), "ps0 off pad").jumppad_ent,
+        0,
+        "leaving jump pad must reset ps.jumppad_ent to 0"
+    );
+    step_player_onto_jump_pad(&mut game, 0, &mut cmd_time, 500.0, "q3dm6 reuse");
+
+    // Verify NativeLocalServer preserves SOLID_BMODEL when syncing ET_PUSH_TRIGGER.
+    let local_server = must_ok(
+        spawn_native_local_server("q3dm6", &bsp, LocalServerConfig::default(), cfg),
+        "spawn q3dm6 NativeLocalServer",
+    );
+    let server_push_count = local_server
+        .game()
+        .snapshot_entities()
+        .into_iter()
+        .filter(|e| e.state.e_type == ET_PUSH_TRIGGER && e.state.solid == SOLID_BMODEL)
+        .count();
+    assert_eq!(server_push_count, 3);
+}
+
+#[test]
+fn real_q3dm17_all_13_jumppads_and_all_3_teleporters_execute_cleanly() {
+    let Some(paks) = open_stock_paks_for_server() else {
+        return;
+    };
+    let Ok(bsp) = paks.load_bsp("q3dm17") else {
+        return;
+    };
+
+    let cfg = NativeGameConfig {
+        map_name: "q3dm17".to_owned(),
+        gametype: GT_FFA,
+        ..NativeGameConfig::default()
+    };
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, cfg),
+        "load q3dm17 NativeGameBackend",
+    );
+    assert_eq!(game.jump_pad_count(), 13);
+    assert_eq!(game.teleporter_count(), 3);
+
+    let exported_push = game
+        .snapshot_entities()
+        .into_iter()
+        .filter(|e| e.state.e_type == ET_PUSH_TRIGGER && e.state.solid == SOLID_BMODEL)
+        .count();
+    let exported_tp = game
+        .snapshot_entities()
+        .into_iter()
+        .filter(|e| e.state.e_type == ET_TELEPORT_TRIGGER && e.state.solid == SOLID_BMODEL)
+        .count();
+    assert_eq!(exported_push, 13, "all 13 q3dm17 ET_PUSH_TRIGGER exported");
+    assert_eq!(exported_tp, 3, "all 3 q3dm17 ET_TELEPORT_TRIGGER exported");
+
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\LongestYardTester",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect tester",
+    );
+    let _ = game.client_begin(0);
+
+    let mut cmd_time = 0_i32;
+    for pad_idx in 0..13 {
+        step_player_onto_jump_pad(&mut game, pad_idx, &mut cmd_time, 200.0, "q3dm17");
+    }
+    for tp_idx in 0..3 {
+        verify_q3dm17_teleporter(&mut game, tp_idx, &mut cmd_time);
+    }
+}
+
+#[test]
+fn real_pak0_all_stock_maps_native_backend_resolves_all_valid_triggers() {
+    let Some(paks) = open_stock_paks_for_server() else {
+        return;
+    };
+
+    let mut total_jump_pads = 0usize;
+    let mut total_teleporters = 0usize;
+    for map_name in STOCK_PAK0_MAPS {
+        let Ok(bsp) = paks.load_bsp(map_name) else {
+            continue;
+        };
+        let gametype = if map_name.starts_with("q3ctf") {
+            GT_CTF
+        } else {
+            GT_FFA
+        };
+        let game = must_ok(
+            NativeGameBackend::from_bsp_bytes(
+                &bsp,
+                NativeGameConfig {
+                    map_name: map_name.to_owned(),
+                    gametype,
+                    ..NativeGameConfig::default()
+                },
+            ),
+            &format!("load {map_name} NativeGameBackend"),
+        );
+
+        let raw_vars = parse_entity_lump(&game.clip_map().entity_string);
+        let raw_targetnames: Vec<String> = raw_vars
+            .iter()
+            .filter_map(|v| v.get("targetname").map(str::to_ascii_lowercase))
+            .collect();
+        let expected_jp = raw_vars
+            .iter()
+            .filter(|v| {
+                v.get("classname")
+                    .is_some_and(|c| c.eq_ignore_ascii_case("trigger_push"))
+                    && v.get("target").is_some_and(|t| {
+                        raw_targetnames.iter().any(|tn| tn.eq_ignore_ascii_case(t))
+                    })
+            })
+            .count();
+
+        assert_eq!(
+            game.jump_pad_count(),
+            expected_jp,
+            "{map_name}: NativeGameBackend must resolve every valid trigger_push (expected {expected_jp})"
+        );
+        for jp_idx in 0..game.jump_pad_count() {
+            let (_, _, vel) = must_some(game.jump_pad_info(jp_idx), "jump_pad_info");
+            assert!(
+                vel.iter().all(|v| v.is_finite()) && vel[2] > 0.0,
+                "{map_name}: jump pad {jp_idx} has invalid launch velocity {vel:?}"
+            );
+        }
+        total_jump_pads += game.jump_pad_count();
+        total_teleporters += game.teleporter_count();
+    }
+
+    assert_eq!(
+        total_jump_pads, 148,
+        "all 148 valid stock jump pads across 30 pak0 maps must be active in NativeGameBackend"
+    );
+    assert!(
+        total_teleporters >= 17,
+        "all stock teleporters across 30 pak0 maps must load in NativeGameBackend"
+    );
 }

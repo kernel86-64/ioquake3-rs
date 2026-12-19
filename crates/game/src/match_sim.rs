@@ -2809,7 +2809,19 @@ fn build_world_triggers(
     let mut next_ent_num = MAX_CLIENTS;
 
     for ent in spawned {
-        if ent.classname == "target_position" || ent.classname == "misc_teleporter_dest" {
+        if ent.inuse
+            && !ent.targetname.is_empty()
+            && !matches!(
+                ent.classname.as_str(),
+                "trigger_push"
+                    | "target_push"
+                    | "trigger_teleport"
+                    | "trigger_hurt"
+                    | "trigger_multiple"
+                    | "trigger_always"
+                    | "func_timer"
+            )
+        {
             let mut copy = ent.clone();
             copy.s.number = next_ent_num;
             next_ent_num += 1;

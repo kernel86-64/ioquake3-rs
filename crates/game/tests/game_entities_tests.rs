@@ -4,7 +4,9 @@ use std::path::Path;
 
 use ioq3_game::bg_misc::{TR_LINEAR, TR_LINEAR_STOP, TR_SINE, TR_STATIONARY};
 use ioq3_game::bg_public::{
-    ET_ITEM, ET_MOVER, ET_PUSH_TRIGGER, GT_CTF, GT_FFA, GT_SINGLE_PLAYER, GT_TEAM, GT_TOURNAMENT,
+    DEFAULT_GRAVITY, EF_TELEPORT_BIT, ET_ITEM, ET_MOVER, ET_PUSH_TRIGGER, ET_TELEPORT_TRIGGER,
+    EV_JUMP_PAD, GT_CTF, GT_FFA, GT_SINGLE_PLAYER, GT_TEAM, GT_TOURNAMENT, MAX_PS_EVENTS,
+    PM_NORMAL, TEAM_FREE,
 };
 use ioq3_game::g_mover::{
     MoverState, init_func_bobbing, init_func_door, init_func_plat, init_func_rotating,
@@ -14,9 +16,14 @@ use ioq3_game::g_spawn::{
     SpawnVars, parse_entity_lump, should_spawn_entity_for_gametype, spawn_float, spawn_int,
     spawn_map_entities, spawn_map_entities_for_gametype, spawn_string, spawn_vector,
 };
+use ioq3_game::g_trigger::{
+    JumpPadEventStatus, TELEPORT_PUSH_SPEED, TriggerPushOutcome, aim_at_target,
+    apply_brush_model_bounds, entity_abs_bounds, trigger_push_touch, trigger_teleport_touch,
+};
 use ioq3_game::g_utils::{GEntity, find_by_targetname, pick_target, set_movedir, set_origin, vtos};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+use ioq3_qcommon::player_state::PlayerState;
 
 #[test]
 fn set_movedir_handles_sentinels_and_yaw_and_clears_angles() {
@@ -562,4 +569,319 @@ fn asset_q3dm6_gametype_item_filtering_and_zero_overlaps() {
         assert_eq!(count_flags(GT_TEAM), 0, "q3ctf1 TDM must spawn 0 CTF flags");
         assert_eq!(count_flags(GT_CTF), 2, "q3ctf1 CTF must spawn both flags");
     }
+}
+
+fn open_stock_paks() -> Option<PakSet> {
+    for candidate in [DEFAULT_BASEDIR, "baseq3", "../../baseq3"] {
+        let path = Path::new(candidate);
+        if path.is_dir()
+            && let Ok(paks) = PakSet::open(path)
+        {
+            return Some(paks);
+        }
+    }
+    None
+}
+
+#[test]
+fn spawn_map_entities_supports_info_notnull_targets_and_triggers() {
+    let lump = r#"
+    { "classname" "info_notnull" "targetname" "jp_apex" "origin" "128 -256 512" }
+    { "classname" "info_camp" "targetname" "camp1" "origin" "10 20 30" }
+    { "classname" "target_location" "message" "Railgun" "origin" "40 50 60" }
+    { "classname" "target_teleporter" "targetname" "tp_trig" "target" "tp_dest" "origin" "0 0 100" }
+    { "classname" "misc_teleporter_dest" "targetname" "tp_dest" "origin" "816 64 348" "angle" "180" }
+    { "classname" "target_push" "targetname" "wind1" "origin" "0 0 64" "angle" "-1" }
+    { "classname" "trigger_teleport" "model" "*1" "target" "tp_dest" }
+    { "classname" "trigger_hurt" "model" "*2" }
+    { "classname" "trigger_multiple" "model" "*3" "target" "wind1" }
+    { "classname" "trigger_always" "target" "tp_trig" }
+    "#;
+
+    let ents = spawn_map_entities(lump);
+    assert_eq!(ents.len(), 10, "all 10 target/trigger entities must spawn");
+
+    // info_notnull populates s.origin, s.pos.tr_base, current_origin, TR_STATIONARY
+    let notnull = &ents[0];
+    assert_eq!(notnull.classname, "info_notnull");
+    assert_eq!(notnull.targetname, "jp_apex");
+    assert_eq!(notnull.s.origin, [128.0, -256.0, 512.0]);
+    assert_eq!(notnull.s.pos.tr_base, [128.0, -256.0, 512.0]);
+    assert_eq!(notnull.current_origin, [128.0, -256.0, 512.0]);
+    assert_eq!(notnull.s.pos.tr_type, TR_STATIONARY);
+
+    // misc_teleporter_dest preserves origin and angle
+    let dest = &ents[4];
+    assert_eq!(dest.classname, "misc_teleporter_dest");
+    assert_eq!(dest.s.origin, [816.0, 64.0, 348.0]);
+    assert_eq!(dest.s.angles, [0.0, 180.0, 0.0]);
+
+    // target_push initializes default speed 1000 upward for angle -1
+    let push = &ents[5];
+    assert_eq!(push.classname, "target_push");
+    assert!((push.s.origin2[2] - 1000.0).abs() < 1e-3);
+
+    // trigger_teleport, trigger_hurt, trigger_multiple, trigger_always
+    assert_eq!(ents[6].s.e_type, ET_TELEPORT_TRIGGER);
+    assert_eq!(ents[7].damage, 5, "trigger_hurt default damage is 5");
+    assert!(
+        (ents[8].wait - 0.5).abs() < 1e-5,
+        "trigger_multiple default wait is 0.5"
+    );
+    assert_eq!(ents[9].classname, "trigger_always");
+}
+
+#[test]
+fn asset_q3dm6_all_three_info_notnull_jumppads_resolve_and_launch() {
+    let Some(paks) = open_stock_paks() else {
+        return;
+    };
+    let Ok(bytes) = paks.load_bsp("q3dm6") else {
+        return;
+    };
+    let cm = ClipMap::load(&bytes).expect("parse maps/q3dm6.bsp");
+    let mut ents = spawn_map_entities(&cm.entity_string);
+
+    let mut push_indices = Vec::new();
+    for (idx, ent) in ents.iter_mut().enumerate() {
+        if ent.classname == "trigger_push" {
+            assert!(
+                apply_brush_model_bounds(ent, &cm),
+                "q3dm6 trigger_push {idx} must resolve brush model {}",
+                ent.model
+            );
+            push_indices.push(idx);
+        }
+    }
+    assert_eq!(
+        push_indices.len(),
+        3,
+        "maps/q3dm6.bsp has exactly 3 trigger_push jump pads"
+    );
+
+    let mut prng = 4242;
+    for &idx in &push_indices {
+        let target_name = ents[idx].target.clone();
+        let target_idx = find_by_targetname(&ents, &target_name, 0)
+            .unwrap_or_else(|| panic!("q3dm6 jump pad {idx} target {target_name} must exist"));
+        assert_eq!(
+            ents[target_idx].classname, "info_notnull",
+            "q3dm6 jump pad target {target_name} is info_notnull"
+        );
+        let apex = ents[target_idx].s.origin;
+        let (absmin, absmax) = entity_abs_bounds(&ents[idx]);
+        let pad_mid = [
+            f32::midpoint(absmin[0], absmax[0]),
+            f32::midpoint(absmin[1], absmax[1]),
+            f32::midpoint(absmin[2], absmax[2]),
+        ];
+
+        let vel = aim_at_target(&mut ents, idx, DEFAULT_GRAVITY, &mut prng)
+            .unwrap_or_else(|| panic!("q3dm6 jump pad {idx} -> {target_name} failed AimAtTarget"));
+        assert!(ents[idx].inuse, "q3dm6 jump pad {idx} must remain active");
+        assert!(vel.iter().all(|v| v.is_finite()), "finite velocity {vel:?}");
+        assert!(
+            vel[2] > 500.0,
+            "q3dm6 jump pad {idx} must launch strongly upward, got vz={}",
+            vel[2]
+        );
+        assert_eq!(ents[idx].s.origin2, vel, "s.origin2 stored");
+
+        // Verify parabolic trajectory hits exact target apex.
+        let t = vel[2] / DEFAULT_GRAVITY;
+        let landed = [
+            pad_mid[0] + vel[0] * t,
+            pad_mid[1] + vel[1] * t,
+            pad_mid[2] + vel[2] * t - 0.5 * DEFAULT_GRAVITY * t * t,
+        ];
+        assert!(
+            dist3(landed, apex) < 0.5,
+            "q3dm6 jump pad {idx} landed {landed:?} != apex {apex:?}"
+        );
+
+        let mut ps = PlayerState {
+            pm_type: PM_NORMAL,
+            pmove_framecount: 1,
+            ..PlayerState::default()
+        };
+        assert_eq!(
+            trigger_push_touch(&ents[idx], &mut ps),
+            TriggerPushOutcome::Pushed {
+                velocity: vel,
+                event_status: JumpPadEventStatus::Emitted,
+            },
+            "q3dm6 jump pad {idx} must launch player and emit EV_JUMP_PAD"
+        );
+        let ev_idx = usize::try_from((ps.event_sequence - 1) & (MAX_PS_EVENTS - 1)).unwrap_or(0);
+        assert_eq!(ps.events[ev_idx], EV_JUMP_PAD, "EV_JUMP_PAD queued");
+    }
+}
+
+const STOCK_PAK0_MAPS: [&str; 30] = [
+    "q3dm0",
+    "q3dm1",
+    "q3dm2",
+    "q3dm3",
+    "q3dm4",
+    "q3dm5",
+    "q3dm6",
+    "q3dm7",
+    "q3dm8",
+    "q3dm9",
+    "q3dm10",
+    "q3dm11",
+    "q3dm12",
+    "q3dm13",
+    "q3dm14",
+    "q3dm15",
+    "q3dm16",
+    "q3dm17",
+    "q3dm18",
+    "q3dm19",
+    "q3tourney1",
+    "q3tourney2",
+    "q3tourney3",
+    "q3tourney4",
+    "q3tourney5",
+    "q3tourney6",
+    "q3ctf1",
+    "q3ctf2",
+    "q3ctf3",
+    "q3ctf4",
+];
+
+fn audit_stock_map_triggers(map_name: &str, bytes: &[u8], prng: &mut i32) -> (usize, usize) {
+    let cm = ClipMap::load(bytes).unwrap_or_else(|e| panic!("parse {map_name}.bsp: {e}"));
+    let raw_vars = parse_entity_lump(&cm.entity_string);
+
+    // Stock id Software maps contain 3 known raw-BSP orphan triggers whose target entity
+    // was deleted in Radiant (q3tourney6:t187, q3dm11:t319, q3dm11:t320).
+    let raw_targetnames: Vec<String> = raw_vars
+        .iter()
+        .filter_map(|v| v.get("targetname").map(str::to_ascii_lowercase))
+        .collect();
+
+    let mut ents = spawn_map_entities(&cm.entity_string);
+    let mut push_indices = Vec::new();
+    let mut teleport_indices = Vec::new();
+    for (idx, ent) in ents.iter_mut().enumerate() {
+        if ent.classname == "trigger_push" {
+            assert!(
+                apply_brush_model_bounds(ent, &cm),
+                "{map_name}: trigger_push {idx} must resolve brush model {}",
+                ent.model
+            );
+            push_indices.push(idx);
+        } else if ent.classname == "trigger_teleport" {
+            assert!(
+                apply_brush_model_bounds(ent, &cm),
+                "{map_name}: trigger_teleport {idx} must resolve brush model {}",
+                ent.model
+            );
+            teleport_indices.push(idx);
+        }
+    }
+
+    let mut resolved_push = 0usize;
+    for &idx in &push_indices {
+        let target_name = ents[idx].target.clone();
+        let exists_in_bsp = raw_targetnames
+            .iter()
+            .any(|tn| tn.eq_ignore_ascii_case(&target_name));
+        if !exists_in_bsp {
+            assert!(
+                aim_at_target(&mut ents, idx, DEFAULT_GRAVITY, prng).is_none(),
+                "{map_name}: orphan trigger_push {target_name} should fail AimAtTarget"
+            );
+            assert!(!ents[idx].inuse, "orphan trigger_push freed");
+            continue;
+        }
+        let vel = aim_at_target(&mut ents, idx, DEFAULT_GRAVITY, prng).unwrap_or_else(|| {
+            panic!(
+                "{map_name}: trigger_push {idx} -> {target_name} MUST resolve target and compute launch velocity"
+            )
+        });
+        assert!(
+            ents[idx].inuse,
+            "{map_name}: trigger_push {idx} must stay active"
+        );
+        assert!(
+            vel.iter().all(|v| v.is_finite()) && vel[2] > 0.0,
+            "{map_name}: trigger_push {idx} invalid launch vel {vel:?}"
+        );
+        resolved_push += 1;
+    }
+
+    let mut resolved_teleport = 0usize;
+    for &idx in &teleport_indices {
+        let target_name = ents[idx].target.clone();
+        if !raw_targetnames
+            .iter()
+            .any(|tn| tn.eq_ignore_ascii_case(&target_name))
+        {
+            continue;
+        }
+        let trigger = ents[idx].clone();
+        let mut ps = PlayerState {
+            pm_type: PM_NORMAL,
+            ..PlayerState::default()
+        };
+        let outcome = trigger_teleport_touch(&trigger, &ents, &mut ps, [0; 3], TEAM_FREE, prng)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{map_name}: trigger_teleport {idx} -> {target_name} MUST resolve destination"
+                )
+            });
+        assert_ne!(
+            ps.e_flags & EF_TELEPORT_BIT,
+            0,
+            "{map_name}: teleporter must toggle EF_TELEPORT_BIT"
+        );
+        let speed = (outcome.velocity[0] * outcome.velocity[0]
+            + outcome.velocity[1] * outcome.velocity[1]
+            + outcome.velocity[2] * outcome.velocity[2])
+            .sqrt();
+        assert!(
+            (speed - TELEPORT_PUSH_SPEED).abs() < 1e-1,
+            "{map_name}: teleporter exit speed must be ~400, got {speed}"
+        );
+        resolved_teleport += 1;
+    }
+
+    (resolved_push, resolved_teleport)
+}
+
+#[test]
+fn asset_all_stock_pak0_maps_resolve_every_trigger_push_and_teleport_target() {
+    let Some(paks) = open_stock_paks() else {
+        return;
+    };
+
+    let mut maps_checked = 0usize;
+    let mut total_resolved_push = 0usize;
+    let mut total_resolved_teleport = 0usize;
+    let mut prng = 9001;
+
+    for map_name in STOCK_PAK0_MAPS {
+        let Ok(bytes) = paks.load_bsp(map_name) else {
+            continue;
+        };
+        maps_checked += 1;
+        let (push_ok, tp_ok) = audit_stock_map_triggers(map_name, &bytes, &mut prng);
+        total_resolved_push += push_ok;
+        total_resolved_teleport += tp_ok;
+    }
+
+    assert_eq!(
+        maps_checked, 30,
+        "all 30 stock Q3A maps in pak0.pk3 must be audited"
+    );
+    assert_eq!(
+        total_resolved_push, 148,
+        "all 148 valid stock trigger_push jump pads must resolve across all 30 maps"
+    );
+    assert_eq!(
+        total_resolved_teleport, 17,
+        "all 17 valid stock trigger_teleport portals must resolve across all 30 maps"
+    );
 }
