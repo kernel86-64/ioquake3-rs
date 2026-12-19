@@ -194,7 +194,7 @@ jobs:
       - name: Download SDL2 VC development libraries
         shell: pwsh
         run: |
-          $sdlVer = "2.30.11"
+          $sdlVer = "2.32.10"
           $url = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-devel-$sdlVer-VC.zip"
           Invoke-WebRequest -Uri $url -OutFile "SDL2-devel.zip"
           Expand-Archive -Path "SDL2-devel.zip" -DestinationPath "C:\SDL2" -Force
@@ -237,13 +237,13 @@ jobs:
       - name: Build SDL2 for Windows ARM64 from source
         shell: pwsh
         run: |
-          $sdlVer = "2.30.11"
+          $sdlVer = "2.32.10"
           $url = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-$sdlVer.zip"
           Invoke-WebRequest -Uri $url -OutFile "SDL2-src.zip"
           Expand-Archive -Path "SDL2-src.zip" -DestinationPath "C:\SDL2-src" -Force
           cmake -S "C:\SDL2-src\SDL2-$sdlVer" -B "C:\SDL2-arm64-build" `
             -G "Visual Studio 17 2022" -A ARM64 `
-            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON
+            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON -DSDL_LIBC=ON
           cmake --build "C:\SDL2-arm64-build" --config Release --target SDL2 --parallel
           "SDL2_LIB_DIR=C:\SDL2-arm64-build\Release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build Windows ARM64 release binaries
@@ -285,19 +285,40 @@ jobs:
       - name: Build SDL2 for Windows ARMv7 (ARM32) from source
         shell: pwsh
         run: |
-          $sdlVer = "2.30.11"
+          $kitsLib = "C:\Program Files (x86)\Windows Kits\10\Lib"
+          $armSdkDir = Get-ChildItem $kitsLib -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName "um\arm\kernel32.lib") } |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+          if (-not $armSdkDir) {
+            Write-Host "Installed Windows SDKs:"
+            Get-ChildItem $kitsLib -Directory | ForEach-Object { Write-Host " - $($_.Name)" }
+            throw "No installed Windows SDK supports 32-bit ARM (um\arm\kernel32.lib not found)"
+          }
+          $armSdk = $armSdkDir.Name
+          Write-Host "Using ARM32-capable Windows SDK: $armSdk"
+          "ARM32_WIN_SDK=$armSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ARM32_UM_LIB=$($armSdkDir.FullName)\um\arm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ARM32_UCRT_LIB=$($armSdkDir.FullName)\ucrt\arm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $sdlVer = "2.32.10"
           $url = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-$sdlVer.zip"
           Invoke-WebRequest -Uri $url -OutFile "SDL2-src.zip"
           Expand-Archive -Path "SDL2-src.zip" -DestinationPath "C:\SDL2-src" -Force
           cmake -S "C:\SDL2-src\SDL2-$sdlVer" -B "C:\SDL2-arm-build" `
             -G "Visual Studio 17 2022" -A ARM `
-            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON
+            -DCMAKE_SYSTEM_VERSION="$armSdk" `
+            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON -DSDL_LIBC=ON
           cmake --build "C:\SDL2-arm-build" --config Release --target SDL2 --parallel
           "SDL2_LIB_DIR=C:\SDL2-arm-build\Release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build Windows ARMv7 release binaries (nightly build-std)
         shell: pwsh
         run: |
-          cargo build -Z build-std=std,panic_abort --config 'profile.release.panic="abort"' `
+          $um = $env:ARM32_UM_LIB.Replace('\', '\\')
+          $ucrt = $env:ARM32_UCRT_LIB.Replace('\', '\\')
+          cargo build -Z build-std=std,panic_abort `
+            --config 'profile.release.panic="abort"' `
+            --config "target.thumbv7a-pc-windows-msvc.rustflags=[`"-L`", `"native=$um`", `"-L`", `"native=$ucrt`"]" `
             --release --target thumbv7a-pc-windows-msvc --bin ioquake3 --bin ioq3ded
       - name: Package drop-in Windows ARMv7 zip
         shell: pwsh
@@ -343,7 +364,7 @@ jobs:
       - name: Build SDL2 (${{ matrix.arch }}) from source
         run: |
           set -euo pipefail
-          SDL_VER="2.30.11"
+          SDL_VER="2.32.10"
           curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VER}/SDL2-${SDL_VER}.tar.gz" -o SDL2.tar.gz
           tar -xzf SDL2.tar.gz
           cmake -S "SDL2-${SDL_VER}" -B sdl2-build \
@@ -352,7 +373,9 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
             -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON
           cmake --build sdl2-build --parallel
-          echo "SDL2_LIB_DIR=${PWD}/sdl2-build" >> "$GITHUB_ENV"
+          cmake --install sdl2-build --prefix "${PWD}/sdl2-install"
+          ls -la "${PWD}/sdl2-install/lib"
+          echo "SDL2_LIB_DIR=${PWD}/sdl2-install/lib" >> "$GITHUB_ENV"
       - name: Build macOS (${{ matrix.arch }}) release binaries
         run: |
           set -euo pipefail
