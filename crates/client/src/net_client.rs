@@ -176,6 +176,18 @@ pub(crate) enum BindScope {
     LoopbackOnly,
 }
 
+/// Preferred IP address family when parsing or resolving a server target.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum AddressFamily {
+    /// Accept either IPv4 or IPv6, preferring IPv4 when both A and AAAA records exist.
+    #[default]
+    Any,
+    /// Restrict parsing and DNS resolution to IPv4 addresses (`-4`).
+    Ipv4Only,
+    /// Restrict parsing and DNS resolution to IPv6 addresses (`-6`).
+    Ipv6Only,
+}
+
 /// Errors produced by [`UdpClientSession`] and [`query_server_status`].
 #[derive(Debug)]
 pub(crate) enum NetClientError {
@@ -314,6 +326,25 @@ pub(crate) enum NetServerEvent {
 /// whitespace, specifies port `0` or an out-of-range port, has malformed IP syntax,
 /// or fails hostname resolution.
 pub(crate) fn parse_server_addr(input: &str) -> Result<SocketAddr, NetClientError> {
+    resolve_server_addr(input, AddressFamily::Any)
+}
+
+/// Parse and resolve a Quake III server target string with an explicit [`AddressFamily`]
+/// constraint (`Any`, `Ipv4Only`, or `Ipv6Only`).
+///
+/// Supports bracketed IPv6 (`"[::1]:27960"`, `"[::1]"`, `"[2001:db8::1]:27961"`,
+/// `"[fe80::1%2]:27960"`), bare IPv6 (`"::1"`), IPv4 (`"1.2.3.4:27960"`, `"1.2.3.4"`),
+/// and hostnames via [`ToSocketAddrs`] (resolving both IPv4 A and IPv6 AAAA records).
+///
+/// # Errors
+///
+/// Returns [`NetClientError::InvalidAddress`] when the string is empty, contains
+/// whitespace, specifies port `0` or an out-of-range port, has malformed IP syntax,
+/// fails DNS resolution, or does not match `family`.
+pub(crate) fn resolve_server_addr(
+    input: &str,
+    family: AddressFamily,
+) -> Result<SocketAddr, NetClientError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(NetClientError::InvalidAddress(
@@ -332,34 +363,16 @@ pub(crate) fn parse_server_addr(input: &str) -> Result<SocketAddr, NetClientErro
                 "port must be non-zero in {trimmed:?}"
             )));
         }
-        return Ok(sock);
+        return check_addr_family(sock, family, trimmed);
     }
 
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some(close_idx) = rest.find(']') else {
-            return Err(NetClientError::InvalidAddress(format!(
-                "unterminated IPv6 bracket in {trimmed:?}"
-            )));
-        };
-        let host_part = &rest[..close_idx];
-        let tail = &rest[close_idx + 1..];
-        let ip = host_part.parse::<Ipv6Addr>().map_err(|err| {
-            NetClientError::InvalidAddress(format!("invalid IPv6 address {host_part:?}: {err}"))
-        })?;
-        let port = if tail.is_empty() {
-            DEFAULT_SERVER_PORT
-        } else if let Some(port_str) = tail.strip_prefix(':') {
-            parse_nonzero_port(port_str, trimmed)?
-        } else {
-            return Err(NetClientError::InvalidAddress(format!(
-                "unexpected characters after IPv6 address in {trimmed:?}"
-            )));
-        };
-        return Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
+    if trimmed.starts_with('[') {
+        let sock = parse_bracketed_ipv6(trimmed)?;
+        return check_addr_family(sock, family, trimmed);
     }
 
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, DEFAULT_SERVER_PORT));
+        return check_addr_family(SocketAddr::new(ip, DEFAULT_SERVER_PORT), family, trimmed);
     }
 
     let (host, port) = if let Some((host_part, port_part)) = trimmed.split_once(':') {
@@ -378,24 +391,108 @@ pub(crate) fn parse_server_addr(input: &str) -> Result<SocketAddr, NetClientErro
         let ip = host.parse::<Ipv4Addr>().map_err(|err| {
             NetClientError::InvalidAddress(format!("invalid IPv4 address {host:?}: {err}"))
         })?;
-        return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        return check_addr_family(SocketAddr::V4(SocketAddrV4::new(ip, port)), family, trimmed);
     }
 
     let resolved = (host, port).to_socket_addrs().map_err(|err| {
         NetClientError::InvalidAddress(format!("failed to resolve {trimmed:?}: {err}"))
     })?;
+    select_resolved_addr(resolved, family, trimmed)
+}
+
+fn parse_bracketed_ipv6(trimmed: &str) -> Result<SocketAddr, NetClientError> {
+    let rest = trimmed.strip_prefix('[').unwrap_or(trimmed);
+    let Some(close_idx) = rest.find(']') else {
+        return Err(NetClientError::InvalidAddress(format!(
+            "unterminated IPv6 bracket in {trimmed:?}"
+        )));
+    };
+    let host_part = &rest[..close_idx];
+    let tail = &rest[close_idx + 1..];
+    let (ip_str, scope_id) = match host_part.split_once('%') {
+        Some((addr_str, scope_str)) => {
+            let scope = scope_str.parse::<u32>().map_err(|err| {
+                NetClientError::InvalidAddress(format!(
+                    "invalid IPv6 scope id {scope_str:?} in {trimmed:?}: {err}"
+                ))
+            })?;
+            (addr_str, scope)
+        }
+        None => (host_part, 0),
+    };
+    let ip = ip_str.parse::<Ipv6Addr>().map_err(|err| {
+        NetClientError::InvalidAddress(format!("invalid IPv6 address {ip_str:?}: {err}"))
+    })?;
+    let port = if tail.is_empty() {
+        DEFAULT_SERVER_PORT
+    } else if let Some(port_str) = tail.strip_prefix(':') {
+        parse_nonzero_port(port_str, trimmed)?
+    } else {
+        return Err(NetClientError::InvalidAddress(format!(
+            "unexpected characters after IPv6 address in {trimmed:?}"
+        )));
+    };
+    Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)))
+}
+
+fn check_addr_family(
+    addr: SocketAddr,
+    family: AddressFamily,
+    original: &str,
+) -> Result<SocketAddr, NetClientError> {
+    match (family, addr) {
+        (AddressFamily::Ipv4Only, SocketAddr::V6(_)) => Err(NetClientError::InvalidAddress(
+            format!("IPv6 address {original:?} rejected under IPv4-only mode"),
+        )),
+        (AddressFamily::Ipv6Only, SocketAddr::V4(_)) => Err(NetClientError::InvalidAddress(
+            format!("IPv4 address {original:?} rejected under IPv6-only mode"),
+        )),
+        _ => Ok(addr),
+    }
+}
+
+fn select_resolved_addr<I>(
+    resolved: I,
+    family: AddressFamily,
+    original: &str,
+) -> Result<SocketAddr, NetClientError>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
     let mut ipv6_fallback = None;
     for addr in resolved {
-        if addr.is_ipv4() {
-            return Ok(addr);
-        }
-        if ipv6_fallback.is_none() {
-            ipv6_fallback = Some(addr);
+        match family {
+            AddressFamily::Any => {
+                if addr.is_ipv4() {
+                    return Ok(addr);
+                }
+                if ipv6_fallback.is_none() {
+                    ipv6_fallback = Some(addr);
+                }
+            }
+            AddressFamily::Ipv4Only => {
+                if addr.is_ipv4() {
+                    return Ok(addr);
+                }
+            }
+            AddressFamily::Ipv6Only => {
+                if addr.is_ipv6() {
+                    return Ok(addr);
+                }
+            }
         }
     }
-    ipv6_fallback.ok_or_else(|| {
-        NetClientError::InvalidAddress(format!("no socket addresses resolved for {trimmed:?}"))
-    })
+    match family {
+        AddressFamily::Any => ipv6_fallback.ok_or_else(|| {
+            NetClientError::InvalidAddress(format!("no socket addresses resolved for {original:?}"))
+        }),
+        AddressFamily::Ipv4Only => Err(NetClientError::InvalidAddress(format!(
+            "no IPv4 address resolved for {original:?}"
+        ))),
+        AddressFamily::Ipv6Only => Err(NetClientError::InvalidAddress(format!(
+            "no IPv6 address resolved for {original:?}"
+        ))),
+    }
 }
 
 /// Perform a one-shot out-of-band `getstatus` UDP query against `target`.
@@ -473,7 +570,8 @@ impl UdpClientSession {
         Self::connect_with_bind(target, userinfo, BindScope::AnyInterface, now_ms)
     }
 
-    /// Connect to `target` using an explicit [`BindScope`] (`0.0.0.0:0` or `127.0.0.1:0`).
+    /// Connect to `target` using an explicit [`BindScope`] (`0.0.0.0:0`/`127.0.0.1:0`
+    /// for IPv4 targets, or `[::]:0`/`[::1]:0` for IPv6 targets).
     ///
     /// # Errors
     ///
@@ -484,7 +582,22 @@ impl UdpClientSession {
         bind_scope: BindScope,
         now_ms: i32,
     ) -> Result<Self, NetClientError> {
-        let remote_addr = parse_server_addr(target)?;
+        Self::connect_with_family(target, AddressFamily::Any, userinfo, bind_scope, now_ms)
+    }
+
+    /// Connect to `target` using explicit [`AddressFamily`] and [`BindScope`] constraints.
+    ///
+    /// # Errors
+    ///
+    /// Propagates address parsing/resolution, socket binding, or initial send errors.
+    pub(crate) fn connect_with_family(
+        target: &str,
+        family: AddressFamily,
+        userinfo: ClientUserInfo,
+        bind_scope: BindScope,
+        now_ms: i32,
+    ) -> Result<Self, NetClientError> {
+        let remote_addr = resolve_server_addr(target, family)?;
         Self::connect_addr(remote_addr, userinfo, bind_scope, now_ms)
     }
 
@@ -719,7 +832,7 @@ impl UdpClientSession {
                     let packet = self.recv_buf[..len].to_vec();
                     if is_oob_packet(&packet) {
                         self.handle_oob_packet(&packet, from, now_ms, &mut events);
-                    } else if from == self.remote_addr
+                    } else if same_socket_endpoint(from, self.remote_addr)
                         && matches!(
                             self.state,
                             NetSessionState::Connected | NetSessionState::Active
@@ -923,7 +1036,7 @@ impl UdpClientSession {
 
             match socket.recv_from(&mut buf) {
                 Ok((len, from)) => {
-                    if from != target {
+                    if !same_socket_endpoint(from, target) {
                         continue;
                     }
                     let packet = &buf[..len];
@@ -976,12 +1089,14 @@ impl UdpClientSession {
         } else if command.eq_ignore_ascii_case("connectResponse") {
             self.handle_connect_response(&cmd, from, now_ms, events);
         } else if command.eq_ignore_ascii_case("print") {
-            if from == self.remote_addr {
+            if same_socket_endpoint(from, self.remote_addr) {
                 self.last_packet_recv_ms = now_ms;
                 let text = read_oob_body_text(&cmd, &mut msg);
                 self.handle_oob_print(&text, now_ms, events);
             }
-        } else if command.eq_ignore_ascii_case("disconnect") && from == self.remote_addr {
+        } else if command.eq_ignore_ascii_case("disconnect")
+            && same_socket_endpoint(from, self.remote_addr)
+        {
             let reason = read_oob_reason_text(&cmd, &mut msg);
             self.last_disconnect_phase = Some(self.state);
             self.reset_to_disconnected();
@@ -1100,9 +1215,10 @@ impl UdpClientSession {
             ProtocolMode::Legacy68
         };
 
+        let same_peer = same_socket_endpoint(from, self.remote_addr);
         match protocol_mode {
             ProtocolMode::Legacy68 => {
-                if from != self.remote_addr && client_echo != Some(self.client_challenge) {
+                if !same_peer && client_echo != Some(self.client_challenge) {
                     return;
                 }
             }
@@ -1111,7 +1227,7 @@ impl UdpClientSession {
                 {
                     return;
                 }
-                if from != self.remote_addr && client_echo != Some(self.client_challenge) {
+                if !same_peer && client_echo != Some(self.client_challenge) {
                     return;
                 }
             }
@@ -1141,7 +1257,9 @@ impl UdpClientSession {
         now_ms: i32,
         events: &mut Vec<NetServerEvent>,
     ) {
-        if self.state != NetSessionState::Connecting || from != self.remote_addr {
+        if self.state != NetSessionState::Connecting
+            || !same_socket_endpoint(from, self.remote_addr)
+        {
             return;
         }
 
@@ -1770,6 +1888,16 @@ fn xor_scramble_from(payload: &mut [u8], start: usize, initial_key: u8, key_cmd:
     }
 }
 
+fn same_socket_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
+    match (a, b) {
+        (SocketAddr::V4(va), SocketAddr::V4(vb)) => va == vb,
+        (SocketAddr::V6(va), SocketAddr::V6(vb)) => {
+            va.ip() == vb.ip() && va.port() == vb.port() && va.scope_id() == vb.scope_id()
+        }
+        _ => false,
+    }
+}
+
 fn bind_addr_for_target(target: SocketAddr, scope: BindScope) -> SocketAddr {
     match (target, scope) {
         (SocketAddr::V4(_), BindScope::AnyInterface) => {
@@ -1889,12 +2017,14 @@ mod tests {
     use ioq3_qcommon::q_shared::{info_validate, info_value_for_key};
 
     use super::{
-        BindScope, CLC_CLIENTCOMMAND, CLC_EOF, CLC_MOVE, CLC_MOVENODELTA, CONNECT_HUFF_OFFSET,
-        ClientUserInfo, DEFAULT_SERVER_PORT, MoveDeltaMode, NetClientError, NetServerEvent,
-        NetSessionState, OOB_HEADER, PROTOCOL_IOQ3_VERSION, PROTOCOL_LEGACY_VERSION, ProtocolMode,
-        SVC_BASELINE, SVC_CONFIGSTRING, SVC_EOF, SVC_GAMESTATE, SVC_NOP, SVC_SERVERCOMMAND,
-        SVC_SNAPSHOT, UdpClientSession, build_oob_print, cl_netchan_decode, cl_netchan_encode,
-        parse_server_addr, query_server_status,
+        AddressFamily, BindScope, CLC_CLIENTCOMMAND, CLC_EOF, CLC_MOVE, CLC_MOVENODELTA,
+        CONNECT_HUFF_OFFSET, ClientUserInfo, DEFAULT_SERVER_PORT, MoveDeltaMode, NetClientError,
+        NetServerEvent, NetSessionState, OOB_HEADER, PROTOCOL_IOQ3_VERSION,
+        PROTOCOL_LEGACY_VERSION, ProtocolMode, SVC_BASELINE, SVC_CONFIGSTRING, SVC_EOF,
+        SVC_GAMESTATE, SVC_NOP, SVC_SERVERCOMMAND, SVC_SNAPSHOT, UdpClientSession,
+        bind_addr_for_target, build_oob_print, cl_netchan_decode, cl_netchan_encode,
+        parse_server_addr, query_server_status, resolve_server_addr, same_socket_endpoint,
+        select_resolved_addr,
     };
 
     fn recv_with_timeout(sock: &UdpSocket, timeout_ms: u64) -> Option<(Vec<u8>, SocketAddr)> {
@@ -3347,5 +3477,289 @@ mod tests {
         let events = poll_until_events(&mut session, 3_050, 500);
         assert_eq!(events, vec![NetServerEvent::Challenged { challenge: 9999 }]);
         assert_eq!(session.state(), NetSessionState::Connecting);
+    }
+
+    #[test]
+    fn resolve_server_addr_ipv6_literals_scope_ids_and_dns_aaaa_selection() {
+        let doc_ip = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 5);
+        assert_eq!(
+            parse_server_addr("[::1]").expect("bracketed ::1"),
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                DEFAULT_SERVER_PORT,
+                0,
+                0
+            ))
+        );
+        assert_eq!(
+            parse_server_addr("[::1]:27960").expect("bracketed ::1:27960"),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 27960, 0, 0))
+        );
+        assert_eq!(
+            parse_server_addr("[2001:db8::5]:27965").expect("bracketed 2001:db8::5:27965"),
+            SocketAddr::V6(SocketAddrV6::new(doc_ip, 27965, 0, 0))
+        );
+        assert_eq!(
+            parse_server_addr("[2001:db8::5]").expect("bracketed 2001:db8::5 default port"),
+            SocketAddr::V6(SocketAddrV6::new(doc_ip, DEFAULT_SERVER_PORT, 0, 0))
+        );
+        assert_eq!(
+            parse_server_addr("2001:db8::5").expect("bare 2001:db8::5 default port"),
+            SocketAddr::V6(SocketAddrV6::new(doc_ip, DEFAULT_SERVER_PORT, 0, 0))
+        );
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        assert_eq!(
+            parse_server_addr("[fe80::1%2]").expect("bracketed link-local scope default port"),
+            SocketAddr::V6(SocketAddrV6::new(link_local, DEFAULT_SERVER_PORT, 0, 2))
+        );
+        assert_eq!(
+            parse_server_addr("[fe80::1%2]:27965").expect("bracketed link-local scope with port"),
+            SocketAddr::V6(SocketAddrV6::new(link_local, 27965, 0, 2))
+        );
+
+        // Family enforcement on numeric literals.
+        assert!(matches!(
+            resolve_server_addr("[::1]:27960", AddressFamily::Ipv4Only),
+            Err(NetClientError::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            resolve_server_addr("127.0.0.1:27960", AddressFamily::Ipv6Only),
+            Err(NetClientError::InvalidAddress(_))
+        ));
+        assert_eq!(
+            resolve_server_addr("[2001:db8::5]:27965", AddressFamily::Ipv6Only)
+                .expect("ipv6 allowed under Ipv6Only"),
+            SocketAddr::V6(SocketAddrV6::new(doc_ip, 27965, 0, 0))
+        );
+
+        // Simulated DNS AAAA-only and dual-stack A + AAAA resolution.
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 27960));
+        let v6 = SocketAddr::V6(SocketAddrV6::new(doc_ip, 27960, 0, 0));
+        assert_eq!(
+            select_resolved_addr([v6], AddressFamily::Any, "v6only.example")
+                .expect("AAAA fallback"),
+            v6
+        );
+        assert_eq!(
+            select_resolved_addr([v6], AddressFamily::Ipv6Only, "v6only.example")
+                .expect("AAAA under Ipv6Only"),
+            v6
+        );
+        assert!(matches!(
+            select_resolved_addr([v6], AddressFamily::Ipv4Only, "v6only.example"),
+            Err(NetClientError::InvalidAddress(_))
+        ));
+        assert_eq!(
+            select_resolved_addr([v6, v4], AddressFamily::Any, "dual.example")
+                .expect("dual-stack Any prefers IPv4"),
+            v4
+        );
+        assert_eq!(
+            select_resolved_addr([v4, v6], AddressFamily::Ipv6Only, "dual.example")
+                .expect("dual-stack Ipv6Only selects AAAA"),
+            v6
+        );
+
+        // Bind address selection for IPv4 vs IPv6 and LoopbackOnly vs AnyInterface.
+        assert_eq!(
+            bind_addr_for_target(v4, BindScope::LoopbackOnly),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        );
+        assert_eq!(
+            bind_addr_for_target(v4, BindScope::AnyInterface),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        );
+        assert_eq!(
+            bind_addr_for_target(v6, BindScope::LoopbackOnly),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0))
+        );
+        assert_eq!(
+            bind_addr_for_target(v6, BindScope::AnyInterface),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+        );
+
+        // IPv6 endpoint identity ignores flowinfo while enforcing ip, port, and scope_id.
+        let v6_flow = SocketAddr::V6(SocketAddrV6::new(doc_ip, 27960, 42, 0));
+        let v6_diff_scope = SocketAddr::V6(SocketAddrV6::new(doc_ip, 27960, 0, 3));
+        assert!(same_socket_endpoint(v6, v6_flow));
+        assert!(!same_socket_endpoint(v6, v6_diff_scope));
+        assert!(!same_socket_endpoint(v4, v6));
+    }
+
+    fn complete_ipv6_protocol_71_handshake(
+        server_sock: &UdpSocket,
+        session: &mut UdpClientSession,
+        server_challenge: i32,
+    ) -> (SocketAddr, NetChan) {
+        let (pkt1, client_addr) =
+            recv_with_timeout(server_sock, 500).expect("receive IPv6 getchallenge");
+        assert!(
+            client_addr.is_ipv6(),
+            "client packet must arrive from IPv6 socket, got {client_addr}"
+        );
+        let mut cmd = CmdSystem::new();
+        cmd.tokenize_string(Some(&pkt1[4..]));
+        let client_challenge: i32 = String::from_utf8_lossy(cmd.argv(1))
+            .parse()
+            .expect("numeric client challenge");
+
+        let ch_reply = build_oob_print(&format!(
+            "challengeResponse {server_challenge} {client_challenge} {PROTOCOL_IOQ3_VERSION}"
+        ));
+        server_sock
+            .send_to(&ch_reply, client_addr)
+            .expect("send IPv6 challengeResponse");
+        assert_eq!(
+            poll_until_events(session, 1_020, 500),
+            vec![NetServerEvent::Challenged {
+                challenge: server_challenge
+            }],
+            "IPv6 client enters Connecting on challengeResponse"
+        );
+        assert_eq!(session.protocol_mode(), ProtocolMode::Ioq3);
+
+        let (pkt2, from2) = recv_with_timeout(server_sock, 500).expect("receive IPv6 connect");
+        assert_eq!(from2, client_addr);
+        let info = decompress_connect_userinfo(&pkt2);
+        assert_eq!(
+            info_value_for_key(info.as_bytes(), b"protocol").expect("protocol"),
+            b"71"
+        );
+
+        let conn_reply = build_oob_print(&format!("connectResponse {server_challenge}"));
+        server_sock
+            .send_to(&conn_reply, client_addr)
+            .expect("send IPv6 connectResponse");
+        assert_eq!(
+            poll_until_events(session, 1_040, 500),
+            vec![NetServerEvent::Connected],
+            "IPv6 client reaches Connected"
+        );
+
+        let mut server_chan = NetChan::new();
+        server_chan.setup(
+            NetSrc::Server,
+            socket_addr_to_net_adr(client_addr),
+            i32::from(session.qport()),
+            server_challenge,
+            false,
+        );
+        (client_addr, server_chan)
+    }
+
+    #[test]
+    fn live_ipv6_loopback_udp_handshake_gamestate_usercmds_and_status() {
+        let Ok(server_sock) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        ))) else {
+            return;
+        };
+        let server_addr = server_sock.local_addr().expect("IPv6 mock server addr");
+        assert!(server_addr.is_ipv6());
+
+        // 1. Live `connect_addr` with `BindScope::LoopbackOnly` binds `[::1]:0`.
+        let mut session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo {
+                name: "V6Quaker".to_owned(),
+                ..ClientUserInfo::default()
+            },
+            BindScope::LoopbackOnly,
+            1_000,
+        )
+        .expect("connect_addr over IPv6 loopback");
+        assert_eq!(
+            session.local_addr().ip(),
+            Ipv6Addr::LOCALHOST,
+            "LoopbackOnly IPv6 session must bind [::1]"
+        );
+
+        let (client_addr, mut server_chan) =
+            complete_ipv6_protocol_71_handshake(&server_sock, &mut session, 654_321);
+
+        // Send fragmented gamestate over IPv6 NetChan.
+        let gamestate = build_large_gamestate_payload(0, 1, "print \"IPv6 Arena\"\n", 4, 0x6606);
+        let mut sink = |_sock: NetSrc, data: &[u8], _adr: NetAdr| {
+            server_sock
+                .send_to(data, client_addr)
+                .expect("send IPv6 gamestate fragment");
+        };
+        server_chan
+            .transmit(gamestate.len(), &gamestate, 1_060, &mut sink)
+            .expect("transmit IPv6 gamestate");
+        while server_chan.unsent_fragments {
+            server_chan.transmit_next_fragment(1_060, &mut sink);
+        }
+        assert_eq!(
+            poll_until_events(&mut session, 1_080, 500),
+            vec![NetServerEvent::GamestateReceived {
+                server_message_sequence: 1,
+                raw_payload: gamestate,
+            }]
+        );
+        assert_eq!(session.state(), NetSessionState::Active);
+        assert_eq!(session.client_num(), Some(4));
+
+        // Transmit a UserCmd over IPv6 NetChan and verify server decodes it.
+        let move_cmd = UserCmd {
+            server_time: 1_100,
+            forward_move: 127,
+            buttons: 1,
+            ..UserCmd::default()
+        };
+        session
+            .send_usercmds(9, 1, 1, &[move_cmd], &[(1, "say ipv6")])
+            .expect("send IPv6 usercmd");
+        let (cl_pkt, _) = recv_with_timeout(&server_sock, 500).expect("receive IPv6 usercmd");
+        let mut srv_msg = Msg::from_packet(&cl_pkt, MAX_MSGLEN);
+        assert!(
+            server_chan.process(&mut srv_msg),
+            "server NetChan accepts IPv6 client packet"
+        );
+        session.disconnect();
+        assert_eq!(session.state(), NetSessionState::Disconnected);
+    }
+
+    #[test]
+    fn live_ipv6_loopback_connect_string_and_query_server_status() {
+        let Ok(status_sock) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        ))) else {
+            return;
+        };
+        let status_addr = status_sock.local_addr().expect("IPv6 status addr");
+        let target_str = format!("[::1]:{}", status_addr.port());
+
+        let any_session = UdpClientSession::connect(&target_str, ClientUserInfo::default(), 2_000)
+            .expect("connect [::1]:port");
+        assert_eq!(
+            any_session.local_addr().ip(),
+            Ipv6Addr::UNSPECIFIED,
+            "AnyInterface IPv6 session must bind [::]"
+        );
+        assert_eq!(any_session.remote_addr(), status_addr);
+        let (_, from_any) =
+            recv_with_timeout(&status_sock, 500).expect("receive getchallenge from [::]:0");
+        assert!(from_any.is_ipv6());
+
+        let expected_body = "\\sv_hostname\\IPv6 Status\\mapname\\q3dm17\n10 5 \"Visor\"\n";
+        let responder = thread::spawn(move || {
+            let (req, from) = recv_with_timeout(&status_sock, 1_000).expect("receive IPv6 status");
+            assert_eq!(req, build_oob_print("getstatus"));
+            assert!(from.is_ipv6());
+            let resp = build_oob_print(&format!("statusResponse\n{expected_body}"));
+            status_sock
+                .send_to(&resp, from)
+                .expect("send IPv6 statusResponse");
+        });
+        let status_body = query_server_status(status_addr, 1_000).expect("IPv6 getstatus");
+        responder.join().expect("IPv6 status responder joined");
+        assert_eq!(status_body, expected_body);
     }
 }
