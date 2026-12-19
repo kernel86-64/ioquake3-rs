@@ -959,6 +959,8 @@ pub struct NativeGameBackend {
     level_time_ms: i32,
     level_start_time_ms: i32,
     force_respawn_secs: i32,
+    pmove_fixed: i32,
+    pmove_msec: i32,
     ended: Option<ExitReason>,
     prng_seed: i32,
     total_frags: u32,
@@ -1072,6 +1074,8 @@ impl NativeGameBackend {
             level_time_ms: 0,
             level_start_time_ms: 0,
             force_respawn_secs: DEFAULT_FORCE_RESPAWN_SECS,
+            pmove_fixed: 0,
+            pmove_msec: 8,
             ended: None,
             prng_seed,
             total_frags: 0,
@@ -1703,6 +1707,30 @@ impl NativeGameBackend {
         }
     }
 
+    fn normalize_client_cmd_time(&self, raw_server_time: i32, prev_cmd_time: i32) -> Option<i32> {
+        // Authentic `ClientThink_real` (`code/game/g_active.c:771-803`): clamp serverTime to
+        // `[-1000, +200]` around `level.time`, ignore stale/duplicate commands, and apply
+        // `pmove_fixed` / `pmove_msec` quantization.
+        let clamped = raw_server_time.clamp(
+            self.level_time_ms.saturating_sub(1_000),
+            self.level_time_ms.saturating_add(200),
+        );
+        if clamped.wrapping_sub(prev_cmd_time) < 1 {
+            return None;
+        }
+        if self.pmove_fixed != 0 {
+            let pmove_msec = self.pmove_msec.clamp(8, 33);
+            Some(
+                clamped
+                    .saturating_add(pmove_msec - 1)
+                    .div_euclid(pmove_msec)
+                    .saturating_mul(pmove_msec),
+            )
+        } else {
+            Some(clamped)
+        }
+    }
+
     fn execute_client_think_inner(
         &mut self,
         slot: usize,
@@ -1737,25 +1765,13 @@ impl NativeGameBackend {
             cmd.weapon = u8::try_from(current_weapon).unwrap_or(0);
         }
 
-        // Authentic `ClientThink_real` (`code/game/g_active.c`) command-time sanity clamp:
-        // prevents pre-active or drifted client clocks from launching `ps.command_time` far into
-        // the future or causing multi-second catch-up sliding.
-        let max_server_time = self.level_time_ms.saturating_add(200);
-        let min_server_time = self.level_time_ms.saturating_sub(1_000);
-        if cmd.server_time > max_server_time {
-            cmd.server_time = max_server_time;
-        }
-        if cmd.server_time < min_server_time {
-            cmd.server_time = min_server_time;
-        }
-
-        // Authentic `ClientThink_real` (`code/game/g_active.c:780-785`): ignore stale or
-        // duplicate-timestamp commands rather than jumping `ps.command_time` to `level_time_ms`
-        // (which would execute a spurious 50ms ground-friction step and drop the next ~6 cmds).
-        let msec = cmd.server_time.wrapping_sub(prev_cmd_time);
-        if msec < 1 {
+        let Some(next_server_time) = self.normalize_client_cmd_time(cmd.server_time, prev_cmd_time)
+        else {
             return;
-        }
+        };
+        cmd.server_time = next_server_time;
+        let pmove_fixed = self.pmove_fixed;
+        let pmove_msec = self.pmove_msec.clamp(8, 33);
 
         let colliders = self.build_player_colliders();
         let gauntlet_hit = self.check_gauntlet_target_in_range(slot, &colliders);
@@ -1785,6 +1801,8 @@ impl NativeGameBackend {
                 cmd,
                 tracemask,
                 gauntlet_hit,
+                pmove_fixed,
+                pmove_msec,
                 ..Pmove::default()
             };
             let mut host =
@@ -3159,6 +3177,18 @@ impl NativeGameBackend {
     /// Update `g_forcerespawn` timeout in seconds (`0` disables automatic respawn for humans).
     pub const fn set_force_respawn_secs(&mut self, secs: i32) {
         self.force_respawn_secs = if secs < 0 { 0 } else { secs };
+    }
+
+    /// Update `pmove_fixed` and `pmove_msec` (`8..=33`) on the native game backend.
+    pub const fn set_pmove_params(&mut self, pmove_fixed: i32, pmove_msec: i32) {
+        self.pmove_fixed = if pmove_fixed != 0 { 1 } else { 0 };
+        self.pmove_msec = if pmove_msec < 8 {
+            8
+        } else if pmove_msec > 33 {
+            33
+        } else {
+            pmove_msec
+        };
     }
 
     fn respawn_ready_players(&mut self, effects: &mut NativeGameSideEffects) {
@@ -4741,6 +4771,30 @@ impl NativeLocalServer {
     /// Update `g_forcerespawn` timeout in seconds on the native game backend.
     pub fn set_force_respawn_secs(&mut self, secs: i32) {
         self.game.set_force_respawn_secs(secs);
+    }
+
+    /// Update `pmove_fixed` and `pmove_msec` (`8..=33`) in `CS_SYSTEMINFO` and the native game
+    /// backend, broadcasting `cs 1` to connected clients whenever the values change.
+    pub fn set_pmove_params(&mut self, pmove_fixed: i32, pmove_msec: i32) {
+        let fixed_norm = i32::from(pmove_fixed != 0);
+        let msec_norm = pmove_msec.clamp(8, 33);
+        self.game.set_pmove_params(fixed_norm, msec_norm);
+
+        let fixed_str = fixed_norm.to_string();
+        let msec_str = msec_norm.to_string();
+        let unchanged = self.cvars.get("pmove_fixed").map(String::as_str)
+            == Some(fixed_str.as_str())
+            && self.cvars.get("pmove_msec").map(String::as_str) == Some(msec_str.as_str());
+        if unchanged {
+            return;
+        }
+        self.seed_cvar("pmove_fixed", &fixed_str, CVAR_SYSTEMINFO);
+        self.seed_cvar("pmove_msec", &msec_str, CVAR_SYSTEMINFO);
+        let systeminfo = self.build_info_for_flag(CVAR_SYSTEMINFO, InfoStringKind::Big);
+        let _ = self.configstrings.set(CS_SYSTEMINFO, &systeminfo);
+        for cs_cmd in format_configstring_commands(CS_SYSTEMINFO, &systeminfo) {
+            self.broadcast_server_command(&cs_cmd);
+        }
     }
 
     /// Update live match limit cvars (`fraglimit`, `timelimit`, `capturelimit`) in `CS_SERVERINFO`.

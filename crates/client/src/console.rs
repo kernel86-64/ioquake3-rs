@@ -735,7 +735,7 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("g_spVideos", "", CVAR_ARCHIVE),
     ("g_arenasFile", "", CVAR_INIT | CVAR_ROM),
     ("g_botsFile", "", CVAR_INIT | CVAR_ROM),
-    ("pmove_fixed", "0", CVAR_SYSTEMINFO),
+    ("pmove_fixed", "1", CVAR_SYSTEMINFO),
     ("pmove_msec", "8", CVAR_SYSTEMINFO),
     ("bot_enable", "1", 0),
     ("bot_minplayers", "0", CVAR_SERVERINFO),

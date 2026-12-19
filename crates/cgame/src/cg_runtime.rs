@@ -1092,6 +1092,11 @@ impl CgRuntime {
         self.prediction_mode = mode;
     }
 
+    /// Update server-advertised `pmove_fixed` and `pmove_msec` (`8..=33`) parameters.
+    pub const fn set_pmove_params(&mut self, pmove_fixed: i32, pmove_msec: i32) {
+        self.predict.set_pmove_params(pmove_fixed, pmove_msec);
+    }
+
     /// Select whether pickup items render as spinning 3D models or 2D sprites (`cg_simpleItems`).
     pub const fn set_item_render_mode(&mut self, mode: ItemRenderMode) {
         self.item_render_mode = mode;

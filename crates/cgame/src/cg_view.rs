@@ -74,6 +74,10 @@ pub const CAMERA_DAMP_FACTOR: f32 = 0.2;
 /// Maximum number of buffered `UserCmd` entries replayed during prediction (`CMD_BACKUP`).
 pub const MAX_PREDICT_CMDS: usize = 64;
 
+/// Extended command history ceiling so high-FPS clients (250–1000 FPS) never overflow
+/// prediction history across a 50–100 ms snapshot interpolation window.
+const MAX_EXTENDED_PREDICT_CMDS: usize = 512;
+
 /// Default horizontal field of view in degrees at a 4:3 reference aspect (`cg_fov`).
 pub const DEFAULT_FOV: f32 = 90.0;
 
@@ -1031,6 +1035,10 @@ pub struct CgPredictState {
     pub old_time: i32,
     /// Server snapshot timestamp used as the prediction base (`cg.physicsTime`).
     pub physics_time: i32,
+    /// Server-advertised `pmove_fixed` toggle from `CS_SYSTEMINFO`.
+    pub pmove_fixed: i32,
+    /// Server-advertised `pmove_msec` step in milliseconds (`8..=33`) from `CS_SYSTEMINFO`.
+    pub pmove_msec: i32,
 }
 
 impl CgPredictState {
@@ -1090,7 +1098,21 @@ impl CgPredictState {
             last_snap_e_flags: 0,
             old_time: 0,
             physics_time: 0,
+            pmove_fixed: 0,
+            pmove_msec: 8,
         }
+    }
+
+    /// Update server-advertised `pmove_fixed` and `pmove_msec` (`8..=33`) parameters.
+    pub const fn set_pmove_params(&mut self, pmove_fixed: i32, pmove_msec: i32) {
+        self.pmove_fixed = if pmove_fixed != 0 { 1 } else { 0 };
+        self.pmove_msec = if pmove_msec < 8 {
+            8
+        } else if pmove_msec > 33 {
+            33
+        } else {
+            pmove_msec
+        };
     }
 
     /// Flag that the upcoming prediction frame should treat any origin jump as a teleport.
@@ -1118,10 +1140,48 @@ impl CgPredictState {
         )
     }
 
+    fn resolve_teleport_status(
+        &mut self,
+        snap_ps: &PlayerState,
+        old_ps: &PlayerState,
+        prev_validity: PredictionValidity,
+    ) -> TeleportStatus {
+        let was_valid = prev_validity == PredictionValidity::Valid;
+        let teleport_bit_toggled =
+            was_valid && ((snap_ps.e_flags ^ self.last_snap_e_flags) & EF_TELEPORT_BIT) != 0;
+        let respawned = was_valid
+            && (snap_ps.persistant[PERS_SPAWN_COUNT] != old_ps.persistant[PERS_SPAWN_COUNT]
+                || snap_ps.client_num != old_ps.client_num);
+        self.last_snap_e_flags = snap_ps.e_flags;
+        if teleport_bit_toggled
+            || respawned
+            || self.this_frame_teleport == TeleportStatus::Teleported
+        {
+            self.error_decay.clear();
+            self.this_frame_teleport = TeleportStatus::None;
+            TeleportStatus::Teleported
+        } else {
+            TeleportStatus::None
+        }
+    }
+
+    fn quantize_cmd_for_pmove(&self, cmd: &UserCmd) -> UserCmd {
+        let mut step_cmd = *cmd;
+        if self.pmove_fixed != 0 {
+            let pmove_msec = self.pmove_msec.clamp(8, 33);
+            step_cmd.server_time = step_cmd
+                .server_time
+                .saturating_add(pmove_msec - 1)
+                .div_euclid(pmove_msec)
+                .saturating_mul(pmove_msec);
+        }
+        step_cmd
+    }
+
     /// Predict the current player state by replaying unacknowledged `cmds` on top of
     /// `snap_ps`, passing `clip_map` to `predictor.step` (`CG_PredictPlayerState`).
     ///
-    /// Replays all commands in the trailing `MAX_PREDICT_CMDS` window with
+    /// Replays all commands in the trailing prediction window with
     /// `cmd.server_time > ps.command_time` (ignoring commands newer than the latest
     /// command, which may come from a previous `map_restart`), detects prediction
     /// misses when `ps.command_time == old_ps.command_time`, decays errors over
@@ -1135,7 +1195,8 @@ impl CgPredictState {
         clip_map: Option<&ClipMap>,
         predictor: &mut impl PmovePredictor,
     ) -> PredictedState {
-        let was_valid = self.validity == PredictionValidity::Valid;
+        let prev_validity = self.validity;
+        let was_valid = prev_validity == PredictionValidity::Valid;
         if !was_valid {
             self.validity = PredictionValidity::Valid;
             self.predicted_ps = *snap_ps;
@@ -1144,33 +1205,16 @@ impl CgPredictState {
         }
 
         let old_ps = self.predicted_ps;
-        let teleport_bit_toggled =
-            was_valid && ((snap_ps.e_flags ^ self.last_snap_e_flags) & EF_TELEPORT_BIT) != 0;
-        let respawned = was_valid
-            && (snap_ps.persistant[PERS_SPAWN_COUNT] != old_ps.persistant[PERS_SPAWN_COUNT]
-                || snap_ps.client_num != old_ps.client_num);
-        self.last_snap_e_flags = snap_ps.e_flags;
+        let teleport = self.resolve_teleport_status(snap_ps, &old_ps, prev_validity);
 
-        let teleport = if teleport_bit_toggled
-            || respawned
-            || self.this_frame_teleport == TeleportStatus::Teleported
-        {
-            self.error_decay.clear();
-            self.this_frame_teleport = TeleportStatus::None;
-            TeleportStatus::Teleported
-        } else {
-            TeleportStatus::None
-        };
-
-        let window = if cmds.len() > MAX_PREDICT_CMDS {
-            &cmds[cmds.len() - MAX_PREDICT_CMDS..]
+        let window = if cmds.len() > MAX_EXTENDED_PREDICT_CMDS {
+            &cmds[cmds.len() - MAX_EXTENDED_PREDICT_CMDS..]
         } else {
             cmds
         };
-
-        // Only detect ring-buffer overflow when the full CMD_BACKUP window is populated
-        // and even its oldest entry is already past the snapshot's command_time.
-        if window.len() == MAX_PREDICT_CMDS
+        let at_capacity =
+            window.len() == MAX_PREDICT_CMDS || window.len() == MAX_EXTENDED_PREDICT_CMDS;
+        if at_capacity
             && let Some(oldest) = window.first()
             && oldest.server_time > snap_ps.command_time
             && oldest.server_time < server_time
@@ -1191,18 +1235,20 @@ impl CgPredictState {
         self.predicted_ps = *snap_ps;
         self.physics_time = server_time;
 
+        let pmove_fixed = self.pmove_fixed != 0;
         let mut replayed_cmds = 0_usize;
         let mut checked_error = false;
         let mut miss_distance = 0.0_f32;
 
         for cmd in window {
-            if cmd.server_time <= self.predicted_ps.command_time {
+            // Authentic `CG_PredictPlayerState` (`code/cgame/cg_predict.c:509`): keep
+            // camera viewangles responsive at full display FPS between `pmove_fixed` ticks.
+            if pmove_fixed {
+                pm_update_view_angles(&mut self.predicted_ps, cmd);
+            }
+            if cmd.server_time <= self.predicted_ps.command_time || cmd.server_time > latest_time {
                 continue;
             }
-            if cmd.server_time > latest_time {
-                continue;
-            }
-
             if was_valid && !checked_error && self.predicted_ps.command_time == old_ps.command_time
             {
                 checked_error = true;
@@ -1216,13 +1262,11 @@ impl CgPredictState {
                     );
                 }
             }
-
-            predictor.step(&mut self.predicted_ps, cmd, clip_map);
+            let step_cmd = self.quantize_cmd_for_pmove(cmd);
+            predictor.step(&mut self.predicted_ps, &step_cmd, clip_map);
             replayed_cmds += 1;
         }
 
-        // Also catch server corrections that match old_ps.command_time at the end of replay
-        // (e.g., before the client generates a newer command).
         if was_valid
             && !checked_error
             && teleport == TeleportStatus::None
@@ -1234,9 +1278,6 @@ impl CgPredictState {
                     .record_miss(delta, server_time, self.old_time, error_decay_ms);
         }
 
-        // Always keep local camera viewangles responsive at full display FPS from the latest
-        // local usercmd + authoritative delta_angles even when no new command timestamp advanced
-        // past `ps.command_time` (e.g., multiple frames within 1ms or right on a fresh snapshot).
         if replayed_cmds == 0
             && let Some(latest_cmd) = window.last()
         {
