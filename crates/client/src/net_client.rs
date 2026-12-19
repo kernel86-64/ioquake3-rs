@@ -256,7 +256,7 @@ impl ClientUserInfo {
         let snaps = self.snaps.clamp(1, 125);
         let handicap = self.handicap.clamp(1, 100);
         format!(
-            "\\name\\{name}\\rate\\{rate}\\snaps\\{snaps}\\model\\{model}\\headmodel\\{model}\\cl_anonymous\\0\\color1\\4\\color2\\5\\handicap\\{handicap}\\sex\\male"
+            "\\name\\{name}\\rate\\{rate}\\snaps\\{snaps}\\model\\{model}\\headmodel\\{model}\\team_model\\{model}\\team_headmodel\\{model}\\cl_anonymous\\0\\color1\\4\\color2\\5\\handicap\\{handicap}\\sex\\male\\cg_predictItems\\1"
         )
     }
 
@@ -1267,7 +1267,6 @@ impl UdpClientSession {
                 SVC_GAMESTATE => {
                     kind = ServerPacketKind::Gamestate;
                     self.try_extract_gamestate_metadata(&mut msg);
-                    break;
                 }
                 // `SVC_SNAPSHOT` and all other connected server messages are surfaced
                 // as `NetServerEvent::SnapshotPacket`.
@@ -1285,9 +1284,7 @@ impl UdpClientSession {
         if msg.readcount() > msg.cursize() {
             return;
         }
-        if server_cmd_seq > self.server_command_sequence {
-            self.server_command_sequence = server_cmd_seq;
-        }
+        self.server_command_sequence = server_cmd_seq;
 
         let null_state = EntityState::default();
         loop {
@@ -1448,6 +1445,9 @@ impl UdpClientSession {
     }
 
     fn client_reliable_for_ack(&self, ack: i32) -> &str {
+        if ack <= 0 {
+            return "";
+        }
         let slot = reliable_slot(ack);
         self.client_reliable_commands
             .get(slot)

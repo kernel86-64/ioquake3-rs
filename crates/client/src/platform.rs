@@ -17,7 +17,8 @@ use ioq3_cgame::cg_weapons::CgameEffect;
 use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{
-    BUTTON_ATTACK, BUTTON_TALK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove,
+    BUTTON_ATTACK, BUTTON_TALK, BUTTON_USE_HOLDABLE, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost,
+    pmove,
 };
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PERS_TEAM, PLAYER_WIDTH,
@@ -79,7 +80,8 @@ use crate::listen_server::{
     ListenServer, ListenServerConfig, is_devmap_command, should_start_listen_server,
 };
 use crate::mp_world::{
-    MpFrameEvent, MpFreelook, MpGamestateReady, MpNetCvars, MpWorldClient, MpWorldConfig,
+    MpFrameEvent, MpFreelook, MpGamestateReady, MpNetCvars, MpWeaponCycleDir, MpWorldClient,
+    MpWorldConfig,
 };
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::pak_downloader::{
@@ -4764,24 +4766,38 @@ fn apply_gameplay_or_misc_command(
             true
         }
         "weapnext" => {
-            let next = cycle_owned_weapon(
-                &session.weapons,
-                session.selected_weapon,
-                WeaponScrollDir::Next,
-            );
-            if next != session.selected_weapon {
-                let _ = session.select_owned_weapon(next, now_i32);
+            if let Some(mp) = sub.mp_client.as_mut() {
+                let wp = mp.cycle_owned_wp_id(MpWeaponCycleDir::Next, now_i32);
+                if let Some(slot) = WeaponSlot::from_wp_id(usize::from(wp)) {
+                    session.selected_weapon = slot.index();
+                }
+            } else {
+                let next = cycle_owned_weapon(
+                    &session.weapons,
+                    session.selected_weapon,
+                    WeaponScrollDir::Next,
+                );
+                if next != session.selected_weapon {
+                    let _ = session.select_owned_weapon(next, now_i32);
+                }
             }
             true
         }
         "weapprev" => {
-            let prev = cycle_owned_weapon(
-                &session.weapons,
-                session.selected_weapon,
-                WeaponScrollDir::Prev,
-            );
-            if prev != session.selected_weapon {
-                let _ = session.select_owned_weapon(prev, now_i32);
+            if let Some(mp) = sub.mp_client.as_mut() {
+                let wp = mp.cycle_owned_wp_id(MpWeaponCycleDir::Prev, now_i32);
+                if let Some(slot) = WeaponSlot::from_wp_id(usize::from(wp)) {
+                    session.selected_weapon = slot.index();
+                }
+            } else {
+                let prev = cycle_owned_weapon(
+                    &session.weapons,
+                    session.selected_weapon,
+                    WeaponScrollDir::Prev,
+                );
+                if prev != session.selected_weapon {
+                    let _ = session.select_owned_weapon(prev, now_i32);
+                }
             }
             true
         }
@@ -4789,7 +4805,16 @@ fn apply_gameplay_or_misc_command(
             if let Ok(num) = rest.parse::<usize>()
                 && (1..=WEAPON_COUNT).contains(&num)
             {
-                let _ = session.select_owned_weapon(num - 1, now_i32);
+                if let Some(mp) = sub.mp_client.as_mut() {
+                    let wp = u8::try_from(num).unwrap_or(1);
+                    if mp.select_wp_id(wp, now_i32)
+                        && let Some(slot) = WeaponSlot::from_wp_id(num)
+                    {
+                        session.selected_weapon = slot.index();
+                    }
+                } else {
+                    let _ = session.select_owned_weapon(num - 1, now_i32);
+                }
             } else {
                 console.print("usage: weapon <1-9>\n");
             }
@@ -4879,6 +4904,7 @@ fn apply_connect_command(
     conn_state: &mut ClientConnState,
     paks: &PakSet,
     renderer: &mut Q3Renderer<SystemGl>,
+    session: &mut GameplaySession,
     sub: &mut ClientSubsystems,
     ui_runtime: &mut Option<UiVmRuntime<'_>>,
     ui_fullscreen: &mut bool,
@@ -4893,6 +4919,10 @@ fn apply_connect_command(
         return;
     };
     sub.disconnect_all_and_sync(console);
+    session.reset_alive_state();
+    session.yaw = 0.0_f32;
+    session.pitch = 0.0_f32;
+    session.roll = 0.0_f32;
     sub.last_connect_addr = Some(target.to_owned());
     let rate = console.cvar_int("rate");
     let snaps = console.cvar_int("snaps");
@@ -5411,6 +5441,7 @@ fn apply_extended_host_command(
             conn_state,
             paks,
             renderer,
+            session,
             sub,
             ui_runtime,
             ui_fullscreen,
@@ -5427,6 +5458,7 @@ fn apply_extended_host_command(
                     conn_state,
                     paks,
                     renderer,
+                    session,
                     sub,
                     ui_runtime,
                     ui_fullscreen,
@@ -5698,6 +5730,7 @@ fn step_multiplayer_network(
                 CameraMode::FirstPerson
             });
         let poll = mp.poll_incoming(now_i32);
+        sync_mp_player_state_to_session(mp, session);
         download_blocks = poll.download_blocks;
         let mp_disconnected =
             handle_mp_events(mp, &poll.events, session, paks, audio, console, now_i32)
@@ -5922,6 +5955,7 @@ fn step_multiplayer_network(
                 conn_state,
                 paks,
                 renderer,
+                session,
                 sub,
                 ui_runtime,
                 ui_fullscreen,
@@ -6491,6 +6525,7 @@ pub(crate) fn run_window(
 
     loop {
         let mut weapon_select_triggered = false;
+        let mut mouse1_pressed_this_frame = false;
         // SAFETY: event is a valid writable SDL_Event-sized buffer.
         while unsafe { SDL_PollEvent(&raw mut event) } != 0 {
             if event.kind == SDL_QUIT {
@@ -6642,20 +6677,38 @@ pub(crate) fn run_window(
                     }
                     if down
                         && conn_state == ClientConnState::Active
-                        && !session.is_dead()
                         && let Some(slot) = crate::weapon_select::slot_for_sym(sym)
                         && !ui_fullscreen
                         && ui_runtime
                             .as_ref()
                             .is_none_or(|runtime| runtime.host.catcher & KEYCATCH_UI == 0)
                     {
-                        // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
-                        let switch_ms =
-                            i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
-                        if session.select_owned_weapon(slot, switch_ms) {
-                            weapon_select_triggered = true;
+                        if let Some(mp) = sub.mp_client.as_mut() {
+                            if !mp.is_local_player_dead()
+                                && let Ok(wp_id) = u8::try_from(slot + 1)
+                            {
+                                // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                                let switch_ms =
+                                    i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff)
+                                        .unwrap_or(0);
+                                if mp.select_wp_id(wp_id, switch_ms) {
+                                    weapon_select_triggered = true;
+                                    if let Some(wslot) = WeaponSlot::from_wp_id(usize::from(wp_id))
+                                    {
+                                        session.selected_weapon = wslot.index();
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if !session.is_dead() {
+                            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                            let switch_ms =
+                                i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
+                            if session.select_owned_weapon(slot, switch_ms) {
+                                weapon_select_triggered = true;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     let ui_catcher = ui_runtime
                         .as_ref()
@@ -6746,13 +6799,19 @@ pub(crate) fn run_window(
                     if console.is_open() {
                         continue;
                     }
+                    let down = event.kind == SDL_MOUSEBUTTONDOWN;
+                    let ui_captured = ui_runtime
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
+                    if !ui_captured {
+                        if down && event.data_u8(16) == 1 {
+                            mouse1_pressed_this_frame = true;
+                        }
+                        continue;
+                    }
                     let Some(runtime) = ui_runtime.as_mut() else {
                         continue;
                     };
-                    if runtime.host.catcher & KEYCATCH_UI == 0 {
-                        continue;
-                    }
-                    let down = event.kind == SDL_MOUSEBUTTONDOWN;
                     if down && !video.ui_cursor.is_inside_menu_area() {
                         continue;
                     }
@@ -6772,28 +6831,47 @@ pub(crate) fn run_window(
                         && !sub.chat_prompt.is_active()
                         && !ui_captured
                         && conn_state == ClientConnState::Active
-                        && !session.is_dead()
                     {
                         let scroll_y = event.data_i32(20);
-                        let next_slot = match scroll_y.cmp(&0) {
-                            std::cmp::Ordering::Greater => Some(cycle_owned_weapon(
-                                &session.weapons,
-                                session.selected_weapon,
-                                WeaponScrollDir::Next,
-                            )),
-                            std::cmp::Ordering::Less => Some(cycle_owned_weapon(
-                                &session.weapons,
-                                session.selected_weapon,
-                                WeaponScrollDir::Prev,
-                            )),
-                            std::cmp::Ordering::Equal => None,
-                        };
-                        if let Some(slot) = next_slot {
-                            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
-                            let switch_ms =
-                                i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
-                            if session.select_owned_weapon(slot, switch_ms) {
+                        if let Some(mp) = sub.mp_client.as_mut() {
+                            if !mp.is_local_player_dead() && scroll_y != 0 {
+                                // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                                let switch_ms =
+                                    i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff)
+                                        .unwrap_or(0);
+                                let dir = if scroll_y > 0 {
+                                    MpWeaponCycleDir::Next
+                                } else {
+                                    MpWeaponCycleDir::Prev
+                                };
+                                let wp = mp.cycle_owned_wp_id(dir, switch_ms);
+                                if let Some(wslot) = WeaponSlot::from_wp_id(usize::from(wp)) {
+                                    session.selected_weapon = wslot.index();
+                                }
                                 weapon_select_triggered = true;
+                            }
+                        } else if !session.is_dead() {
+                            let next_slot = match scroll_y.cmp(&0) {
+                                std::cmp::Ordering::Greater => Some(cycle_owned_weapon(
+                                    &session.weapons,
+                                    session.selected_weapon,
+                                    WeaponScrollDir::Next,
+                                )),
+                                std::cmp::Ordering::Less => Some(cycle_owned_weapon(
+                                    &session.weapons,
+                                    session.selected_weapon,
+                                    WeaponScrollDir::Prev,
+                                )),
+                                std::cmp::Ordering::Equal => None,
+                            };
+                            if let Some(slot) = next_slot {
+                                // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                                let switch_ms =
+                                    i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff)
+                                        .unwrap_or(0);
+                                if session.select_owned_weapon(slot, switch_ms) {
+                                    weapon_select_triggered = true;
+                                }
                             }
                         }
                     }
@@ -7046,6 +7124,10 @@ pub(crate) fn run_window(
             mp.send_reliable_command("score");
         }
 
+        let mp_is_dead = sub
+            .mp_client
+            .as_ref()
+            .is_some_and(MpWorldClient::is_local_player_dead);
         let mut dx = 0_i32;
         let mut dy = 0_i32;
         if mouse.enabled && live_cvars.in_mouse {
@@ -7056,18 +7138,20 @@ pub(crate) fn run_window(
         }
         if mouse.enabled && live_cvars.in_mouse && !input_captured {
             if let Some(mp) = sub.mp_client.as_mut() {
-                mp.apply_mouse_look(
-                    dx,
-                    dy,
-                    live_cvars.sensitivity,
-                    live_cvars.m_yaw,
-                    live_cvars.m_pitch,
-                    if live_cvars.freelook == FreelookMode::Enabled {
-                        MpFreelook::Enabled
-                    } else {
-                        MpFreelook::Disabled
-                    },
-                );
+                if !mp_is_dead {
+                    mp.apply_mouse_look(
+                        dx,
+                        dy,
+                        live_cvars.sensitivity,
+                        live_cvars.m_yaw,
+                        live_cvars.m_pitch,
+                        if live_cvars.freelook == FreelookMode::Enabled {
+                            MpFreelook::Enabled
+                        } else {
+                            MpFreelook::Disabled
+                        },
+                    );
+                }
             } else if !session.is_dead() {
                 let (next_yaw, next_pitch) = apply_mouse_look(
                     session.yaw,
@@ -7087,8 +7171,16 @@ pub(crate) fn run_window(
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
         let mouse_buttons = unsafe { SDL_GetMouseState(&raw mut mouse_x, &raw mut mouse_y) };
-        let manual_fire_held =
-            game_key(SDL_SCANCODE_F) || (!input_captured && mouse_buttons & 1 != 0);
+        let keybind_attack =
+            !input_captured && sub.keybinds.held_actions().is_active(HeldAction::Attack);
+        let keybind_use_holdable = !input_captured
+            && sub
+                .keybinds
+                .held_actions()
+                .is_active(HeldAction::UseHoldable);
+        let manual_fire_held = game_key(SDL_SCANCODE_F)
+            || (!input_captured && (mouse_buttons & 1 != 0 || mouse1_pressed_this_frame))
+            || keybind_attack;
         let firing =
             (!input_captured && config.auto_fire == AutoFireMode::Enabled) || manual_fire_held;
         let respawn_input = if manual_fire_held || game_key(SDL_SCANCODE_SPACE) {
@@ -7100,21 +7192,33 @@ pub(crate) fn run_window(
         // Clear per-frame transient looping sounds (`CG_DrawActiveFrame` -> `S_ClearLoopingSounds`).
         audio.clear_looping_sounds();
         if let Some(mp) = sub.mp_client.as_mut() {
-            if conn_state == ClientConnState::Active {
-                let mut cmd = build_movement_usercmd(&MovementInput {
-                    server_time: 0,
-                    pitch: 0.0,
-                    yaw: 0.0,
-                    firing,
-                    input_captured,
-                    run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
-                    keys,
-                    keybinds: &sub.keybinds,
-                });
+            if mp.state() == NetSessionState::Active && !sub.pak_downloader.is_busy() {
+                let mp_weapon = mp.selected_wp_id();
+                // Authentic Q3A `g_active.c`: while `PM_DEAD`, pressing fire (`BUTTON_ATTACK`)
+                // or holdable (`BUTTON_USE_HOLDABLE`) respawns the player. Also map Space while
+                // dead to `BUTTON_ATTACK` so both LMB and Space trigger respawn reliably.
+                let mp_firing = firing || (mp_is_dead && game_key(SDL_SCANCODE_SPACE));
+                let extra_buttons = if input_captured { BUTTON_TALK } else { 0 }
+                    | if keybind_use_holdable {
+                        BUTTON_USE_HOLDABLE
+                    } else {
+                        0
+                    };
+                let mut cmd = build_mp_usercmd(
+                    &MovementInput {
+                        server_time: 0,
+                        pitch: 0.0,
+                        yaw: 0.0,
+                        firing: mp_firing,
+                        input_captured,
+                        run_mode: RunMode::from_cvar_int(console.cvar_int("cl_run")),
+                        keys,
+                        keybinds: &sub.keybinds,
+                    },
+                    mp_weapon,
+                    extra_buttons,
+                );
                 cmd.angles = mp.viewangles_shorts();
-                if input_captured {
-                    cmd.buttons |= BUTTON_TALK;
-                }
                 sub.last_usercmd = mp.push_local_usercmd(cmd, now_i32);
             }
             mp.flush_outgoing_packet(now_i32);
@@ -7700,6 +7804,7 @@ pub(crate) fn run_window(
                             }
                         }
                     }
+                    sync_mp_player_state_to_session(mp, &mut session);
                 }
                 // Never fall back to rendering offline q3dm1 while attached to an MP session.
                 external_world_rendered = true;
@@ -8203,14 +8308,20 @@ struct MovementInput<'a> {
 }
 
 fn build_movement_usercmd(input: &MovementInput<'_>) -> UserCmd {
+    build_mp_usercmd(input, 0, 0)
+}
+
+fn build_mp_usercmd(input: &MovementInput<'_>, weapon: u8, extra_buttons: i32) -> UserCmd {
     let game_key = |scancode: usize| !input.input_captured && key_down(input.keys, scancode);
+    let held = input.keybinds.held_actions();
+    let action_held = |action: HeldAction| !input.input_captured && held.is_active(action);
     let shift_bound_to_speed = input
         .keybinds
         .keys()
         .get_binding(K_SHIFT)
         .is_some_and(|cmd| cmd.eq_ignore_ascii_case("+speed"));
     let speed_mod = if !input.input_captured
-        && (input.keybinds.held_actions().is_active(HeldAction::Speed)
+        && (held.is_active(HeldAction::Speed)
             || (shift_bound_to_speed
                 && (game_key(SDL_SCANCODE_LSHIFT) || game_key(SDL_SCANCODE_RSHIFT))))
     {
@@ -8220,25 +8331,55 @@ fn build_movement_usercmd(input: &MovementInput<'_>) -> UserCmd {
     };
     let gait = MovementGait::resolve(speed_mod, input.run_mode);
     let move_speed = gait.axis_speed();
-    let mut buttons = gait.button_bits();
+    let mut buttons = gait.button_bits() | extra_buttons;
     if input.firing {
         buttons |= BUTTON_ATTACK;
     }
+    let forward = game_key(SDL_SCANCODE_W) || action_held(HeldAction::Forward);
+    let back = game_key(SDL_SCANCODE_S) || action_held(HeldAction::Back);
+    let right = game_key(SDL_SCANCODE_D) || action_held(HeldAction::MoveRight);
+    let left = game_key(SDL_SCANCODE_A) || action_held(HeldAction::MoveLeft);
+    let up = game_key(SDL_SCANCODE_SPACE) || action_held(HeldAction::MoveUp);
+    let down = game_key(SDL_SCANCODE_LCTRL)
+        || game_key(SDL_SCANCODE_RCTRL)
+        || game_key(SDL_SCANCODE_C)
+        || action_held(HeldAction::MoveDown);
     UserCmd {
         server_time: input.server_time,
         angles: [input.pitch.clamp(-87.8_f32, 87.8_f32), input.yaw, 0.0_f32].map(angle_to_short),
         buttons,
-        forward_move: i8::from(game_key(SDL_SCANCODE_W)) * move_speed
-            - i8::from(game_key(SDL_SCANCODE_S)) * move_speed,
-        right_move: i8::from(game_key(SDL_SCANCODE_D)) * move_speed
-            - i8::from(game_key(SDL_SCANCODE_A)) * move_speed,
-        up_move: i8::from(game_key(SDL_SCANCODE_SPACE)) * move_speed
-            - i8::from(
-                game_key(SDL_SCANCODE_LCTRL)
-                    || game_key(SDL_SCANCODE_RCTRL)
-                    || game_key(SDL_SCANCODE_C),
-            ) * move_speed,
-        ..UserCmd::default()
+        weapon,
+        forward_move: i8::from(forward) * move_speed - i8::from(back) * move_speed,
+        right_move: i8::from(right) * move_speed - i8::from(left) * move_speed,
+        up_move: i8::from(up) * move_speed - i8::from(down) * move_speed,
+    }
+}
+
+/// Sync the server-authoritative multiplayer [`PlayerState`] into `session` so window HUD
+/// telemetry, 3D audio listener origin, and weapon-selection helpers stay aligned with the server.
+fn sync_mp_player_state_to_session(mp: &MpWorldClient, session: &mut GameplaySession) {
+    let Some(ps) = mp.current_player_state().copied() else {
+        return;
+    };
+    session.pm.ps = ps;
+    session.player = [ps.origin[0], ps.origin[1], ps.origin[2] - 24.0_f32];
+    session.eye_height = 24.0_f32 + int_to_f32(ps.viewheight);
+    let owned_mask = ps.stats[STAT_WEAPONS];
+    for slot in WeaponSlot::ALL {
+        let wp_id = slot.wp_id();
+        let ammo = ps.ammo.get(wp_id).copied().unwrap_or(0);
+        if (owned_mask & (1_i32 << wp_id)) != 0 {
+            session.weapons.give_weapon_by_wp(wp_id, 0);
+            session.weapons.set_ammo_for_slot(slot.index(), ammo);
+        }
+    }
+    let active_wp = usize::from(mp.selected_wp_id());
+    if let Some(slot) = WeaponSlot::from_wp_id(active_wp).or_else(|| {
+        usize::try_from(ps.weapon)
+            .ok()
+            .and_then(WeaponSlot::from_wp_id)
+    }) {
+        session.selected_weapon = slot.index();
     }
 }
 
@@ -11725,5 +11866,85 @@ mod tests {
             console.drain_typed_host_commands(),
             Vec::<HostCommand>::new()
         );
+    }
+
+    #[test]
+    fn mp_usercmd_carries_weapon_server_time_talk_and_pm_dead_respawn_buttons() {
+        let mut keybinds = ClientKeyBinds::with_q3_defaults();
+        let keys = vec![0_u8; 300];
+
+        // While alive with WP_RAILGUN (7) and synced server_time = 40_000_100:
+        keybinds
+            .held_actions_mut()
+            .set_action(HeldAction::Forward, None, KeyEdge::Pressed);
+        let alive_cmd = build_mp_usercmd(
+            &MovementInput {
+                server_time: 40_000_100,
+                pitch: -10.0,
+                yaw: 90.0,
+                firing: false,
+                input_captured: false,
+                run_mode: RunMode::AlwaysRun,
+                keys: &keys,
+                keybinds: &keybinds,
+            },
+            7,
+            0,
+        );
+        assert_eq!(alive_cmd.server_time, 40_000_100);
+        assert_eq!(
+            alive_cmd.weapon, 7,
+            "cmd.weapon must carry active WP_RAILGUN"
+        );
+        assert_eq!(
+            alive_cmd.forward_move, 127,
+            "HeldAction::Forward drives forward_move"
+        );
+        assert_eq!(alive_cmd.buttons & BUTTON_TALK, 0);
+
+        // While PM_DEAD, pressing fire/jump sends BUTTON_ATTACK so server respawns the player.
+        let respawn_cmd = build_mp_usercmd(
+            &MovementInput {
+                server_time: 40_002_000,
+                pitch: 0.0,
+                yaw: 0.0,
+                firing: true,
+                input_captured: false,
+                run_mode: RunMode::AlwaysRun,
+                keys: &keys,
+                keybinds: &keybinds,
+            },
+            2,
+            BUTTON_USE_HOLDABLE,
+        );
+        assert_ne!(
+            respawn_cmd.buttons & BUTTON_ATTACK,
+            0,
+            "PM_DEAD fire/jump must set BUTTON_ATTACK"
+        );
+        assert_ne!(
+            respawn_cmd.buttons & BUTTON_USE_HOLDABLE,
+            0,
+            "use_holdable must set BUTTON_USE_HOLDABLE"
+        );
+        assert_eq!(respawn_cmd.weapon, 2);
+
+        // When console/UI is open, BUTTON_TALK is set and movement is zeroed.
+        let talk_cmd = build_mp_usercmd(
+            &MovementInput {
+                server_time: 40_002_100,
+                pitch: 0.0,
+                yaw: 0.0,
+                firing: false,
+                input_captured: true,
+                run_mode: RunMode::AlwaysRun,
+                keys: &keys,
+                keybinds: &keybinds,
+            },
+            2,
+            BUTTON_TALK,
+        );
+        assert_ne!(talk_cmd.buttons & BUTTON_TALK, 0);
+        assert_eq!(talk_cmd.forward_move, 0);
     }
 }

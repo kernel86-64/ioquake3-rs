@@ -31,10 +31,15 @@ use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::RefExport;
 
-use crate::net_client::{MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession};
+use crate::net_client::{
+    MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession,
+};
 
 /// `STAT_HEALTH` index inside `PlayerState::stats`.
 const STAT_HEALTH: usize = 0;
+
+/// `STAT_WEAPONS` owned-weapon bitmask index inside `PlayerState::stats`.
+const STAT_WEAPONS: usize = 2;
 
 /// `STAT_ARMOR` index inside `PlayerState::stats`.
 const STAT_ARMOR: usize = 3;
@@ -45,15 +50,30 @@ const PERS_SCORE: usize = 0;
 /// `PERS_TEAM` index inside `PlayerState::persistant`.
 const PERS_TEAM: usize = 3;
 
+/// `PERS_SPAWN_COUNT` index inside `PlayerState::persistant` (increments on every respawn).
+const PERS_SPAWN_COUNT: usize = 4;
+
 /// `TEAM_SPECTATOR` value in `PlayerState::persistant[PERS_TEAM]`.
 const TEAM_SPECTATOR: i32 = 3;
+
+/// `PM_DEAD` value in `PlayerState::pm_type`.
+const PM_DEAD: i32 = 3;
+
+/// `SNAPFLAG_NOT_ACTIVE` bit in snapshot `snap_flags` (sent before `SV_ClientEnterWorld`).
+const SNAPFLAG_NOT_ACTIVE: i32 = 2;
+
+/// `WP_GAUNTLET` weapon wire ID (infinite melee fallback weapon).
+const WP_GAUNTLET: u8 = 1;
+
+/// Maximum weapon wire slots in `PlayerState::ammo` (`MAX_WEAPONS`).
+const MAX_WEAPON_SLOTS: usize = 16;
 
 /// Interval between empty `NetChan` keepalive/gamestate-request packets while
 /// `NetSessionState::Connected` (`CL_ReadyToSendPacket` sends 1 packet/sec before gamestate).
 const CONNECTED_GAMESTATE_PROBE_MS: i32 = 1000;
 
 /// Maximum millisecond drift allowed between local client clock + offset and
-/// incoming snapshot `server_time` before re-anchoring (`CL_SetCGameTime`).
+/// incoming snapshot `server_time` before resetting (`RESET_TIME` in `CL_AdjustTimeDelta`).
 const MAX_SERVER_TIME_DRIFT_MS: i32 = 500;
 
 /// Drift threshold above which `CL_AdjustTimeDelta` cuts the offset error in half.
@@ -130,6 +150,15 @@ impl MpWorldConfig {
             ..CgRuntimeConfig::default()
         }
     }
+}
+
+/// Relative weapon-cycle direction for multiplayer authoritative weapon switching.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum MpWeaponCycleDir {
+    /// Switch to the next owned weapon (`weapnext`).
+    Next,
+    /// Switch to the previous owned weapon (`weapprev`).
+    Prev,
 }
 
 /// High-level multiplayer events surfaced by [`MpWorldClient::poll_and_render`].
@@ -313,6 +342,10 @@ pub(crate) struct MpWorldClient {
     new_snapshots: bool,
     extrapolated_snapshot: bool,
     last_clock_advance_ms: Option<i32>,
+    latest_valid_snap_message_num: Option<i32>,
+    has_received_active_snapshot: bool,
+    selected_wp_id: u8,
+    last_spawn_count: Option<i32>,
     time_nudge_ms: i32,
     max_packets: i32,
     packet_dup: i32,
@@ -374,6 +407,10 @@ impl MpWorldClient {
             new_snapshots: false,
             extrapolated_snapshot: false,
             last_clock_advance_ms: None,
+            latest_valid_snap_message_num: None,
+            has_received_active_snapshot: false,
+            selected_wp_id: 0,
+            last_spawn_count: None,
             time_nudge_ms: 0,
             max_packets: DEFAULT_MAX_PACKETS,
             packet_dup: DEFAULT_PACKET_DUP,
@@ -487,6 +524,9 @@ impl MpWorldClient {
     pub(crate) fn push_local_usercmd(&mut self, mut cmd: UserCmd, now_ms: i32) -> UserCmd {
         let cmd_time = self.ensure_server_time_for_frame(now_ms);
         cmd.server_time = cmd_time;
+        if cmd.weapon == 0 && self.selected_wp_id > 0 {
+            cmd.weapon = self.selected_wp_id;
+        }
 
         if let Some(last) = self.cmd_history.last_mut()
             && last.server_time == cmd.server_time
@@ -737,11 +777,137 @@ impl MpWorldClient {
         summary
     }
 
-    /// Whether the session has received `SVC_GAMESTATE` and at least one live snapshot
-    /// so it is ready to render the multiplayer 3D world.
+    /// Whether the session has received `SVC_GAMESTATE` and at least one active live snapshot
+    /// (without `SNAPFLAG_NOT_ACTIVE`, matching `CL_FirstSnapshot`) so it is ready to render
+    /// the multiplayer 3D world.
     #[must_use]
     pub(crate) const fn is_ready_to_render_world(&self) -> bool {
-        matches!(self.session.state(), NetSessionState::Active) && self.total_snapshots_received > 0
+        matches!(self.session.state(), NetSessionState::Active) && self.has_received_active_snapshot
+    }
+
+    /// Configure `cl_packetdup` (clamped to `0..=5`, matching `CL_WritePacket`).
+    pub(crate) fn set_packet_dup(&mut self, dup: i32) {
+        self.packet_dup = dup.clamp(0, MAX_PACKET_DUP);
+    }
+
+    /// Read-only view of the client's synchronized server clock (`cl.serverTime = now_ms + serverTimeDelta`).
+    #[must_use]
+    pub(crate) fn server_time_ms(&self, now_ms: i32) -> i32 {
+        let raw = self.effective_render_time_ms(now_ms);
+        if self.server_time_delta.is_some()
+            && self.last_clock_advance_ms.is_some()
+            && raw.wrapping_sub(self.server_time) < 0
+        {
+            return self.server_time;
+        }
+        raw
+    }
+
+    /// Advance and return the client's monotonic server-synchronized `UserCmd` timestamp
+    /// (`CL_SetCGameTime` / `cl.serverTime`), also tracking snapshot extrapolation.
+    pub(crate) fn next_cmd_server_time_ms(&mut self, now_ms: i32) -> i32 {
+        self.ensure_server_time_for_frame(now_ms)
+    }
+
+    /// Borrow the freshest authoritative server [`PlayerState`] from the latest parsed
+    /// snapshot (falling back to cgame snapshot / predicted state when no parsed snapshot exists).
+    #[must_use]
+    pub(crate) fn current_player_state(&self) -> Option<&PlayerState> {
+        self.parser
+            .latest_snapshot()
+            .map(|snap| &snap.ps)
+            .or_else(|| self.cgame.snapshots.snap.as_ref().map(|snap| &snap.ps))
+            .or(self.cgame.last_predicted_ps.as_ref())
+    }
+
+    /// Returns `true` when the server reports the local player is dead (`PM_DEAD` or `health <= 0`)
+    /// and not spectating (`TEAM_SPECTATOR`).
+    #[must_use]
+    pub(crate) fn is_local_player_dead(&self) -> bool {
+        let Some(ps) = self.current_player_state() else {
+            return false;
+        };
+        if ps.persistant[PERS_TEAM] == TEAM_SPECTATOR {
+            return false;
+        }
+        ps.pm_type == PM_DEAD || ps.stats[STAT_HEALTH] <= 0
+    }
+
+    /// Returns `true` when the local player is currently on `TEAM_SPECTATOR`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_local_player_spectator(&self) -> bool {
+        self.current_player_state()
+            .is_some_and(|ps| ps.persistant[PERS_TEAM] == TEAM_SPECTATOR)
+    }
+
+    /// Currently selected Quake III wire weapon ID (`cl.cgameUserCmdValue`, `WP_*`).
+    #[must_use]
+    pub(crate) const fn selected_wp_id(&self) -> u8 {
+        self.selected_wp_id
+    }
+
+    /// Request switching to a specific Quake III wire weapon ID (`WP_GAUNTLET..=WP_BFG`)
+    /// if owned in the server's authoritative `ps.stats[STAT_WEAPONS]` with non-zero ammo.
+    pub(crate) fn select_wp_id(&mut self, wp_id: u8, now_ms: i32) -> bool {
+        let wp_usize = usize::from(wp_id);
+        if wp_id == 0 || wp_usize >= MAX_WEAPON_SLOTS {
+            return false;
+        }
+        if let Some(ps) = self.current_player_state() {
+            let owned = ps.stats[STAT_WEAPONS];
+            if owned != 0 && (owned & (1_i32 << wp_id)) == 0 {
+                return false;
+            }
+            let ammo = ps.ammo.get(wp_usize).copied().unwrap_or(0);
+            if wp_id != WP_GAUNTLET && ammo == 0 {
+                return false;
+            }
+        }
+        self.selected_wp_id = wp_id;
+        let render_time = self.effective_render_time_ms(now_ms);
+        self.cgame.select_weapon(wp_usize, render_time);
+        true
+    }
+
+    /// Cycle through owned weapons with available ammo in `ps.stats[STAT_WEAPONS]` (`weapnext`/`weapprev`).
+    pub(crate) fn cycle_owned_wp_id(&mut self, dir: MpWeaponCycleDir, now_ms: i32) -> u8 {
+        let Some(ps) = self.current_player_state().copied() else {
+            return self.selected_wp_id;
+        };
+        let owned = ps.stats[STAT_WEAPONS];
+        let start =
+            if self.selected_wp_id > 0 && usize::from(self.selected_wp_id) < MAX_WEAPON_SLOTS {
+                usize::from(self.selected_wp_id)
+            } else {
+                usize::from(WP_GAUNTLET)
+            };
+        for step in 1..MAX_WEAPON_SLOTS {
+            let candidate = match dir {
+                MpWeaponCycleDir::Next => ((start - 1 + step) % (MAX_WEAPON_SLOTS - 1)) + 1,
+                MpWeaponCycleDir::Prev => {
+                    ((start - 1 + (MAX_WEAPON_SLOTS - 1) - (step % (MAX_WEAPON_SLOTS - 1)))
+                        % (MAX_WEAPON_SLOTS - 1))
+                        + 1
+                }
+            };
+            let bit = 1_i32 << candidate;
+            let ammo = ps.ammo.get(candidate).copied().unwrap_or(0);
+            if (owned & bit) != 0 && (candidate == usize::from(WP_GAUNTLET) || ammo != 0) {
+                let candidate_u8 = u8::try_from(candidate).unwrap_or(WP_GAUNTLET);
+                self.selected_wp_id = candidate_u8;
+                let render_time = self.effective_render_time_ms(now_ms);
+                self.cgame.select_weapon(candidate, render_time);
+                return candidate_u8;
+            }
+        }
+        self.selected_wp_id
+    }
+
+    /// Recent `UserCmd` history retained for client-side prediction replay (`CMD_BACKUP`).
+    #[must_use]
+    pub(crate) fn recent_usercmds(&self) -> &[UserCmd] {
+        &self.cmd_history
     }
 
     /// Human-readable connecting phase string for the authentic Q3A connecting overlay.
@@ -968,8 +1134,13 @@ impl MpWorldClient {
             self.new_snapshots = false;
             self.extrapolated_snapshot = false;
             self.last_clock_advance_ms = None;
+            self.latest_valid_snap_message_num = None;
+            self.has_received_active_snapshot = false;
+            self.selected_wp_id = 0;
+            self.last_spawn_count = None;
             self.cmd_history.clear();
             self.cmd_history_nums.clear();
+            self.cmd_number = 0;
             self.out_packet_cmd_numbers.clear();
             self.last_usercmd_packet_ms = None;
             self.active_packet_state = ActivePacketState::AwaitingInitialAck;
@@ -1015,6 +1186,11 @@ impl MpWorldClient {
 
         if let Some(parsed_snap) = &outcome.snapshot {
             self.update_server_time_anchor(parsed_snap.server_time, now_ms);
+            self.latest_valid_snap_message_num = Some(parsed_snap.message_num);
+            if (parsed_snap.snap_flags & SNAPFLAG_NOT_ACTIVE) == 0 {
+                self.has_received_active_snapshot = true;
+                self.sync_weapon_from_player_state(&parsed_snap.ps);
+            }
             let cg_snap = parsed_snap.to_cgame_snapshot(self.parser.server_command_sequence);
             self.cgame
                 .ingest_parsed_snapshot_with_commands(cg_snap, cmd_strings);
@@ -1237,14 +1413,24 @@ impl MpWorldClient {
             return;
         }
 
-        let _ = self.send_active_packet_payload(now_ms, msg_ack, usercmds);
+        let outgoing_cmds = if usercmds.is_empty() {
+            Vec::new()
+        } else {
+            self.record_and_select_packet_usercmds(now_ms, usercmds)
+        };
+        if self.send_active_packet_payload(now_ms, msg_ack, &outgoing_cmds) {
+            if self.out_packet_cmd_numbers.len() >= OUT_PACKET_HISTORY {
+                let _ = self.out_packet_cmd_numbers.pop_front();
+            }
+            self.out_packet_cmd_numbers.push_back(self.cmd_number);
+        }
     }
 
     fn send_active_packet_payload(
         &mut self,
         now_ms: i32,
         msg_ack: i32,
-        usercmds: &[UserCmd],
+        outgoing_cmds: &[UserCmd],
     ) -> bool {
         let server_id = if self.server_id != 0 {
             self.server_id
@@ -1258,20 +1444,22 @@ impl MpWorldClient {
             .map(|(seq, text)| (*seq, text.as_str()))
             .collect();
 
-        let send_result = match self.snapshot_sync {
-            SnapshotSyncMode::Normal => {
-                self.session
-                    .send_usercmds(server_id, msg_ack, rel_ack, usercmds, &reliable_refs)
-            }
-            SnapshotSyncMode::NeedsFullSnapshot => self.session.send_usercmds_with_mode(
-                server_id,
-                msg_ack,
-                rel_ack,
-                usercmds,
-                &reliable_refs,
-                MoveDeltaMode::NoDelta,
-            ),
+        let delta_mode = if self.snapshot_sync == SnapshotSyncMode::NeedsFullSnapshot
+            || self.latest_valid_snap_message_num != Some(msg_ack)
+        {
+            MoveDeltaMode::NoDelta
+        } else {
+            MoveDeltaMode::Delta
         };
+
+        let send_result = self.session.send_usercmds_with_mode(
+            server_id,
+            msg_ack,
+            rel_ack,
+            outgoing_cmds,
+            &reliable_refs,
+            delta_mode,
+        );
 
         if send_result.is_ok() {
             self.last_acked_sequence = msg_ack;
@@ -1311,11 +1499,85 @@ impl MpWorldClient {
         batch
     }
 
+    fn record_and_select_packet_usercmds(
+        &mut self,
+        now_ms: i32,
+        incoming_cmds: &[UserCmd],
+    ) -> Vec<UserCmd> {
+        if incoming_cmds.is_empty() {
+            return Vec::new();
+        }
+
+        let synced_server_time = self.next_cmd_server_time_ms(now_ms);
+        for &raw_cmd in incoming_cmds {
+            let mut cmd = raw_cmd;
+            if self.server_time_delta.is_some() {
+                let diff = cmd.server_time.wrapping_sub(synced_server_time);
+                if !(-MAX_SERVER_TIME_DRIFT_MS..=MAX_SERVER_TIME_DRIFT_MS).contains(&diff) {
+                    cmd.server_time = synced_server_time;
+                }
+            }
+            if let Some(prev) = self.cmd_history.last()
+                && cmd.server_time.wrapping_sub(prev.server_time) <= 0
+            {
+                cmd.server_time = prev.server_time.wrapping_add(1);
+            }
+            if cmd.weapon == 0 && self.selected_wp_id > 0 {
+                cmd.weapon = self.selected_wp_id;
+            }
+            self.cmd_number = self.cmd_number.wrapping_add(1);
+            if self.cmd_history.len() >= CMD_BACKUP {
+                let _ = self.cmd_history.remove(0);
+                let _ = self.cmd_history_nums.remove(0);
+            }
+            self.cmd_history.push(cmd);
+            self.cmd_history_nums.push(self.cmd_number);
+        }
+
+        self.collect_outgoing_usercmds()
+    }
+
+    fn sync_weapon_from_player_state(&mut self, ps: &PlayerState) {
+        let spawn_count = ps.persistant[PERS_SPAWN_COUNT];
+        let owned_mask = ps.stats[STAT_WEAPONS];
+        let ps_weapon = u8::try_from(ps.weapon.clamp(0, 255)).unwrap_or(0);
+        let is_respawn = self.last_spawn_count != Some(spawn_count);
+        let is_dead = ps.pm_type == PM_DEAD || ps.stats[STAT_HEALTH] <= 0;
+
+        if is_respawn {
+            self.last_spawn_count = Some(spawn_count);
+            let resolved = resolve_valid_weapon(ps_weapon, owned_mask, &ps.ammo);
+            if resolved > 0 || !is_dead {
+                self.selected_wp_id = resolved;
+            }
+            return;
+        }
+
+        if is_dead {
+            if self.selected_wp_id == 0 && ps_weapon > 0 {
+                self.selected_wp_id = ps_weapon;
+            }
+            return;
+        }
+
+        let current_owned = self.selected_wp_id > 0
+            && usize::from(self.selected_wp_id) < MAX_WEAPON_SLOTS
+            && (owned_mask == 0 || (owned_mask & (1_i32 << self.selected_wp_id)) != 0);
+        if !current_owned {
+            self.selected_wp_id = resolve_valid_weapon(ps_weapon, owned_mask, &ps.ammo);
+        }
+    }
+
+    /// Port of `CL_AdjustTimeDelta` (`code/client/cl_cgame.c`):
+    /// syncs `server_time_delta` so `cl.serverTime = now_ms + server_time_delta` tracks
+    /// `snap_server_time` even when the server has been running for hours (`40_000_000` ms)
+    /// while client uptime is small (`500` ms).
     fn update_server_time_anchor(&mut self, snap_server_time: i32, now_ms: i32) {
         self.latest_server_time = Some(snap_server_time);
+        let new_delta = snap_server_time.wrapping_sub(now_ms);
         match self.server_time_delta {
             None => {
-                self.server_time_delta = Some(snap_server_time.wrapping_sub(now_ms));
+                self.server_time_delta = Some(new_delta);
                 self.server_time = snap_server_time;
                 self.old_server_time = snap_server_time;
                 self.new_snapshots = false;
@@ -1327,7 +1589,7 @@ impl MpWorldClient {
                 if (-MAX_SERVER_TIME_DRIFT_MS..=MAX_SERVER_TIME_DRIFT_MS).contains(&drift) {
                     self.new_snapshots = true;
                 } else {
-                    self.server_time_delta = Some(snap_server_time.wrapping_sub(now_ms));
+                    self.server_time_delta = Some(new_delta);
                     self.server_time = snap_server_time;
                     self.old_server_time = snap_server_time;
                     self.new_snapshots = false;
@@ -1462,6 +1724,10 @@ impl MpWorldClient {
         self.new_snapshots = false;
         self.extrapolated_snapshot = false;
         self.last_clock_advance_ms = None;
+        self.latest_valid_snap_message_num = None;
+        self.has_received_active_snapshot = false;
+        self.selected_wp_id = 0;
+        self.last_spawn_count = None;
         self.pmove_fixed = 0;
         self.pmove_msec = DEFAULT_PMOVE_MSEC;
         self.viewangles = [0.0; 3];
@@ -1512,6 +1778,28 @@ fn wrap_angle_signed_180(deg: f32) -> f32 {
     } else {
         0.0_f32
     }
+}
+
+fn resolve_valid_weapon(ps_weapon: u8, owned_mask: i32, ammo: &[i32; MAX_WEAPON_SLOTS]) -> u8 {
+    let ps_wp_usize = usize::from(ps_weapon);
+    if ps_weapon > 0
+        && ps_wp_usize < MAX_WEAPON_SLOTS
+        && (owned_mask == 0 || (owned_mask & (1_i32 << ps_weapon)) != 0)
+    {
+        return ps_weapon;
+    }
+    for wp in (2..MAX_WEAPON_SLOTS).rev() {
+        if (owned_mask & (1_i32 << wp)) != 0 && ammo.get(wp).copied().unwrap_or(0) != 0 {
+            return u8::try_from(wp).unwrap_or(WP_GAUNTLET);
+        }
+    }
+    if (owned_mask & (1_i32 << WP_GAUNTLET)) != 0 {
+        return WP_GAUNTLET;
+    }
+    if ps_weapon > 0 && ps_wp_usize < MAX_WEAPON_SLOTS {
+        return ps_weapon;
+    }
+    0
 }
 
 fn extract_info_key(info: &str, key: &[u8]) -> Option<String> {
@@ -2103,12 +2391,13 @@ mod tests {
             "clock advances smoothly by +50ms"
         );
 
-        // Small jitter within MAX_SERVER_TIME_DRIFT_MS preserves smooth anchor.
+        // Small jitter within MAX_SERVER_TIME_DRIFT_MS applies gentle CL_AdjustTimeDelta drift
+        // without snapping the clock.
         client.update_server_time_anchor(500_060, 1_050);
-        assert_eq!(
-            client.effective_render_time_ms(1_100),
-            500_100,
-            "small drift does not snap clock"
+        let drifted = client.effective_render_time_ms(1_100);
+        assert!(
+            (500_098..=500_105).contains(&drifted),
+            "small drift must nudge gently without snapping, got {drifted}"
         );
 
         // Map restart jumping server_time backwards to 100ms re-anchors immediately.
@@ -3317,6 +3606,647 @@ mod tests {
             moved > 20.0,
             "predicted movement must displace player ({moved:.1})"
         );
+        client.disconnect();
+    }
+
+    #[test]
+    fn adjust_time_delta_syncs_ten_hour_server_clock_and_stamps_usercmds() {
+        let (_sock, mut client, _renderer) = bind_dummy_client();
+
+        // Server has been running for 11+ hours (40_000_000 ms) while local client uptime is 500 ms.
+        let server_time_10h = 40_000_000_i32;
+        let client_uptime = 500_i32;
+        client.update_server_time_anchor(server_time_10h, client_uptime);
+
+        assert_eq!(
+            client.server_time_ms(client_uptime),
+            server_time_10h,
+            "initial CL_AdjustTimeDelta must lock onto 40_000_000 ms server clock"
+        );
+        assert_eq!(
+            client.server_time_ms(client_uptime + 50),
+            server_time_10h + 50,
+            "cl.serverTime advances monotonically with local clock"
+        );
+
+        // Passing an unsynced local uptime cmd (550 ms) is automatically re-stamped to ~40_000_050 ms
+        // so g_active.c never clamps/drops it (`ucmd->serverTime < level.time - 1000`).
+        let unsynced_cmd = UserCmd {
+            server_time: client_uptime + 50,
+            forward_move: 127,
+            weapon: 2,
+            ..UserCmd::default()
+        };
+        let prepared =
+            client.record_and_select_packet_usercmds(client_uptime + 50, &[unsynced_cmd]);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(
+            prepared[0].server_time,
+            server_time_10h + 50,
+            "outgoing usercmd must carry synced server time, not local uptime"
+        );
+
+        // Fast adjust (>100ms, <=500ms) halves the delta error.
+        client.update_server_time_anchor(server_time_10h + 300, client_uptime + 100);
+        let fast_adjusted = client.server_time_ms(client_uptime + 100);
+        assert_eq!(
+            fast_adjusted,
+            server_time_10h + 200,
+            "200ms delta jump must halve via CL_AdjustTimeDelta fast adjust"
+        );
+    }
+
+    fn complete_mock_handshake(
+        server_sock: &UdpSocket,
+        client: &mut MpWorldClient,
+        proto_ver: i32,
+        challenge: i32,
+    ) -> SocketAddr {
+        let (_, client_addr) = recv_with_timeout(server_sock, 500).expect("getchallenge");
+        let ch_reply = if proto_ver == PROTOCOL_IOQ3_VERSION {
+            build_oob(&format!(
+                "challengeResponse {challenge} {} 71",
+                client.session().challenge()
+            ))
+        } else {
+            build_oob(&format!("challengeResponse {challenge}"))
+        };
+        server_sock
+            .send_to(&ch_reply, client_addr)
+            .expect("send ch");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && client.state() != NetSessionState::Connecting {
+            let _ = client.poll_network(1050, &[]);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = recv_with_timeout(server_sock, 500).expect("connect pkt");
+        server_sock
+            .send_to(
+                &build_oob(&format!("connectResponse {challenge}")),
+                client_addr,
+            )
+            .expect("send connectResponse");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && client.state() != NetSessionState::Connected {
+            let _ = client.poll_network(1100, &[]);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(client.state(), NetSessionState::Connected);
+        client_addr
+    }
+
+    fn send_sv_gamestate_and_cmds(
+        server_sock: &UdpSocket,
+        client_addr: SocketAddr,
+        sv_client: &mut ioq3_server::sv_client::SvClient,
+        sv_chan: &mut ioq3_qcommon::net::NetChan,
+        challenge: i32,
+        sv_compat: ProtocolCompat,
+    ) {
+        use ioq3_qcommon::net::NetSrc;
+        use ioq3_server::sv_main::sv_netchan_encode;
+
+        let mut gs_bytes = sv_client
+            .write_gamestate_message(
+                &[(0, "\\mapname\\q3dm1"), (1, "\\sv_serverid\\777")],
+                &[],
+                0,
+                0x55aa_33cc_i32,
+            )
+            .expect("write gamestate");
+        if sv_compat == ProtocolCompat::Legacy {
+            sv_netchan_encode(&mut gs_bytes, challenge, sv_chan.outgoing_sequence, "");
+        }
+        let mut send_udp = |_sock: NetSrc, datagram: &[u8], _adr| {
+            server_sock.send_to(datagram, client_addr).expect("send");
+        };
+        sv_chan
+            .transmit(gs_bytes.len(), &gs_bytes, 1120, &mut send_udp)
+            .expect("tx gamestate");
+        while sv_chan.unsent_fragments {
+            sv_chan.transmit_next_fragment(1120, &mut send_udp);
+        }
+
+        let _ = sv_client
+            .add_server_command("print \"Player joined the battle\n\"")
+            .expect("add print");
+        let _ = sv_client
+            .add_server_command("cs 544 \"n\\Sarge\\t\\0\\model\\sarge\"")
+            .expect("add cs");
+        assert_eq!(
+            sv_client
+                .add_server_command("chat \"Sarge\x19: gl hf %100!\"")
+                .expect("add chat"),
+            3
+        );
+
+        let mut snap_ps = PlayerState {
+            command_time: 40_000_000,
+            client_num: 0,
+            weapon: 2,
+            ..PlayerState::default()
+        };
+        snap_ps.stats[STAT_HEALTH] = 125;
+        snap_ps.stats[super::STAT_WEAPONS] = (1 << 1) | (1 << 2);
+        snap_ps.ammo[2] = 100;
+
+        let mut snap_msg = Msg::new(MAX_MSGLEN);
+        snap_msg.bitstream();
+        snap_msg.write_long(0);
+        sv_client.write_server_commands_to_msg(&mut snap_msg);
+        snap_msg.write_byte(SVC_SNAPSHOT);
+        snap_msg.write_long(40_000_000);
+        snap_msg.write_byte(0);
+        snap_msg.write_byte(0);
+        snap_msg.write_byte(1);
+        snap_msg.write_data(&[0xff]);
+        snap_msg.write_delta_playerstate(None, &snap_ps);
+        snap_msg
+            .write_bits(ENTITYNUM_NONE, GENTITYNUM_BITS)
+            .expect("ENTITYNUM_NONE");
+        snap_msg.write_byte(SVC_EOF);
+        let snap_len = usize::try_from(snap_msg.cursize()).expect("snap len");
+        let mut snap_bytes = snap_msg.data()[..snap_len].to_vec();
+        if sv_compat == ProtocolCompat::Legacy {
+            sv_netchan_encode(&mut snap_bytes, challenge, sv_chan.outgoing_sequence, "");
+        }
+        sv_chan
+            .transmit(snap_bytes.len(), &snap_bytes, 1150, &mut send_udp)
+            .expect("tx snap");
+    }
+
+    fn decode_and_verify_client_move(
+        server_sock: &UdpSocket,
+        sv_chan: &mut ioq3_qcommon::net::NetChan,
+        sv_client: &mut ioq3_server::sv_client::SvClient,
+        challenge: i32,
+        sv_compat: ProtocolCompat,
+    ) {
+        use ioq3_server::sv_main::sv_netchan_decode;
+
+        let (raw_client_pkt, _) =
+            recv_with_timeout(server_sock, 500).expect("receive client CLC_MOVE packet");
+        let mut recv_msg = Msg::from_packet(&raw_client_pkt, MAX_MSGLEN);
+        assert!(sv_chan.process(&mut recv_msg));
+        let rc = usize::try_from(recv_msg.readcount()).expect("rc");
+        let cs = usize::try_from(recv_msg.cursize()).expect("cs");
+        let mut body = recv_msg.data()[rc..cs].to_vec();
+        if sv_compat == ProtocolCompat::Legacy {
+            let mut hdr = Msg::from_bytes(&body);
+            hdr.begin_reading();
+            let (s_id, m_ack, r_ack) = (hdr.read_long(), hdr.read_long(), hdr.read_long());
+            let ack_cmd_text = sv_client
+                .reliable_commands
+                .get(usize::try_from(r_ack & 63).expect("slot"))
+                .map_or("", String::as_str)
+                .to_owned();
+            sv_netchan_decode(&mut body, challenge, s_id, m_ack, &ack_cmd_text);
+        }
+        let outcome = sv_client
+            .parse_client_message(&body)
+            .expect("authentic SV_UserMove must decode client CLC_MOVE cleanly");
+        assert_eq!(outcome.server_id, 777);
+        assert_eq!(outcome.reliable_acknowledge, 3);
+        assert_eq!(outcome.usercmds.len(), 1);
+        let decoded = outcome.usercmds[0];
+        assert_eq!(
+            (
+                decoded.forward_move,
+                decoded.right_move,
+                decoded.up_move,
+                decoded.buttons,
+                decoded.angles,
+                decoded.weapon,
+                decoded.server_time
+            ),
+            (127, -64, 127, 1, [1200, 49152, 0], 2, 40_000_050)
+        );
+    }
+
+    fn verify_clc_move_roundtrip_for_protocol(proto_ver: i32, sv_compat: ProtocolCompat) {
+        use ioq3_qcommon::net::{NetChan, NetSrc};
+        use ioq3_qcommon::net_ip::socket_addr_to_net_adr;
+        use ioq3_server::sv_client::{ConnectParams, SvClient};
+
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock server");
+        let server_addr = server_sock.local_addr().expect("server addr");
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            1000,
+        )
+        .expect("connect");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+
+        let challenge = 0x2468_1357_i32;
+        let client_addr = complete_mock_handshake(&server_sock, &mut client, proto_ver, challenge);
+
+        let mut sv_client = SvClient::new();
+        sv_client.connect(ConnectParams {
+            addr: socket_addr_to_net_adr(client_addr),
+            qport: i32::from(client.session().qport()),
+            challenge,
+            userinfo: &ClientUserInfo::default().format_userinfo(),
+            time_ms: 40_000_000,
+            compat: sv_compat,
+        });
+        let mut sv_chan = NetChan::new();
+        sv_chan.setup(
+            NetSrc::Server,
+            socket_addr_to_net_adr(client_addr),
+            i32::from(client.session().qport()),
+            challenge,
+            sv_compat == ProtocolCompat::Legacy,
+        );
+        if let Some((raw, _)) = recv_with_timeout(&server_sock, 200) {
+            let mut m = Msg::from_packet(&raw, MAX_MSGLEN);
+            let _ = sv_chan.process(&mut m);
+        }
+
+        send_sv_gamestate_and_cmds(
+            &server_sock,
+            client_addr,
+            &mut sv_client,
+            &mut sv_chan,
+            challenge,
+            sv_compat,
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !client.is_ready_to_render_world() {
+            let _ = client.poll_network(1200, &[]);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(client.is_ready_to_render_world());
+        assert_eq!(client.selected_wp_id(), 2);
+        assert_eq!(client.session().server_command_sequence(), 3);
+
+        while let Some((raw, _)) = recv_with_timeout(&server_sock, 20) {
+            let mut m = Msg::from_packet(&raw, MAX_MSGLEN);
+            let _ = sv_chan.process(&mut m);
+        }
+
+        let expected_cmd = UserCmd {
+            server_time: 40_000_050,
+            angles: [1200, 49152, 0],
+            buttons: 1,
+            weapon: 0,
+            forward_move: 127,
+            right_move: -64,
+            up_move: 127,
+        };
+        let _ = client.poll_network(1250, &[expected_cmd]);
+        decode_and_verify_client_move(
+            &server_sock,
+            &mut sv_chan,
+            &mut sv_client,
+            challenge,
+            sv_compat,
+        );
+    }
+
+    #[test]
+    fn clc_move_after_server_reliable_commands_decodes_identically_via_sv_client() {
+        verify_clc_move_roundtrip_for_protocol(PROTOCOL_LEGACY_VERSION, ProtocolCompat::Legacy);
+        verify_clc_move_roundtrip_for_protocol(PROTOCOL_IOQ3_VERSION, ProtocolCompat::Modern);
+    }
+
+    #[test]
+    fn authoritative_weapon_sync_and_pm_dead_respawn_state_handling() {
+        let (_sock, mut client, _renderer) = bind_dummy_client();
+        let gs = build_gamestate_payload(0, 0, &[(0, "\\mapname\\q3dm1")], 0, 111);
+        let mut events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1000, &mut events);
+
+        // 1. Pre-spawn SNAPFLAG_NOT_ACTIVE snapshot must NOT mark client ready to render.
+        let mut not_active_msg = Msg::new(MAX_MSGLEN);
+        not_active_msg.bitstream();
+        not_active_msg.write_long(0);
+        not_active_msg.write_byte(SVC_SNAPSHOT);
+        not_active_msg.write_long(2000);
+        not_active_msg.write_byte(0);
+        not_active_msg.write_byte(super::SNAPFLAG_NOT_ACTIVE);
+        not_active_msg.write_byte(1);
+        not_active_msg.write_data(&[0xff]);
+        not_active_msg.write_delta_playerstate(None, &PlayerState::default());
+        not_active_msg
+            .write_bits(ENTITYNUM_NONE, GENTITYNUM_BITS)
+            .expect("eof ent");
+        not_active_msg.write_byte(SVC_EOF);
+        let na_len = usize::try_from(not_active_msg.cursize()).expect("len");
+        let _ =
+            client.ingest_server_payload(2, &not_active_msg.data()[..na_len], 1020, &mut events);
+        assert!(
+            !client.is_ready_to_render_world(),
+            "SNAPFLAG_NOT_ACTIVE snapshot must not mark world ready"
+        );
+
+        // 2. Active spawn snapshot with Railgun (7) + Gauntlet (1) (e.g., Instagib server).
+        let mut spawn_ps = PlayerState {
+            command_time: 2050,
+            pm_type: 0, // PM_NORMAL
+            weapon: 7,  // WP_RAILGUN
+            ..PlayerState::default()
+        };
+        spawn_ps.stats[STAT_HEALTH] = 125;
+        spawn_ps.stats[super::STAT_WEAPONS] = (1 << 1) | (1 << 7);
+        spawn_ps.ammo[1] = -1;
+        spawn_ps.ammo[7] = 999;
+        spawn_ps.persistant[super::PERS_SPAWN_COUNT] = 1;
+        let snap1 = build_uncompressed_snapshot_payload(0, 2050, &spawn_ps, &[], &[]);
+        let _ = client.ingest_server_payload(3, &snap1, 1050, &mut events);
+        assert_eq!(
+            client.selected_wp_id(),
+            7,
+            "must adopt server spawn weapon WP_RAILGUN"
+        );
+        assert!(!client.is_local_player_dead());
+        assert!(!client.is_local_player_spectator());
+
+        // Switching to unowned weapon (WP_ROCKET_LAUNCHER = 5) is rejected; Gauntlet (1) allowed.
+        assert!(
+            !client.select_wp_id(5, 1060),
+            "cannot select unowned weapon"
+        );
+        assert!(client.select_wp_id(1, 1060), "can select owned Gauntlet");
+        assert_eq!(client.selected_wp_id(), 1);
+        assert_eq!(
+            client.cycle_owned_wp_id(super::MpWeaponCycleDir::Next, 1070),
+            7,
+            "cycling jumps to owned Railgun"
+        );
+
+        // 3. Player dies (`PM_DEAD`, health = 0, ps.weapon = 0).
+        let mut dead_ps = spawn_ps;
+        dead_ps.pm_type = super::PM_DEAD;
+        dead_ps.stats[STAT_HEALTH] = 0;
+        dead_ps.weapon = 0;
+        let snap2 = build_uncompressed_snapshot_payload(0, 2200, &dead_ps, &[], &[]);
+        let _ = client.ingest_server_payload(4, &snap2, 1200, &mut events);
+        assert!(
+            client.is_local_player_dead(),
+            "PM_DEAD snapshot must report is_local_player_dead() == true"
+        );
+
+        // 4. Player respawns (`PERS_SPAWN_COUNT` increments to 2, server gives WP_MACHINEGUN = 2).
+        let mut respawn_ps = PlayerState {
+            command_time: 4000,
+            pm_type: 0,
+            weapon: 2, // WP_MACHINEGUN
+            ..PlayerState::default()
+        };
+        respawn_ps.stats[STAT_HEALTH] = 125;
+        respawn_ps.stats[super::STAT_WEAPONS] = (1 << 1) | (1 << 2);
+        respawn_ps.ammo[1] = -1;
+        respawn_ps.ammo[2] = 100;
+        respawn_ps.persistant[super::PERS_SPAWN_COUNT] = 2;
+        let snap3 = build_uncompressed_snapshot_payload(0, 4000, &respawn_ps, &[], &[]);
+        let _ = client.ingest_server_payload(5, &snap3, 3000, &mut events);
+        assert!(!client.is_local_player_dead());
+        assert_eq!(
+            client.selected_wp_id(),
+            2,
+            "respawn must re-sync selected_wp_id to server spawn weapon"
+        );
+
+        // 5. Spectator is NOT considered dead.
+        let mut spec_ps = PlayerState {
+            pm_type: 0,
+            ..PlayerState::default()
+        };
+        spec_ps.persistant[super::PERS_TEAM] = super::TEAM_SPECTATOR;
+        spec_ps.stats[STAT_HEALTH] = 0;
+        let snap4 = build_uncompressed_snapshot_payload(0, 4100, &spec_ps, &[], &[]);
+        let _ = client.ingest_server_payload(6, &snap4, 3100, &mut events);
+        assert!(client.is_local_player_spectator());
+        assert!(!client.is_local_player_dead());
+    }
+
+    fn run_localhost_move_xor_check(
+        paks: &Arc<PakSet>,
+        clip: &ClipMap,
+        compat: ProtocolCompat,
+        proto: i32,
+    ) {
+        let local = LocalServer::spawn_from_pak_set(
+            "q3dm1",
+            paks,
+            LocalServerConfig {
+                protocol: proto,
+                protocol_compat: compat,
+                max_clients: 8,
+                ..LocalServerConfig::default()
+            },
+        )
+        .expect("spawn server");
+        let mut server = DedicatedServerRunner::bind_with_local_server(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            local,
+        )
+        .expect("bind server");
+        let server_addr = server.local_addr().expect("addr");
+        let mut renderer =
+            Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(paks), 640, 480).expect("renderer");
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            1000,
+        )
+        .expect("connect");
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        let mut pred = noop_predictor;
+
+        let mut now_ms = 1000_i32;
+        let mut initial_origin = None;
+        let mut post_chat_origin = None;
+        let mut latest_origin = None;
+
+        for tick in 0..100 {
+            now_ms += 50;
+            let _ = server.poll_and_step(now_ms, 50);
+            thread::sleep(Duration::from_millis(2));
+            let cmd = UserCmd {
+                server_time: client.next_cmd_server_time_ms(now_ms),
+                forward_move: 127,
+                right_move: 64,
+                weapon: client.selected_wp_id(),
+                ..UserCmd::default()
+            };
+            let cmds = if client.state() == NetSessionState::Active {
+                vec![cmd]
+            } else {
+                Vec::new()
+            };
+            renderer.begin_frame(StereoFrame::Center);
+            let _ = client.poll_and_render(now_ms, &cmds, clip, &mut pred, &mut renderer);
+            let _ = renderer.end_frame();
+            if let Some(ps) = client.current_player_state().copied() {
+                if initial_origin.is_none() && client.is_ready_to_render_world() {
+                    initial_origin = Some(ps.origin);
+                    assert!(ps.weapon > 0 && client.selected_wp_id() > 0);
+                }
+                latest_origin = Some(ps.origin);
+                if tick == 30 && post_chat_origin.is_none() {
+                    client.send_reliable_command("say movement check after server cmd");
+                    post_chat_origin = Some(ps.origin);
+                }
+            }
+        }
+
+        let start = initial_origin.expect("initial spawn origin");
+        let after_chat = post_chat_origin.expect("origin at chat time");
+        let end = latest_origin.expect("final origin");
+        let dist_total = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+        let dist_after =
+            ((end[0] - after_chat[0]).powi(2) + (end[1] - after_chat[1]).powi(2)).sqrt();
+        assert!(dist_total > 20.0 && dist_after > 20.0);
+        assert_eq!(client.pending_reliable_count(), 0);
+        client.disconnect();
+    }
+
+    #[test]
+    fn live_localhost_movement_weapon_xor_sync_and_packetdup_both_protocols() {
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        let Ok(paks) = PakSet::open(basedir) else {
+            return;
+        };
+        let paks = Arc::new(paks);
+        let bsp_bytes = paks.load_bsp("q3dm1").expect("load q3dm1.bsp");
+        let clip = ClipMap::load(&bsp_bytes).expect("load ClipMap");
+        run_localhost_move_xor_check(
+            &paks,
+            &clip,
+            ProtocolCompat::Legacy,
+            PROTOCOL_LEGACY_VERSION,
+        );
+        run_localhost_move_xor_check(&paks, &clip, ProtocolCompat::Modern, PROTOCOL_IOQ3_VERSION);
+    }
+
+    fn drive_c_ioq3ded_kill_and_respawn(
+        client: &mut MpWorldClient,
+        start_wall: Instant,
+        initial_spawn_count: i32,
+    ) {
+        let now_i32 = || i32::try_from(start_wall.elapsed().as_millis() & 0x7fff_ffff).unwrap_or(0);
+        client.send_reliable_command("kill");
+        let kill_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < kill_deadline && !client.is_local_player_dead() {
+            let t = now_i32();
+            let cmd = UserCmd {
+                server_time: client.next_cmd_server_time_ms(t),
+                weapon: client.selected_wp_id(),
+                ..UserCmd::default()
+            };
+            let _ = client.poll_network(t, &[cmd]);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            client.is_local_player_dead(),
+            "real C ioq3ded must transition player to PM_DEAD after kill command"
+        );
+
+        let respawn_deadline = Instant::now() + Duration::from_secs(5);
+        let dead_since = Instant::now();
+        while Instant::now() < respawn_deadline {
+            let t = now_i32();
+            let press_respawn = dead_since.elapsed() >= Duration::from_millis(1900);
+            let cmd = UserCmd {
+                server_time: client.next_cmd_server_time_ms(t),
+                buttons: i32::from(press_respawn),
+                weapon: client.selected_wp_id(),
+                ..UserCmd::default()
+            };
+            let _ = client.poll_network(t, &[cmd]);
+            if press_respawn && !client.is_local_player_dead() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let respawned_ps = *client.current_player_state().expect("respawned ps");
+        assert!(
+            !client.is_local_player_dead(),
+            "BUTTON_ATTACK while PM_DEAD must respawn player on real C ioq3ded"
+        );
+        assert!(respawned_ps.stats[STAT_HEALTH] > 0 && respawned_ps.weapon > 0);
+        assert!(respawned_ps.persistant[super::PERS_SPAWN_COUNT] > initial_spawn_count);
+    }
+
+    #[test]
+    fn live_c_ioq3ded_spawn_move_xor_kill_and_respawn_when_configured() {
+        let Ok(addr) = std::env::var("IOQ3_LIVE_C_SERVER") else {
+            return;
+        };
+        let basedir = Path::new(DEFAULT_BASEDIR);
+        let Ok(paks) = PakSet::open(basedir) else {
+            return;
+        };
+        let paks = Arc::new(paks);
+        let bsp_bytes = paks.load_bsp("q3dm1").expect("load q3dm1.bsp");
+        let clip = ClipMap::load(&bsp_bytes).expect("load ClipMap");
+        let mut renderer =
+            Q3Renderer::from_pak_set(MockGl::new(), Arc::clone(&paks), 640, 480).expect("renderer");
+
+        let start_wall = Instant::now();
+        let now_i32 = || i32::try_from(start_wall.elapsed().as_millis() & 0x7fff_ffff).unwrap_or(0);
+        let session = UdpClientSession::connect(
+            &addr,
+            ClientUserInfo {
+                name: "RustVerifyBot".to_owned(),
+                model: "sarge".to_owned(),
+                ..ClientUserInfo::default()
+            },
+            now_i32(),
+        )
+        .expect("connect to live C ioq3ded");
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        let mut pred = noop_predictor;
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !client.is_ready_to_render_world() {
+            let t = now_i32();
+            let cmds = if client.state() == NetSessionState::Active {
+                vec![UserCmd {
+                    server_time: client.next_cmd_server_time_ms(t),
+                    weapon: client.selected_wp_id(),
+                    ..UserCmd::default()
+                }]
+            } else {
+                Vec::new()
+            };
+            let _ = client.poll_network(t, &cmds);
+            thread::sleep(Duration::from_millis(16));
+        }
+        assert!(client.is_ready_to_render_world());
+        let spawn_ps = *client.current_player_state().expect("spawn ps");
+        assert!(spawn_ps.weapon > 0 && spawn_ps.stats[STAT_HEALTH] > 0);
+        let spawn_origin = spawn_ps.origin;
+        let initial_spawn_count = spawn_ps.persistant[super::PERS_SPAWN_COUNT];
+
+        client.send_reliable_command("say rust client live test");
+        let move_end = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < move_end {
+            let t = now_i32();
+            let cmd = UserCmd {
+                server_time: client.next_cmd_server_time_ms(t),
+                forward_move: 127,
+                weapon: client.selected_wp_id(),
+                ..UserCmd::default()
+            };
+            renderer.begin_frame(StereoFrame::Center);
+            let _ = client.poll_and_render(t, &[cmd], &clip, &mut pred, &mut renderer);
+            let _ = renderer.end_frame();
+            thread::sleep(Duration::from_millis(16));
+        }
+        let moved_ps = *client.current_player_state().expect("moved ps");
+        let moved_dist = ((moved_ps.origin[0] - spawn_origin[0]).powi(2)
+            + (moved_ps.origin[1] - spawn_origin[1]).powi(2))
+        .sqrt();
+        assert!(moved_dist > 30.0 && moved_ps.weapon > 0);
+
+        drive_c_ioq3ded_kill_and_respawn(&mut client, start_wall, initial_spawn_count);
         client.disconnect();
     }
 }

@@ -21,10 +21,13 @@ use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::entity_state::{EntityState, Trajectory as WireTrajectory};
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::player_state::PlayerState;
-use ioq3_qcommon::q_math::{AXIS_DEFAULT, angles_to_axis, lerp_angle, vector_length_squared};
+use ioq3_qcommon::q_math::{
+    AXIS_DEFAULT, angles_to_axis, lerp_angle, matrix_multiply, vector_length_squared, vector_ma,
+};
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::types::{
-    QHandle, RF_THIRD_PERSON, RefDef, RefEntity, RefEntityType, RefExport, StereoFrame,
+    QHandle, RF_DEPTHHACK, RF_FIRST_PERSON, RF_MINLIGHT, RF_THIRD_PERSON, RefDef, RefEntity,
+    RefEntityType, RefExport, StereoFrame,
 };
 
 use crate::cg_draw::{
@@ -46,13 +49,14 @@ use crate::cg_snapshot::{
 };
 use crate::cg_view::{
     CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV, DF_FIXED_FOV,
-    FixedFovMode, InterpolateAngleMode, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW,
+    FixedFovMode, InterpolateAngleMode, PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW,
     PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity, ViewConfig, ZoomState,
     build_damage_blend_entity, calc_view_values, effective_camera_mode,
 };
 use crate::cg_weapons::{
-    CgameEffect, EV_FIRE_WEAPON, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN, WP_RAILGUN,
-    WP_ROCKET_LAUNCHER, dispatch_entity_event,
+    CgameEffect, EV_FIRE_WEAPON, WEAPON_VISUAL_TABLE, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN,
+    WP_RAILGUN, WP_ROCKET_LAUNCHER, apply_view_weapon_offset, calculate_weapon_position,
+    dispatch_entity_event,
 };
 use crate::cl_parse::{ClientMessageParser, ParseOutcome};
 
@@ -223,6 +227,20 @@ pub struct ClientPlayerInfo {
     pub team: Team,
 }
 
+/// Registered first-person viewmodel handles for a single weapon (`weaponInfo_t`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ViewWeaponHandles {
+    hand: QHandle,
+    weapon: QHandle,
+    barrel: QHandle,
+}
+
+/// Number of indexed weapon slots (`0` = `WP_NONE`, `1..=9` = base Q3A weapons).
+const NUM_VIEW_WEAPONS: usize = 10;
+
+/// `TEAM_SPECTATOR` value in `PlayerState::persistant[PERS_TEAM]`.
+const TEAM_SPECTATOR: i32 = 3;
+
 /// Registered shader handles used for transient local entities and impact effects.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CgEffectMedia {
@@ -334,6 +352,7 @@ pub struct CgRuntime {
     pub aspect_mode: AspectMode,
     /// Registered shaders for explosions, rail trails, bullet impacts, and blood blends.
     pub effect_media: CgEffectMedia,
+    view_weapons: [ViewWeaponHandles; NUM_VIEW_WEAPONS],
     /// Registered model handles corresponding to `CS_MODELS + i` (`0..MAX_MODELS`).
     pub game_models: Vec<QHandle>,
     /// Lazily registered inline BSP brush submodel handles (`*1`, `*2`, ...).
@@ -390,6 +409,18 @@ impl CgRuntime {
     pub fn init(config: CgRuntimeConfig, renderer: &mut impl RefExport) -> Self {
         let hud_media = CgHudMedia::register(renderer);
         let effect_media = CgEffectMedia::register(renderer);
+        let mut view_weapons = [ViewWeaponHandles::default(); NUM_VIEW_WEAPONS];
+        for spec in WEAPON_VISUAL_TABLE {
+            if let Ok(wp_idx) = usize::try_from(spec.weapon_id)
+                && let Some(slot) = view_weapons.get_mut(wp_idx)
+            {
+                slot.hand = renderer.register_model(spec.hand_model);
+                slot.weapon = renderer.register_model(spec.weapon_model);
+                slot.barrel = spec
+                    .barrel_model
+                    .map_or(QHandle::INVALID, |path| renderer.register_model(path));
+            }
+        }
 
         let mut local_entities = LocalEntityPool::new();
         local_entities.set_number_shaders(hud_media.numbers);
@@ -432,6 +463,7 @@ impl CgRuntime {
             prediction_mode: PredictionMode::Enabled,
             aspect_mode: AspectMode::Stretch,
             effect_media,
+            view_weapons,
             game_models: vec![QHandle::INVALID; MAX_MODELS],
             inline_models: Vec::new(),
             server_info: ServerInfo::default(),
@@ -852,15 +884,16 @@ impl CgRuntime {
             );
         }
 
-        if camera_mode == CameraMode::FirstPerson
-            && let Some(blend_entity) = build_damage_blend_entity(
+        if camera_mode == CameraMode::FirstPerson {
+            self.add_view_weapon(predicted_ps, refdef, effective_time, &mut counting);
+            if let Some(blend_entity) = build_damage_blend_entity(
                 &self.view,
                 refdef,
                 effective_time,
                 self.effect_media.view_blood,
-            )
-        {
-            counting.add_ref_entity_to_scene(&blend_entity);
+            ) {
+                counting.add_ref_entity_to_scene(&blend_entity);
+            }
         }
 
         let local_ent_events =
@@ -1547,6 +1580,95 @@ impl CgRuntime {
             .get(model_idx)
             .copied()
             .unwrap_or(QHandle::INVALID)
+    }
+
+    fn add_view_weapon(
+        &self,
+        ps: &PlayerState,
+        refdef: &RefDef,
+        effective_time: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if ps.pm_type == PM_DEAD
+            || ps.pm_type == PM_INTERMISSION
+            || ps.pm_type == PM_SPINTERMISSION
+            || ps.persistant[PERS_TEAM] == TEAM_SPECTATOR
+            || ps.stats[STAT_HEALTH] <= 0
+            || ps.weapon <= 0
+        {
+            return;
+        }
+        let Ok(wp_idx) = usize::try_from(ps.weapon) else {
+            return;
+        };
+        let Some(handles) = self.view_weapons.get(wp_idx).copied() else {
+            return;
+        };
+        if !handles.weapon.is_valid() {
+            return;
+        }
+
+        let xform = calculate_weapon_position(
+            refdef.vieworg,
+            self.view.refdef_view_angles,
+            self.view.bob_cycle,
+            self.view.bob_frac_sin,
+            self.view.xyspeed,
+            self.view.land_time,
+            self.view.land_change,
+            effective_time,
+        );
+        let hand_origin = apply_view_weapon_offset(
+            xform.origin,
+            refdef.viewaxis,
+            [0.0, 0.0, 0.0],
+            self.view_config.fov,
+        );
+        let hand_axis = angles_to_axis(&xform.angles);
+        let renderfx = RF_DEPTHHACK | RF_FIRST_PERSON | RF_MINLIGHT;
+
+        let mut gun = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: handles.weapon,
+            origin: hand_origin,
+            oldorigin: hand_origin,
+            axis: hand_axis,
+            renderfx,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        if handles.hand.is_valid()
+            && let Some(tag) = renderer.lerp_tag(handles.hand, 0, 0, 0.0, "tag_weapon")
+        {
+            let mut origin = hand_origin;
+            for axis_i in 0..3 {
+                origin = vector_ma(&origin, tag.origin[axis_i], &hand_axis[axis_i]);
+            }
+            gun.origin = origin;
+            gun.oldorigin = origin;
+            gun.axis = matrix_multiply(&tag.axis, &hand_axis);
+        }
+        renderer.add_ref_entity_to_scene(&gun);
+
+        if handles.barrel.is_valid()
+            && let Some(tag) = renderer.lerp_tag(handles.weapon, 0, 0, 0.0, "tag_barrel")
+        {
+            let mut origin = gun.origin;
+            for axis_i in 0..3 {
+                origin = vector_ma(&origin, tag.origin[axis_i], &gun.axis[axis_i]);
+            }
+            let barrel = RefEntity {
+                re_type: RefEntityType::Model,
+                h_model: handles.barrel,
+                origin,
+                oldorigin: origin,
+                axis: matrix_multiply(&tag.axis, &gun.axis),
+                renderfx,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            };
+            renderer.add_ref_entity_to_scene(&barrel);
+        }
     }
 
     fn record_attacker_from_ps(&mut self, ps: &PlayerState, time_ms: i32) {

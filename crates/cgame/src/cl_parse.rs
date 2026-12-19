@@ -495,6 +495,10 @@ impl ClientMessageParser {
         let entities = parse_packet_entities(msg, old_entities, &self.entity_baselines)?;
 
         if !valid {
+            let slot = snapshot_slot(server_message_sequence);
+            if let Some(entry) = self.snapshots.get_mut(slot) {
+                entry.valid = false;
+            }
             return Ok(None);
         }
 
