@@ -2521,7 +2521,7 @@ impl UiCursorState {
         self.screen_y = (int_to_f32(vm_y) * yscale).clamp(0.0, max_y);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn move_delta(&mut self, rel_x: i32, rel_y: i32) {
         self.move_delta_scaled(rel_x, rel_y, self.width, self.height);
     }
@@ -2531,8 +2531,12 @@ impl UiCursorState {
         let max_y = int_to_f32(self.height.saturating_sub(1));
         let sx = int_to_f32(self.width) / int_to_f32(drawable_w.max(1));
         let sy = int_to_f32(self.height) / int_to_f32(drawable_h.max(1));
-        self.screen_x = int_to_f32(rel_x).mul_add(sx, self.screen_x).clamp(0.0, max_x);
-        self.screen_y = int_to_f32(rel_y).mul_add(sy, self.screen_y).clamp(0.0, max_y);
+        self.screen_x = int_to_f32(rel_x)
+            .mul_add(sx, self.screen_x)
+            .clamp(0.0, max_x);
+        self.screen_y = int_to_f32(rel_y)
+            .mul_add(sy, self.screen_y)
+            .clamp(0.0, max_y);
     }
 
     fn menu_x_bounds(&self) -> (f32, f32) {
