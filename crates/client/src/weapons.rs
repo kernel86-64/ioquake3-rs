@@ -59,12 +59,13 @@ pub(crate) const DEFAULT_TRACER_CHANCE: f32 = 0.4;
 pub(crate) const DEFAULT_TRACER_WIDTH: f32 = 1.0;
 /// Default length of a bullet tracer streak in world units (`cg_tracerLength` in `cg_main.c`).
 pub(crate) const DEFAULT_TRACER_LENGTH: f32 = 100.0;
-/// Minimum distance past the muzzle before a tracer ribbon starts (`CG_Tracer` `begin >= 50`).
-pub(crate) const TRACER_MUZZLE_CLEARANCE: f32 = 50.0;
+/// Minimum distance past the muzzle before a tracer ribbon starts (keeps the streak clear
+/// of the near clip plane and barrel tip while visibly launching right out of the gun barrel).
+pub(crate) const TRACER_MUZZLE_CLEARANCE: f32 = 8.0;
 /// Travel speed of an active bullet tracer along the shot ray in world units/sec.
-pub(crate) const TRACER_SPEED: f32 = 4_000.0;
+pub(crate) const TRACER_SPEED: f32 = 1_600.0;
 /// Maximum lifetime for a single active tracer streak in milliseconds.
-pub(crate) const TRACER_MAX_LIFETIME_MS: i32 = 180;
+pub(crate) const TRACER_MAX_LIFETIME_MS: i32 = 320;
 /// Hard cap on simultaneously active bullet tracers.
 pub(crate) const MAX_ACTIVE_TRACERS: usize = 64;
 
@@ -295,6 +296,14 @@ impl WeaponAssets {
                 renderer.register_model(slot.flash_model_path())
             })
         });
+        let lightning_shader = {
+            let new_shader = renderer.register_shader("lightningBoltNew");
+            if new_shader.is_valid() {
+                new_shader
+            } else {
+                renderer.register_shader("lightningBolt")
+            }
+        };
         Self {
             rocket_model: renderer.register_model("models/ammo/rocket/rocket.md3"),
             grenade_model: renderer.register_model("models/ammo/grenade1.md3"),
@@ -302,10 +311,12 @@ impl WeaponAssets {
             lightning_impact_model: renderer.register_model("models/weaphits/crackle.md3"),
             bullet_flash_model: renderer.register_model("models/weaphits/bullet.md3"),
             flash_models,
-            tracer_shader: renderer.register_shader("gfx/misc/tracer"),
+            // Register `gfx/misc/tracer` without mipmaps so its 16x16 `tracer2.jpg` core
+            // stays bright on thin perspective ribbons instead of collapsing to a dark 2x2 mip.
+            tracer_shader: renderer.register_shader_no_mip("gfx/misc/tracer"),
             rail_core_shader: renderer.register_shader("railCore"),
             rail_rings_shader: renderer.register_shader("railDisc"),
-            lightning_shader: renderer.register_shader("lightningBoltNew"),
+            lightning_shader,
             plasma_ball_shader: renderer.register_shader("sprites/plasma1"),
             rocket_explosion_shader: renderer.register_shader("rocketExplosion"),
             grenade_explosion_shader: renderer.register_shader("grenadeExplosion"),
@@ -833,13 +844,7 @@ impl WeaponSystem {
             return false;
         }
 
-        let extra_runway = total_len - (TRACER_MUZZLE_CLEARANCE + cfg.length + 40.0);
-        let jitter = if extra_runway > 0.0 {
-            q_random(&mut self.rng_seed) * extra_runway.min(32.0)
-        } else {
-            0.0
-        };
-        let initial_begin = TRACER_MUZZLE_CLEARANCE + jitter;
+        let initial_begin = TRACER_MUZZLE_CLEARANCE;
         let travel_dist = (total_len - initial_begin).max(0.0);
         let travel_ms = f32_to_i32_trunc((travel_dist / TRACER_SPEED * 1000.0).ceil())
             .clamp(1, TRACER_MAX_LIFETIME_MS);
@@ -1264,7 +1269,10 @@ impl WeaponSystem {
         } else {
             end
         };
-        let _ = self.maybe_spawn_tracer(event.muzzle, tracer_dest, now_ms);
+        // Launch first-person bullet tracers from the visible lower-right gun barrel offset
+        // so streaks angle cleanly from the Machine Gun barrel into the crosshair impact point.
+        let tracer_source = compute_tracer_muzzle_origin(eye, forward, right, up, clip);
+        let _ = self.maybe_spawn_tracer(tracer_source, tracer_dest, now_ms);
 
         if tr.fraction < 1.0 && !tr.startsolid && (tr.surface_flags & SURF_NOIMPACT) == 0 {
             event.hit_positions.push(tr.endpos);
@@ -1795,12 +1803,24 @@ impl WeaponSystem {
             let Some((start, finish)) = tracer.segment_at(now_ms) else {
                 continue;
             };
-            let Some(quad) =
-                build_tracer_quad(start, finish, tracer.dir, tracer.width, view_origin)
-            else {
-                continue;
-            };
-            renderer.add_poly_to_scene(assets.tracer_shader, &quad);
+            // Submit a stretched 3-segment additive ribbon (tail taper, full-brightness core shaft,
+            // head taper) in two concentric additive passes (outer golden glow + hot inner core)
+            // using the authentic `gfx/misc/tracer` (`tracer2.jpg`, `GL_ONE GL_ONE`) shader so
+            // bullet streaks remain crisp and unmistakably visible at both close and long range.
+            for scale in [TRACER_GLOW_WIDTH_SCALE, TRACER_CORE_WIDTH_SCALE] {
+                let Some(segments) = build_tracer_ribbon_segments(
+                    start,
+                    finish,
+                    tracer.dir,
+                    tracer.width * scale,
+                    view_origin,
+                ) else {
+                    continue;
+                };
+                for quad in &segments {
+                    renderer.add_poly_to_scene(assets.tracer_shader, quad);
+                }
+            }
         }
     }
 
@@ -2085,6 +2105,37 @@ impl WeaponSystem {
     }
 }
 
+/// Outer additive glow width multiplier relative to `cg_tracerWidth`.
+const TRACER_GLOW_WIDTH_SCALE: f32 = 0.75;
+/// Inner incandescent core width multiplier relative to `cg_tracerWidth`.
+const TRACER_CORE_WIDTH_SCALE: f32 = 0.35;
+
+/// Computes the world-space first-person Machine Gun barrel origin for bullet tracers
+/// (`eye + forward*18 + right*3.5 - up*7.5`), pulling back cleanly if geometry sits closer.
+fn compute_tracer_muzzle_origin(
+    eye: [f32; 3],
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    clip: &ClipMap,
+) -> [f32; 3] {
+    let desired = vector_ma(
+        &vector_ma(&vector_ma(&eye, 18.0, &forward), 3.5, &right),
+        -7.5,
+        &up,
+    );
+    let mut host = ClipMapHost::new(clip);
+    let (tr, _) = host.trace(eye, desired, [0.0; 3], [0.0; 3], 0, MASK_SHOT);
+    if tr.fraction < 1.0 && !tr.startsolid {
+        let mut dir = vector_subtract(&desired, &eye);
+        if vector_normalize(&mut dir) > 0.0 {
+            return vector_ma(&tr.endpos, -1.0, &dir);
+        }
+        return tr.endpos;
+    }
+    desired
+}
+
 /// Computes the world-space projectile muzzle origin (`eye + forward*14 + right*4 - up*3`),
 /// pulling back cleanly along the eye-to-muzzle trace if an obstacle sits closer than 14 units.
 fn compute_muzzle_origin(
@@ -2178,11 +2229,86 @@ fn apply_splash_to_player(
         .saturating_add(dmg.health_delta.saturating_neg());
 }
 
+/// Builds a 3-segment camera-facing ribbon (tail fade, bright stretched core shaft, head taper)
+/// sampling the bright golden center band of `gfx/misc/tracer2.jpg` (`16x16` radial glow)
+/// smoothly across the full streak length.
+fn build_tracer_ribbon_segments(
+    start: [f32; 3],
+    finish: [f32; 3],
+    dir: [f32; 3],
+    width: f32,
+    view_origin: [f32; 3],
+) -> Option<[[PolyVert; 4]; 3]> {
+    const S_MIN: f32 = 0.08;
+    const S_MAX: f32 = 0.92;
+
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let (dir_len, unit_dir) = vector_normalize2(&dir);
+    if dir_len <= 0.0 {
+        return None;
+    }
+    let mid = [
+        f32::midpoint(start[0], finish[0]),
+        f32::midpoint(start[1], finish[1]),
+        f32::midpoint(start[2], finish[2]),
+    ];
+    let to_camera = vector_subtract(&view_origin, &mid);
+    let raw_right = cross_product(&to_camera, &unit_dir);
+    let (right_len, unit_right) = vector_normalize2(&raw_right);
+    let right = if right_len > 1.0e-5 {
+        unit_right
+    } else {
+        perpendicular_vector(&unit_dir)
+    };
+
+    let span = vector_subtract(&finish, &start);
+    let p0 = start;
+    let p1 = vector_ma(&start, 0.22, &span);
+    let p2 = vector_ma(&start, 0.78, &span);
+    let p3 = finish;
+
+    let modulate = [255, 255, 255, 255];
+
+    let make_seg = |a: [f32; 3], b: [f32; 3], t0: f32, t1: f32| -> [PolyVert; 4] {
+        [
+            PolyVert {
+                xyz: vector_ma(&a, width, &right),
+                st: [S_MIN, t0],
+                modulate,
+            },
+            PolyVert {
+                xyz: vector_ma(&a, -width, &right),
+                st: [S_MAX, t0],
+                modulate,
+            },
+            PolyVert {
+                xyz: vector_ma(&b, -width, &right),
+                st: [S_MAX, t1],
+                modulate,
+            },
+            PolyVert {
+                xyz: vector_ma(&b, width, &right),
+                st: [S_MIN, t1],
+                modulate,
+            },
+        ]
+    };
+
+    Some([
+        make_seg(p0, p1, 0.05, 0.46),
+        make_seg(p1, p2, 0.46, 0.54),
+        make_seg(p2, p3, 0.54, 0.95),
+    ])
+}
+
 /// Builds the camera-facing 4-vertex ribbon quad matching `CG_Tracer` (`cg_weapons.c`).
 ///
 /// The ribbon lateral axis is `right = normalize(cross(view_origin - start, dir))` (falling back
 /// to an arbitrary perpendicular to `dir` when the camera lies directly on the shot ray), so the
 /// quad normal faces `view_origin`.
+#[cfg(test)]
 pub(crate) fn build_tracer_quad(
     start: [f32; 3],
     finish: [f32; 3],
@@ -2190,6 +2316,12 @@ pub(crate) fn build_tracer_quad(
     width: f32,
     view_origin: [f32; 3],
 ) -> Option<[PolyVert; 4]> {
+    // `gfx/misc/tracer2.jpg` is a 16x16 radial glow whose outer ~2px border is pure black;
+    // framing UVs to `[0.15, 0.85]` preserves the smooth fade to zero at all edges while
+    // filling the ribbon with the bright golden tracer core.
+    const UV_MIN: f32 = 0.15;
+    const UV_MAX: f32 = 0.85;
+
     if !width.is_finite() || width <= 0.0 {
         return None;
     }
@@ -2210,22 +2342,22 @@ pub(crate) fn build_tracer_quad(
     Some([
         PolyVert {
             xyz: vector_ma(&start, width, &right),
-            st: [0.0, 0.0],
+            st: [UV_MIN, UV_MIN],
             modulate,
         },
         PolyVert {
             xyz: vector_ma(&start, -width, &right),
-            st: [1.0, 0.0],
+            st: [UV_MAX, UV_MIN],
             modulate,
         },
         PolyVert {
             xyz: vector_ma(&finish, -width, &right),
-            st: [1.0, 1.0],
+            st: [UV_MAX, UV_MAX],
             modulate,
         },
         PolyVert {
             xyz: vector_ma(&finish, width, &right),
-            st: [0.0, 1.0],
+            st: [UV_MIN, UV_MAX],
             modulate,
         },
     ])
@@ -3666,7 +3798,11 @@ mod tests {
 
         // Shot shorter than muzzle clearance does not spawn (never clips into camera eye).
         assert!(
-            !ws.maybe_spawn_tracer([0.0, 0.0, 0.0], [40.0, 0.0, 0.0], 1000),
+            !ws.maybe_spawn_tracer(
+                [0.0, 0.0, 0.0],
+                [TRACER_MUZZLE_CLEARANCE * 0.5, 0.0, 0.0],
+                1000
+            ),
             "shots within muzzle clearance must not spawn tracers"
         );
         assert_eq!(ws.active_tracers(), [], "no tracers should be active");
@@ -3712,7 +3848,7 @@ mod tests {
             "long shot initial length matches cg_tracerLength=100"
         );
         assert!(
-            ls1[0] > ls0[0] + 50.0 && lf1[0] > lf0[0] + 50.0,
+            ls1[0] > ls0[0] + 30.0 && lf1[0] > lf0[0] + 30.0,
             "tracer must advance rapidly along shot ray over 25ms"
         );
         assert!(
@@ -3877,6 +4013,32 @@ mod tests {
                 .iter()
                 .any(|(shader, verts)| *shader == fx.assets.tracer_shader && verts.len() == 4),
             "submit_to_renderer must submit 4-vert gfx/misc/tracer poly"
+        );
+        // Verify the MG tracer launches off-axis from the camera eye (lower-right barrel)
+        // so the streak visibly angles from the gun barrel toward the crosshair target.
+        let active_tracer = ws.active_tracers()[0];
+        let barrel_offset = vector_subtract(&active_tracer.source, &fx.eye);
+        assert!(
+            dot_product(&barrel_offset, &right) > 0.5,
+            "MG tracer source must be offset right of camera eye"
+        );
+        assert!(
+            dot_product(&barrel_offset, &up) < -1.0,
+            "MG tracer source must be offset below camera eye"
+        );
+        let tracer_poly_count = fx
+            .renderer
+            .polys
+            .iter()
+            .filter(|(shader, verts)| {
+                *shader == fx.assets.tracer_shader
+                    && verts.len() == 4
+                    && verts.iter().all(|v| v.modulate == [255, 255, 255, 255])
+            })
+            .count();
+        assert_eq!(
+            tracer_poly_count, 6,
+            "each active tracer submits 3 glow + 3 core bright 4-vert gfx/misc/tracer quads"
         );
         assert!(
             fx.renderer.entities.iter().any(|e| {

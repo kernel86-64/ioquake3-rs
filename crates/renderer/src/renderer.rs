@@ -1229,18 +1229,28 @@ impl<G: GlApi> Q3Renderer<G> {
                     current_view_axis = view.or.axis;
                     current_dlights.clone_from(&world_dlights);
                 } else if let Some(&ent) = self.scene.entities.get(ent_num) {
-                    let ent_or = rotate_for_entity(ent.origin, ent.axis, view);
-                    self.gl.gl_mut().load_matrix_f(&ent_or.model_matrix);
+                    if ent.re_type == RefEntityType::Model {
+                        let ent_or = rotate_for_entity(ent.origin, ent.axis, view);
+                        self.gl.gl_mut().load_matrix_f(&ent_or.model_matrix);
+                        current_view_org = ent_or.view_origin;
+                        current_view_axis = view.or.axis;
+                        current_dlights.clone_from(&world_dlights);
+                        transform_dlights(&mut current_dlights, ent.origin, &ent.axis);
+                    } else {
+                        // Match `R_RotateForEntity` (`tr_main.c`): non-`RT_MODEL` entities
+                        // (`Sprite`, `Beam`, `RailCore`, `RailRings`, `Lightning`) tessellate
+                        // directly in world space and must use the world modelview matrix.
+                        self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
+                        current_view_org = view.or.origin;
+                        current_view_axis = view.or.axis;
+                        current_dlights.clone_from(&world_dlights);
+                    }
                     self.gl
                         .set_depth_range(if (ent.renderfx & RF_DEPTHHACK) != 0 {
                             DepthRangeMode::DepthHack
                         } else {
                             DepthRangeMode::Normal
                         });
-                    current_view_org = ent_or.view_origin;
-                    current_view_axis = view.or.axis;
-                    current_dlights.clone_from(&world_dlights);
-                    transform_dlights(&mut current_dlights, ent.origin, &ent.axis);
                 }
             }
 
@@ -1544,16 +1554,17 @@ impl<G: GlApi> Q3Renderer<G> {
         entity_lights: &HashMap<usize, LightSample>,
     ) -> (i32, [u8; 4], [f32; 2], LightSample) {
         self.tess.clear();
-        self.tess.shader_time = i32_to_f32(time_ms) * 0.001 - f64_to_f32(shader.time_offset);
-        self.tess.fog_num = usize::from(ds.key.fog_index);
-        self.tess.dlight_bits = dlight_bits;
-
         let ent_num = usize::from(ds.key.entity_num);
         let ent = if ent_num == REFENTITYNUM_WORLD {
             None
         } else {
             self.scene.entities.get(ent_num).copied()
         };
+        let ent_shader_time = ent.map_or(0.0, |e| e.shader_time);
+        self.tess.shader_time =
+            i32_to_f32(time_ms) * 0.001 - ent_shader_time - f64_to_f32(shader.time_offset);
+        self.tess.fog_num = usize::from(ds.key.fog_index);
+        self.tess.dlight_bits = dlight_bits;
         let entity_rgba = ent.map_or([255, 255, 255, 255], |e| e.shader_rgba);
         let entity_tc = ent.map_or([0.0, 0.0], |e| e.shader_tex_coord);
         let entity_light = entity_lights.get(&ent_num).copied().unwrap_or_default();

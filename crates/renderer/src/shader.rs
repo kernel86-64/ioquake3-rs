@@ -646,6 +646,10 @@ impl ShaderRegistry {
         working.needs_st1 = true;
         working.needs_st2 = true;
         working.needs_color = true;
+        if mip_mode == MipMode::NoMipClamp {
+            working.no_mip_maps = true;
+            working.no_pic_mip = true;
+        }
 
         if let Some(script_text) = self.shader_texts.get(&key).cloned() {
             if !parse_shader(&mut working, &script_text) {
@@ -659,10 +663,6 @@ impl ShaderRegistry {
             return self.finish_shader(working);
         }
 
-        if mip_mode == MipMode::NoMipClamp {
-            working.no_mip_maps = true;
-            working.no_pic_mip = true;
-        }
         build_implicit_stages(&mut working, name, mip_mode);
         self.finish_shader(working)
     }

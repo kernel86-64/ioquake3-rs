@@ -635,3 +635,222 @@ fn world_surface_textures_reupload_on_set_picmip_while_hud_and_nopicmip_stay_cri
         "set_picmip(0) must restore the world surface texture to full 256x256"
     );
 }
+
+fn collect_modelview_matrices(calls: &[GlCall]) -> Vec<[f32; 16]> {
+    let mut mode = ioq3_renderer::gl_state::GL_MODELVIEW;
+    let mut out = Vec::new();
+    for call in calls {
+        match *call {
+            GlCall::MatrixMode(m) => mode = m,
+            GlCall::LoadMatrixF(mat) if mode == ioq3_renderer::gl_state::GL_MODELVIEW => {
+                out.push(mat);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn off_axis_tracer_quad() -> [PolyVert; 4] {
+    [
+        PolyVert {
+            xyz: [30.0, -3.0, 18.0],
+            st: [0.1, 0.1],
+            modulate: [255; 4],
+        },
+        PolyVert {
+            xyz: [30.0, -5.0, 18.0],
+            st: [0.9, 0.1],
+            modulate: [255; 4],
+        },
+        PolyVert {
+            xyz: [130.0, -4.0, 20.0],
+            st: [0.9, 0.9],
+            modulate: [255; 4],
+        },
+        PolyVert {
+            xyz: [130.0, -2.0, 20.0],
+            st: [0.1, 0.9],
+            modulate: [255; 4],
+        },
+    ]
+}
+
+#[test]
+fn non_model_fx_entities_use_world_modelview_matrix_not_double_translation() {
+    let mut shaders = ioq3_renderer::shader::ShaderRegistry::new();
+    shaders.load_shader_text(
+        "scripts/fx_world_matrix.shader",
+        "fx/world_beam { cull none { map *white\n blendFunc GL_ONE GL_ONE\n rgbGen vertex } }",
+    );
+    let mut renderer = Q3Renderer::with_assets(
+        MockGl::new(),
+        shaders,
+        Box::new(MemoryAssets::new()),
+        800,
+        600,
+    );
+    let beam_shader = renderer.register_shader("fx/world_beam");
+    assert!(beam_shader.is_valid());
+
+    let refdef = RefDef {
+        width: 800,
+        height: 600,
+        fov_x: 90.0,
+        fov_y: 73.74,
+        vieworg: [100.0, 200.0, 50.0],
+        viewaxis: q3_view_axis(0.0, 0.0),
+        time: 2000,
+        rdflags: RDF_NOWORLDMODEL,
+        ..RefDef::default()
+    };
+
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+    let world_matrix = *collect_modelview_matrices(renderer.gl_state().gl().calls())
+        .first()
+        .expect("set_3d_view must load world modelview matrix");
+
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    for re_type in [
+        RefEntityType::Sprite,
+        RefEntityType::Beam,
+        RefEntityType::RailCore,
+        RefEntityType::RailRings,
+        RefEntityType::Lightning,
+    ] {
+        renderer.add_ref_entity_to_scene(&RefEntity {
+            re_type,
+            origin: [150.0, 220.0, 44.0],
+            oldorigin: [600.0, 200.0, 50.0],
+            radius: 12.0,
+            custom_shader: beam_shader,
+            shader_rgba: [255; 4],
+            ..RefEntity::default()
+        });
+    }
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+
+    assert_eq!(renderer.last_frame_stats().draw_surfs_rendered, 5);
+    let calls = renderer.gl_state().gl().calls();
+    let loaded_matrices = collect_modelview_matrices(calls);
+    let drawn_stages = calls
+        .iter()
+        .filter(|c| matches!(c, GlCall::DrawArraysStage { indices, .. } if !indices.is_empty()))
+        .count();
+    assert_eq!(
+        drawn_stages, 5,
+        "all 5 FX entity types must emit draw calls"
+    );
+    assert!(loaded_matrices.len() >= 2);
+    for m in &loaded_matrices {
+        for (a, b) in m.iter().zip(world_matrix.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "non-Model FX entity must use world modelview matrix (no double translation)"
+            );
+        }
+    }
+}
+
+#[test]
+fn real_pak0_tracer_poly_and_lightning_render_bright_additive_geometry() {
+    if !Path::new(DEFAULT_BASEDIR).is_dir() {
+        eprintln!("skipping real_pak0_tracer_poly test: {DEFAULT_BASEDIR} missing");
+        return;
+    }
+    let paks = Arc::new(PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open baseq3 paks"));
+    let mut renderer = Q3Renderer::from_pak_set(MockGl::new(), paks, 1280, 720).expect("init");
+
+    let tracer_shader = renderer.register_shader_no_mip("gfx/misc/tracer");
+    let lightning_shader = renderer.register_shader("lightningBoltNew");
+    let rail_shader = renderer.register_shader("railCore");
+    assert!(tracer_shader.is_valid() && lightning_shader.is_valid() && rail_shader.is_valid());
+
+    let refdef = RefDef {
+        width: 1280,
+        height: 720,
+        fov_x: 90.0,
+        fov_y: 58.7,
+        vieworg: [0.0, 0.0, 26.0],
+        viewaxis: q3_view_axis(0.0, 0.0),
+        time: 1500,
+        rdflags: RDF_NOWORLDMODEL,
+        ..RefDef::default()
+    };
+
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.add_poly_to_scene(tracer_shader, &off_axis_tracer_quad());
+    renderer.add_ref_entity_to_scene(&RefEntity {
+        re_type: RefEntityType::Lightning,
+        origin: [20.0, -4.0, 18.0],
+        oldorigin: [500.0, 0.0, 26.0],
+        custom_shader: lightning_shader,
+        shader_rgba: [255; 4],
+        ..RefEntity::default()
+    });
+    renderer.add_ref_entity_to_scene(&RefEntity {
+        re_type: RefEntityType::RailCore,
+        origin: [20.0, -4.0, 18.0],
+        oldorigin: [500.0, 0.0, 26.0],
+        radius: 4.0,
+        custom_shader: rail_shader,
+        shader_rgba: [100, 220, 255, 255],
+        ..RefEntity::default()
+    });
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+
+    let stats = renderer.last_frame_stats();
+    assert_eq!(stats.draw_surfs_rendered, 3);
+    assert_eq!(stats.stages_drawn, 4);
+
+    let calls = renderer.gl_state().gl().calls();
+    let has_16x16_l0 = calls.iter().any(|c| {
+        matches!(
+            c,
+            GlCall::TexImage2dRgba {
+                level: 0,
+                width: 16,
+                height: 16,
+                ..
+            }
+        )
+    });
+    let has_8x8_l1 = calls.iter().any(|c| {
+        matches!(
+            c,
+            GlCall::TexImage2dRgba {
+                level: 1,
+                width: 8,
+                height: 8,
+                ..
+            }
+        )
+    });
+    assert!(
+        has_16x16_l0,
+        "gfx/misc/tracer must upload real 16x16 tracer2.jpg at level 0"
+    );
+    assert!(
+        !has_8x8_l1,
+        "register_shader_no_mip(gfx/misc/tracer) must not generate dark downsampled mipmaps"
+    );
+    assert!(calls.iter().any(|c| matches!(
+        c,
+        GlCall::DrawArraysStage { xyz, colors, indices, .. }
+            if xyz.len() == 4 && indices.len() == 6 && colors.iter().all(|c| *c == [255; 4])
+    )));
+    assert!(calls.iter().any(|c| matches!(
+        c,
+        GlCall::DrawArraysStage { xyz, indices, .. } if xyz.len() == 16 && indices.len() == 24
+    )));
+}
