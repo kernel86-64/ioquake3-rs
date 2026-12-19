@@ -173,6 +173,16 @@ pub(crate) const PICKUP_WEAPON_SOUND_PATH: &str = "sound/misc/w_pkup.wav";
 pub(crate) const PICKUP_AMMO_SOUND_PATH: &str = "sound/misc/am_pkup.wav";
 /// Armor item pickup `.wav` asset path.
 pub(crate) const PICKUP_ARMOR_SOUND_PATH: &str = "sound/misc/ar1_pkup.wav";
+/// Quad Damage pickup `.wav` asset path (`bg_misc.c` `item_quad`).
+pub(crate) const QUAD_PICKUP_SOUND_PATH: &str = "sound/items/quaddamage.wav";
+/// Quad Damage weapon fire `.wav` asset path (`cgs.media.quadSound` in `cg_main.c`).
+pub(crate) const QUAD_FIRE_SOUND_PATH: &str = "sound/items/damage3.wav";
+/// Powerup wearoff warning `.wav` asset path (`cgs.media.wearOffSound` in `cg_main.c`).
+pub(crate) const POWERUP_WEAROFF_SOUND_PATH: &str = "sound/items/wearoff.wav";
+/// Battle Suit damage-absorption `.wav` asset path (`EV_POWERUP_BATTLESUIT`).
+pub(crate) const BATTLESUIT_PROTECT_SOUND_PATH: &str = "sound/items/protect3.wav";
+/// Regeneration health-tick `.wav` asset path (`EV_POWERUP_REGEN`).
+pub(crate) const REGEN_TICK_SOUND_PATH: &str = "sound/items/regen.wav";
 /// UI menu enter `.wav` asset path (`menu_in_sound` in `ui_qmenu.c`).
 pub(crate) const MENU1_SOUND_PATH: &str = "sound/misc/menu1.wav";
 /// UI menu hover/move/select `.wav` asset path (`menu_move_sound` in `ui_qmenu.c`).
@@ -344,6 +354,11 @@ pub(crate) struct SoundEffects {
     pub(crate) pickup_weapon: SfxHandle,
     pub(crate) pickup_ammo: SfxHandle,
     pub(crate) pickup_armor: SfxHandle,
+    pub(crate) pickup_quad: SfxHandle,
+    pub(crate) quad_fire: SfxHandle,
+    pub(crate) powerup_wearoff: SfxHandle,
+    pub(crate) battlesuit_protect: SfxHandle,
+    pub(crate) regen_tick: SfxHandle,
     pub(crate) menu1: SfxHandle,
     pub(crate) menu2: SfxHandle,
     pub(crate) menu3: SfxHandle,
@@ -367,6 +382,11 @@ impl Default for SoundEffects {
             pickup_weapon: DEFAULT_SFX_HANDLE,
             pickup_ammo: DEFAULT_SFX_HANDLE,
             pickup_armor: DEFAULT_SFX_HANDLE,
+            pickup_quad: DEFAULT_SFX_HANDLE,
+            quad_fire: DEFAULT_SFX_HANDLE,
+            powerup_wearoff: DEFAULT_SFX_HANDLE,
+            battlesuit_protect: DEFAULT_SFX_HANDLE,
+            regen_tick: DEFAULT_SFX_HANDLE,
             menu1: DEFAULT_SFX_HANDLE,
             menu2: DEFAULT_SFX_HANDLE,
             menu3: DEFAULT_SFX_HANDLE,
@@ -410,6 +430,11 @@ impl SoundEffects {
             pickup_weapon: register_from_pak(sound, paks, PICKUP_WEAPON_SOUND_PATH),
             pickup_ammo: register_from_pak(sound, paks, PICKUP_AMMO_SOUND_PATH),
             pickup_armor: register_from_pak(sound, paks, PICKUP_ARMOR_SOUND_PATH),
+            pickup_quad: register_from_pak(sound, paks, QUAD_PICKUP_SOUND_PATH),
+            quad_fire: register_from_pak(sound, paks, QUAD_FIRE_SOUND_PATH),
+            powerup_wearoff: register_from_pak(sound, paks, POWERUP_WEAROFF_SOUND_PATH),
+            battlesuit_protect: register_from_pak(sound, paks, BATTLESUIT_PROTECT_SOUND_PATH),
+            regen_tick: register_from_pak(sound, paks, REGEN_TICK_SOUND_PATH),
             menu1: register_from_pak(sound, paks, MENU1_SOUND_PATH),
             menu2: register_from_pak(sound, paks, MENU2_SOUND_PATH),
             menu3: register_from_pak(sound, paks, MENU3_SOUND_PATH),
@@ -779,6 +804,45 @@ impl ClientAudio {
         self.sound.start_local_sound(sfx, SoundChannelKind::Item);
     }
 
+    /// Play the authentic Quad Damage weapon-fire sound (`sound/items/damage3.wav`)
+    /// on `CHAN_ITEM` alongside the weapon's own `CHAN_WEAPON` fire sound (`CG_FireWeapon`).
+    pub(crate) fn play_quad_fire(&mut self) {
+        self.sound
+            .start_local_sound(self.effects.quad_fire, SoundChannelKind::Item);
+    }
+
+    /// Play the spatialized Quad Damage weapon-fire sound (`sound/items/damage3.wav`)
+    /// for a remote/bot entity at `origin` on `CHAN_ITEM`.
+    pub(crate) fn play_quad_fire_at(&mut self, entity_num: i32, origin: [f32; 3]) {
+        self.sound.start_sound(
+            Some(origin),
+            entity_num,
+            SoundChannelKind::Item,
+            self.effects.quad_fire,
+        );
+    }
+
+    /// Play the authentic powerup wearoff warning sound (`sound/items/wearoff.wav`)
+    /// on `CHAN_ITEM` (`CG_PowerupTimerSounds`).
+    pub(crate) fn play_powerup_wearoff(&mut self) {
+        self.sound
+            .start_local_sound(self.effects.powerup_wearoff, SoundChannelKind::Item);
+    }
+
+    /// Play the authentic Battle Suit protection sound (`sound/items/protect3.wav`)
+    /// on `CHAN_ITEM` (`EV_POWERUP_BATTLESUIT`).
+    pub(crate) fn play_battlesuit_protect(&mut self) {
+        self.sound
+            .start_local_sound(self.effects.battlesuit_protect, SoundChannelKind::Item);
+    }
+
+    /// Play the authentic Regeneration tick sound (`sound/items/regen.wav`)
+    /// on `CHAN_ITEM` (`EV_POWERUP_REGEN`).
+    pub(crate) fn play_regen_tick(&mut self) {
+        self.sound
+            .start_local_sound(self.effects.regen_tick, SoundChannelKind::Item);
+    }
+
     /// Lazily load and cache a `.wav` sound from `paks`, then play it as a centered
     /// 2D non-attenuated local sound at `s_volume` on `channel` (`S_StartLocalSound`).
     ///
@@ -1014,6 +1078,8 @@ impl ClientAudio {
             self.effects.pickup_ammo
         } else if lower == "armor" || lower.starts_with("item_armor") || lower.contains("armor") {
             self.effects.pickup_armor
+        } else if lower == "quad" || lower == "item_quad" {
+            self.effects.pickup_quad
         } else {
             self.effects.pickup_health
         }
@@ -3045,5 +3111,57 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&pk3_dir);
         let _ = std::fs::remove_dir_all(&loose_dir);
+    }
+
+    #[test]
+    fn quad_fire_and_wearoff_sounds_play_cleanly_on_item_channel() {
+        let basedir = make_temp_basedir("quad_audio");
+        let items_dir = basedir.join("sound").join("items");
+        let weap_dir = basedir.join("sound").join("weapons").join("rocket");
+        std::fs::create_dir_all(&items_dir).expect("create sound/items");
+        std::fs::create_dir_all(&weap_dir).expect("create sound/weapons/rocket");
+
+        let quad_wav = build_stereo_wav(&[[14_000, 14_000]; 512], 22_050);
+        let wearoff_wav = build_stereo_wav(&[[10_000, -10_000]; 512], 22_050);
+        let rocket_wav = build_stereo_wav(&[[8_000, 8_000]; 512], 22_050);
+        std::fs::write(items_dir.join("damage3.wav"), &quad_wav).expect("write damage3.wav");
+        std::fs::write(items_dir.join("wearoff.wav"), &wearoff_wav).expect("write wearoff.wav");
+        std::fs::write(items_dir.join("quaddamage.wav"), &quad_wav).expect("write quaddamage.wav");
+        std::fs::write(weap_dir.join("rocklf1a.wav"), &rocket_wav).expect("write rocklf1a.wav");
+
+        let paks = PakSet::open(&basedir).expect("open temp pakset");
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        assert!(
+            !audio.is_default_sound(audio.effects().quad_fire),
+            "sound/items/damage3.wav must load cleanly"
+        );
+        assert!(
+            !audio.is_default_sound(audio.effects().powerup_wearoff),
+            "sound/items/wearoff.wav must load cleanly"
+        );
+        assert!(
+            !audio.is_default_sound(audio.effects().pickup_quad),
+            "sound/items/quaddamage.wav must load cleanly"
+        );
+
+        // Fire rocket (CHAN_WEAPON) + Quad fire (CHAN_ITEM) simultaneously -> both mix cleanly.
+        audio.play_weapon_fire(4);
+        audio.play_quad_fire();
+        assert!(
+            audio.sound().active_channel_count() >= 2,
+            "weapon fire (CHAN_WEAPON) and damage3.wav (CHAN_ITEM) must coexist on distinct channels"
+        );
+        audio.update([0.0; 3], IDENTITY_AXIS, 1.0 / 60.0);
+        assert_nonzero_stereo(&audio, "quad fire mix");
+
+        // Wearoff sound triggers cleanly on CHAN_ITEM.
+        audio.stop_all();
+        audio.play_powerup_wearoff();
+        assert_eq!(audio.sound().active_channel_count(), 1);
+        audio.update([0.0; 3], IDENTITY_AXIS, 1.0 / 60.0);
+        assert_nonzero_stereo(&audio, "powerup wearoff mix");
+
+        let _ = std::fs::remove_dir_all(&basedir);
     }
 }

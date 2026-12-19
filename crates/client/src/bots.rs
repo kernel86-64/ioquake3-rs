@@ -21,9 +21,10 @@ use ioq3_game::ai_main::{
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, pmove};
 use ioq3_game::bg_public::{
     ANIM_TOGGLEBIT, CONTENTS_PLAYERCLIP, CONTENTS_SOLID, DEFAULT_HEIGHT, DEFAULT_VIEWHEIGHT,
-    MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_NORMAL, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
-    STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
-    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_NORMAL, PW_BATTLESUIT, PW_QUAD, Pmove, STAT_ARMOR,
+    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET,
+    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
+    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_bot::{BotInfo, BotRoster};
 use ioq3_game::g_combat::{
@@ -44,6 +45,13 @@ use ioq3_qcommon::q_math::{
     vector_subtract,
 };
 use ioq3_renderer::{Orientation, QHandle, RF_MINLIGHT, RefEntity, RefEntityType, RefExport};
+
+use crate::view_bob::{
+    PowerupShaders, add_ref_entity_with_powerups, add_weapon_with_powerups,
+    powerups_bitmask_from_ps, submit_player_powerup_dlight,
+};
+use crate::weapons::ProjectileTargetBox;
+use crate::world_sim::expire_player_powerups;
 
 /// Standing bot collision bounding box minimum (`[-15, -15, -24]`).
 pub(crate) const BOT_MINS: [f32; 3] = [-PLAYER_WIDTH, -PLAYER_WIDTH, MINS_Z];
@@ -330,6 +338,7 @@ pub(crate) struct BotModelAssets {
     pub(crate) machinegun_barrel_model: QHandle,
     pub(crate) rocketl_model: QHandle,
     pub(crate) railgun_model: QHandle,
+    pub(crate) powerup_shaders: PowerupShaders,
 }
 
 impl BotModelAssets {
@@ -364,6 +373,7 @@ impl BotModelAssets {
                 .register_model("models/weapons2/machinegun/machinegun_barrel.md3"),
             rocketl_model: renderer.register_model("models/weapons2/rocketl/rocketl.md3"),
             railgun_model: renderer.register_model("models/weapons2/railgun/railgun.md3"),
+            powerup_shaders: PowerupShaders::register(renderer),
         }
     }
 
@@ -566,6 +576,7 @@ pub(crate) struct BotShotVisual {
     pub(crate) hit_wall_normal: Option<[f32; 3]>,
     pub(crate) weapon_id: usize,
     pub(crate) sound_path: &'static str,
+    pub(crate) quad_fired: bool,
 }
 
 /// Per-frame simulation summary returned by [`BotArena::step`].
@@ -1117,8 +1128,12 @@ impl BotArena {
     ) -> BotStepOutcome {
         let mut outcome = BotStepOutcome::default();
 
-        // 1. Respawn dead bots whose 3-second timer has elapsed at the furthest spawn from the player.
+        // 1. Respawn dead bots whose 3-second timer has elapsed at the furthest spawn from the player,
+        //    and clear expired timed powerups on live bots.
         self.process_respawns(now_ms, player_origin, clip, &mut outcome);
+        for bot in &mut self.bots {
+            expire_player_powerups(&mut bot.ps, now_ms);
+        }
 
         // 2. Capture immutable perception snapshot of all bots before stepping each bot.
         let snapshots = self.snapshot_bots();
@@ -1232,13 +1247,72 @@ impl BotArena {
         })
     }
 
+    /// Returns world-space AABBs of all currently alive bots for direct projectile collision.
+    pub(crate) fn live_target_boxes(&self) -> Vec<ProjectileTargetBox> {
+        self.bots
+            .iter()
+            .filter(|bot| bot.is_alive())
+            .map(|bot| {
+                let (mins, maxs) = bot.aabb();
+                ProjectileTargetBox {
+                    target_id: bot.id,
+                    mins,
+                    maxs,
+                }
+            })
+            .collect()
+    }
+
+    /// Applies direct impact damage (e.g. direct Rocket/Grenade/Plasma/BFG hit) to the bot
+    /// matching `bot_id`, honoring knockback, Battle Suit protection, and frag scoring.
+    pub(crate) fn apply_direct_damage(
+        &mut self,
+        bot_id: usize,
+        damage: i32,
+        dir: [f32; 3],
+        now_ms: i32,
+    ) -> Option<BotHitResult> {
+        if damage <= 0 {
+            return None;
+        }
+        let bot_idx = self
+            .bots
+            .iter()
+            .position(|bot| bot.id == bot_id && bot.is_alive())?;
+        let killed = apply_damage_to_bot(&mut self.bots[bot_idx], damage, damage, dir, 0, now_ms);
+        if killed {
+            self.award_frag(FragAttribution::Player);
+        }
+        Some(BotHitResult {
+            bot_id: self.bots[bot_idx].id,
+            bot_name: self.bots[bot_idx].name.clone(),
+            hit_pos: self.bots[bot_idx].ps.origin,
+            killed,
+        })
+    }
+
     /// Applies Q3A radial splash damage (`g_combat::radius_damage_points` + `can_damage` LOS +
     /// `compute_damage` knockback) from an explosion at `origin` to every live bot within `radius`.
+    #[cfg(test)]
     pub(crate) fn apply_splash_damage(
         &mut self,
         origin: [f32; 3],
         radius: f32,
         max_damage: i32,
+        clip: &ClipMap,
+        now_ms: i32,
+    ) -> Vec<BotHitResult> {
+        self.apply_splash_damage_excluding(origin, radius, max_damage, None, clip, now_ms)
+    }
+
+    /// Applies Q3A radial splash damage to every live bot within `radius`, optionally excluding
+    /// a direct-hit `exclude_bot_id` (`G_RadiusDamage(..., ignore)` in `g_missile.c`).
+    pub(crate) fn apply_splash_damage_excluding(
+        &mut self,
+        origin: [f32; 3],
+        radius: f32,
+        max_damage: i32,
+        exclude_bot_id: Option<usize>,
         clip: &ClipMap,
         now_ms: i32,
     ) -> Vec<BotHitResult> {
@@ -1252,6 +1326,9 @@ impl BotArena {
 
         for bot_idx in 0..self.bots.len() {
             if !self.bots[bot_idx].is_alive() {
+                continue;
+            }
+            if exclude_bot_id == Some(self.bots[bot_idx].id) {
                 continue;
             }
             let bot_origin = self.bots[bot_idx].ps.origin;
@@ -1639,6 +1716,18 @@ fn resolve_bot_shot(
     let hit_chance = (bot.skill_profile.aim_accuracy * dist_factor).clamp(0.10_f32, 0.95_f32);
     let roll = q_random(&mut bot.rng_seed);
 
+    let quad_fired = bot.ps.powerups[PW_QUAD] > now_ms;
+    let shot_damage = if quad_fired {
+        spec.damage.saturating_mul(3)
+    } else {
+        spec.damage
+    };
+    let shot_knockback = if quad_fired {
+        spec.knockback.saturating_mul(3)
+    } else {
+        spec.knockback
+    };
+
     let (visual_target, hit_wall_normal) = if roll < hit_chance {
         let dir = vector_subtract(&target_origin, &bot.ps.origin);
         match shot_target {
@@ -1646,8 +1735,8 @@ fn resolve_bot_shot(
                 let dmg = compute_damage(
                     1_000,
                     0,
-                    spec.damage,
-                    spec.knockback,
+                    shot_damage,
+                    shot_knockback,
                     dir,
                     0,
                     DEFAULT_PLAYER_MASS,
@@ -1661,8 +1750,8 @@ fn resolve_bot_shot(
                 pending_bot_hits.push(PendingBotHit {
                     attacker_idx,
                     victim_idx,
-                    damage: spec.damage,
-                    knockback: spec.knockback,
+                    damage: shot_damage,
+                    knockback: shot_knockback,
                     dir,
                 });
             }
@@ -1708,6 +1797,7 @@ fn resolve_bot_shot(
         hit_wall_normal,
         weapon_id,
         sound_path: spec.sound_path,
+        quad_fired,
     });
 }
 
@@ -1719,10 +1809,20 @@ fn apply_damage_to_bot(
     dflags: i32,
     now_ms: i32,
 ) -> bool {
+    let has_battlesuit = bot.ps.powerups[PW_BATTLESUIT] > now_ms;
+    let effective_damage = if has_battlesuit {
+        if (dflags & DAMAGE_RADIUS) != 0 {
+            0
+        } else {
+            (damage / 2).max(1)
+        }
+    } else {
+        damage
+    };
     let dmg = compute_damage(
         bot.ps.stats[STAT_HEALTH],
         bot.ps.stats[STAT_ARMOR],
-        damage,
+        effective_damage,
         knockback,
         dir,
         dflags,
@@ -2042,6 +2142,9 @@ fn submit_articulated_bot<R: RefExport>(
         [255, 255, 255, 255]
     };
 
+    let powerups_mask = powerups_bitmask_from_ps(&bot.ps, now_ms);
+    submit_player_powerup_dlight(renderer, bot.ps.origin, powerups_mask, now_ms);
+
     // 1. Lower body (`lower.md3`) oriented strictly by yaw so legs remain upright.
     let legs_axis = angles_to_axis(&[0.0, bot.ps.viewangles[1], 0.0]);
     let lower = RefEntity {
@@ -2058,7 +2161,13 @@ fn submit_articulated_bot<R: RefExport>(
         shader_rgba,
         ..RefEntity::default()
     };
-    renderer.add_ref_entity_to_scene(&lower);
+    add_ref_entity_with_powerups(
+        renderer,
+        &lower,
+        powerups_mask,
+        &assets.powerup_shaders,
+        now_ms,
+    );
 
     // 2. Upper torso (`upper.md3`) attached to `lower.md3` via `tag_torso`.
     let clamped_pitch = bot.ps.viewangles[0].clamp(-45.0_f32, 45.0_f32);
@@ -2090,7 +2199,13 @@ fn submit_articulated_bot<R: RefExport>(
         ..RefEntity::default()
     };
     if parts.upper_model.is_valid() {
-        renderer.add_ref_entity_to_scene(&upper);
+        add_ref_entity_with_powerups(
+            renderer,
+            &upper,
+            powerups_mask,
+            &assets.powerup_shaders,
+            now_ms,
+        );
     }
 
     let weapon_model = assets.weapon_model_for(bot.active_weapon_id());
@@ -2107,9 +2222,16 @@ fn submit_articulated_bot<R: RefExport>(
         torso_frame,
         clamped_pitch,
         shader_rgba,
+        powerups_mask,
+        &assets.powerup_shaders,
+        now_ms,
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "articulated bot head/weapon helper threads torso pose, part handles, animation, and powerup overlay state"
+)]
 fn submit_bot_head_and_weapon<R: RefExport>(
     renderer: &mut R,
     upper: &RefEntity,
@@ -2118,6 +2240,9 @@ fn submit_bot_head_and_weapon<R: RefExport>(
     torso_frame: i32,
     clamped_pitch: f32,
     shader_rgba: [u8; 4],
+    powerups_mask: i32,
+    powerup_shaders: &PowerupShaders,
+    now_ms: i32,
 ) {
     // 3. Head (`head.md3`) attached to `upper.md3` via `tag_head`.
     if parts.head_model.is_valid() {
@@ -2148,7 +2273,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
             shader_rgba,
             ..RefEntity::default()
         };
-        renderer.add_ref_entity_to_scene(&head);
+        add_ref_entity_with_powerups(renderer, &head, powerups_mask, powerup_shaders, now_ms);
     }
 
     // 4. Held weapon MD3 attached to `upper.md3` via `tag_weapon`.
@@ -2184,7 +2309,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
             shader_rgba: [255, 255, 255, 255],
             ..RefEntity::default()
         };
-        renderer.add_ref_entity_to_scene(&weapon);
+        add_weapon_with_powerups(renderer, &weapon, powerups_mask, powerup_shaders);
 
         // Attach spinning rotary barrel for Machinegun (`CG_AddPlayerWeapon` in `cg_weapons.c`).
         if barrel_model.is_valid() {
@@ -2206,7 +2331,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
                 shader_rgba: [255, 255, 255, 255],
                 ..RefEntity::default()
             };
-            renderer.add_ref_entity_to_scene(&barrel);
+            add_weapon_with_powerups(renderer, &barrel, powerups_mask, powerup_shaders);
         }
     }
 }
@@ -2339,6 +2464,7 @@ mod tests {
     struct RecordingRenderer {
         inner: Q3Renderer<MockGl>,
         entities: Vec<RefEntity>,
+        lights: Vec<([f32; 3], f32, [f32; 3])>,
     }
 
     impl RecordingRenderer {
@@ -2346,6 +2472,7 @@ mod tests {
             Self {
                 inner,
                 entities: Vec::new(),
+                lights: Vec::new(),
             }
         }
     }
@@ -2374,6 +2501,7 @@ mod tests {
         }
         fn clear_scene(&mut self) {
             self.entities.clear();
+            self.lights.clear();
             self.inner.clear_scene();
         }
         fn add_ref_entity_to_scene(&mut self, entity: &RefEntity) {
@@ -2387,6 +2515,7 @@ mod tests {
             self.inner.light_for_point(point)
         }
         fn add_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.lights.push((org, intensity, rgb));
             self.inner.add_light_to_scene(org, intensity, rgb);
         }
         fn add_additive_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
@@ -3500,5 +3629,101 @@ aifile bots/anarki_c.c
                 );
             }
         }
+    }
+
+    #[test]
+    fn quad_third_person_bot_submits_quad_shell_and_blue_dlight_and_honors_quad_damage() {
+        use ioq3_game::bg_public::{PW_QUAD, STAT_HEALTH};
+        use ioq3_qcommon::player_state::PlayerState;
+
+        use super::{BotPartHandles, CharacterModelRig, anim_frames_for_model};
+
+        let _clip = ClipMap::default();
+        let mut arena = BotArena::from_map(SYNTHETIC_FOUR_SPAWN_ENTITIES, 1, 2.0, 1_000);
+        assert_eq!(arena.bots().len(), 1);
+        arena.bots_mut()[0].model_name = "sarge".to_owned();
+        arena.bots_mut()[0].skin_name = "default".to_owned();
+        arena.bots_mut()[0].ps.origin = [200.0, 0.0, 24.0];
+        arena.bots_mut()[0].ps.stats[STAT_HEALTH] = 200;
+
+        // 1. Quad hitscan (3x MG = 21 dmg) vs normal MG (7 dmg), and Quad melee (3x Gauntlet = 150 dmg).
+        let mut player_ps = PlayerState::default();
+        player_ps.powerups[PW_QUAD] = 35_000;
+        let q_factor = crate::world_sim::quad_damage_factor(&player_ps, 5_000, 3.0);
+        let mg_quad = crate::world_sim::scale_quad_damage(7, q_factor);
+        assert_eq!(mg_quad, 21);
+        let hit = arena
+            .apply_hitscan_ray([0.0, 0.0, 24.0], [300.0, 0.0, 24.0], mg_quad, 5_000)
+            .expect("quad MG hits bot");
+        assert!(!hit.killed);
+        assert_eq!(arena.bots()[0].health(), 179);
+
+        // Gauntlet melee with Quad (50 * 3 = 150) drops 179 -> 29.
+        let melee_quad = crate::world_sim::scale_quad_damage(50, q_factor);
+        assert_eq!(melee_quad, 150);
+        let hit2 = arena
+            .apply_hitscan_ray([180.0, 0.0, 24.0], [228.0, 0.0, 24.0], melee_quad, 5_400)
+            .expect("quad gauntlet hits bot");
+        assert!(!hit2.killed);
+        assert_eq!(arena.bots()[0].health(), 29);
+
+        // After expiry, damage returns to 1x (MG = 7 -> 29 - 7 = 22).
+        let normal_factor = crate::world_sim::quad_damage_factor(&player_ps, 40_000, 3.0);
+        let mg_normal = crate::world_sim::scale_quad_damage(7, normal_factor);
+        assert_eq!(mg_normal, 7);
+        let _ = arena
+            .apply_hitscan_ray([0.0, 0.0, 24.0], [300.0, 0.0, 24.0], mg_normal, 40_000)
+            .expect("post-expiry MG hits bot");
+        assert_eq!(arena.bots()[0].health(), 22);
+
+        // 2. Third-person bot with PW_QUAD submits powerups/quad shell on lower/upper/head,
+        //    powerups/quadWeapon on weapon/barrel, and blue dynamic light [0.2, 0.2, 1.0].
+        arena.bots_mut()[0].ps.powerups[PW_QUAD] = 50_000;
+        let inner = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut rec = RecordingRenderer::new(inner);
+        let mut assets = BotModelAssets::register(&mut rec);
+        assets.machinegun_model = QHandle::new(20);
+        assets.machinegun_barrel_model = QHandle::new(21);
+        let rig = CharacterModelRig {
+            parts: BotPartHandles {
+                lower_model: QHandle::new(30),
+                upper_model: QHandle::new(31),
+                head_model: QHandle::new(32),
+                lower_skin: QHandle::INVALID,
+                upper_skin: QHandle::INVALID,
+                head_skin: QHandle::INVALID,
+            },
+            anim: anim_frames_for_model("sarge"),
+        };
+        assets.rigs.insert("sarge/default".to_owned(), rig);
+
+        rec.clear_scene();
+        arena.submit_to_renderer(&mut rec, &mut assets, 10_000);
+
+        let quad_shell_count = rec
+            .entities
+            .iter()
+            .filter(|e| e.custom_shader == assets.powerup_shaders.quad)
+            .count();
+        let quad_weapon_count = rec
+            .entities
+            .iter()
+            .filter(|e| e.custom_shader == assets.powerup_shaders.quad_weapon)
+            .count();
+        assert_eq!(
+            quad_shell_count, 3,
+            "third-person Quad bot must submit powerups/quad shell on lower, upper, and head"
+        );
+        assert_eq!(
+            quad_weapon_count, 2,
+            "third-person Quad bot must submit powerups/quadWeapon on gun and barrel"
+        );
+        assert_eq!(rec.lights.len(), 1, "Quad bot must emit blue dynamic light");
+        assert!(
+            (200.0..=231.0).contains(&rec.lights[0].1),
+            "Quad bot dlight intensity must be 200..=231, got {}",
+            rec.lights[0].1
+        );
+        assert_eq!(rec.lights[0].2, crate::view_bob::QUAD_DLIGHT_RGB);
     }
 }

@@ -31,6 +31,7 @@ use crate::cg_draw::{
     AspectMode, CgHudMedia, GameType, HudDrawConfig, HudDrawStats, HudToggle, PlayerHudData,
     SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
 };
+use crate::cg_ents::{PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN};
 use crate::cg_localents::{
     ExplosionKind, ExplosionParams, LocalEntityEvent, LocalEntityFlags, LocalEntityPool,
     MarkPolyPool, SmokePuffParams, Trajectory as LocalTrajectory, TrajectoryType,
@@ -50,8 +51,8 @@ use crate::cg_view::{
     effective_camera_mode,
 };
 use crate::cg_weapons::{
-    CgameEffect, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER,
-    dispatch_entity_event,
+    CgameEffect, EV_FIRE_WEAPON, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN, WP_RAILGUN,
+    WP_ROCKET_LAUNCHER, dispatch_entity_event,
 };
 use crate::cl_parse::{ClientMessageParser, ParseOutcome};
 
@@ -232,6 +233,18 @@ pub struct CgEffectMedia {
     pub teleport_effect: QHandle,
     /// Energy impact decal shader (`gfx/damage/plasma_mrk`).
     pub energy_mark: QHandle,
+    /// Third-person Quad Damage shell overlay shader (`powerups/quad`).
+    pub quad_shader: QHandle,
+    /// First-person / weapon Quad Damage overlay shader (`powerups/quadWeapon`).
+    pub quad_weapon_shader: QHandle,
+    /// Third-person Battle Suit shell overlay shader (`powerups/battleSuit`).
+    pub battle_suit_shader: QHandle,
+    /// First-person / weapon Battle Suit overlay shader (`powerups/battleWeapon`).
+    pub battle_weapon_shader: QHandle,
+    /// Invisibility replacement shader (`powerups/invisibility`).
+    pub invis_shader: QHandle,
+    /// Regeneration pulse overlay shader (`powerups/regen`).
+    pub regen_shader: QHandle,
 }
 
 impl CgEffectMedia {
@@ -250,6 +263,12 @@ impl CgEffectMedia {
             view_blood: renderer.register_shader("viewBloodBlend"),
             teleport_effect: renderer.register_shader("teleportEffect"),
             energy_mark: renderer.register_shader("gfx/damage/plasma_mrk"),
+            quad_shader: renderer.register_shader("powerups/quad"),
+            quad_weapon_shader: renderer.register_shader("powerups/quadWeapon"),
+            battle_suit_shader: renderer.register_shader("powerups/battleSuit"),
+            battle_weapon_shader: renderer.register_shader("powerups/battleWeapon"),
+            invis_shader: renderer.register_shader("powerups/invisibility"),
+            regen_shader: renderer.register_shader("powerups/regen"),
         }
     }
 }
@@ -630,6 +649,7 @@ impl CgRuntime {
         );
         view_values.refdef.areamask = cur_snap.areamask;
 
+        self.maybe_emit_powerup_wearoff(&predicted.ps, effective_time);
         self.update_frame_timing(effective_time);
         self.local_entities
             .set_view_origin(view_values.refdef.vieworg);
@@ -717,6 +737,17 @@ impl CgRuntime {
             effective_time,
             &mut counting,
         );
+
+        // Emit authentic local player Quad Damage blue dynamic light (`CG_PlayerPowerups`).
+        if let Ok(quad_idx) = usize::try_from(PW_QUAD)
+            && predicted_ps.powerups.get(quad_idx).copied().unwrap_or(0) > effective_time
+        {
+            counting.add_light_to_scene(
+                predicted_ps.origin,
+                quad_dlight_intensity(effective_time),
+                [0.2, 0.2, 1.0],
+            );
+        }
 
         if camera_mode == CameraMode::FirstPerson
             && let Some(blend_entity) = build_damage_blend_entity(
@@ -1043,22 +1074,43 @@ impl CgRuntime {
         } else {
             NextSnapPresence::Absent
         };
-        let (origin, old_origin, weapon) = entity_idx
+        let (origin, old_origin, weapon, ent_powerups) = entity_idx
             .and_then(|idx| self.snapshots.entity(idx))
-            .map_or(([0.0; 3], [0.0; 3], 0), |cent| {
+            .map_or(([0.0; 3], [0.0; 3], 0, 0), |cent| {
                 let pos = evaluate_entity_origin(
                     cent,
                     next_snap_presence,
                     self.snapshots.frame_interpolation,
                     effective_time,
                 );
-                (pos, cent.current_state.origin2, cent.current_state.weapon)
+                (
+                    pos,
+                    cent.current_state.origin2,
+                    cent.current_state.weapon,
+                    cent.current_state.powerups,
+                )
             });
 
         let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
         let effects = dispatch_entity_event(
             event, event_parm, origin, old_origin, dir_byte, weapon, entity_num,
         );
+
+        if event == EV_FIRE_WEAPON {
+            let local_has_quad = local_client_num == Some(entity_num)
+                && self.snapshots.snap.as_ref().is_some_and(|s| {
+                    usize::try_from(PW_QUAD).is_ok_and(|idx| {
+                        s.ps.powerups.get(idx).copied().unwrap_or(0) > effective_time
+                    })
+                });
+            if (ent_powerups & (1_i32 << PW_QUAD)) != 0 || local_has_quad {
+                self.last_effects.push(CgameEffect::PlaySound {
+                    path: "sound/items/damage3.wav",
+                    origin,
+                    entity_num,
+                });
+            }
+        }
 
         for effect in effects {
             self.apply_cgame_effect(&effect, entity_num, effective_time, local_client_num);
@@ -1262,6 +1314,14 @@ impl CgRuntime {
                 }
             }
 
+            if (es.powerups & (1_i32 << PW_QUAD)) != 0 && es.number != predicted_ps.client_num {
+                renderer.add_light_to_scene(
+                    origin,
+                    quad_dlight_intensity(time_ms),
+                    [0.2, 0.2, 1.0],
+                );
+            }
+
             let mut renderfx = 0_i32;
             if es.number == predicted_ps.client_num && camera_mode == CameraMode::FirstPerson {
                 renderfx |= RF_THIRD_PERSON;
@@ -1307,7 +1367,49 @@ impl CgRuntime {
                 }
             };
 
-            renderer.add_ref_entity_to_scene(&ref_entity);
+            if ref_entity.re_type == RefEntityType::Model && es.powerups != 0 {
+                self.submit_model_with_powerups(&ref_entity, es.powerups, time_ms, renderer);
+            } else {
+                renderer.add_ref_entity_to_scene(&ref_entity);
+            }
+        }
+    }
+
+    fn submit_model_with_powerups(
+        &self,
+        ent: &RefEntity,
+        powerups: i32,
+        now_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if (powerups & (1_i32 << PW_INVIS)) != 0 && self.effect_media.invis_shader.is_valid() {
+            let mut invis_ent = *ent;
+            invis_ent.custom_shader = self.effect_media.invis_shader;
+            renderer.add_ref_entity_to_scene(&invis_ent);
+            return;
+        }
+
+        renderer.add_ref_entity_to_scene(ent);
+
+        if (powerups & (1_i32 << PW_QUAD)) != 0 && self.effect_media.quad_shader.is_valid() {
+            let mut quad_ent = *ent;
+            quad_ent.custom_shader = self.effect_media.quad_shader;
+            renderer.add_ref_entity_to_scene(&quad_ent);
+        }
+        if (powerups & (1_i32 << PW_REGEN)) != 0
+            && ((now_ms / 100) % 10) == 1
+            && self.effect_media.regen_shader.is_valid()
+        {
+            let mut regen_ent = *ent;
+            regen_ent.custom_shader = self.effect_media.regen_shader;
+            renderer.add_ref_entity_to_scene(&regen_ent);
+        }
+        if (powerups & (1_i32 << PW_BATTLESUIT)) != 0
+            && self.effect_media.battle_suit_shader.is_valid()
+        {
+            let mut battle_ent = *ent;
+            battle_ent.custom_shader = self.effect_media.battle_suit_shader;
+            renderer.add_ref_entity_to_scene(&battle_ent);
         }
     }
 
@@ -1349,6 +1451,18 @@ impl CgRuntime {
         {
             self.attacker_name.clone_from(&info.name);
             self.attacker_time_ms = time_ms;
+        }
+    }
+
+    fn maybe_emit_powerup_wearoff(&mut self, ps: &PlayerState, effective_time: i32) {
+        if let Some(old_time) = self.last_frame_time_ms
+            && powerup_wearoff_crossed(&ps.powerups, old_time, effective_time)
+        {
+            self.last_effects.push(CgameEffect::PlaySound {
+                path: "sound/items/wearoff.wav",
+                origin: ps.origin,
+                entity_num: ps.client_num,
+            });
         }
     }
 
@@ -1425,6 +1539,7 @@ impl CgRuntime {
             damage_time_ms: self.view.damage_time,
             damage_value: f32_to_i32_trunc(self.view.damage_value),
             gametype,
+            powerups: ps.powerups,
         }
     }
 }
@@ -1816,11 +1931,45 @@ const fn item_pickup_icon(media: &CgHudMedia, item_index: i32) -> QHandle {
         15 => media.weapon_icons[8],
         16 => media.weapon_icons[9],
         18..=25 => media.ammo_icon,
+        28 => media.powerup_icons[1],
+        29 => media.powerup_icons[2],
+        30 => media.powerup_icons[3],
+        31 => media.powerup_icons[4],
+        32 => media.powerup_icons[5],
+        33 => media.powerup_icons[6],
         34 => media.flag_icons.red[0],
         35 => media.flag_icons.blue[0],
-        // Health pickups (4..=7), medkit (27), powerups, and fallback items use health_icon.
+        // Health pickups (4..=7), medkit (27), and fallback items use health_icon.
         _ => media.health_icon,
     }
+}
+
+fn quad_dlight_intensity(now_ms: i32) -> f32 {
+    let hash = now_ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let jitter = (hash >> 16) & 31;
+    200.0 + i32_to_f32(jitter)
+}
+
+fn powerup_wearoff_crossed(powerups: &[i32; 16], old_time_ms: i32, now_ms: i32) -> bool {
+    const BLINK_WINDOW_MS: i32 = 5_000;
+    const BLINK_STEP_MS: i32 = 1_000;
+    if now_ms <= old_time_ms {
+        return false;
+    }
+    for &until in powerups {
+        if until <= now_ms || until == i32::MAX {
+            continue;
+        }
+        let rem_now = until.saturating_sub(now_ms);
+        if rem_now >= BLINK_WINDOW_MS {
+            continue;
+        }
+        let rem_old = until.saturating_sub(old_time_ms);
+        if rem_now / BLINK_STEP_MS != rem_old / BLINK_STEP_MS {
+            return true;
+        }
+    }
+    false
 }
 
 #[expect(

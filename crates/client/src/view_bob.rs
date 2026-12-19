@@ -10,6 +10,7 @@ use ioq3_cgame::cg_view::{
     ViewRect, calc_fov,
 };
 use ioq3_cgame::cg_weapons::{apply_view_weapon_offset, calculate_weapon_position};
+use ioq3_game::bg_public::{PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_mod, angles_to_axis, matrix_multiply, vector_ma};
@@ -186,15 +187,168 @@ pub(crate) struct WeaponSlotModels {
     pub(crate) barrel: QHandle,
 }
 
-/// Registered viewmodel MD3 handles for all 9 weapon slots.
+/// Authentic blue RGB color emitted by Quad Damage dynamic lights (`CG_PlayerPowerups`).
+pub(crate) const QUAD_DLIGHT_RGB: [f32; 3] = [0.2, 0.2, 1.0];
+
+/// Registered Quake III Arena powerup overlay shaders (`CG_RegisterGraphics` in `cg_main.c`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PowerupShaders {
+    /// Third-person Quad Damage blue shell overlay (`powerups/quad`).
+    pub(crate) quad: QHandle,
+    /// First-person / weapon Quad Damage blue overlay (`powerups/quadWeapon`).
+    pub(crate) quad_weapon: QHandle,
+    /// Third-person Battle Suit gold shell overlay (`powerups/battleSuit`).
+    pub(crate) battle_suit: QHandle,
+    /// First-person / weapon Battle Suit overlay (`powerups/battleWeapon`).
+    pub(crate) battle_weapon: QHandle,
+    /// Invisibility translucent replacement shader (`powerups/invisibility`).
+    pub(crate) invis: QHandle,
+    /// Regeneration pulse overlay (`powerups/regen`).
+    pub(crate) regen: QHandle,
+}
+
+impl PowerupShaders {
+    /// Register all authentic Quake III Arena powerup shell and weapon shaders via `renderer`.
+    pub(crate) fn register<R: RefExport>(renderer: &mut R) -> Self {
+        Self {
+            quad: renderer.register_shader("powerups/quad"),
+            quad_weapon: renderer.register_shader("powerups/quadWeapon"),
+            battle_suit: renderer.register_shader("powerups/battleSuit"),
+            battle_weapon: renderer.register_shader("powerups/battleWeapon"),
+            invis: renderer.register_shader("powerups/invisibility"),
+            regen: renderer.register_shader("powerups/regen"),
+        }
+    }
+}
+
+/// Converts active `PlayerState::powerups` timers at `now_ms` into the entity-state bitmask
+/// (`1 << PW_*`) used by `CG_AddWeaponWithPowerups` and `CG_AddRefEntityWithPowerups`.
+pub(crate) fn powerups_bitmask_from_ps(ps: &PlayerState, now_ms: i32) -> i32 {
+    let mut mask = 0_i32;
+    for (slot, &until) in ps.powerups.iter().enumerate() {
+        if until > now_ms {
+            mask |= 1_i32 << slot;
+        }
+    }
+    mask
+}
+
+/// Deterministic authentic Quad Damage dlight radius matching `200 + (rand() & 31)` in
+/// `CG_PlayerPowerups` (`code/cgame/cg_players.c`), flickering between `200.0` and `231.0`.
+pub(crate) fn quad_dlight_intensity(now_ms: i32) -> f32 {
+    let hash = now_ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let jitter = (hash >> 16) & 31;
+    200.0 + i32_to_f32(jitter)
+}
+
+/// Emit player powerup dynamic lights (`CG_PlayerPowerups`): Quad Damage radiates a bright
+/// flickering blue dynamic light (`200..=231`, RGB `[0.2, 0.2, 1.0]`) lighting nearby walls.
+pub(crate) fn submit_player_powerup_dlight<R: RefExport>(
+    renderer: &mut R,
+    origin: [f32; 3],
+    powerups_mask: i32,
+    now_ms: i32,
+) {
+    if (powerups_mask & (1_i32 << PW_QUAD)) != 0 {
+        renderer.add_light_to_scene(origin, quad_dlight_intensity(now_ms), QUAD_DLIGHT_RGB);
+    }
+}
+
+/// Authentic `CG_AddWeaponWithPowerups` (`code/cgame/cg_weapons.c`): submits the weapon entity
+/// with Invisibility replacement or Battle Suit / Quad Damage additive shell overlays.
+pub(crate) fn add_weapon_with_powerups<R: RefExport>(
+    renderer: &mut R,
+    gun: &RefEntity,
+    powerups_mask: i32,
+    shaders: &PowerupShaders,
+) {
+    if (powerups_mask & (1_i32 << PW_INVIS)) != 0 && shaders.invis.is_valid() {
+        let mut invis_gun = *gun;
+        invis_gun.custom_shader = shaders.invis;
+        renderer.add_ref_entity_to_scene(&invis_gun);
+        return;
+    }
+
+    renderer.add_ref_entity_to_scene(gun);
+
+    if (powerups_mask & (1_i32 << PW_BATTLESUIT)) != 0 {
+        let shader = if shaders.battle_weapon.is_valid() {
+            shaders.battle_weapon
+        } else {
+            shaders.battle_suit
+        };
+        if shader.is_valid() {
+            let mut battle_gun = *gun;
+            battle_gun.custom_shader = shader;
+            renderer.add_ref_entity_to_scene(&battle_gun);
+        }
+    }
+
+    if (powerups_mask & (1_i32 << PW_QUAD)) != 0 {
+        let shader = if shaders.quad_weapon.is_valid() {
+            shaders.quad_weapon
+        } else {
+            shaders.quad
+        };
+        if shader.is_valid() {
+            let mut quad_gun = *gun;
+            quad_gun.custom_shader = shader;
+            renderer.add_ref_entity_to_scene(&quad_gun);
+        }
+    }
+}
+
+/// Authentic `CG_AddRefEntityWithPowerups` (`code/cgame/cg_players.c`): submits a third-person
+/// player/bot body part with Invisibility replacement or Quad / Regen / Battle Suit shell passes.
+pub(crate) fn add_ref_entity_with_powerups<R: RefExport>(
+    renderer: &mut R,
+    ent: &RefEntity,
+    powerups_mask: i32,
+    shaders: &PowerupShaders,
+    now_ms: i32,
+) {
+    if (powerups_mask & (1_i32 << PW_INVIS)) != 0 && shaders.invis.is_valid() {
+        let mut invis_ent = *ent;
+        invis_ent.custom_shader = shaders.invis;
+        renderer.add_ref_entity_to_scene(&invis_ent);
+        return;
+    }
+
+    renderer.add_ref_entity_to_scene(ent);
+
+    if (powerups_mask & (1_i32 << PW_QUAD)) != 0 && shaders.quad.is_valid() {
+        let mut quad_ent = *ent;
+        quad_ent.custom_shader = shaders.quad;
+        renderer.add_ref_entity_to_scene(&quad_ent);
+    }
+
+    if (powerups_mask & (1_i32 << PW_REGEN)) != 0
+        && ((now_ms / 100) % 10) == 1
+        && shaders.regen.is_valid()
+    {
+        let mut regen_ent = *ent;
+        regen_ent.custom_shader = shaders.regen;
+        renderer.add_ref_entity_to_scene(&regen_ent);
+    }
+
+    if (powerups_mask & (1_i32 << PW_BATTLESUIT)) != 0 && shaders.battle_suit.is_valid() {
+        let mut battle_ent = *ent;
+        battle_ent.custom_shader = shaders.battle_suit;
+        renderer.add_ref_entity_to_scene(&battle_ent);
+    }
+}
+
+/// Registered viewmodel MD3 handles for all 9 weapon slots and powerup overlay shaders.
 #[derive(Clone, Debug)]
 pub(crate) struct ViewWeaponModels {
     slots: [WeaponSlotModels; WEAPON_SLOT_COUNT],
+    powerup_shaders: PowerupShaders,
 }
 
 impl ViewWeaponModels {
     /// Register `<weapon>.md3`, `<weapon>_hand.md3` (with `shotgun_hand.md3` fallback),
-    /// and optional `<weapon>_barrel.md3` for all 9 weapon slots (`CG_RegisterWeapon`).
+    /// optional `<weapon>_barrel.md3` for all 9 weapon slots (`CG_RegisterWeapon`), and
+    /// powerup weapon overlay shaders (`powerups/quadWeapon`, `powerups/battleWeapon`, ...).
     pub(crate) fn register<R: RefExport>(renderer: &mut R) -> Self {
         let fallback_hand = renderer.register_model(FALLBACK_HAND_MODEL);
         let slots = std::array::from_fn(|slot| {
@@ -212,7 +366,11 @@ impl ViewWeaponModels {
                 barrel,
             }
         });
-        Self { slots }
+        let powerup_shaders = PowerupShaders::register(renderer);
+        Self {
+            slots,
+            powerup_shaders,
+        }
     }
 
     /// Look up registered handles for `slot`, falling back to [`DEFAULT_WEAPON_SLOT`].
@@ -221,6 +379,12 @@ impl ViewWeaponModels {
             .get(slot)
             .copied()
             .unwrap_or(self.slots[DEFAULT_WEAPON_SLOT])
+    }
+
+    /// Registered powerup overlay shader handles.
+    #[cfg(test)]
+    pub(crate) const fn powerup_shaders(&self) -> PowerupShaders {
+        self.powerup_shaders
     }
 }
 
@@ -407,6 +571,7 @@ pub(crate) struct ViewWeaponParams {
     pub(crate) cg_fov: f32,
     pub(crate) draw_gun: DrawGunMode,
     pub(crate) trigger: FireTrigger,
+    pub(crate) powerups_mask: i32,
     pub(crate) now_ms: i32,
 }
 
@@ -454,6 +619,14 @@ pub(crate) fn submit_view_weapon<R: RefExport>(
     anim: &mut ViewWeaponAnimState,
     params: &ViewWeaponParams,
 ) -> Option<ViewWeaponPose> {
+    // Emit authentic player powerup dynamic light (blue Quad glow) even if `cg_drawGun == 0`.
+    submit_player_powerup_dlight(
+        renderer,
+        params.view_origin,
+        params.powerups_mask,
+        params.now_ms,
+    );
+
     if params.draw_gun == DrawGunMode::Hidden {
         return None;
     }
@@ -462,61 +635,9 @@ pub(crate) fn submit_view_weapon<R: RefExport>(
         return None;
     }
 
-    // 1. Exact `CG_CalculateWeaponPosition` (walk bob, landing drop, idle drift).
-    let weapon_xform = calculate_weapon_position(
-        params.view_origin,
-        params.view_angles,
-        params.bob.bob_cycle,
-        params.bob.bob_frac_sin,
-        params.bob.xyspeed,
-        params.land_time_ms,
-        params.land_change,
-        params.now_ms,
-    );
-
-    // 2. Exact `CG_AddViewWeapon` offsets (`cg_gunX/Y/Z` + high-FOV drop for `cg_fov > 90`).
-    let mut hand_origin = apply_view_weapon_offset(
-        weapon_xform.origin,
-        params.view_axis,
-        params.gun_offset,
-        params.cg_fov,
-    );
-    let hand_lerp = anim.hand_frames(params.now_ms);
-    let hand_axis = angles_to_axis(&weapon_xform.angles);
-
-    let lerped_tag = if slot_models.hand.is_valid() {
-        renderer.lerp_tag(
-            slot_models.hand,
-            hand_lerp.old_frame,
-            hand_lerp.frame,
-            1.0 - hand_lerp.backlerp,
-            "tag_weapon",
-        )
-    } else {
-        None
-    };
-
-    if lerped_tag.is_none() && hand_lerp.raise_frac > 0.0 {
-        hand_origin = vector_ma(
-            &hand_origin,
-            FALLBACK_RAISE_DROP_Z * hand_lerp.raise_frac,
-            &params.view_axis[2],
-        );
-    }
-
     let renderfx = RF_DEPTHHACK | RF_FIRST_PERSON | RF_MINLIGHT;
-    let hand = RefEntity {
-        re_type: RefEntityType::Model,
-        h_model: slot_models.hand,
-        origin: hand_origin,
-        oldorigin: hand_origin,
-        axis: hand_axis,
-        frame: hand_lerp.frame,
-        oldframe: hand_lerp.old_frame,
-        backlerp: hand_lerp.backlerp,
-        renderfx,
-        ..RefEntity::default()
-    };
+    let (hand, lerped_tag) =
+        build_view_hand_and_tag(renderer, slot_models.hand, anim, params, renderfx);
 
     // 3. Position `<weapon>.md3` onto `hand` via `tag_weapon` (`CG_AddPlayerWeapon`).
     let shader_rgba = if WeaponSlot::from_index(params.slot) == Some(WeaponSlot::Railgun) {
@@ -538,34 +659,119 @@ pub(crate) fn submit_view_weapon<R: RefExport>(
         params.draw_gun,
     );
     gun.oldorigin = gun.origin;
-    renderer.add_ref_entity_to_scene(&gun);
+    add_weapon_with_powerups(
+        renderer,
+        &gun,
+        params.powerups_mask,
+        &models.powerup_shaders,
+    );
 
     // 4. Optional spinning `<weapon>_barrel.md3` attached to `gun` via `tag_barrel`.
-    if slot_models.barrel.is_valid() {
-        let spin_deg = anim.update_barrel_spin(params.now_ms, params.trigger);
-        let mut barrel = RefEntity {
-            re_type: RefEntityType::Model,
-            h_model: slot_models.barrel,
-            axis: angles_to_axis(&[0.0, 0.0, spin_deg]),
-            renderfx,
-            ..RefEntity::default()
-        };
-        let _ = position_rotated_entity_on_tag(
-            &mut barrel,
-            &gun,
-            slot_models.weapon,
-            "tag_barrel",
-            renderer,
-        );
-        barrel.oldorigin = barrel.origin;
-        renderer.add_ref_entity_to_scene(&barrel);
-    }
+    submit_view_weapon_barrel(
+        renderer,
+        slot_models,
+        &gun,
+        renderfx,
+        anim,
+        params,
+        &models.powerup_shaders,
+    );
 
     Some(ViewWeaponPose {
         weapon_model: gun.h_model,
         origin: gun.origin,
         axis: gun.axis,
     })
+}
+
+fn build_view_hand_and_tag<R: RefExport>(
+    renderer: &R,
+    hand_model: QHandle,
+    anim: &ViewWeaponAnimState,
+    params: &ViewWeaponParams,
+    renderfx: i32,
+) -> (RefEntity, Option<Orientation>) {
+    let weapon_xform = calculate_weapon_position(
+        params.view_origin,
+        params.view_angles,
+        params.bob.bob_cycle,
+        params.bob.bob_frac_sin,
+        params.bob.xyspeed,
+        params.land_time_ms,
+        params.land_change,
+        params.now_ms,
+    );
+    let mut hand_origin = apply_view_weapon_offset(
+        weapon_xform.origin,
+        params.view_axis,
+        params.gun_offset,
+        params.cg_fov,
+    );
+    let hand_lerp = anim.hand_frames(params.now_ms);
+    let hand_axis = angles_to_axis(&weapon_xform.angles);
+    let lerped_tag = hand_model
+        .is_valid()
+        .then(|| {
+            renderer.lerp_tag(
+                hand_model,
+                hand_lerp.old_frame,
+                hand_lerp.frame,
+                1.0 - hand_lerp.backlerp,
+                "tag_weapon",
+            )
+        })
+        .flatten();
+    if lerped_tag.is_none() && hand_lerp.raise_frac > 0.0 {
+        hand_origin = vector_ma(
+            &hand_origin,
+            FALLBACK_RAISE_DROP_Z * hand_lerp.raise_frac,
+            &params.view_axis[2],
+        );
+    }
+    let hand = RefEntity {
+        re_type: RefEntityType::Model,
+        h_model: hand_model,
+        origin: hand_origin,
+        oldorigin: hand_origin,
+        axis: hand_axis,
+        frame: hand_lerp.frame,
+        oldframe: hand_lerp.old_frame,
+        backlerp: hand_lerp.backlerp,
+        renderfx,
+        ..RefEntity::default()
+    };
+    (hand, lerped_tag)
+}
+
+fn submit_view_weapon_barrel<R: RefExport>(
+    renderer: &mut R,
+    slot_models: WeaponSlotModels,
+    gun: &RefEntity,
+    renderfx: i32,
+    anim: &mut ViewWeaponAnimState,
+    params: &ViewWeaponParams,
+    powerup_shaders: &PowerupShaders,
+) {
+    if !slot_models.barrel.is_valid() {
+        return;
+    }
+    let spin_deg = anim.update_barrel_spin(params.now_ms, params.trigger);
+    let mut barrel = RefEntity {
+        re_type: RefEntityType::Model,
+        h_model: slot_models.barrel,
+        axis: angles_to_axis(&[0.0, 0.0, spin_deg]),
+        renderfx,
+        ..RefEntity::default()
+    };
+    let _ = position_rotated_entity_on_tag(
+        &mut barrel,
+        gun,
+        slot_models.weapon,
+        "tag_barrel",
+        renderer,
+    );
+    barrel.oldorigin = barrel.origin;
+    add_weapon_with_powerups(renderer, &barrel, params.powerups_mask, powerup_shaders);
 }
 
 #[cfg(test)]
@@ -771,6 +977,7 @@ mod tests {
     struct RecordingRenderer {
         inner: Q3Renderer<MockGl>,
         entities: Vec<RefEntity>,
+        lights: Vec<([f32; 3], f32, [f32; 3])>,
     }
 
     impl RefExport for RecordingRenderer {
@@ -797,6 +1004,7 @@ mod tests {
         }
         fn clear_scene(&mut self) {
             self.entities.clear();
+            self.lights.clear();
             self.inner.clear_scene();
         }
         fn add_ref_entity_to_scene(&mut self, entity: &RefEntity) {
@@ -810,6 +1018,7 @@ mod tests {
             self.inner.light_for_point(point)
         }
         fn add_light_to_scene(&mut self, origin: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.lights.push((origin, intensity, rgb));
             self.inner.add_light_to_scene(origin, intensity, rgb);
         }
         fn add_additive_light_to_scene(&mut self, origin: [f32; 3], intensity: f32, rgb: [f32; 3]) {
@@ -983,6 +1192,7 @@ mod tests {
             cg_fov: 90.0,
             draw_gun: DrawGunMode::Right,
             trigger: FireTrigger::Idle,
+            powerups_mask: 0,
             now_ms: 0,
         };
         let Some(pose) = submit_view_weapon(renderer, models, &mut anim, &params) else {
@@ -1064,6 +1274,7 @@ mod tests {
         let mut rec = RecordingRenderer {
             inner,
             entities: Vec::new(),
+            lights: Vec::new(),
         };
         let models = ViewWeaponModels::register(&mut rec);
         rec.end_registration();
@@ -1087,6 +1298,7 @@ mod tests {
             cg_fov: 90.0,
             draw_gun: DrawGunMode::Right,
             trigger: FireTrigger::Firing,
+            powerups_mask: 0,
             now_ms: 1000,
         };
         rec.clear_scene();
@@ -1132,5 +1344,121 @@ mod tests {
             dot_product(&barrel_ent0.axis[1], &barrel_ent1.axis[1]).abs() < 0.15,
             "firing for 100 ms must rotate barrel ~90 deg around forward axis"
         );
+    }
+
+    #[test]
+    fn quad_viewmodel_submits_quad_weapon_overlay_and_blue_dlight() {
+        let mut rec = RecordingRenderer {
+            inner: Q3Renderer::headless(MockGl::new(), 640, 480),
+            entities: Vec::new(),
+            lights: Vec::new(),
+        };
+        let _ = rec.begin_registration();
+        let mut models = ViewWeaponModels::register(&mut rec);
+        let quad_weapon_shader = models.powerup_shaders().quad_weapon;
+        let battle_weapon_shader = models.powerup_shaders().battle_weapon;
+        let invis_shader = models.powerup_shaders().invis;
+        assert!(
+            quad_weapon_shader.is_valid(),
+            "powerups/quadWeapon must register"
+        );
+        assert!(
+            battle_weapon_shader.is_valid(),
+            "powerups/battleWeapon must register"
+        );
+        assert!(
+            invis_shader.is_valid(),
+            "powerups/invisibility must register"
+        );
+
+        // Populate synthetic valid handles for receiver + barrel so headless tests run without pak0.pk3.
+        let mg_slot = WeaponSlot::Machinegun.index();
+        models.slots[mg_slot] = WeaponSlotModels {
+            weapon: QHandle::new(10),
+            hand: QHandle::INVALID,
+            barrel: QHandle::new(11),
+        };
+
+        let mut anim = ViewWeaponAnimState::new();
+        let base_params = ViewWeaponParams {
+            slot: mg_slot,
+            view_origin: [100.0, 200.0, 50.0],
+            view_angles: [0.0, 0.0, 0.0],
+            view_axis: axis_clear(),
+            bob: BobMetrics::default(),
+            land_time_ms: -1000,
+            land_change: 0.0,
+            gun_offset: [0.0, 0.0, 0.0],
+            cg_fov: 90.0,
+            draw_gun: DrawGunMode::Right,
+            trigger: FireTrigger::Idle,
+            powerups_mask: 0,
+            now_ms: 5_000,
+        };
+
+        // 1. Without Quad: 2 entities (gun + barrel), zero custom shaders, zero blue dlight.
+        rec.clear_scene();
+        let _ = submit_view_weapon(&mut rec, &models, &mut anim, &base_params);
+        assert_eq!(rec.entities.len(), 2);
+        assert!(rec.entities.iter().all(|e| !e.custom_shader.is_valid()));
+        assert_eq!(rec.lights.len(), 0);
+
+        // 2. With PW_QUAD active: receiver + barrel each get base + powerups/quadWeapon pass,
+        //    plus authentic blue dynamic light (200..=231, RGB [0.2, 0.2, 1.0]).
+        let mut ps = PlayerState::default();
+        ps.powerups[PW_QUAD] = 35_000;
+        let quad_mask = powerups_bitmask_from_ps(&ps, 5_000);
+        assert_ne!(quad_mask & (1 << PW_QUAD), 0);
+
+        rec.clear_scene();
+        let quad_params = ViewWeaponParams {
+            powerups_mask: quad_mask,
+            ..base_params
+        };
+        let _ = submit_view_weapon(&mut rec, &models, &mut anim, &quad_params);
+        assert_eq!(
+            rec.entities.len(),
+            4,
+            "Quad must submit base + quadWeapon overlay for both receiver and barrel"
+        );
+        let quad_overlays: Vec<&RefEntity> = rec
+            .entities
+            .iter()
+            .filter(|e| e.custom_shader == quad_weapon_shader)
+            .collect();
+        assert_eq!(quad_overlays.len(), 2);
+        assert_eq!(quad_overlays[0].h_model, QHandle::new(10));
+        assert_eq!(quad_overlays[1].h_model, QHandle::new(11));
+
+        assert_eq!(rec.lights.len(), 1, "Quad must emit 1 blue dynamic light");
+        let (light_org, intensity, rgb) = rec.lights[0];
+        assert_eq!(light_org, base_params.view_origin);
+        assert!(
+            (200.0..=231.0).contains(&intensity),
+            "Quad dlight intensity must be 200..=231, got {intensity}"
+        );
+        assert_eq!(rgb, QUAD_DLIGHT_RGB);
+
+        // 3. Even with cg_drawGun == 0 (Hidden), blue Quad dlight still illuminates the room.
+        rec.clear_scene();
+        let hidden_quad = ViewWeaponParams {
+            draw_gun: DrawGunMode::Hidden,
+            ..quad_params
+        };
+        assert!(submit_view_weapon(&mut rec, &models, &mut anim, &hidden_quad).is_none());
+        assert_eq!(rec.entities.len(), 0);
+        assert_eq!(rec.lights.len(), 1);
+        assert_eq!(rec.lights[0].2, QUAD_DLIGHT_RGB);
+
+        // 4. With PW_INVIS: replaces base meshes with powerups/invisibility (2 entities total).
+        rec.clear_scene();
+        let invis_params = ViewWeaponParams {
+            powerups_mask: 1 << PW_INVIS,
+            ..base_params
+        };
+        let _ = submit_view_weapon(&mut rec, &models, &mut anim, &invis_params);
+        assert_eq!(rec.entities.len(), 2);
+        assert!(rec.entities.iter().all(|e| e.custom_shader == invis_shader));
+        assert_eq!(rec.lights.len(), 0);
     }
 }

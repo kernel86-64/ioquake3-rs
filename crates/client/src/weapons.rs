@@ -368,7 +368,34 @@ pub(crate) struct ActiveProjectile {
     pub(crate) kind: ProjectileKind,
     pub(crate) entity: GEntity,
     pub(crate) spec: MissileSpec,
+    pub(crate) damage_scale: f32,
     pub(crate) bounce_count: u32,
+}
+
+/// Active powerup modifiers applied at weapon fire time (`g_weapon.c` / `bg_pmove.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WeaponFireModifiers {
+    /// Damage and knockback multiplier (`g_quadfactor` when `PW_QUAD` is active, else `1.0`).
+    pub(crate) damage_scale: f32,
+    /// Whether `PW_HASTE` is active (divides weapon fire interval by `1.3`).
+    pub(crate) haste_active: bool,
+}
+
+impl Default for WeaponFireModifiers {
+    fn default() -> Self {
+        Self {
+            damage_scale: 1.0,
+            haste_active: false,
+        }
+    }
+}
+
+/// World-space bounding box of a live target (e.g. arena bot) for direct projectile hits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProjectileTargetBox {
+    pub(crate) target_id: usize,
+    pub(crate) mins: [f32; 3],
+    pub(crate) maxs: [f32; 3],
 }
 
 #[cfg(test)]
@@ -537,6 +564,11 @@ pub(crate) struct ExplosionEvent {
     pub(crate) slot: WeaponSlot,
     pub(crate) origin: [f32; 3],
     pub(crate) normal: [f32; 3],
+    pub(crate) damage_scale: f32,
+    pub(crate) direct_hit_id: Option<usize>,
+    pub(crate) direct_damage: i32,
+    pub(crate) splash_damage: i32,
+    pub(crate) splash_radius: f32,
 }
 
 /// Immediate outcome returned by [`WeaponSystem::try_fire`] so audio and player physics can react.
@@ -589,6 +621,8 @@ struct PendingDetonation {
     slot: WeaponSlot,
     kind: ProjectileKind,
     spec: MissileSpec,
+    damage_scale: f32,
+    direct_hit_id: Option<usize>,
     pos: [f32; 3],
     normal: [f32; 3],
     fallback: MarkFallback,
@@ -925,6 +959,7 @@ impl WeaponSystem {
     /// Attempt to fire weapon `slot` at `now_ms` from camera `eye` and orthonormal `(forward, right, up)`.
     ///
     /// Returns `None` if `slot` is invalid, unowned, on cooldown, or out of ammo.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "weapon fire entry point receives slot, camera eye/basis vectors, clock, ClipMap, and RefExport"
@@ -940,6 +975,37 @@ impl WeaponSystem {
         clip: &ClipMap,
         renderer: &dyn RefExport,
     ) -> Option<FireEvent> {
+        self.try_fire_with_modifiers(
+            slot,
+            eye,
+            forward,
+            right,
+            up,
+            now_ms,
+            clip,
+            renderer,
+            WeaponFireModifiers::default(),
+        )
+    }
+
+    /// Attempt to fire weapon `slot` with active powerup modifiers (`PW_QUAD` damage scale
+    /// and `PW_HASTE` 1.3x fire-rate boost).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "weapon fire entry point receives slot, camera eye/basis vectors, clock, ClipMap, RefExport, and powerup modifiers"
+    )]
+    pub(crate) fn try_fire_with_modifiers(
+        &mut self,
+        slot: usize,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
+        now_ms: i32,
+        clip: &ClipMap,
+        renderer: &dyn RefExport,
+        modifiers: WeaponFireModifiers,
+    ) -> Option<FireEvent> {
         let weapon = WeaponSlot::from_index(slot)?;
         if !self.can_fire(slot, now_ms) {
             return None;
@@ -949,7 +1015,17 @@ impl WeaponSystem {
             let idx = weapon.index();
             self.ammo[idx] = self.ammo[idx].saturating_sub(1);
         }
-        let interval = weapon.fire_interval_ms();
+        let base_interval = weapon.fire_interval_ms();
+        let interval = if modifiers.haste_active {
+            f32_to_i32_trunc(i32_to_f32(base_interval) / 1.3_f32).max(1)
+        } else {
+            base_interval
+        };
+        let damage_scale = if modifiers.damage_scale.is_finite() && modifiers.damage_scale > 0.0 {
+            modifiers.damage_scale
+        } else {
+            1.0
+        };
         self.next_fire_ms = if self.last_fired_slot == Some(weapon)
             && self.next_fire_ms > 0
             && now_ms.saturating_sub(self.next_fire_ms) < interval
@@ -1021,7 +1097,14 @@ impl WeaponSystem {
             | WeaponSlot::RocketLauncher
             | WeaponSlot::PlasmaGun
             | WeaponSlot::Bfg10k => {
-                self.fire_projectile_weapon(weapon, muzzle, unit_forward, now_ms, &mut event);
+                self.fire_projectile_weapon(
+                    weapon,
+                    muzzle,
+                    unit_forward,
+                    now_ms,
+                    damage_scale,
+                    &mut event,
+                );
             }
         }
 
@@ -1034,9 +1117,10 @@ impl WeaponSystem {
         muzzle: [f32; 3],
         unit_forward: [f32; 3],
         now_ms: i32,
+        damage_scale: f32,
         event: &mut FireEvent,
     ) {
-        let (kind, spec, entity) = match slot {
+        let (kind, mut spec, entity) = match slot {
             WeaponSlot::GrenadeLauncher => {
                 let mut launch_dir = unit_forward;
                 launch_dir[2] += 0.2;
@@ -1064,11 +1148,21 @@ impl WeaponSystem {
             ),
             _ => return,
         };
+        if (damage_scale - 1.0).abs() > f32::EPSILON {
+            if spec.damage > 0 {
+                spec.damage = f32_to_i32_trunc(i32_to_f32(spec.damage) * damage_scale).max(1);
+            }
+            if spec.splash_damage > 0 {
+                spec.splash_damage =
+                    f32_to_i32_trunc(i32_to_f32(spec.splash_damage) * damage_scale).max(1);
+            }
+        }
         self.projectiles.push(ActiveProjectile {
             slot,
             kind,
             entity,
             spec,
+            damage_scale,
             bounce_count: 0,
         });
         event.spawned_projectile = true;
@@ -1076,6 +1170,7 @@ impl WeaponSystem {
 
     /// Advance all active projectiles, resolve bounces/impacts/fuses, compute player splash
     /// knockback & self-damage (enabling rocket jumping), project wall marks, and expire old effects.
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         now_ms: i32,
@@ -1085,16 +1180,69 @@ impl WeaponSystem {
         clip: &ClipMap,
         renderer: &dyn RefExport,
     ) -> StepWeaponsOutcome {
+        self.step_with_targets(
+            now_ms,
+            player_origin,
+            player_mins,
+            player_maxs,
+            &[],
+            clip,
+            renderer,
+        )
+    }
+
+    /// Advance all active projectiles against both BSP world geometry and live target boxes
+    /// (for direct rocket/grenade/plasma/BFG hits), compute player splash knockback &
+    /// self-damage, project wall marks, and expire old effects.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "weapon step threads clock, player bounds, live target boxes, ClipMap, and RefExport"
+    )]
+    pub(crate) fn step_with_targets(
+        &mut self,
+        now_ms: i32,
+        player_origin: [f32; 3],
+        player_mins: [f32; 3],
+        player_maxs: [f32; 3],
+        targets: &[ProjectileTargetBox],
+        clip: &ClipMap,
+        renderer: &dyn RefExport,
+    ) -> StepWeaponsOutcome {
         let mut outcome = StepWeaponsOutcome::default();
         let mut surviving = Vec::with_capacity(self.projectiles.len());
         let mut detonations: Vec<PendingDetonation> = Vec::new();
 
         for mut proj in self.projectiles.drain(..) {
+            let prev_origin = proj.entity.current_origin;
             let mut host = ClipMapHost::new(clip);
             let clipmask = proj.spec.clipmask;
             let step_result = g_missile::step_missile(&mut proj.entity, now_ms, |start, end| {
                 host.trace(start, end, [0.0; 3], [0.0; 3], 0, clipmask)
             });
+
+            let seg_end = match step_result {
+                MissileStepOutcome::InFlight { pos }
+                | MissileStepOutcome::Bounced { pos, .. }
+                | MissileStepOutcome::Impact { pos, .. }
+                | MissileStepOutcome::NoImpact { pos, .. }
+                | MissileStepOutcome::Expired { pos } => pos,
+            };
+
+            if let Some((target_id, hit_pos, hit_normal)) =
+                find_projectile_target_hit(prev_origin, seg_end, targets)
+            {
+                detonations.push(PendingDetonation {
+                    slot: proj.slot,
+                    kind: proj.kind,
+                    spec: proj.spec,
+                    damage_scale: proj.damage_scale,
+                    direct_hit_id: Some(target_id),
+                    pos: hit_pos,
+                    normal: hit_normal,
+                    fallback: MarkFallback::WorldGeometryOnly,
+                });
+                continue;
+            }
 
             match step_result {
                 MissileStepOutcome::InFlight { .. } => {
@@ -1113,6 +1261,8 @@ impl WeaponSystem {
                         slot: proj.slot,
                         kind: proj.kind,
                         spec: proj.spec,
+                        damage_scale: proj.damage_scale,
+                        direct_hit_id: None,
                         pos,
                         normal,
                         fallback: MarkFallback::SurfaceQuad,
@@ -1123,6 +1273,8 @@ impl WeaponSystem {
                         slot: proj.slot,
                         kind: proj.kind,
                         spec: proj.spec,
+                        damage_scale: proj.damage_scale,
+                        direct_hit_id: None,
                         pos,
                         normal: [0.0, 0.0, 1.0],
                         fallback: MarkFallback::WorldGeometryOnly,
@@ -1132,6 +1284,35 @@ impl WeaponSystem {
         }
         self.projectiles = surviving;
 
+        self.resolve_projectile_detonations(
+            detonations,
+            now_ms,
+            player_origin,
+            player_mins,
+            player_maxs,
+            clip,
+            renderer,
+            &mut outcome,
+        );
+        self.expire_visual_effects(now_ms);
+        outcome
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "detonation resolver threads pending detonations, clock, player bounds, ClipMap, RefExport, and outcome"
+    )]
+    fn resolve_projectile_detonations(
+        &mut self,
+        detonations: Vec<PendingDetonation>,
+        now_ms: i32,
+        player_origin: [f32; 3],
+        player_mins: [f32; 3],
+        player_maxs: [f32; 3],
+        clip: &ClipMap,
+        renderer: &dyn RefExport,
+        outcome: &mut StepWeaponsOutcome,
+    ) {
         for det in detonations {
             self.spawn_projectile_detonation(
                 det.kind,
@@ -1149,16 +1330,22 @@ impl WeaponSystem {
                 player_mins,
                 player_maxs,
                 clip,
-                &mut outcome,
+                outcome,
             );
             outcome.explosions.push(ExplosionEvent {
                 slot: det.slot,
                 origin: det.pos,
                 normal: det.normal,
+                damage_scale: det.damage_scale,
+                direct_hit_id: det.direct_hit_id,
+                direct_damage: det.spec.damage,
+                splash_damage: det.spec.splash_damage,
+                splash_radius: i32_to_f32(det.spec.splash_radius),
             });
         }
+    }
 
-        // Expire transient visual effects and enforce the wall mark cap.
+    fn expire_visual_effects(&mut self, now_ms: i32) {
         self.tracers.retain(|tracer| now_ms < tracer.expires_at_ms);
         self.explosions.retain(|exp| now_ms < exp.expires_at_ms);
         self.rail_trails
@@ -1171,8 +1358,6 @@ impl WeaponSystem {
         }
         self.wall_marks.retain(|mark| now_ms < mark.expires_at_ms);
         self.enforce_wall_mark_cap();
-
-        outcome
     }
 
     /// Submit active projectiles, bullet tracers, railgun trails, lightning bolt, explosions,
@@ -2246,6 +2431,64 @@ fn apply_splash_to_player(
     outcome.self_damage = outcome
         .self_damage
         .saturating_add(dmg.health_delta.saturating_neg());
+}
+
+fn find_projectile_target_hit(
+    start: [f32; 3],
+    end: [f32; 3],
+    targets: &[ProjectileTargetBox],
+) -> Option<(usize, [f32; 3], [f32; 3])> {
+    if targets.is_empty() {
+        return None;
+    }
+    let dir = vector_subtract(&end, &start);
+    let mut best: Option<(usize, f32, [f32; 3], [f32; 3])> = None;
+    for target in targets {
+        let Some((t, hit_pos)) = segment_aabb_hit(start, dir, target.mins, target.maxs) else {
+            continue;
+        };
+        if best.is_none_or(|(_, best_t, _, _)| t < best_t) {
+            let (len, unit_dir) = vector_normalize2(&dir);
+            let normal = if len > 1.0e-5 {
+                [-unit_dir[0], -unit_dir[1], -unit_dir[2]]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            best = Some((target.target_id, t, hit_pos, normal));
+        }
+    }
+    best.map(|(id, _, pos, normal)| (id, pos, normal))
+}
+
+fn segment_aabb_hit(
+    start: [f32; 3],
+    dir: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+) -> Option<(f32, [f32; 3])> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = 1.0_f32;
+    for axis in 0..3 {
+        if dir[axis].abs() < 1.0e-6 {
+            if start[axis] < mins[axis] || start[axis] > maxs[axis] {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / dir[axis];
+            let mut t1 = (mins[axis] - start[axis]) * inv_d;
+            let mut t2 = (maxs[axis] - start[axis]) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    let hit = vector_ma(&start, tmin, &dir);
+    Some((tmin, hit))
 }
 
 /// Builds a 3-segment camera-facing ribbon (tail fade, bright stretched core shaft, head taper)
@@ -4118,5 +4361,124 @@ mod tests {
                 .any(|(shader, _)| *shader == fx.assets.bullet_mark_shader),
             "bullet wall impact must submit gfx/damage/bullet_mrk decal"
         );
+    }
+
+    fn make_open_clip() -> ClipMap {
+        use ioq3_qcommon::cm_load::{CLeaf, CNode, CPlane};
+
+        ClipMap {
+            planes: vec![CPlane {
+                normal: [0.0, 0.0, 1.0],
+                dist: 0.0,
+                signbits: 0,
+            }],
+            nodes: vec![CNode {
+                plane_index: 0,
+                children: [-1, -1],
+            }],
+            leafs: vec![CLeaf::default()],
+            ..ClipMap::default()
+        }
+    }
+
+    #[test]
+    fn quad_multiplies_projectile_direct_splash_and_self_damage_and_haste_speeds_fire_rate() {
+        use super::{ProjectileTargetBox, WeaponFireModifiers};
+
+        let clip = make_open_clip();
+        let renderer = RecordingRenderer::new(Q3Renderer::headless(MockGl::new(), 640, 480));
+        let eye = [0.0, 0.0, 24.0];
+        let mins = [-15.0, -15.0, -24.0];
+        let maxs = [15.0, 15.0, 32.0];
+        let floor_target = [ProjectileTargetBox {
+            target_id: 99,
+            mins: [-100.0, -100.0, -80.0],
+            maxs: [100.0, 100.0, -50.0],
+        }];
+
+        let fire_floor_rocket = |damage_scale: f32| {
+            let mut ws = WeaponSystem::new();
+            ws.give_weapon(WeaponSlot::RocketLauncher.index(), 20);
+            let _ = ws
+                .try_fire_with_modifiers(
+                    WeaponSlot::RocketLauncher.index(),
+                    eye,
+                    [0.0, 0.0, -1.0],
+                    [0.0, -1.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    1_000,
+                    &clip,
+                    &renderer,
+                    WeaponFireModifiers {
+                        damage_scale,
+                        haste_active: false,
+                    },
+                )
+                .expect("rocket fires");
+            ws.step_with_targets(1_200, eye, mins, maxs, &floor_target, &clip, &renderer)
+        };
+
+        // 1. Normal (1x) vs Quad (3x) rocket splash, self-damage, and knockback.
+        let normal_step = fire_floor_rocket(1.0);
+        assert_eq!(normal_step.explosions[0].direct_damage, 100);
+        assert_eq!(normal_step.explosions[0].splash_damage, 100);
+        assert!(normal_step.self_damage > 0);
+
+        let quad_step = fire_floor_rocket(3.0);
+        assert_eq!(quad_step.explosions[0].direct_damage, 300);
+        assert_eq!(quad_step.explosions[0].splash_damage, 300);
+        assert!(quad_step.self_damage >= normal_step.self_damage * 2);
+        assert!(quad_step.knockback_velocity[2] > normal_step.knockback_velocity[2] * 2.5);
+
+        // 2. Direct Quad rocket hit against a bot target box sets direct_hit_id and 300 damage.
+        let mut ws_direct = WeaponSystem::new();
+        ws_direct.give_weapon(WeaponSlot::RocketLauncher.index(), 20);
+        let _ = ws_direct
+            .try_fire_with_modifiers(
+                WeaponSlot::RocketLauncher.index(),
+                eye,
+                [1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                2_000,
+                &clip,
+                &renderer,
+                WeaponFireModifiers {
+                    damage_scale: 3.0,
+                    haste_active: false,
+                },
+            )
+            .expect("direct quad rocket fires");
+        let targets = [ProjectileTargetBox {
+            target_id: 7,
+            mins: [80.0, -20.0, -10.0],
+            maxs: [120.0, 20.0, 60.0],
+        }];
+        let direct_step =
+            ws_direct.step_with_targets(2_200, eye, mins, maxs, &targets, &clip, &renderer);
+        assert_eq!(direct_step.explosions[0].direct_hit_id, Some(7));
+        assert_eq!(direct_step.explosions[0].direct_damage, 300);
+        assert_eq!(direct_step.explosions[0].splash_damage, 300);
+
+        // 3. Haste divides weapon cooldown by 1.3 (Rocket Launcher 800ms -> 615ms).
+        let mut ws_haste = WeaponSystem::new();
+        ws_haste.give_weapon(WeaponSlot::RocketLauncher.index(), 20);
+        let _ = ws_haste
+            .try_fire_with_modifiers(
+                WeaponSlot::RocketLauncher.index(),
+                eye,
+                [1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                5_000,
+                &clip,
+                &renderer,
+                WeaponFireModifiers {
+                    damage_scale: 1.0,
+                    haste_active: true,
+                },
+            )
+            .expect("haste rocket fires");
+        assert_eq!(ws_haste.next_fire_ms(), 5_000 + 615);
     }
 }

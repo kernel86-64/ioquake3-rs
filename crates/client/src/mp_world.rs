@@ -203,6 +203,8 @@ pub(crate) struct MpFrameSummary {
     pub(crate) hud_ammo: i32,
     /// Local player score (`PERS_SCORE`, or leading score when spectating).
     pub(crate) hud_score: i32,
+    /// Local player powerup timers (`ps.powerups`, indexed by `PW_*`) from the active/predicted `PlayerState`.
+    pub(crate) hud_powerups: [i32; 16],
     /// Currently connected server map name (`mapname`), if known.
     pub(crate) connected_map: Option<String>,
     /// Ordered list of multiplayer events observed during this frame.
@@ -393,7 +395,7 @@ impl MpWorldClient {
                 .draw_active_frame(render_time_ms, usercmds, Some(clip), predictor, renderer);
         self.last_frame_report = Some(frame_report);
 
-        let (hud_health, hud_armor, hud_ammo, hud_score) = self.extract_hud_readout();
+        let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) = self.extract_hud_readout();
 
         MpFrameSummary {
             render_time_ms: frame_report.render_time_ms,
@@ -403,6 +405,7 @@ impl MpWorldClient {
             hud_armor,
             hud_ammo,
             hud_score,
+            hud_powerups,
             connected_map: self.current_map.clone(),
             events: Vec::new(),
         }
@@ -952,14 +955,14 @@ impl MpWorldClient {
         }
     }
 
-    fn extract_hud_readout(&self) -> (i32, i32, i32, i32) {
+    fn extract_hud_readout(&self) -> (i32, i32, i32, i32, [i32; 16]) {
         let ps: Option<&PlayerState> = self
             .cgame
             .last_predicted_ps
             .as_ref()
             .or_else(|| self.cgame.snapshots.snap.as_ref().map(|snap| &snap.ps));
         let Some(ps) = ps else {
-            return (0, 0, 0, 0);
+            return (0, 0, 0, 0, [0; 16]);
         };
 
         let health = ps.stats[STAT_HEALTH];
@@ -971,7 +974,7 @@ impl MpWorldClient {
         } else {
             ps.persistant[PERS_SCORE]
         };
-        (health, armor, ammo, score)
+        (health, armor, ammo, score, ps.powerups)
     }
 
     fn clear_session_runtime_state(&mut self) {
@@ -2031,6 +2034,227 @@ mod tests {
         assert_eq!(
             events,
             vec![MpFrameEvent::MusicChanged("music/fla22k_02.wav".to_owned())]
+        );
+    }
+
+    struct MpQuadSpyRenderer {
+        inner: Q3Renderer<MockGl>,
+        entities: Vec<ioq3_renderer::RefEntity>,
+        lights: Vec<([f32; 3], f32, [f32; 3])>,
+        pics: Vec<ioq3_renderer::QHandle>,
+    }
+
+    impl RefExport for MpQuadSpyRenderer {
+        fn begin_registration(&mut self) -> ioq3_renderer::GlConfig {
+            self.inner.begin_registration()
+        }
+        fn register_model(&mut self, name: &str) -> ioq3_renderer::QHandle {
+            self.inner.register_model(name)
+        }
+        fn register_skin(&mut self, name: &str) -> ioq3_renderer::QHandle {
+            self.inner.register_skin(name)
+        }
+        fn register_shader(&mut self, name: &str) -> ioq3_renderer::QHandle {
+            self.inner.register_shader(name)
+        }
+        fn register_shader_no_mip(&mut self, name: &str) -> ioq3_renderer::QHandle {
+            self.inner.register_shader_no_mip(name)
+        }
+        fn load_world(&mut self, name: &str) {
+            self.inner.load_world(name);
+        }
+        fn end_registration(&mut self) {
+            self.inner.end_registration();
+        }
+        fn clear_scene(&mut self) {
+            self.entities.clear();
+            self.lights.clear();
+            self.inner.clear_scene();
+        }
+        fn add_ref_entity_to_scene(&mut self, entity: &ioq3_renderer::RefEntity) {
+            self.entities.push(*entity);
+            self.inner.add_ref_entity_to_scene(entity);
+        }
+        fn add_poly_to_scene(
+            &mut self,
+            shader: ioq3_renderer::QHandle,
+            verts: &[ioq3_renderer::PolyVert],
+        ) {
+            self.inner.add_poly_to_scene(shader, verts);
+        }
+        fn light_for_point(&self, point: [f32; 3]) -> Option<ioq3_renderer::EntityLight> {
+            self.inner.light_for_point(point)
+        }
+        fn add_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.lights.push((org, intensity, rgb));
+            self.inner.add_light_to_scene(org, intensity, rgb);
+        }
+        fn add_additive_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.inner.add_additive_light_to_scene(org, intensity, rgb);
+        }
+        fn render_scene(&mut self, refdef: &ioq3_renderer::RefDef) {
+            self.inner.render_scene(refdef);
+        }
+        fn set_color(&mut self, rgba: Option<[f32; 4]>) {
+            self.inner.set_color(rgba);
+        }
+        fn draw_stretch_pic(
+            &mut self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            s1: f32,
+            t1: f32,
+            s2: f32,
+            t2: f32,
+            shader: ioq3_renderer::QHandle,
+        ) {
+            self.pics.push(shader);
+            self.inner
+                .draw_stretch_pic(x, y, w, h, s1, t1, s2, t2, shader);
+        }
+        fn begin_frame(&mut self, stereo: StereoFrame) {
+            self.pics.clear();
+            self.inner.begin_frame(stereo);
+        }
+        fn end_frame(&mut self) -> (i32, i32) {
+            self.inner.end_frame()
+        }
+        fn lerp_tag(
+            &self,
+            model: ioq3_renderer::QHandle,
+            start_frame: i32,
+            end_frame: i32,
+            frac: f32,
+            tag_name: &str,
+        ) -> Option<ioq3_renderer::Orientation> {
+            self.inner
+                .lerp_tag(model, start_frame, end_frame, frac, tag_name)
+        }
+        fn model_bounds(&self, model: ioq3_renderer::QHandle) -> Option<([f32; 3], [f32; 3])> {
+            self.inner.model_bounds(model)
+        }
+        fn remap_shader(&mut self, old: &str, new: &str, offset: &str) {
+            self.inner.remap_shader(old, new, offset);
+        }
+        fn mark_fragments(
+            &self,
+            points: &[[f32; 3]],
+            projection: [f32; 3],
+            max_points: usize,
+            max_fragments: usize,
+        ) -> (Vec<[f32; 3]>, Vec<ioq3_renderer::MarkFragment>) {
+            self.inner
+                .mark_fragments(points, projection, max_points, max_fragments)
+        }
+        fn in_pvs(&self, p1: [f32; 3], p2: [f32; 3]) -> bool {
+            self.inner.in_pvs(p1, p2)
+        }
+    }
+
+    #[test]
+    fn mp_quad_powerup_emits_blue_dlight_shell_overlay_hud_countdown_and_wearoff_sound() {
+        use ioq3_cgame::cg_weapons::CgameEffect;
+        use ioq3_game::bg_public::ET_PLAYER;
+        use ioq3_qcommon::entity_state::EntityState;
+
+        let (_sock, mut client, base_renderer) = bind_dummy_client();
+        let mut spy = MpQuadSpyRenderer {
+            inner: base_renderer,
+            entities: Vec::new(),
+            lights: Vec::new(),
+            pics: Vec::new(),
+        };
+
+        let mut ps = PlayerState {
+            client_num: 0,
+            origin: [10.0, 20.0, 30.0],
+            weapon: 5,
+            ..PlayerState::default()
+        };
+        ps.stats[STAT_HEALTH] = 100;
+        ps.ammo[5] = 10;
+        ps.powerups[1] = 25_000; // PW_QUAD expires at serverTime 25_000
+
+        let mut remote_quad_player = EntityState {
+            number: 2,
+            e_type: ET_PLAYER,
+            powerups: 1 << 1, // PW_QUAD bit set
+            ..EntityState::default()
+        };
+        remote_quad_player.pos.tr_base = [200.0, 50.0, 30.0];
+
+        let gs = build_gamestate_payload(
+            0,
+            0,
+            &[
+                (0, "\\mapname\\q3dm1\\g_gametype\\0"),
+                (1, "\\sv_serverid\\101"),
+            ],
+            0,
+            555,
+        );
+        let mut events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1_000, &mut events);
+
+        // Frame 1 at serverTime = 21_500 (3.5s left -> Quad active, dlight + shell + HUD icon).
+        let snap1 = build_uncompressed_snapshot_payload(0, 21_500, &ps, &[remote_quad_player], &[]);
+        assert_eq!(
+            client.ingest_server_payload(2, &snap1, 1_000, &mut events),
+            1
+        );
+
+        let clip = ClipMap::default();
+        let mut pred = noop_predictor;
+        spy.begin_frame(StereoFrame::Center);
+        let summary1 = client.render_world(1_000, &[], &clip, &mut pred, &mut spy);
+        let _ = spy.end_frame();
+
+        assert_eq!(summary1.hud_powerups[1], 25_000);
+        let quad_shader = client.cgame().effect_media.quad_shader;
+        assert!(
+            spy.entities.iter().any(|e| e.custom_shader == quad_shader),
+            "MP remote player with PW_QUAD must submit powerups/quad shell pass"
+        );
+        let blue_lights = spy
+            .lights
+            .iter()
+            .filter(|&&(_, intensity, rgb)| {
+                (200.0..=231.0).contains(&intensity)
+                    && (rgb[0] - 0.2).abs() < 1e-4
+                    && (rgb[1] - 0.2).abs() < 1e-4
+                    && (rgb[2] - 1.0).abs() < 1e-4
+            })
+            .count();
+        assert_eq!(
+            blue_lights, 2,
+            "both local player (ps.powerups[PW_QUAD]) and remote Quad player must emit blue dlights"
+        );
+        let hud_quad_icon = client.cgame().hud_media.powerup_icons[1];
+        assert!(
+            spy.pics.contains(&hud_quad_icon),
+            "MP HUD must draw icons/quad when ps.powerups[PW_QUAD] > serverTime"
+        );
+
+        // Frame 2 at serverTime = 22_500 (crosses 3s remaining -> wearoff.wav PlaySound emitted).
+        let snap2 = build_uncompressed_snapshot_payload(0, 22_500, &ps, &[remote_quad_player], &[]);
+        assert_eq!(
+            client.ingest_server_payload(3, &snap2, 2_000, &mut events),
+            1
+        );
+        spy.begin_frame(StereoFrame::Center);
+        let _ = client.render_world(2_000, &[], &clip, &mut pred, &mut spy);
+        let _ = spy.end_frame();
+        assert!(
+            client.cgame().last_effects.iter().any(|ef| matches!(
+                ef,
+                CgameEffect::PlaySound {
+                    path: "sound/items/wearoff.wav",
+                    ..
+                }
+            )),
+            "MP Quad crossing 3s remaining must emit sound/items/wearoff.wav"
         );
     }
 }

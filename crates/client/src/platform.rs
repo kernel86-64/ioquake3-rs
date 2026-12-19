@@ -12,13 +12,15 @@ use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::{CgRuntimeConfig, ScoreboardVisibility};
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
 use ioq3_cgame::cg_view::{CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
+use ioq3_cgame::cg_weapons::CgameEffect;
 use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{BUTTON_ATTACK, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
     CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION,
-    PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED, Pmove, STAT_ARMOR,
-    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
+    PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT,
+    PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
+    STAT_WEAPONS,
 };
 use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
@@ -61,7 +63,8 @@ use crate::console_font::{
 use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
 use crate::hud::{
     CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
-    PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
+    PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, PICKUP_ICON_POWERUP_BASE, POWERUP_ICON_COUNT,
+    SCORE_NOT_PRESENT, WEAPON_COUNT, draw_hud,
 };
 use crate::item_models::{
     SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
@@ -84,17 +87,18 @@ use crate::scoreboard::{
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
 use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
-    bob_metrics_from_ps, calc_fov_in_world, submit_view_weapon,
+    bob_metrics_from_ps, calc_fov_in_world, powerups_bitmask_from_ps, submit_view_weapon,
 };
 use crate::weapons::{
     DEFAULT_TRACER_CHANCE, DEFAULT_TRACER_LENGTH, DEFAULT_TRACER_WIDTH, TracerConfig,
-    WallMarksMode, WeaponAssets, WeaponSlot, WeaponSystem,
+    WallMarksMode, WeaponAssets, WeaponFireModifiers, WeaponSlot, WeaponSystem,
 };
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
     ItemCategory, KEYCATCH_UI, MapSpeaker, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
     UIMENU_NONE, UiCatcherState, UiFullscreenState, UiStartupMode, WorldTriggerSim,
-    parse_ui_or_console_command,
+    check_powerup_wearoff_warning, expire_player_powerups, has_active_powerup,
+    parse_ui_or_console_command, quad_damage_factor, scale_quad_damage, tick_player_regen,
 };
 
 const SDL_INIT_VIDEO: u32 = 0x20;
@@ -1322,6 +1326,8 @@ struct GameplaySession {
     center_print: Option<String>,
     center_print_until_ms: i32,
     scoreboard: ScoreboardState,
+    regen_residual_ms: i32,
+    last_powerup_check_ms: i32,
 }
 
 impl GameplaySession {
@@ -1849,19 +1855,6 @@ const fn hitscan_damage_and_range(slot: WeaponSlot) -> Option<(i32, f32)> {
     }
 }
 
-const fn splash_params_for_slot(slot: WeaponSlot) -> Option<(f32, i32)> {
-    match slot {
-        WeaponSlot::RocketLauncher | WeaponSlot::Bfg10k => Some((120.0, 100)),
-        WeaponSlot::GrenadeLauncher => Some((150.0, 100)),
-        WeaponSlot::PlasmaGun => Some((20.0, 20)),
-        WeaponSlot::Gauntlet
-        | WeaponSlot::Machinegun
-        | WeaponSlot::Shotgun
-        | WeaponSlot::Railgun
-        | WeaponSlot::LightningGun => None,
-    }
-}
-
 fn record_bot_hit(
     hit: &BotHitResult,
     session: &mut GameplaySession,
@@ -2141,6 +2134,10 @@ fn hud_icon_slot_for_pickup(picked: &PickedUpItem) -> Option<usize> {
             .map(WeaponSlot::index),
         ItemCategory::Health => Some(PICKUP_ICON_HEALTH),
         ItemCategory::Armor => Some(PICKUP_ICON_ARMOR),
+        ItemCategory::Powerup => usize::try_from(picked.tag)
+            .ok()
+            .filter(|&pw| pw > 0 && pw < POWERUP_ICON_COUNT)
+            .map(|pw| PICKUP_ICON_POWERUP_BASE + pw),
         _ => None,
     }
 }
@@ -2294,6 +2291,8 @@ fn create_gameplay_session(
         center_print: None,
         center_print_until_ms: 0,
         scoreboard: ScoreboardState::new(),
+        regen_residual_ms: 0,
+        last_powerup_check_ms: now_i32,
     }
 }
 
@@ -2312,6 +2311,8 @@ fn transition_session_to_dead(
         return None;
     }
     session.pm.ps.stats[STAT_HEALTH] = session.pm.ps.stats[STAT_HEALTH].min(0);
+    session.pm.ps.powerups.fill(0);
+    session.regen_residual_ms = 0;
     session.pm.ps.pm_type = PM_DEAD;
     session.pm.ps.viewheight = DEAD_VIEWHEIGHT_I32;
     session.roll = DEAD_CAMERA_ROLL_DEG;
@@ -2422,6 +2423,9 @@ fn respawn_player_at_pose(
     session.pm.ps.stats[STAT_ARMOR] = 0;
     session.timers = ClientTimers::new(now_i32);
     session.last_timer_ms = now_i32;
+    session.pm.ps.powerups.fill(0);
+    session.regen_residual_ms = 0;
+    session.last_powerup_check_ms = now_i32;
     session.weapons = WeaponSystem::starter_loadout_for_gametype(gametype);
     session.selected_weapon = WeaponSlot::Machinegun.index();
     session.damage_flash_alpha = 0.0_f32;
@@ -3979,6 +3983,44 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             );
             console.print(&format!("Gave +{amt} ammo.\n"));
         }
+        "quad" | "quaddamage" => give_timed_powerup(
+            session,
+            console,
+            PW_QUAD,
+            "Quad Damage",
+            amount.unwrap_or(30),
+        ),
+        "battlesuit" | "enviro" | "envirosuit" => {
+            give_timed_powerup(
+                session,
+                console,
+                PW_BATTLESUIT,
+                "Battle Suit",
+                amount.unwrap_or(30),
+            );
+        }
+        "haste" | "speed" => {
+            give_timed_powerup(session, console, PW_HASTE, "Haste", amount.unwrap_or(30));
+        }
+        "invis" | "invisibility" => {
+            give_timed_powerup(
+                session,
+                console,
+                PW_INVIS,
+                "Invisibility",
+                amount.unwrap_or(30),
+            );
+        }
+        "regen" | "regeneration" => {
+            give_timed_powerup(
+                session,
+                console,
+                PW_REGEN,
+                "Regeneration",
+                amount.unwrap_or(30),
+            );
+        }
+        "flight" => give_timed_powerup(session, console, PW_FLIGHT, "Flight", amount.unwrap_or(60)),
         _ => {
             if let Some((slot, ammo_override)) = parse_give_weapon_args(args) {
                 let grant_ammo = ammo_override.unwrap_or_else(|| slot.starting_ammo());
@@ -3994,6 +4036,24 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             }
         }
     }
+}
+
+fn give_timed_powerup(
+    session: &mut GameplaySession,
+    console: &mut ConsoleState,
+    slot: usize,
+    label: &str,
+    default_secs: i32,
+) {
+    let secs = default_secs.clamp(1, 999);
+    let now = session.last_powerup_check_ms;
+    let base = if session.pm.ps.powerups[slot] > now {
+        session.pm.ps.powerups[slot]
+    } else {
+        now - (now % 1000)
+    };
+    session.pm.ps.powerups[slot] = base.saturating_add(secs.saturating_mul(1000));
+    console.print(&format!("Gave {label} ({secs}s).\n"));
 }
 
 fn print_status_report(
@@ -7038,7 +7098,12 @@ pub(crate) fn run_window(
             } else {
                 PM_NORMAL
             };
-            session.pm.ps.speed = PLAYER_BASE_SPEED;
+            expire_player_powerups(&mut session.pm.ps, now_i32);
+            session.pm.ps.speed = if has_active_powerup(&session.pm.ps, PW_HASTE, now_i32) {
+                f32_to_i32_round(int_to_f32(PLAYER_BASE_SPEED) * 1.3_f32)
+            } else {
+                PLAYER_BASE_SPEED
+            };
             session.pm.cmd = command;
             pmove(
                 &mut session.pm,
@@ -7081,6 +7146,27 @@ pub(crate) fn run_window(
                 if !respawn_snd.is_empty() {
                     audio.play_sound_path(&paks, respawn_snd);
                 }
+            }
+
+            // Authentic Q3A powerup wearoff countdown warning (`sound/items/wearoff.wav` at
+            // 5s, 4s, 3s, 2s, 1s remaining) and `PW_REGEN` health regeneration tick.
+            if check_powerup_wearoff_warning(
+                &session.pm.ps.powerups,
+                session.last_powerup_check_ms,
+                now_i32,
+            ) {
+                audio.play_powerup_wearoff();
+            }
+            session.last_powerup_check_ms = now_i32;
+
+            let dt_ms = f32_to_i32_round(dt * 1000.0_f32).max(0);
+            if tick_player_regen(
+                &mut session.pm.ps,
+                &mut session.regen_residual_ms,
+                dt_ms,
+                now_i32,
+            ) {
+                audio.play_regen_tick();
             }
 
             session.player = [
@@ -7131,10 +7217,15 @@ pub(crate) fn run_window(
                 sub.map_speakers.submit_frame(&mut audio, eye, now_i32);
             }
 
-            // Real 9-weapon firing (hitscan beams/pellets + ballistic projectiles + wall decals).
+            // Real 9-weapon firing (hitscan beams/pellets + ballistic projectiles + wall decals),
+            // honoring `g_quadfactor` (`PW_QUAD`) damage boost and `PW_HASTE` 1.3x fire rate.
+            let quad_active = has_active_powerup(&session.pm.ps, PW_QUAD, now_i32);
+            let quad_factor =
+                quad_damage_factor(&session.pm.ps, now_i32, console.cvar_float("g_quadfactor"));
+            let haste_active = has_active_powerup(&session.pm.ps, PW_HASTE, now_i32);
             if firing
                 && can_fire_weapon
-                && let Some(fire_ev) = session.weapons.try_fire(
+                && let Some(fire_ev) = session.weapons.try_fire_with_modifiers(
                     session.selected_weapon,
                     eye,
                     forward,
@@ -7143,13 +7234,21 @@ pub(crate) fn run_window(
                     now_i32,
                     map_world.collider.map(),
                     &renderer,
+                    WeaponFireModifiers {
+                        damage_scale: quad_factor,
+                        haste_active,
+                    },
                 )
             {
                 session.weapon_anim.record_fire(fire_ev.slot, now_i32);
                 // Gauntlet `fstatck.wav` plays ONLY on actual melee hit (never stacked on air swings);
-                // all other weapons play their authentic `flashSound` here (LG only on initial press).
+                // all other weapons play their authentic `flashSound` here (LG only on initial press)
+                // plus `sound/items/damage3.wav` whenever Quad Damage is active (`CG_FireWeapon`).
                 if fire_ev.slot != WeaponSlot::Gauntlet {
                     audio.play_weapon_fire(fire_ev.slot.index());
+                    if quad_active {
+                        audio.play_quad_fire();
+                    }
                 }
                 sync_weapons_to_player_state(
                     &session.weapons,
@@ -7160,7 +7259,8 @@ pub(crate) fn run_window(
                     session.hit_confirm_alpha = 0.75_f32;
                 }
                 let mut hit_any_bot = false;
-                if let Some((dmg, range)) = hitscan_damage_and_range(fire_ev.slot) {
+                if let Some((base_dmg, range)) = hitscan_damage_and_range(fire_ev.slot) {
+                    let dmg = scale_quad_damage(base_dmg, quad_factor);
                     if fire_ev.hit_positions.is_empty() {
                         let ray_end = vector_ma(&eye, range, &forward);
                         if let Some(hit) =
@@ -7196,15 +7296,20 @@ pub(crate) fn run_window(
                 }
                 if fire_ev.slot == WeaponSlot::Gauntlet && hit_any_bot {
                     audio.play_weapon_fire(WeaponSlot::Gauntlet.index());
+                    if quad_active {
+                        audio.play_quad_fire();
+                    }
                 }
             }
 
             let (player_mins, player_maxs) = current_player_bounds(&session.pm.ps);
-            let weapon_step = session.weapons.step(
+            let bot_targets = session.bots.live_target_boxes();
+            let weapon_step = session.weapons.step_with_targets(
                 now_i32,
                 session.pm.ps.origin,
                 player_mins,
                 player_maxs,
+                &bot_targets,
                 map_world.collider.map(),
                 &renderer,
             );
@@ -7219,11 +7324,32 @@ pub(crate) fn run_window(
             }
             for exp in &weapon_step.explosions {
                 audio.play_explosion_for_weapon(exp.slot.index(), exp.origin);
-                if let Some((radius, max_dmg)) = splash_params_for_slot(exp.slot) {
-                    let bot_hits = session.bots.apply_splash_damage(
+                if let Some(direct_bot_id) = exp.direct_hit_id
+                    && exp.direct_damage > 0
+                {
+                    let impact_dir = [-exp.normal[0], -exp.normal[1], -exp.normal[2]];
+                    if let Some(hit) = session.bots.apply_direct_damage(
+                        direct_bot_id,
+                        exp.direct_damage,
+                        impact_dir,
+                        now_i32,
+                    ) {
+                        record_bot_hit(
+                            &hit,
+                            &mut session,
+                            &mut audio,
+                            &paks,
+                            &mut console,
+                            now_i32,
+                        );
+                    }
+                }
+                if exp.splash_radius > 0.0 && exp.splash_damage > 0 {
+                    let bot_hits = session.bots.apply_splash_damage_excluding(
                         exp.origin,
-                        radius,
-                        max_dmg,
+                        exp.splash_radius,
+                        exp.splash_damage,
+                        exp.direct_hit_id,
                         map_world.collider.map(),
                         now_i32,
                     );
@@ -7244,8 +7370,14 @@ pub(crate) fn run_window(
                 }
             }
             if weapon_step.self_damage > 0 && !session.god_mode && !session.is_dead() {
-                apply_self_damage(&mut session.pm.ps, weapon_step.self_damage);
-                session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
+                if has_active_powerup(&session.pm.ps, PW_BATTLESUIT, now_i32) {
+                    // Authentic `G_Damage`: Battle Suit grants full splash immunity while preserving knockback.
+                    audio.play_battlesuit_protect();
+                } else {
+                    apply_self_damage(&mut session.pm.ps, weapon_step.self_damage);
+                    session.damage_flash_alpha =
+                        (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
+                }
             }
 
             // Step live 3D arena bots (`BotBrain`, `bg_pmove`, LOS combat, 3s respawn).
@@ -7257,8 +7389,8 @@ pub(crate) fn run_window(
                 map_world.collider.map(),
             );
             for shot in &bot_step.bot_fire_events {
+                let bot_ent = i32::try_from(shot.bot_id.saturating_add(1)).unwrap_or(1);
                 if let Some(slot) = WeaponSlot::from_wp_id(shot.weapon_id) {
-                    let bot_ent = i32::try_from(shot.bot_id.saturating_add(1)).unwrap_or(1);
                     audio.play_weapon_fire_at(slot.index(), bot_ent, shot.muzzle);
                     if slot == WeaponSlot::Machinegun {
                         let _ =
@@ -7277,6 +7409,9 @@ pub(crate) fn run_window(
                 } else {
                     audio.play_sound_path_at(&paks, shot.muzzle, shot.sound_path);
                 }
+                if shot.quad_fired {
+                    audio.play_quad_fire_at(bot_ent, shot.muzzle);
+                }
             }
             if !session.is_dead() && vector_length(&bot_step.player_knockback) > 0.01_f32 {
                 session.pm.ps.velocity[0] += bot_step.player_knockback[0];
@@ -7287,7 +7422,13 @@ pub(crate) fn run_window(
                 }
             }
             if bot_step.player_damage_taken > 0 && !session.god_mode && !session.is_dead() {
-                apply_self_damage(&mut session.pm.ps, bot_step.player_damage_taken);
+                let taken = if has_active_powerup(&session.pm.ps, PW_BATTLESUIT, now_i32) {
+                    audio.play_battlesuit_protect();
+                    (bot_step.player_damage_taken / 2).max(1)
+                } else {
+                    bot_step.player_damage_taken
+                };
+                apply_self_damage(&mut session.pm.ps, taken);
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
                 if session.pm.ps.stats[STAT_HEALTH] > 0 {
                     audio.play_sound_path(&paks, PLAYER_PAIN_SOUND_PATH);
@@ -7471,6 +7612,26 @@ pub(crate) fn run_window(
                         &mut predictor,
                         &mut renderer,
                     );
+                    for effect in &mp.cgame().last_effects {
+                        if let CgameEffect::PlaySound {
+                            path,
+                            origin,
+                            entity_num,
+                        } = effect
+                            && !path.is_empty()
+                        {
+                            let is_local = mp
+                                .cgame()
+                                .last_predicted_ps
+                                .as_ref()
+                                .is_some_and(|ps| ps.client_num == *entity_num);
+                            if is_local {
+                                audio.play_sound_path(&paks, path);
+                            } else {
+                                audio.play_sound_path_at(&paks, *origin, path);
+                            }
+                        }
+                    }
                 }
                 // Never fall back to rendering offline q3dm1 while attached to an MP session.
                 external_world_rendered = true;
@@ -7628,6 +7789,7 @@ pub(crate) fn run_window(
                     } else {
                         FireTrigger::Idle
                     },
+                    powerups_mask: powerups_bitmask_from_ps(&session.pm.ps, now_i32),
                     now_ms: now_i32,
                 };
                 submit_view_weapon(
@@ -7739,6 +7901,7 @@ pub(crate) fn run_window(
                     draw_fps: console.cvar_int("cg_drawFPS") != 0,
                     draw_timer: console.cvar_int("cg_drawTimer") != 0,
                     scoreboard_state: hud_scoreboard_state,
+                    powerups: session.pm.ps.powerups,
                 };
                 draw_hud(
                     &mut renderer,
@@ -9098,6 +9261,8 @@ mod tests {
             hit_confirm_alpha: 0.0,
             center_print: None,
             center_print_until_ms: 0,
+            regen_residual_ms: 0,
+            last_powerup_check_ms: now_i32,
         }
     }
 

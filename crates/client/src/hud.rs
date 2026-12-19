@@ -6,6 +6,7 @@
 //! weapon ammo), digits, and crosshairs stay crisp and unstretched at any aspect
 //! ratio while corner overlays anchor cleanly to the viewport edges.
 
+use ioq3_game::bg_public::MAX_POWERUPS;
 use ioq3_qcommon::q_math::{angles_to_axis, axis_clear};
 use ioq3_renderer::{
     QHandle, RDF_NOWORLDMODEL, RF_NOSHADOW, RefDef, RefEntity, RefEntityType, RefExport,
@@ -25,6 +26,14 @@ pub(crate) const WEAPON_COUNT: usize = 9;
 pub(crate) const PICKUP_ICON_HEALTH: usize = WEAPON_COUNT;
 /// Virtual pickup icon slot for armor pickups (`icons/iconr_yellow`).
 pub(crate) const PICKUP_ICON_ARMOR: usize = WEAPON_COUNT + 1;
+/// Base virtual pickup icon slot for timed powerups (`PICKUP_ICON_POWERUP_BASE + PW_*`).
+pub(crate) const PICKUP_ICON_POWERUP_BASE: usize = WEAPON_COUNT + 2;
+/// Number of indexed powerup icon slots (`0` unused, `1..=6` = Quad, Battle Suit, Haste, Invis, Regen, Flight).
+pub(crate) const POWERUP_ICON_COUNT: usize = 7;
+/// Number of 1-second icon blink intervals before a powerup expires (`POWERUP_BLINKS`).
+const POWERUP_BLINKS: i32 = 5;
+/// Duration of each powerup icon blink interval in milliseconds (`POWERUP_BLINK_TIME`).
+const POWERUP_BLINK_TIME_MS: i32 = 1_000;
 /// Total lifetime of the bottom-left pickup item in milliseconds (`cg_draw.c`).
 pub(crate) const PICKUP_DISPLAY_MS: i32 = 3000;
 /// Total lifetime of the weapon selection bar in milliseconds (`WEAPON_SELECT_TIME`).
@@ -113,6 +122,16 @@ const AMMO_ICON_NAMES: [&str; WEAPON_COUNT] = [
     "icons/icona_bfg",
 ];
 
+const POWERUP_ICON_NAMES: [Option<&str>; POWERUP_ICON_COUNT] = [
+    None,                     // PW_NONE
+    Some("icons/quad"),       // PW_QUAD (1)
+    Some("icons/envirosuit"), // PW_BATTLESUIT (2)
+    Some("icons/haste"),      // PW_HASTE (3)
+    Some("icons/invis"),      // PW_INVIS (4)
+    Some("icons/regen"),      // PW_REGEN (5)
+    Some("icons/flight"),     // PW_FLIGHT (6)
+];
+
 const AMMO_MODEL_PATHS: [Option<&str>; WEAPON_COUNT] = [
     None, // Gauntlet has infinite ammo and no 3D ammo model in Q3A
     Some("models/powerups/ammo/machinegunam.md3"),
@@ -171,6 +190,8 @@ pub(crate) struct HudAssets {
     pub(crate) weapon_icons: [QHandle; WEAPON_COUNT],
     /// Per-weapon ammo icons `icons/icona_*` (gauntlet aliases `iconw_gauntlet`).
     pub(crate) ammo_icons: [QHandle; WEAPON_COUNT],
+    /// Timed powerup icons indexed by `PW_*` (`1..=6`: quad, envirosuit, haste, invis, regen, flight).
+    pub(crate) powerup_icons: [QHandle; POWERUP_ICON_COUNT],
     /// Out-of-ammo red cross overlay (`icons/noammo`).
     pub(crate) no_ammo_icon: QHandle,
     /// Selection highlight frame (`gfx/2d/select`).
@@ -200,6 +221,11 @@ impl HudAssets {
             std::array::from_fn(|idx| renderer.register_shader_no_mip(WEAPON_ICON_NAMES[idx]));
         let ammo_icons =
             std::array::from_fn(|idx| renderer.register_shader_no_mip(AMMO_ICON_NAMES[idx]));
+        let powerup_icons = std::array::from_fn(|idx| {
+            POWERUP_ICON_NAMES[idx].map_or(QHandle::INVALID, |path| {
+                renderer.register_shader_no_mip(path)
+            })
+        });
         let ammo_models = std::array::from_fn(|idx| {
             AMMO_MODEL_PATHS[idx].map_or(QHandle::INVALID, |path| renderer.register_model(path))
         });
@@ -212,6 +238,7 @@ impl HudAssets {
             armor_icon: renderer.register_shader_no_mip("icons/iconr_yellow"),
             weapon_icons,
             ammo_icons,
+            powerup_icons,
             no_ammo_icon: renderer.register_shader_no_mip("icons/noammo"),
             select: renderer.register_shader_no_mip("gfx/2d/select"),
             bigchars: renderer.register_shader_no_mip("gfx/2d/bigchars"),
@@ -315,6 +342,8 @@ pub(crate) struct HudSnapshot {
     pub(crate) draw_timer: bool,
     /// Whether the TAB scoreboard is currently visible (`CG_Draw2D` hides weapon select and center print).
     pub(crate) scoreboard_state: HudScoreboardState,
+    /// Active powerup expiration timestamps in milliseconds indexed by `PW_*` (`ps.powerups`).
+    pub(crate) powerups: [i32; MAX_POWERUPS],
 }
 
 impl Default for HudSnapshot {
@@ -347,6 +376,7 @@ impl Default for HudSnapshot {
             draw_fps: false,
             draw_timer: false,
             scoreboard_state: HudScoreboardState::Closed,
+            powerups: [0; MAX_POWERUPS],
         }
     }
 }
@@ -491,7 +521,8 @@ pub(crate) fn draw_hud<R: RefExport>(
         draw_weapon_select(renderer, assets, &layout, snap, now_ms);
     }
     draw_upper_right(renderer, assets, &layout, snap);
-    draw_scores(renderer, assets, &layout, snap);
+    let scores_top_y = draw_scores(renderer, assets, &layout, snap);
+    draw_powerups(renderer, assets, &layout, snap, scores_top_y, now_ms);
     draw_pickup_item(renderer, assets, &layout, snap, now_ms);
     if snap.scoreboard_state == HudScoreboardState::Closed {
         draw_center_print(renderer, assets, &layout, snap);
@@ -865,6 +896,12 @@ fn draw_status_bar<R: RefExport>(
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NumberAnchor {
+    CenterBottom,
+    BottomRight,
+}
+
 /// Port of `CG_DrawField` (`code/cgame/cg_draw.c`): right-aligned big status-bar digits.
 #[expect(
     clippy::too_many_arguments,
@@ -874,6 +911,34 @@ fn draw_number_field<R: RefExport>(
     renderer: &mut R,
     assets: &HudAssets,
     layout: &HudLayout,
+    vx: f32,
+    vy: f32,
+    width: usize,
+    value: i32,
+    color: [f32; 4],
+) {
+    draw_number_field_anchored(
+        renderer,
+        assets,
+        layout,
+        NumberAnchor::CenterBottom,
+        vx,
+        vy,
+        width,
+        value,
+        color,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors CG_DrawField placement with anchor selection for center-bottom status bar vs bottom-right powerup timers"
+)]
+fn draw_number_field_anchored<R: RefExport>(
+    renderer: &mut R,
+    assets: &HudAssets,
+    layout: &HudLayout,
+    anchor: NumberAnchor,
     vx: f32,
     vy: f32,
     width: usize,
@@ -895,7 +960,14 @@ fn draw_number_field<R: RefExport>(
         } else {
             usize::from(byte.saturating_sub(b'0')).min(9)
         };
-        let rect = layout.rect_center_bottom(cursor_vx, vy, CHAR_WIDTH, CHAR_HEIGHT);
+        let rect = match anchor {
+            NumberAnchor::CenterBottom => {
+                layout.rect_center_bottom(cursor_vx, vy, CHAR_WIDTH, CHAR_HEIGHT)
+            }
+            NumberAnchor::BottomRight => {
+                layout.rect_bottom_right_640(cursor_vx, vy, CHAR_WIDTH, CHAR_HEIGHT)
+            }
+        };
         let shader = assets.numbers[frame];
         if shader.is_valid() {
             renderer.draw_stretch_pic(
@@ -1209,7 +1281,7 @@ fn draw_scores<R: RefExport>(
     assets: &HudAssets,
     layout: &HudLayout,
     snap: &HudSnapshot,
-) {
+) -> f32 {
     let y = VIRTUAL_HEIGHT - ICON_SIZE - (BIGCHAR_HEIGHT + 8.0); // 408.0
     let box_y = y - 4.0; // 404.0
     let box_h = BIGCHAR_HEIGHT + 8.0; // 24.0
@@ -1261,6 +1333,77 @@ fn draw_scores<R: RefExport>(
         let rect = layout.rect_bottom_right_640(vx, box_y, w, box_h);
         draw_score_label(renderer, assets, layout, rect, &text);
     }
+
+    y - 8.0
+}
+
+/// Port of `CG_DrawPowerups` (`code/cgame/cg_draw.c`): draws active timed powerup icons
+/// (`icons/quad`, `icons/envirosuit`, `icons/haste`, `icons/invis`, `icons/regen`, `icons/flight`)
+/// and their remaining seconds countdown stacked upward on the right side above the scores box.
+fn draw_powerups<R: RefExport>(
+    renderer: &mut R,
+    assets: &HudAssets,
+    layout: &HudLayout,
+    snap: &HudSnapshot,
+    mut y: f32,
+    now_ms: i32,
+) {
+    if snap.health <= 0 {
+        return;
+    }
+
+    let mut active: [(usize, i32); POWERUP_ICON_COUNT] = [(0, 0); POWERUP_ICON_COUNT];
+    let mut count = 0_usize;
+    for slot in 1..POWERUP_ICON_COUNT {
+        let until = snap.powerups[slot];
+        if until <= 0 || until == i32::MAX {
+            continue;
+        }
+        let remaining_ms = until.saturating_sub(now_ms);
+        if remaining_ms <= 0 || !assets.powerup_icons[slot].is_valid() {
+            continue;
+        }
+        active[count] = (slot, remaining_ms);
+        count += 1;
+    }
+
+    if count == 0 {
+        return;
+    }
+
+    // Sort ascending by remaining time (shortest timer sits closest to the scores box).
+    let active_slice = &mut active[..count];
+    active_slice.sort_by_key(|&(_, rem)| rem);
+
+    let digit_vx = VIRTUAL_WIDTH - ICON_SIZE - CHAR_WIDTH * 2.0; // 528.0
+    let blink_window_ms = POWERUP_BLINKS * POWERUP_BLINK_TIME_MS;
+
+    for &(slot, remaining_ms) in active_slice.iter() {
+        y -= ICON_SIZE;
+        let secs = remaining_ms / 1_000;
+        draw_number_field_anchored(
+            renderer,
+            assets,
+            layout,
+            NumberAnchor::BottomRight,
+            digit_vx,
+            y,
+            2,
+            secs,
+            COLOR_RED,
+        );
+
+        let icon_color = if remaining_ms >= blink_window_ms {
+            COLOR_WHITE
+        } else {
+            let frac = (i32_to_f32(remaining_ms) / i32_to_f32(POWERUP_BLINK_TIME_MS)).fract();
+            [frac, frac, frac, frac]
+        };
+        let icon_rect =
+            layout.rect_bottom_right_640(VIRTUAL_WIDTH - ICON_SIZE, y, ICON_SIZE, ICON_SIZE);
+        draw_rect(renderer, assets.powerup_icons[slot], icon_rect, icon_color);
+    }
+    renderer.set_color(None);
 }
 
 fn draw_score_label<R: RefExport>(
@@ -1293,6 +1436,11 @@ fn resolve_pickup_icon(assets: &HudAssets, slot: Option<usize>) -> Option<QHandl
         assets.health_icon
     } else if slot == PICKUP_ICON_ARMOR {
         assets.armor_icon
+    } else if let Some(pw) = slot.checked_sub(PICKUP_ICON_POWERUP_BASE)
+        && pw > 0
+        && pw < POWERUP_ICON_COUNT
+    {
+        assets.powerup_icons[pw]
     } else {
         return None;
     };
@@ -1829,6 +1977,7 @@ mod tests {
             draw_fps: true,
             draw_timer: true,
             scoreboard_state: HudScoreboardState::Closed,
+            powerups: [0; super::MAX_POWERUPS],
         }
     }
 
@@ -2774,6 +2923,104 @@ mod tests {
         assert!(
             !open_has_center_text,
             "center print must be suppressed while scoreboard is open"
+        );
+    }
+
+    #[test]
+    fn draw_powerups_renders_quad_icon_countdown_and_hides_when_expired() {
+        let mut spy = RecordingRefExport::new();
+        let assets = HudAssets::register(&mut spy);
+        let quad_icon = assets.powerup_icons[1];
+        let haste_icon = assets.powerup_icons[3];
+        assert!(quad_icon.is_valid(), "icons/quad must be registered");
+        assert!(haste_icon.is_valid(), "icons/haste must be registered");
+
+        // Active Quad (27s left) + Haste (12s left): Haste (shorter) draws lower, Quad above it.
+        let mut snap = HudSnapshot {
+            health: 100,
+            draw_status: false,
+            crosshair_mode: CrosshairMode::Hidden,
+            ..HudSnapshot::default()
+        };
+        snap.powerups[1] = 37_500; // PW_QUAD: 27_500 ms remaining -> "27"
+        snap.powerups[3] = 22_500; // PW_HASTE: 12_500 ms remaining -> "12"
+
+        draw_hud(&mut spy, &assets, &snap, 640, 480, 10_000);
+
+        let quad_pic = spy
+            .pics
+            .iter()
+            .find(|p| p.shader == quad_icon)
+            .expect("CG_DrawPowerups must draw icons/quad");
+        let haste_pic = spy
+            .pics
+            .iter()
+            .find(|p| p.shader == haste_icon)
+            .expect("CG_DrawPowerups must draw icons/haste");
+        assert!(
+            (quad_pic.x - (640.0 - 48.0)).abs() < 1e-3,
+            "powerup icon must anchor to right edge x=592, got {}",
+            quad_pic.x
+        );
+        assert!(
+            quad_pic.y < haste_pic.y,
+            "longer remaining powerup (Quad) must stack above shorter (Haste)"
+        );
+        assert!(
+            haste_pic.y < 404.0,
+            "powerups must render above the bottom-right scores box (y < 404)"
+        );
+        // Verify countdown digits '2' and '7' appear at Quad's row y.
+        let quad_digits: Vec<QHandle> = spy
+            .pics
+            .iter()
+            .filter(|p| (p.y - quad_pic.y).abs() < 1e-3 && p.x < quad_pic.x)
+            .map(|p| p.shader)
+            .collect();
+        assert_eq!(
+            quad_digits,
+            vec![assets.numbers[2], assets.numbers[7]],
+            "Quad countdown must render '27' using authentic big status-bar digits"
+        );
+
+        // Once expired (now_ms >= 37_500): neither icon renders.
+        let mut spy_expired = RecordingRefExport::new();
+        let assets_expired = HudAssets::register(&mut spy_expired);
+        draw_hud(&mut spy_expired, &assets_expired, &snap, 640, 480, 38_000);
+        assert!(
+            !spy_expired
+                .pics
+                .iter()
+                .any(|p| p.shader == assets_expired.powerup_icons[1]),
+            "expired Quad icon must not render"
+        );
+
+        // Pickup banner with PICKUP_ICON_POWERUP_BASE + PW_QUAD draws icons/quad at bottom-left.
+        let mut spy_pickup = RecordingRefExport::new();
+        let assets_pickup = HudAssets::register(&mut spy_pickup);
+        let pickup_snap = HudSnapshot {
+            health: 100,
+            draw_status: false,
+            crosshair_mode: CrosshairMode::Hidden,
+            pickup_name: Some("Quad Damage".to_owned()),
+            pickup_icon_slot: Some(super::PICKUP_ICON_POWERUP_BASE + 1),
+            pickup_time_ms: 10_000,
+            ..HudSnapshot::default()
+        };
+        draw_hud(
+            &mut spy_pickup,
+            &assets_pickup,
+            &pickup_snap,
+            640,
+            480,
+            10_500,
+        );
+        assert!(
+            spy_pickup
+                .pics
+                .iter()
+                .any(|p| p.shader == assets_pickup.powerup_icons[1] && p.x < 32.0),
+            "Quad pickup banner must render icons/quad on bottom-left"
         );
     }
 }

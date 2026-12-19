@@ -5,11 +5,11 @@
 use ioq3_game::bg_misc::{BG_NUM_ITEMS, bg_itemlist, bg_player_touches_item};
 use ioq3_game::bg_public::{
     CROUCH_HEIGHT, DEFAULT_GRAVITY, DEFAULT_HEIGHT, EF_NODRAW, ET_ITEM, GItem, IT_AMMO, IT_ARMOR,
-    IT_HEALTH, IT_HOLDABLE, IT_POWERUP, IT_TEAM, IT_WEAPON, MAX_CLIENTS, MINS_Z, PERS_TEAM,
-    PLAYER_WIDTH, PM_DEAD, PM_NOCLIP, PM_NORMAL, PMF_DUCKED, STAT_ARMOR, STAT_HEALTH,
-    STAT_MAX_HEALTH, TEAM_FREE,
+    IT_HEALTH, IT_HOLDABLE, IT_POWERUP, IT_TEAM, IT_WEAPON, MAX_CLIENTS, MAX_POWERUPS, MINS_Z,
+    PERS_TEAM, PLAYER_WIDTH, PM_DEAD, PM_NOCLIP, PM_NORMAL, PMF_DUCKED, PW_BATTLESUIT, PW_QUAD,
+    PW_REGEN, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, TEAM_FREE,
 };
-use ioq3_game::g_combat::{DEFAULT_PLAYER_MASS, compute_damage};
+use ioq3_game::g_combat::{DAMAGE_NO_PROTECTION, DEFAULT_PLAYER_MASS, compute_damage};
 use ioq3_game::g_items::{
     FinishSpawnOutcome, ITEM_PHYSICS_BOUNCE, ItemPostPickup, ItemRules, PickupPredictMode,
     finish_spawning_item, respawn_item, touch_item,
@@ -42,6 +42,134 @@ pub(crate) const KEYCATCH_UI: i32 = 0x02;
 
 /// Default maximum player health (`100`) used when `STAT_MAX_HEALTH` is unset.
 pub(crate) const DEFAULT_MAX_HEALTH: i32 = 100;
+/// Default Quad Damage multiplier (`g_quadfactor` default `3.0`).
+pub(crate) const DEFAULT_QUAD_FACTOR: f32 = 3.0;
+/// Number of 1-second blink/wearoff warning intervals before a powerup expires (`POWERUP_BLINKS`).
+pub(crate) const POWERUP_BLINKS: i32 = 5;
+/// Duration of one powerup blink/wearoff warning interval in milliseconds (`POWERUP_BLINK_TIME`).
+pub(crate) const POWERUP_BLINK_TIME_MS: i32 = 1_000;
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "matches C float conversion for damage scaling"
+)]
+const fn i32_to_f32(value: i32) -> f32 {
+    value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "matches C (int)(damage * s_quadFactor) truncation"
+)]
+const fn f32_to_i32_trunc(value: f32) -> i32 {
+    value as i32
+}
+
+/// Clears any expired timed powerup entries in `ps.powerups` (`ClientEndFrame` in `g_active.c`).
+///
+/// Unlimited entries (`i32::MAX`, e.g. CTF flags) and inactive (`<= 0`) slots are preserved.
+pub(crate) fn expire_player_powerups(ps: &mut PlayerState, now_ms: i32) {
+    for slot in &mut ps.powerups {
+        if *slot > 0 && *slot != i32::MAX && *slot <= now_ms {
+            *slot = 0;
+        }
+    }
+}
+
+/// Returns `true` when `ps` holds an active `powerup` slot at `now_ms`.
+pub(crate) fn has_active_powerup(ps: &PlayerState, powerup: usize, now_ms: i32) -> bool {
+    ps.powerups
+        .get(powerup)
+        .copied()
+        .is_some_and(|until| until > now_ms)
+}
+
+/// Returns the active Quad Damage weapon multiplier (`g_quadfactor`, default `3.0`) when
+/// `PW_QUAD` is active at `now_ms`, or `1.0` otherwise (`FireWeapon` in `g_weapon.c`).
+pub(crate) fn quad_damage_factor(ps: &PlayerState, now_ms: i32, g_quadfactor: f32) -> f32 {
+    if !has_active_powerup(ps, PW_QUAD, now_ms) {
+        return 1.0;
+    }
+    if g_quadfactor.is_finite() && g_quadfactor > 0.0 {
+        g_quadfactor
+    } else {
+        DEFAULT_QUAD_FACTOR
+    }
+}
+
+/// Multiplies a base damage value by `factor`, matching C `damage *= s_quadFactor`.
+pub(crate) fn scale_quad_damage(base_damage: i32, factor: f32) -> i32 {
+    if base_damage <= 0 || !factor.is_finite() || factor <= 0.0 {
+        return 0;
+    }
+    f32_to_i32_trunc(i32_to_f32(base_damage) * factor).max(1)
+}
+
+/// Authentic `CG_PowerupTimerSounds` (`code/cgame/cg_view.c`): returns `true` when any timed
+/// powerup crosses a 1-second boundary within its final `POWERUP_BLINKS * POWERUP_BLINK_TIME_MS`
+/// (5s, 4s, 3s, 2s, 1s remaining) between `old_time_ms` and `now_ms`.
+pub(crate) fn check_powerup_wearoff_warning(
+    powerups: &[i32; MAX_POWERUPS],
+    old_time_ms: i32,
+    now_ms: i32,
+) -> bool {
+    if now_ms <= old_time_ms {
+        return false;
+    }
+    let window_ms = POWERUP_BLINKS * POWERUP_BLINK_TIME_MS;
+    for &until in powerups {
+        if until <= now_ms || until == i32::MAX {
+            continue;
+        }
+        let rem_now = until.saturating_sub(now_ms);
+        if rem_now >= window_ms {
+            continue;
+        }
+        let rem_old = until.saturating_sub(old_time_ms);
+        if rem_now / POWERUP_BLINK_TIME_MS != rem_old / POWERUP_BLINK_TIME_MS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Authentic `ClientTimerActions` regeneration tick (`code/game/g_active.c`): while `PW_REGEN`
+/// is active and the player is alive, heals `+15` hp/sec up to `max_health * 1.1` (110) and
+/// `+5` hp/sec up to `max_health * 2` (200). Returns `true` if health increased this frame.
+pub(crate) fn tick_player_regen(
+    ps: &mut PlayerState,
+    residual_ms: &mut i32,
+    dt_ms: i32,
+    now_ms: i32,
+) -> bool {
+    if ps.stats[STAT_HEALTH] <= 0 || !has_active_powerup(ps, PW_REGEN, now_ms) {
+        *residual_ms = 0;
+        return false;
+    }
+    *residual_ms = residual_ms.saturating_add(dt_ms.max(0));
+    let max_health = if ps.stats[STAT_MAX_HEALTH] > 0 {
+        ps.stats[STAT_MAX_HEALTH]
+    } else {
+        DEFAULT_MAX_HEALTH
+    };
+    let soft_cap = (max_health * 11) / 10;
+    let hard_cap = max_health * 2;
+    let mut healed = false;
+    while *residual_ms >= 1_000 {
+        *residual_ms -= 1_000;
+        let hp = ps.stats[STAT_HEALTH];
+        if hp < max_health {
+            ps.stats[STAT_HEALTH] = (hp + 15).min(soft_cap);
+            healed = true;
+        } else if hp < hard_cap {
+            ps.stats[STAT_HEALTH] = (hp + 5).min(hard_cap);
+            healed = true;
+        }
+    }
+    healed
+}
 
 /// Default deterministic PRNG seed for target selection and respawn jitter.
 const DEFAULT_PRNG_SEED: i32 = 0x1337_5EED;
@@ -1172,6 +1300,7 @@ impl WorldTriggerSim {
     ) -> TriggerStepEvents {
         let mut events = TriggerStepEvents::default();
         self.advance_item_respawns(now_ms, &mut events);
+        expire_player_powerups(ps, now_ms);
 
         // Dead and noclip players do not activate world triggers (`g_active.c`).
         if ps.pm_type == PM_DEAD || ps.pm_type == PM_NOCLIP {
@@ -1303,12 +1432,19 @@ impl WorldTriggerSim {
                 && let Some(outcome) =
                     trigger_hurt_touch(ent, &mut hurt.state, &player_target, now_ms)
             {
+                let effective_damage = if (outcome.dflags & DAMAGE_NO_PROTECTION) == 0
+                    && has_active_powerup(ps, PW_BATTLESUIT, now_ms)
+                {
+                    (outcome.damage / 2).max(1)
+                } else {
+                    outcome.damage
+                };
                 let health = ps.stats[STAT_HEALTH];
                 let armor = ps.stats[STAT_ARMOR];
                 let dmg = compute_damage(
                     health,
                     armor,
-                    outcome.damage,
+                    effective_damage,
                     0,
                     [0.0; 3],
                     outcome.dflags,
@@ -1318,9 +1454,9 @@ impl WorldTriggerSim {
                 ps.stats[STAT_ARMOR] = armor.saturating_add(dmg.armor_delta);
                 if dmg.health_delta < 0 || dmg.armor_delta < 0 {
                     ps.damage_event = ps.damage_event.wrapping_add(1);
-                    ps.damage_count = outcome.damage.clamp(0, 255);
+                    ps.damage_count = effective_damage.clamp(0, 255);
                 }
-                events.hurt_damage = events.hurt_damage.saturating_add(outcome.damage);
+                events.hurt_damage = events.hurt_damage.saturating_add(effective_damage);
                 if let Some(sound) = outcome.sound {
                     events.hurt_sound = Some(sound);
                 }
@@ -2089,5 +2225,174 @@ mod tests {
             initial_active,
             "all picked-up items should be active again after respawns"
         );
+    }
+
+    #[test]
+    fn quad_pickup_sets_30s_timer_stacks_and_expires_cleanly() {
+        let clip = make_synthetic_clip(&[]);
+        let entity_lump = r#"
+            { "classname" "worldspawn" }
+            { "classname" "item_quad" "origin" "200 0 24" }
+            { "classname" "item_quad" "origin" "400 0 24" }
+        "#;
+        let mut sim = WorldTriggerSim::from_map(entity_lump, &clip);
+        assert_eq!(sim.items().len(), 2);
+
+        // Advance past delayed powerup spawn timers so both Quads are active.
+        let spawn_at = sim
+            .items()
+            .iter()
+            .filter_map(super::WorldItem::respawn_at_ms)
+            .max()
+            .expect("quads start with delayed spawn timer");
+        let mut observer = make_player([-500.0, 0.0, 24.0], 100, 0);
+        let _ = sim.step_player_triggers(&mut observer, spawn_at);
+        assert_eq!(sim.active_item_count(), 2, "both quads active after delay");
+
+        // Pick up first Quad at t = spawn_at + 500ms -> rounds down to second + 30_000ms.
+        let pickup_t = spawn_at + 500;
+        let expected_until = (pickup_t - (pickup_t % 1_000)) + 30_000;
+        let mut ps = make_player([200.0, 0.0, 24.0], 100, 0);
+        let ev = sim.step_player_triggers(&mut ps, pickup_t);
+        assert_eq!(ev.picked_up.len(), 1);
+        assert_eq!(ev.picked_up[0].classname, "item_quad");
+        assert_eq!(ev.picked_up[0].category, ItemCategory::Powerup);
+        assert_eq!(
+            ev.picked_up[0].tag,
+            i32::try_from(super::PW_QUAD).unwrap_or(1)
+        );
+        assert_eq!(ev.picked_up[0].pickup_sound, "sound/items/quaddamage.wav");
+        assert_eq!(ev.picked_up[0].icon, "icons/quad");
+        assert_eq!(
+            ps.powerups[super::PW_QUAD],
+            expected_until,
+            "item_quad must grant 30s (30_000 ms) PW_QUAD timer"
+        );
+        assert!(
+            (super::quad_damage_factor(&ps, pickup_t + 1_000, 3.0) - 3.0).abs() < 1e-6,
+            "quad_damage_factor must be 3.0 while active"
+        );
+
+        // Pick up second Quad while first is still active -> stacks +30_000 ms.
+        ps.origin = [400.0, 0.0, 24.0];
+        let stack_ev = sim.step_player_triggers(&mut ps, pickup_t + 5_000);
+        assert_eq!(stack_ev.picked_up.len(), 1);
+        assert_eq!(
+            ps.powerups[super::PW_QUAD],
+            expected_until + 30_000,
+            "picking up second Quad while active must stack +30s"
+        );
+
+        // Expire once clock reaches `until`.
+        ps.origin = [-500.0, 0.0, 24.0];
+        let _ = sim.step_player_triggers(&mut ps, expected_until + 30_000);
+        assert_eq!(
+            ps.powerups[super::PW_QUAD],
+            0,
+            "expired PW_QUAD timer must reset to 0"
+        );
+        assert!(
+            (super::quad_damage_factor(&ps, expected_until + 30_000, 3.0) - 1.0).abs() < 1e-6,
+            "quad_damage_factor must return to 1.0 after expiry"
+        );
+    }
+
+    #[test]
+    fn quad_wearoff_warning_regen_and_battlesuit_behave_authentically() {
+        let mut ps = make_player([0.0, 0.0, 24.0], 70, 0);
+        ps.powerups[super::PW_QUAD] = 40_000;
+
+        // Above 5s remaining: no wearoff beep.
+        assert!(!super::check_powerup_wearoff_warning(
+            &ps.powerups,
+            34_000,
+            34_500
+        ));
+        // Crossing 3s, 2s, 1s remaining must each trigger wearoff warning.
+        assert!(super::check_powerup_wearoff_warning(
+            &ps.powerups,
+            36_990,
+            37_010
+        ));
+        assert!(super::check_powerup_wearoff_warning(
+            &ps.powerups,
+            37_990,
+            38_010
+        ));
+        assert!(super::check_powerup_wearoff_warning(
+            &ps.powerups,
+            38_990,
+            39_010
+        ));
+        // Same second bucket must not retrigger.
+        assert!(!super::check_powerup_wearoff_warning(
+            &ps.powerups,
+            37_010,
+            37_500
+        ));
+        // After expiry: no wearoff beep.
+        assert!(!super::check_powerup_wearoff_warning(
+            &ps.powerups,
+            39_990,
+            40_010
+        ));
+
+        // Unlimited flag timer (i32::MAX) never triggers wearoff.
+        let mut flag_pw = [0; super::MAX_POWERUPS];
+        flag_pw[7] = i32::MAX;
+        assert!(!super::check_powerup_wearoff_warning(
+            &flag_pw, 1_000, 2_000
+        ));
+
+        // Custom g_quadfactor cvar value is honored.
+        assert_eq!(
+            super::scale_quad_damage(50, super::quad_damage_factor(&ps, 20_000, 4.0)),
+            200
+        );
+        assert_eq!(
+            super::scale_quad_damage(50, super::quad_damage_factor(&ps, 20_000, 3.0)),
+            150
+        );
+
+        // PW_REGEN heals +15/sec below 100 (soft cap 110), then +5/sec up to 200.
+        ps.powerups[super::PW_REGEN] = 60_000;
+        let mut residual = 0;
+        assert!(super::tick_player_regen(
+            &mut ps,
+            &mut residual,
+            1_000,
+            10_000
+        ));
+        assert_eq!(ps.stats[STAT_HEALTH], 85);
+        assert!(super::tick_player_regen(
+            &mut ps,
+            &mut residual,
+            1_000,
+            11_000
+        ));
+        assert_eq!(ps.stats[STAT_HEALTH], 100);
+        assert!(super::tick_player_regen(
+            &mut ps,
+            &mut residual,
+            1_000,
+            12_000
+        ));
+        assert_eq!(ps.stats[STAT_HEALTH], 105);
+
+        // Battle Suit halves hurt-trigger damage.
+        let clip = make_synthetic_clip(&[([-64.0, -64.0, -64.0], [64.0, 64.0, 64.0])]);
+        let lump = r#"
+            { "classname" "worldspawn" }
+            { "classname" "trigger_hurt" "model" "*1" "dmg" "40" }
+        "#;
+        let mut sim = WorldTriggerSim::from_map(lump, &clip);
+        let mut shielded = make_player([0.0, 0.0, 0.0], 100, 0);
+        shielded.powerups[super::PW_BATTLESUIT] = 50_000;
+        let hurt_ev = sim.step_player_triggers(&mut shielded, 5_000);
+        assert_eq!(
+            hurt_ev.hurt_damage, 20,
+            "Battle Suit halves trigger_hurt damage"
+        );
+        assert_eq!(shielded.stats[STAT_HEALTH], 80);
     }
 }

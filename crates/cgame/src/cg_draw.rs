@@ -62,6 +62,25 @@ pub const NUM_CROSSHAIRS: usize = 10;
 /// Number of weapon icon slots (`WP_NONE` at index 0 plus weapons `1..=9`).
 pub const NUM_WEAPON_ICONS: usize = 10;
 
+/// Number of indexed timed powerup icon slots (`0` unused, `1..=6` = Quad..Flight).
+pub const NUM_POWERUP_ICONS: usize = 7;
+
+/// Number of 1-second blink intervals before a powerup expires (`POWERUP_BLINKS`).
+const POWERUP_BLINKS: i32 = 5;
+
+/// Duration of one powerup blink interval in milliseconds (`POWERUP_BLINK_TIME`).
+const POWERUP_BLINK_TIME_MS: i32 = 1_000;
+
+const POWERUP_ICON_PATHS: [Option<&str>; NUM_POWERUP_ICONS] = [
+    None,
+    Some("icons/quad"),
+    Some("icons/envirosuit"),
+    Some("icons/haste"),
+    Some("icons/invis"),
+    Some("icons/regen"),
+    Some("icons/flight"),
+];
+
 /// Fade-out ramp duration in milliseconds (`FADE_TIME`).
 pub const FADE_TIME: i32 = 200;
 
@@ -530,6 +549,8 @@ pub struct CgHudMedia {
     pub ammo_icon: QHandle,
     /// Weapon icon shaders indexed by `weapon_t` (`0` unused, `1..=9` weapons).
     pub weapon_icons: [QHandle; NUM_WEAPON_ICONS],
+    /// Timed powerup icon shaders indexed by `PW_*` (`1..=6`: quad, envirosuit, haste, invis, regen, flight).
+    pub powerup_icons: [QHandle; NUM_POWERUP_ICONS],
     /// Weapon/score selection highlight frame (`gfx/2d/select`).
     pub select_shader: QHandle,
     /// Award medal icon shaders.
@@ -565,6 +586,11 @@ impl CgHudMedia {
         let ammo_icon = renderer.register_shader_no_mip("icons/icona_machinegun");
         let weapon_icons = std::array::from_fn(|i| {
             WEAPON_ICON_PATHS[i].map_or(QHandle::INVALID, |path| {
+                renderer.register_shader_no_mip(path)
+            })
+        });
+        let powerup_icons = std::array::from_fn(|i| {
+            POWERUP_ICON_PATHS[i].map_or(QHandle::INVALID, |path| {
                 renderer.register_shader_no_mip(path)
             })
         });
@@ -606,6 +632,7 @@ impl CgHudMedia {
             armor_icon,
             ammo_icon,
             weapon_icons,
+            powerup_icons,
             select_shader,
             medal_icons,
             flag_icons,
@@ -710,6 +737,8 @@ pub struct PlayerHudData {
     pub damage_value: i32,
     /// Active match gametype.
     pub gametype: GameType,
+    /// Active powerup expiration timestamps in milliseconds indexed by `PW_*` (`ps.powerups`).
+    pub powerups: [i32; 16],
 }
 
 impl Default for PlayerHudData {
@@ -739,6 +768,7 @@ impl Default for PlayerHudData {
             damage_time_ms: 0,
             damage_value: 0,
             gametype: GameType::Ffa,
+            powerups: [0; 16],
         }
     }
 }
@@ -1718,6 +1748,75 @@ pub fn draw_weapon_select(
     stats
 }
 
+/// Draws active timed powerup icons and countdown timers stacked upward on the right side
+/// of the screen (`CG_DrawPowerups` in `code/cgame/cg_draw.c`).
+pub fn draw_powerups(
+    renderer: &mut impl RefExport,
+    scale: &ScreenScale,
+    media: &CgHudMedia,
+    data: &PlayerHudData,
+) -> HudDrawStats {
+    let mut stats = HudDrawStats::default();
+    if data.health <= 0 {
+        return stats;
+    }
+
+    let mut active: [(usize, i32); NUM_POWERUP_ICONS] = [(0, 0); NUM_POWERUP_ICONS];
+    let mut count = 0_usize;
+    for slot in 1..NUM_POWERUP_ICONS {
+        let until = data.powerups[slot];
+        if until <= 0 || until == i32::MAX {
+            continue;
+        }
+        let remaining_ms = until.saturating_sub(data.time_ms);
+        if remaining_ms <= 0 || !media.powerup_icons[slot].is_valid() {
+            continue;
+        }
+        active[count] = (slot, remaining_ms);
+        count += 1;
+    }
+    if count == 0 {
+        return stats;
+    }
+
+    let active_slice = &mut active[..count];
+    active_slice.sort_by_key(|&(_, rem)| rem);
+
+    let mut y = SCREEN_HEIGHT - ICON_SIZE - i32_to_f32(BIGCHAR_HEIGHT + 8) - 8.0; // 400.0
+    let digit_x = SCREEN_WIDTH - ICON_SIZE - i32_to_f32(CHAR_WIDTH * 2); // 528.0
+    let blink_window = POWERUP_BLINKS * POWERUP_BLINK_TIME_MS;
+
+    for &(slot, remaining_ms) in active_slice.iter() {
+        y -= ICON_SIZE;
+        renderer.set_color(Some(STATUS_COLOR_LOW));
+        stats.pics += draw_field(
+            renderer,
+            scale,
+            &media.numbers,
+            digit_x,
+            y,
+            2,
+            remaining_ms / 1_000,
+        );
+
+        if remaining_ms >= blink_window {
+            renderer.set_color(None);
+        } else {
+            let frac = (i32_to_f32(remaining_ms) / i32_to_f32(POWERUP_BLINK_TIME_MS)).fract();
+            renderer.set_color(Some([frac, frac, frac, frac]));
+        }
+        draw_pic(
+            renderer,
+            scale,
+            Rect::new(SCREEN_WIDTH - ICON_SIZE, y, ICON_SIZE, ICON_SIZE),
+            media.powerup_icons[slot],
+        );
+        stats.pics += 1;
+    }
+    renderer.set_color(None);
+    stats
+}
+
 /// Executes the top-level 2D HUD pass across all active sections (`CG_Draw2D`),
 /// returning aggregate picture and character counts emitted to `renderer`.
 pub fn draw_2d(
@@ -1737,6 +1836,7 @@ pub fn draw_2d(
         if config.draw_status == HudToggle::Enabled {
             stats.accumulate(draw_status_bar(renderer, scale, media, data));
         }
+        stats.accumulate(draw_powerups(renderer, scale, media, data));
         stats.accumulate(draw_crosshair(renderer, scale, media, config, data));
         stats.accumulate(draw_weapon_select(renderer, scale, media, data));
     }

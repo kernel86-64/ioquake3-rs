@@ -1300,6 +1300,7 @@ fn full_hud_fixture(media: &CgHudMedia) -> (HudDrawConfig, PlayerHudData) {
         damage_time_ms: 65_700,
         damage_value: 15,
         gametype: GameType::Ffa,
+        powerups: [0; 16],
     };
 
     let config = HudDrawConfig {
