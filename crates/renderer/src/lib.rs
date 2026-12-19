@@ -9,6 +9,7 @@ pub mod font;
 pub mod frustum;
 pub mod gl2_fbo;
 pub mod gl2_math;
+pub mod gl2_pipeline;
 pub mod gl2_shadows;
 pub mod gl2_vbo;
 pub mod gl_state;
@@ -34,6 +35,10 @@ pub mod world;
 
 pub use flares::FlareConfig;
 pub use gl_state::MultisampleMode;
+pub use gl2_pipeline::{
+    EntityShadowCaster, Gl2Capabilities, Gl2FramePipeline, Gl2FrameSummary, Gl2Settings,
+    RendererBackend, StageFogMode, StageLightingKind,
+};
 pub use renderer::{
     AssetSource, DynamicLightMode, EmptyAssets, FullscreenMode, MemoryAssets, Q3Renderer,
     RenderFrameStats, SkyRenderMode, VertexLightMode,

@@ -20,7 +20,12 @@ use crate::frustum::{
 };
 use crate::gl_state::{
     DepthRangeMode, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_MODELVIEW, GL_PROJECTION, GlApi,
-    GlStateTracker, MipmapFilter, MultisampleMode, PolygonOffsetMode, TextureWrapMode, WindingMode,
+    GlDriverInfo, GlStateTracker, MipmapFilter, MultisampleMode, PolygonOffsetMode,
+    TextureWrapMode, WindingMode,
+};
+use crate::gl2_pipeline::{
+    EntityShadowCaster, Gl2Capabilities, Gl2FramePipeline, Gl2Settings, RendererBackend,
+    StageFogMode, StageLightingKind,
 };
 use crate::image_proc::{
     RgbaImageData, create_default_image, create_dlight_image, create_fog_image, create_white_image,
@@ -338,6 +343,8 @@ pub struct Q3Renderer<G: GlApi> {
     sky_mode: SkyRenderMode,
     dynamic_lights: DynamicLightMode,
     lod_curve_error: f32,
+    gl2: Gl2FramePipeline,
+    driver_info_applied: bool,
     frame_count: i32,
     last_time_ms: i32,
     stats: RenderFrameStats,
@@ -347,6 +354,7 @@ impl<G: GlApi + fmt::Debug> fmt::Debug for Q3Renderer<G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Q3Renderer")
             .field("gl_config", &self.gl_config)
+            .field("backend", &self.gl2.effective_backend())
             .field("shader_count", &self.shaders.shader_count())
             .field("world_loaded", &self.world.is_some())
             .field("models", &self.models.len())
@@ -482,6 +490,8 @@ impl<G: GlApi> Q3Renderer<G> {
             sky_mode: SkyRenderMode::Normal,
             dynamic_lights: DynamicLightMode::Enabled,
             lod_curve_error: DEFAULT_LOD_CURVE_ERROR,
+            gl2: Gl2FramePipeline::new(),
+            driver_info_applied: false,
             frame_count: 0,
             last_time_ms: 0,
             stats: RenderFrameStats::default(),
@@ -754,6 +764,100 @@ impl<G: GlApi> Q3Renderer<G> {
     #[must_use]
     pub const fn dynamic_lights(&self) -> DynamicLightMode {
         self.dynamic_lights
+    }
+
+    /// Select the active renderer backend (`cl_renderer opengl1|opengl2`).
+    ///
+    /// When [`RendererBackend::OpenGl2`] is selected on a GL 2.1+/GLSL-capable context,
+    /// core GLSL shader programs are synthesized and cached immediately. If the active
+    /// context lacks GLSL support, the pipeline automatically and safely falls back to
+    /// [`RendererBackend::OpenGl1`].
+    pub fn set_renderer_backend(&mut self, backend: RendererBackend) {
+        let effective = self.gl2.set_backend(backend);
+        self.sync_synthetic_gl_config(effective);
+    }
+
+    /// Requested renderer backend (`cl_renderer`).
+    #[must_use]
+    pub const fn renderer_backend(&self) -> RendererBackend {
+        self.gl2.requested_backend()
+    }
+
+    /// Effective renderer backend after checking OpenGL 2.1+/GLSL capabilities.
+    #[must_use]
+    pub const fn effective_renderer_backend(&self) -> RendererBackend {
+        self.gl2.effective_backend()
+    }
+
+    /// Update live `OpenGL2` settings (`r_hdr`, `r_sunShadows`, `r_pshadowDist`,
+    /// `r_normalMapping`, `r_specularMapping`, `r_autoExposure`).
+    pub fn set_gl2_settings(&mut self, settings: Gl2Settings) {
+        self.gl2.set_settings(settings);
+    }
+
+    /// Current live `OpenGL2` settings.
+    #[must_use]
+    pub const fn gl2_settings(&self) -> Gl2Settings {
+        self.gl2.settings()
+    }
+
+    /// Override detected OpenGL 2.1+/GLSL context capabilities (useful for tests and probing).
+    pub fn set_gl2_capabilities(&mut self, capabilities: Gl2Capabilities) {
+        self.gl2.set_capabilities(capabilities);
+        let effective = self.gl2.effective_backend();
+        self.sync_synthetic_gl_config(effective);
+    }
+
+    /// Apply queried OpenGL driver strings and limits from the active context, updating
+    /// [`GlConfig`] and probing GL 2.1+/GLSL capabilities for safe `OpenGl2` fallback.
+    pub fn apply_driver_info(&mut self, info: &GlDriverInfo) {
+        if !info.vendor.is_empty() {
+            self.gl_config.vendor_string.clone_from(&info.vendor);
+        }
+        if !info.renderer.is_empty() {
+            self.gl_config.renderer_string.clone_from(&info.renderer);
+        }
+        if !info.version.is_empty() {
+            self.gl_config.version_string.clone_from(&info.version);
+        }
+        if info.max_texture_size > 0 {
+            self.gl_config.max_texture_size = info.max_texture_size;
+        }
+        if info.max_texture_units > 0 {
+            self.gl_config.num_texture_units = info.max_texture_units;
+        }
+        self.driver_info_applied = true;
+        self.gl2
+            .set_capabilities(Gl2Capabilities::from_driver_info(info));
+    }
+
+    /// Borrow the live `OpenGL2` frame pipeline state (GLSL cache, shadow cascades, pshadows, HDR).
+    #[must_use]
+    pub const fn gl2_pipeline(&self) -> &Gl2FramePipeline {
+        &self.gl2
+    }
+
+    /// Mutably borrow the live `OpenGL2` frame pipeline state.
+    pub const fn gl2_pipeline_mut(&mut self) -> &mut Gl2FramePipeline {
+        &mut self.gl2
+    }
+
+    fn sync_synthetic_gl_config(&mut self, effective: RendererBackend) {
+        if self.driver_info_applied {
+            return;
+        }
+        effective
+            .renderer_label()
+            .clone_into(&mut self.gl_config.renderer_string);
+        self.gl_config.version_string = if effective.is_opengl2() {
+            let caps = self.gl2.capabilities();
+            format!(
+                "{}.{} GLSL {}",
+                caps.gl_major, caps.gl_minor, caps.glsl_version
+            )
+        } else {
+            "1.3".to_owned()
+        };
     }
 
     /// Upload and cache a raw RGBA texture under `name`, returning its GL texture ID.
@@ -1384,6 +1488,15 @@ impl<G: GlApi> Q3Renderer<G> {
             );
         }
 
+        if !view.is_portal {
+            let shadow_casters = if self.gl2.is_gl2_active() {
+                self.collect_entity_shadow_casters(&entity_lights)
+            } else {
+                Vec::new()
+            };
+            let _ = self.gl2.begin_3d_frame(view, refdef.time, &shadow_casters);
+        }
+
         // Collect discrete scene polygons (`RE_AddPolyToScene`).
         for (poly_idx, poly) in self.scene.polys.iter().enumerate() {
             if poly.verts.len() < 3 || !poly.shader.is_valid() {
@@ -1581,6 +1694,16 @@ impl<G: GlApi> Q3Renderer<G> {
         if collect_flares {
             self.render_flares(&pending_flares, view, refdef.time);
         }
+
+        // Apply optional GL2 HDR bloom/tone-map post-pass overlay for the main 3D view.
+        if !view.is_portal && self.gl2.is_gl2_active() {
+            let _ = self.gl2.apply_post_pass(
+                &mut self.gl,
+                self.white_tex_id,
+                self.gl_config.vid_width,
+                self.gl_config.vid_height,
+            );
+        }
     }
 
     fn render_flares(
@@ -1717,6 +1840,71 @@ impl<G: GlApi> Q3Renderer<G> {
             &uv,
             &colors,
             &indices,
+        );
+    }
+
+    fn collect_entity_shadow_casters(
+        &self,
+        entity_lights: &HashMap<usize, LightSample>,
+    ) -> Vec<EntityShadowCaster> {
+        let mut casters = Vec::new();
+        for (&ent_idx, ent_light) in entity_lights {
+            let Some(&ent) = self.scene.entities.get(ent_idx) else {
+                continue;
+            };
+            if ent.re_type != RefEntityType::Model || (ent.renderfx & RF_DEPTHHACK) != 0 {
+                continue;
+            }
+            let Some(model_idx) = handle_to_zero_index(ent.h_model) else {
+                continue;
+            };
+            let Some(RegisteredModel::Md3 { model, .. }) = self.models.get(model_idx) else {
+                continue;
+            };
+            let (mins, maxs) = model.model_bounds(ent.frame);
+            let span = vector_subtract(&maxs, &mins);
+            let radius = (vector_length(&span) * 0.5).clamp(8.0, 128.0);
+            casters.push(EntityShadowCaster {
+                origin: ent.origin,
+                radius,
+                light_dir: ent_light.light_dir,
+            });
+        }
+        casters
+    }
+
+    fn grade_tess_stage_for_gl2(
+        &mut self,
+        kind: StageLightingKind,
+        fog: StageFogMode,
+        view_org: [f32; 3],
+        entity_light: &LightSample,
+    ) {
+        if !self.gl2.is_gl2_active() {
+            return;
+        }
+        let (light_dir, light_color) = match kind {
+            StageLightingKind::EntityLit => (
+                entity_light.light_dir,
+                [
+                    (entity_light.directed_light[0] / 255.0).clamp(0.0, 2.0),
+                    (entity_light.directed_light[1] / 255.0).clamp(0.0, 2.0),
+                    (entity_light.directed_light[2] / 255.0).clamp(0.0, 2.0),
+                ],
+            ),
+            StageLightingKind::WorldLightmapped | StageLightingKind::GenericUnlit => {
+                (self.gl2.sun_direction(), [1.0, 0.98, 0.95])
+            }
+        };
+        self.gl2.grade_stage_colors(
+            kind,
+            fog,
+            &self.tess.xyz,
+            &self.tess.normal,
+            view_org,
+            light_dir,
+            light_color,
+            &mut self.tess.stage_colors,
         );
     }
 
@@ -2171,8 +2359,19 @@ impl<G: GlApi> Q3Renderer<G> {
                 );
                 let state_bits = stage.state_bits;
                 let _ = lm_stage;
+                let fog_mode = if fog_index > 0 {
+                    StageFogMode::Fogged
+                } else {
+                    StageFogMode::None
+                };
                 if self.vertex_light.is_vertex() {
                     self.tess.stage_colors.clone_from(&self.tess.vertex_colors);
+                    self.grade_tess_stage_for_gl2(
+                        StageLightingKind::WorldLightmapped,
+                        fog_mode,
+                        view_org,
+                        entity_light,
+                    );
                     self.gl.draw_single_stage(
                         state_bits,
                         shader.cull_type,
@@ -2183,6 +2382,12 @@ impl<G: GlApi> Q3Renderer<G> {
                         &self.tess.indices,
                     );
                 } else {
+                    self.grade_tess_stage_for_gl2(
+                        StageLightingKind::WorldLightmapped,
+                        fog_mode,
+                        view_org,
+                        entity_light,
+                    );
                     let tex1 = self.lightmap_tex_id(lightmap_index);
                     self.gl.draw_multitexture_stage(
                         state_bits,
@@ -2244,6 +2449,23 @@ impl<G: GlApi> Q3Renderer<G> {
                     }
                 }
             }
+
+            let gl2_stage_kind =
+                if (stage.state_bits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS)) != 0 {
+                    StageLightingKind::GenericUnlit
+                } else if lightmap_index >= 0 {
+                    StageLightingKind::WorldLightmapped
+                } else if matches!(stage.rgb_gen, RgbGen::LightingDiffuse) {
+                    StageLightingKind::EntityLit
+                } else {
+                    StageLightingKind::GenericUnlit
+                };
+            let fog_mode = if fog_index > 0 {
+                StageFogMode::Fogged
+            } else {
+                StageFogMode::None
+            };
+            self.grade_tess_stage_for_gl2(gl2_stage_kind, fog_mode, view_org, entity_light);
 
             self.gl.draw_single_stage(
                 stage.state_bits,

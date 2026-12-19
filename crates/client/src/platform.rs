@@ -64,9 +64,9 @@ use ioq3_renderer::gl_state::{
     is_valid_gl_proc_ptr, register_gl_proc_loader,
 };
 use ioq3_renderer::{
-    DynamicLightMode, FullscreenMode, MultisampleMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL,
-    RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, SkyRenderMode, StereoFrame,
-    VertexLightMode,
+    DynamicLightMode, FullscreenMode, Gl2Settings, MultisampleMode, Q3Renderer, QHandle,
+    RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, RendererBackend,
+    SkyRenderMode, StereoFrame, VertexLightMode,
 };
 use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
@@ -2299,6 +2299,30 @@ fn dispatch_escape_menu_action(
     }
 }
 
+fn sync_gl2_cvars<G: GlApi>(console: &ConsoleState, renderer: &mut Q3Renderer<G>) {
+    let backend = RendererBackend::from_cvar_str(&console.cvar_string("cl_renderer"));
+    let hdr = console.cvar_int("r_hdr") != 0;
+    let pshadow_dist_raw = console.cvar_float("r_pshadowDist");
+    let pshadow_dist = if pshadow_dist_raw.is_finite() {
+        pshadow_dist_raw.clamp(0.0, 2048.0)
+    } else {
+        128.0
+    };
+    let settings = Gl2Settings {
+        hdr,
+        bloom: hdr,
+        sun_shadows: console.cvar_int("r_sunShadows") != 0,
+        pshadows: pshadow_dist > 0.0,
+        normal_mapping: console.cvar_int("r_normalMapping") != 0,
+        specular_mapping: console.cvar_int("r_specularMapping") != 0,
+        auto_exposure: console.cvar_int("r_autoExposure") != 0,
+        pshadow_dist,
+        tone_map_exposure: 1.0,
+    };
+    renderer.set_gl2_settings(settings);
+    renderer.set_renderer_backend(backend);
+}
+
 fn sync_live_cvars(
     console: &ConsoleState,
     renderer: &mut Q3Renderer<SystemGl>,
@@ -2362,6 +2386,7 @@ fn sync_live_cvars(
     renderer.set_dynamic_lights(DynamicLightMode::from_cvar_int(
         console.cvar_int("r_dynamiclight"),
     ));
+    sync_gl2_cvars(console, renderer);
     let vol = console.cvar_float("s_volume");
     if vol.is_finite() {
         audio.set_volume(vol.clamp(0.0, 4.0));
@@ -7894,6 +7919,8 @@ pub(crate) fn run_window(
         MultisampleMode::Disabled
     };
     renderer.set_multisample(msaa_mode);
+    let startup_driver = SystemGl::new().query_driver_info();
+    renderer.apply_driver_info(&startup_driver);
     let mut audio = ClientAudio::open(&paks);
     let initial_live = sync_live_cvars(&console, &mut renderer, &mut audio);
     video.apply_gamma(initial_live.gamma, &mut renderer);
@@ -16014,5 +16041,54 @@ mod tests {
         assert_eq!(total_frames, 3, "3 video frames must be recorded");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_gl2_cvars_wires_backend_and_settings_from_console() {
+        let mut console = ConsoleState::new();
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+
+        sync_gl2_cvars(&console, &mut renderer);
+        assert_eq!(renderer.renderer_backend(), RendererBackend::OpenGl1);
+        assert!(renderer.gl2_settings().hdr, "r_hdr should default to 1");
+        assert!(
+            renderer.gl2_settings().sun_shadows,
+            "r_sunShadows should default to 1"
+        );
+
+        console.set_cvar_external("cl_renderer", "opengl2");
+        console.set_cvar_external("r_hdr", "1");
+        console.set_cvar_external("r_sunShadows", "0");
+        console.set_cvar_external("r_pshadowDist", "96");
+        console.set_cvar_external("r_normalMapping", "1");
+        console.set_cvar_external("r_specularMapping", "0");
+        console.set_cvar_external("r_autoExposure", "0");
+        sync_gl2_cvars(&console, &mut renderer);
+
+        assert_eq!(renderer.renderer_backend(), RendererBackend::OpenGl2);
+        assert_eq!(
+            renderer.effective_renderer_backend(),
+            RendererBackend::OpenGl2
+        );
+        let cfg = renderer.gl2_settings();
+        assert!(cfg.hdr, "r_hdr=1 should enable HDR");
+        assert!(
+            !cfg.sun_shadows,
+            "r_sunShadows=0 should disable sun shadows"
+        );
+        assert!(cfg.pshadows, "r_pshadowDist=96 should enable pshadows");
+        assert!((cfg.pshadow_dist - 96.0).abs() < 1.0e-5);
+        assert!(
+            cfg.normal_mapping,
+            "r_normalMapping=1 should enable normal mapping"
+        );
+        assert!(
+            !cfg.specular_mapping,
+            "r_specularMapping=0 should disable specular mapping"
+        );
+        assert!(
+            !cfg.auto_exposure,
+            "r_autoExposure=0 should disable auto exposure"
+        );
     }
 }

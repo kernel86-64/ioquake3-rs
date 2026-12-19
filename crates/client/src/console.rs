@@ -607,6 +607,13 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("r_offsetunits", "-2", CVAR_CHEAT),
     ("r_drawBuffer", "GL_BACK", CVAR_CHEAT),
     ("r_lockpvs", "0", CVAR_CHEAT),
+    // --- OpenGL2 renderer cvars (renderergl2/tr_init.c) ---
+    ("r_hdr", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_sunShadows", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_pshadowDist", "128", CVAR_ARCHIVE),
+    ("r_normalMapping", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_specularMapping", "1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("r_autoExposure", "1", CVAR_ARCHIVE),
     ("r_noportals", "0", CVAR_CHEAT),
     ("r_marksOnTriangleMeshes", "0", CVAR_ARCHIVE),
     ("r_aviMotionJpegQuality", "90", CVAR_ARCHIVE),
