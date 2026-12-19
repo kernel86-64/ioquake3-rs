@@ -39,7 +39,8 @@ fn try_embed_windows_icon() {
     if fs::write(&rc_path, rc_content).is_err() {
         return;
     }
-    let status = Command::new("rc.exe")
+    let rc_exe = find_windows_rc_exe();
+    let status = Command::new(&rc_exe)
         .args(["/nologo", "/fo"])
         .arg(&res_path)
         .arg(&rc_path)
@@ -47,6 +48,25 @@ fn try_embed_windows_icon() {
     if status.is_ok_and(|s| s.success()) && res_path.is_file() {
         println!("cargo:rustc-link-arg-bin=ioquake3={}", res_path.display());
     }
+}
+
+fn find_windows_rc_exe() -> PathBuf {
+    let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = fs::read_dir(kits_bin) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        for ver_dir in versions.into_iter().rev() {
+            let candidate = ver_dir.join("x64").join("rc.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("rc.exe")
 }
 
 fn main() {
@@ -72,6 +92,7 @@ fn main() {
             "x86_64" => candidates.push(root.join("lib").join("x64")),
             "x86" => candidates.push(root.join("lib").join("x86")),
             "aarch64" => candidates.push(root.join("lib").join("arm64")),
+            "arm" => candidates.push(root.join("lib").join("arm")),
             _ => {}
         }
         candidates.push(root.join("lib"));

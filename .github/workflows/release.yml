@@ -37,40 +37,104 @@ jobs:
           echo "Building release tag=${TAG} version=${VERSION}"
 
   linux:
-    name: Linux (x86_64)
-    runs-on: ubuntu-22.04
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            cross_dpkg: ""
+            cross_apt: ""
+            linker: ""
+            strip_bin: strip
+            lib_dir: ""
+          - arch: i686
+            deb_arch: i386
+            runner: ubuntu-22.04
+            target: i686-unknown-linux-gnu
+            cross_dpkg: i386
+            cross_apt: "gcc-i686-linux-gnu binutils-i686-linux-gnu libsdl2-dev:i386 libgl1-mesa-dev:i386"
+            linker: i686-linux-gnu-gcc
+            strip_bin: i686-linux-gnu-strip
+            lib_dir: /usr/lib/i386-linux-gnu
+          - arch: arm64
+            deb_arch: arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross_dpkg: ""
+            cross_apt: ""
+            linker: ""
+            strip_bin: strip
+            lib_dir: ""
+          - arch: armv7
+            deb_arch: armhf
+            runner: ubuntu-22.04-arm
+            target: armv7-unknown-linux-gnueabihf
+            cross_dpkg: armhf
+            cross_apt: "gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libsdl2-dev:armhf libgl1-mesa-dev:armhf"
+            linker: arm-linux-gnueabihf-gcc
+            strip_bin: arm-linux-gnueabihf-strip
+            lib_dir: /usr/lib/arm-linux-gnueabihf
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install SDL2 and packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsdl2-dev libgl1-mesa-dev zip dpkg-dev
-      - name: Build release binaries
-        run: |
-          cargo build --release --locked --bin ioquake3 --bin ioq3ded
-          strip target/release/ioquake3 target/release/ioq3ded
-      - name: Package Linux archive and Debian package
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install SDL2, OpenGL, and cross-compilation dependencies
         run: |
           set -euo pipefail
-          STAGE="release-linux/ioquake3-rs-linux-${VERSION}"
+          if [[ -n "${{ matrix.cross_dpkg }}" ]]; then
+            sudo dpkg --add-architecture "${{ matrix.cross_dpkg }}"
+          fi
+          sudo apt-get update
+          if [[ -n "${{ matrix.cross_apt }}" ]]; then
+            sudo apt-get install -y ${{ matrix.cross_apt }} zip dpkg-dev
+          else
+            sudo apt-get install -y libsdl2-dev libgl1-mesa-dev zip dpkg-dev
+          fi
+      - name: Build release binaries
+        run: |
+          set -euo pipefail
+          TARGET_UPPER="$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')"
+          if [[ -n "${{ matrix.linker }}" ]]; then
+            export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.linker }}"
+          fi
+          if [[ -n "${{ matrix.lib_dir }}" ]]; then
+            export "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=-L native=${{ matrix.lib_dir }}"
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}" --bin ioquake3 --bin ioq3ded
+          "${{ matrix.strip_bin }}" \
+            "target/${{ matrix.target }}/release/ioquake3" \
+            "target/${{ matrix.target }}/release/ioq3ded"
+          file "target/${{ matrix.target }}/release/ioquake3" "target/${{ matrix.target }}/release/ioq3ded"
+      - name: Package Linux archives and Debian package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG_BASE="ioquake3-rs-linux-${ARCH}-${VERSION}"
+          STAGE="release-linux/${PKG_BASE}"
           mkdir -p "${STAGE}/docs" release-out
 
-          cp target/release/ioquake3 "${STAGE}/ioquake3"
-          cp target/release/ioq3ded "${STAGE}/ioq3ded"
+          cp "target/${TARGET}/release/ioquake3" "${STAGE}/ioquake3"
+          cp "target/${TARGET}/release/ioq3ded" "${STAGE}/ioq3ded"
           cp COPYING.txt README.md ChangeLog "${STAGE}/"
           cp docs/* "${STAGE}/docs/"
           cp misc/quake3.png misc/quake3.svg "${STAGE}/"
           sed 's|~/ioquake3/ioq3ded|"$(dirname "$0")/ioq3ded"|g' misc/linux/start_server.sh > "${STAGE}/start_server.sh"
           chmod +x "${STAGE}/ioquake3" "${STAGE}/ioq3ded" "${STAGE}/start_server.sh"
 
-          (cd release-linux && zip -r9 "../release-out/ioquake3-rs-linux-${VERSION}.zip" "ioquake3-rs-linux-${VERSION}")
-          tar -czf "release-out/ioquake3-rs-linux-${VERSION}.tar.gz" -C release-linux "ioquake3-rs-linux-${VERSION}"
+          (cd release-linux && zip -r9 "../release-out/${PKG_BASE}.zip" "${PKG_BASE}")
+          tar -czf "release-out/${PKG_BASE}.tar.gz" -C release-linux "${PKG_BASE}"
 
-          # Build authentic Debian package matching ioquake3 layout (/opt/ioquake3-rs)
           DEB_ROOT="deb-pkg"
           mkdir -p \
             "${DEB_ROOT}/DEBIAN" \
@@ -79,8 +143,8 @@ jobs:
             "${DEB_ROOT}/usr/share/applications" \
             "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps"
 
-          cp target/release/ioquake3 "${DEB_ROOT}/opt/ioquake3-rs/ioquake3"
-          cp target/release/ioq3ded "${DEB_ROOT}/opt/ioquake3-rs/ioq3ded"
+          cp "target/${TARGET}/release/ioquake3" "${DEB_ROOT}/opt/ioquake3-rs/ioquake3"
+          cp "target/${TARGET}/release/ioq3ded" "${DEB_ROOT}/opt/ioquake3-rs/ioq3ded"
           cp COPYING.txt README.md ChangeLog "${DEB_ROOT}/opt/ioquake3-rs/"
           cp docs/* "${DEB_ROOT}/opt/ioquake3-rs/docs/"
           cp misc/quake3.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/ioquake3-rs.svg"
@@ -103,7 +167,7 @@ jobs:
           Version: ${VERSION}
           Section: games
           Priority: optional
-          Architecture: amd64
+          Architecture: ${DEB_ARCH}
           Depends: libsdl2-2.0-0, libgl1
           Maintainer: kernel86-64 <kernel86-64@users.noreply.github.com>
           Homepage: https://github.com/kernel86-64/ioquake3-rs
@@ -112,14 +176,14 @@ jobs:
            compatible with Quake III: Arena and Team Arena game data (baseq3/*.pk3).
           EOF
 
-          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "release-out/ioquake3-rs-linux-${VERSION}.deb"
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "release-out/${PKG_BASE}.deb"
           ls -lh release-out/
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.arch }}
           path: release-out/*
 
-  windows:
+  windows-x86_64:
     name: Windows (x86_64 MSVC)
     runs-on: windows-2022
     needs: version
@@ -139,7 +203,7 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --locked --bin ioquake3 --bin ioq3ded
-      - name: Package drop-in Windows zip (extract directly beside quake3.exe and baseq3/)
+      - name: Package drop-in Windows x86_64 zip
         shell: pwsh
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -158,41 +222,162 @@ jobs:
           Get-ChildItem release-out
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows
+          name: release-windows-x86_64
           path: release-out/*
 
-  macos:
-    name: macOS (Apple Silicon arm64)
-    runs-on: macos-15
+  windows-arm64:
+    name: Windows (ARM64 MSVC)
+    runs-on: windows-2022
     needs: version
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install SDL2 via Homebrew
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Build SDL2 for Windows ARM64 from source
+        shell: pwsh
         run: |
-          brew install sdl2
-      - name: Build release binaries
+          $sdlVer = "2.30.11"
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-$sdlVer.zip"
+          Invoke-WebRequest -Uri $url -OutFile "SDL2-src.zip"
+          Expand-Archive -Path "SDL2-src.zip" -DestinationPath "C:\SDL2-src" -Force
+          cmake -S "C:\SDL2-src\SDL2-$sdlVer" -B "C:\SDL2-arm64-build" `
+            -G "Visual Studio 17 2022" -A ARM64 `
+            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON
+          cmake --build "C:\SDL2-arm64-build" --config Release --target SDL2 --parallel
+          "SDL2_LIB_DIR=C:\SDL2-arm64-build\Release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build Windows ARM64 release binaries
+        shell: pwsh
         run: |
-          cargo build --release --locked --bin ioquake3 --bin ioq3ded
-      - name: Package ioquake3.app bundle, DMG, and zip
+          cargo build --release --locked --target aarch64-pc-windows-msvc --bin ioquake3 --bin ioq3ded
+      - name: Package drop-in Windows ARM64 zip
+        shell: pwsh
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          $stage = "release-win-arm64-stage"
+          New-Item -ItemType Directory -Force -Path $stage, "release-out" | Out-Null
+
+          Copy-Item "target\aarch64-pc-windows-msvc\release\ioquake3.exe" "$stage\ioquake3.exe"
+          Copy-Item "target\aarch64-pc-windows-msvc\release\ioq3ded.exe" "$stage\ioq3ded.exe"
+          Copy-Item "$env:SDL2_LIB_DIR\SDL2.dll" "$stage\SDL2.dll"
+          Copy-Item "COPYING.txt" "$stage\COPYING.txt"
+          Copy-Item "README.md" "$stage\README.md"
+
+          $zipPath = "release-out\ioquake3-rs-windows-arm64-$env:VERSION.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-ChildItem release-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-arm64
+          path: release-out/*
+
+  windows-armv7:
+    name: Windows (ARMv7 / thumbv7a MSVC - experimental)
+    runs-on: windows-2022
+    needs: version
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Build SDL2 for Windows ARMv7 (ARM32) from source
+        shell: pwsh
+        run: |
+          $sdlVer = "2.30.11"
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-$sdlVer.zip"
+          Invoke-WebRequest -Uri $url -OutFile "SDL2-src.zip"
+          Expand-Archive -Path "SDL2-src.zip" -DestinationPath "C:\SDL2-src" -Force
+          cmake -S "C:\SDL2-src\SDL2-$sdlVer" -B "C:\SDL2-arm-build" `
+            -G "Visual Studio 17 2022" -A ARM `
+            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON
+          cmake --build "C:\SDL2-arm-build" --config Release --target SDL2 --parallel
+          "SDL2_LIB_DIR=C:\SDL2-arm-build\Release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build Windows ARMv7 release binaries (nightly build-std)
+        shell: pwsh
+        run: |
+          cargo build -Z build-std=std,panic_abort --config 'profile.release.panic="abort"' `
+            --release --target thumbv7a-pc-windows-msvc --bin ioquake3 --bin ioq3ded
+      - name: Package drop-in Windows ARMv7 zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $stage = "release-win-armv7-stage"
+          New-Item -ItemType Directory -Force -Path $stage, "release-out" | Out-Null
+
+          Copy-Item "target\thumbv7a-pc-windows-msvc\release\ioquake3.exe" "$stage\ioquake3.exe"
+          Copy-Item "target\thumbv7a-pc-windows-msvc\release\ioq3ded.exe" "$stage\ioq3ded.exe"
+          Copy-Item "$env:SDL2_LIB_DIR\SDL2.dll" "$stage\SDL2.dll"
+          Copy-Item "COPYING.txt" "$stage\COPYING.txt"
+          Copy-Item "README.md" "$stage\README.md"
+
+          $zipPath = "release-out\ioquake3-rs-windows-armv7-$env:VERSION.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-ChildItem release-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-armv7
+          path: release-out/*
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-15
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            cmake_arch: arm64
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            cmake_arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build SDL2 (${{ matrix.arch }}) from source
+        run: |
           set -euo pipefail
-          STAGE="release-macos"
+          SDL_VER="2.30.11"
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VER}/SDL2-${SDL_VER}.tar.gz" -o SDL2.tar.gz
+          tar -xzf SDL2.tar.gz
+          cmake -S "SDL2-${SDL_VER}" -B sdl2-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.cmake_arch }}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DSDL_TEST=OFF -DSDL_STATIC=OFF -DSDL_SHARED=ON
+          cmake --build sdl2-build --parallel
+          echo "SDL2_LIB_DIR=${PWD}/sdl2-build" >> "$GITHUB_ENV"
+      - name: Build macOS (${{ matrix.arch }}) release binaries
+        run: |
+          set -euo pipefail
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          cargo build --release --locked --target "${{ matrix.target }}" --bin ioquake3 --bin ioq3ded
+          file "target/${{ matrix.target }}/release/ioquake3" "target/${{ matrix.target }}/release/ioq3ded"
+      - name: Package ioquake3.app bundle, DMG, and zip
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="release-macos-${ARCH}"
           APP="${STAGE}/ioquake3.app"
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" release-out
 
-          cp target/release/ioquake3 "${APP}/Contents/MacOS/ioquake3"
-          cp target/release/ioq3ded "${APP}/Contents/MacOS/ioq3ded"
-          cp target/release/ioq3ded "${STAGE}/ioq3ded"
+          cp "target/${TARGET}/release/ioquake3" "${APP}/Contents/MacOS/ioquake3"
+          cp "target/${TARGET}/release/ioq3ded" "${APP}/Contents/MacOS/ioq3ded"
+          cp "target/${TARGET}/release/ioq3ded" "${STAGE}/ioq3ded"
           cp misc/macos/quake3_flat.icns "${APP}/Contents/Resources/quake3_flat.icns"
           cp COPYING.txt README.md ChangeLog "${STAGE}/"
 
-          # Bundle libSDL2 inside ioquake3.app so users do not need Homebrew installed
-          SDL2_PREFIX="$(brew --prefix sdl2)"
-          SDL2_DYLIB="${SDL2_PREFIX}/lib/libSDL2-2.0.0.dylib"
-          cp "${SDL2_DYLIB}" "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
+          SDL2_DYLIB="$(find "${SDL2_LIB_DIR}" -maxdepth 1 -name 'libSDL2-2.0.0.dylib' -o -name 'libSDL2-2.0.*.dylib' | head -n 1)"
+          cp -L "${SDL2_DYLIB}" "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
           chmod 755 "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
           install_name_tool -id "@executable_path/libSDL2-2.0.0.dylib" "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
 
@@ -253,29 +438,29 @@ jobs:
           codesign --force --deep --sign - "${APP}"
           codesign --force --sign - "${STAGE}/ioq3ded"
 
-          (cd "${STAGE}" && ditto -c -k --sequesterRsrc --keepParent "ioquake3.app" "../release-out/ioquake3-rs-macOS-arm64-${VERSION}.zip")
+          (cd "${STAGE}" && ditto -c -k --sequesterRsrc --keepParent "ioquake3.app" "../release-out/ioquake3-rs-macOS-${ARCH}-${VERSION}.zip")
 
-          DMG_STAGE="dmg-stage"
+          DMG_STAGE="dmg-stage-${ARCH}"
           mkdir -p "${DMG_STAGE}"
           cp -R "${APP}" "${DMG_STAGE}/"
           cp "${STAGE}/ioq3ded" "${STAGE}/COPYING.txt" "${STAGE}/README.md" "${DMG_STAGE}/"
           ln -s /Applications "${DMG_STAGE}/Applications"
           hdiutil create \
-            -volname "ioquake3-rs ${VERSION}" \
+            -volname "ioquake3-rs ${VERSION} (${ARCH})" \
             -srcfolder "${DMG_STAGE}" \
             -ov -format UDZO \
-            "release-out/ioquake3-rs-macOS-arm64-${VERSION}.dmg"
+            "release-out/ioquake3-rs-macOS-${ARCH}-${VERSION}.dmg"
 
           ls -lh release-out/
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos
+          name: release-macos-${{ matrix.arch }}
           path: release-out/*
 
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-22.04
-    needs: [version, linux, windows, macos]
+    needs: [version, linux, windows-x86_64, windows-arm64, windows-armv7, macos]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -297,6 +482,13 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            # Clean legacy un-arch-qualified Linux assets if present
+            for old in \
+              "ioquake3-rs-linux-${VERSION}.zip" \
+              "ioquake3-rs-linux-${VERSION}.tar.gz" \
+              "ioquake3-rs-linux-${VERSION}.deb"; do
+              gh release delete-asset "${TAG}" "${old}" --yes 2>/dev/null || true
+            done
             gh release upload "${TAG}" release-artifacts/* --clobber
             gh release edit "${TAG}" \
               --title "Release ${VERSION}" \
