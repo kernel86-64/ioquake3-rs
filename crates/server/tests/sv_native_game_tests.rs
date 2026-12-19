@@ -2365,14 +2365,14 @@ fn live_udp_vanilla_q3a_protocol68_spawn_physics_visibility_and_14_field_scores(
     let local_cfg = LocalServerConfig {
         max_clients: 8,
         sv_fps: 20,
-        hostname: "Wave5 Vanilla Parity".to_owned(),
-        map_name: "wave5arena".to_owned(),
+        hostname: "Vanilla Parity".to_owned(),
+        map_name: "parity_arena".to_owned(),
         protocol: PROTOCOL_LEGACY_68,
         protocol_compat: ProtocolCompat::Legacy,
         ..LocalServerConfig::default()
     };
     let game_cfg = NativeGameConfig {
-        map_name: "wave5arena".to_owned(),
+        map_name: "parity_arena".to_owned(),
         gametype: 0,
         frag_limit: 20,
         max_clients: 8,
@@ -2382,7 +2382,7 @@ fn live_udp_vanilla_q3a_protocol68_spawn_physics_visibility_and_14_field_scores(
     let mut runner = must_ok(
         NativeDedicatedRunner::bind_native(
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
-            "wave5arena",
+            "parity_arena",
             &bsp,
             local_cfg,
             game_cfg,
@@ -4040,4 +4040,246 @@ fn overkill_damage_below_gib_health_emits_ev_gib_player_and_hides_corpse() {
         respawned.state.e_type, ET_PLAYER,
         "respawned player must return to ET_PLAYER"
     );
+}
+
+#[test]
+fn overstacked_health_and_armor_decay_one_per_second_to_max_health_and_regen_ticks_up() {
+    use ioq3_game::bg_public::PW_REGEN;
+
+    let mut game = NativeGameBackend::from_clip_map(
+        ioq3_qcommon::cm_load::ClipMap::default(),
+        NativeGameConfig::default(),
+    );
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Stacker\\team\\free",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect stacker",
+    );
+    let _ = game.client_begin(0);
+    if let Some(ps) = game.player_state_mut(0) {
+        ps.stats[STAT_HEALTH] = 190;
+        ps.stats[STAT_ARMOR] = 200;
+    }
+
+    // Step 10 seconds at 20 Hz (50ms ticks): both health and armor decay by 1/sec.
+    let mut t = 0_i32;
+    for _ in 0..200 {
+        t += 50;
+        let _ = game.run_frame(t);
+    }
+    let ps_10s = must_some(game.player_state(0), "ps at 10s");
+    assert_eq!(
+        ps_10s.stats[STAT_HEALTH], 180,
+        "190 HP must decay by 1/sec to 180 HP after 10s"
+    );
+    assert_eq!(
+        ps_10s.stats[STAT_ARMOR], 190,
+        "200 armor must decay by 1/sec to 190 armor after 10s"
+    );
+
+    // Step another 100 seconds: both clamp cleanly at STAT_MAX_HEALTH (100) and never go below.
+    for _ in 0..2000 {
+        t += 50;
+        let _ = game.run_frame(t);
+    }
+    let ps_floor = must_some(game.player_state(0), "ps at 110s");
+    assert_eq!(
+        ps_floor.stats[STAT_HEALTH], 100,
+        "health decay stops at 100"
+    );
+    assert_eq!(ps_floor.stats[STAT_ARMOR], 100, "armor decay stops at 100");
+
+    // With PW_REGEN active, health ticks UP (+15 below 100, +5 above 100) while armor > 100 still decays.
+    if let Some(ps) = game.player_state_mut(0) {
+        ps.stats[STAT_HEALTH] = 80;
+        ps.stats[STAT_ARMOR] = 120;
+        ps.powerups[PW_REGEN] = t + 30_000;
+    }
+    for _ in 0..40 {
+        t += 50;
+        let _ = game.run_frame(t);
+    }
+    let ps_regen = must_some(game.player_state(0), "ps after 2s regen");
+    assert_eq!(
+        ps_regen.stats[STAT_HEALTH], 110,
+        "PW_REGEN must heal 80 -> 95 -> 110 (capped at 1.1 * max_health) over 2s"
+    );
+    assert_eq!(
+        ps_regen.stats[STAT_ARMOR], 118,
+        "armor above 100 still decays by 1/sec even while PW_REGEN is active"
+    );
+}
+
+#[test]
+fn quad_pickup_emits_broadcast_ev_global_item_pickup() {
+    use ioq3_game::bg_public::EV_GLOBAL_ITEM_PICKUP;
+    use ioq3_server::sv_snapshot::SVF_BROADCAST;
+
+    // 1. Picking up `item_quad` must emit a broadcast `EV_GLOBAL_ITEM_PICKUP` temp entity
+    //    so all clients hear `sound/items/quaddamage.wav` globally.
+    let quad_clip = ioq3_qcommon::cm_load::ClipMap {
+        entity_string: concat!(
+            "{ \"classname\" \"worldspawn\" }\n",
+            "{ \"classname\" \"info_player_deathmatch\" \"origin\" \"0 0 24\" }\n",
+            "{ \"classname\" \"item_quad\" \"origin\" \"0 0 24\" }\n",
+        )
+        .to_owned(),
+        ..ioq3_qcommon::cm_load::ClipMap::default()
+    };
+    let mut quad_game = NativeGameBackend::from_clip_map(quad_clip, NativeGameConfig::default());
+    let _ = must_ok(
+        quad_game.client_connect(
+            0,
+            "\\name\\QuadPicker\\team\\free",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect quad picker",
+    );
+    let _ = quad_game.client_begin(0);
+    // Powerups authentically delay initial spawn by 45..60s (`FinishSpawningItem`).
+    let _ = quad_game.run_frame(65_000);
+    let _ = quad_game.client_think(
+        0,
+        UserCmd {
+            server_time: 65_050,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    let _ = quad_game.run_frame(65_050);
+
+    let quad_snap = quad_game.snapshot_entities();
+    let global_pickups: Vec<_> = quad_snap
+        .iter()
+        .filter(|e| e.state.e_type == ET_EVENTS + EV_GLOBAL_ITEM_PICKUP)
+        .collect();
+    assert_eq!(
+        global_pickups.len(),
+        1,
+        "picking up item_quad must emit exactly one EV_GLOBAL_ITEM_PICKUP temp entity"
+    );
+    assert_eq!(
+        global_pickups[0].sv_flags & SVF_BROADCAST,
+        SVF_BROADCAST,
+        "item_quad EV_GLOBAL_ITEM_PICKUP must be SVF_BROADCAST"
+    );
+    assert_eq!(
+        global_pickups[0].state.event_parm, 28,
+        "item_quad EV_GLOBAL_ITEM_PICKUP event_parm must be bg_itemlist index 28"
+    );
+    assert_eq!(global_pickups[0].state.client_num, 0);
+}
+
+#[test]
+fn mg_kill_animates_death_and_quad_shotgun_gibs_across_pellets() {
+    use ioq3_game::bg_public::{
+        ANIM_TOGGLEBIT, ET_INVISIBLE, EV_DEATH1, EV_DEATH2, EV_DEATH3, EV_GIB_PLAYER, GIB_HEALTH,
+        PM_DEAD, PW_QUAD, STAT_WEAPONS, WP_SHOTGUN,
+    };
+
+    // Non-gib kill must set authentic BOTH_DEATH1/2/3 animation + EV_DEATH1/2/3 (never
+    // freezing in standing pose), and a point-blank Quad Shotgun blast must gib the target
+    // across its pellets even after health crosses 0.
+    let mut combat = NativeGameBackend::from_clip_map(
+        ioq3_qcommon::cm_load::ClipMap::default(),
+        NativeGameConfig::default(),
+    );
+    for (slot, name) in [(0, "Attacker"), (1, "MgVictim"), (2, "QuadVictim")] {
+        let _ = must_ok(
+            combat.client_connect(
+                slot,
+                &format!("\\name\\{name}\\team\\free"),
+                ConnectTiming::FirstTime,
+                ClientType::Human,
+            ),
+            "connect combatant",
+        );
+        let _ = combat.client_begin(slot);
+    }
+    if let Some(ps) = combat.player_state_mut(0) {
+        ps.origin = [0.0, 0.0, 24.0];
+        ps.viewangles = [0.0, 0.0, 0.0];
+        ps.weapon = i32::try_from(WP_MACHINEGUN).unwrap_or(2);
+        ps.ammo[WP_MACHINEGUN] = 100;
+        ps.ammo[WP_SHOTGUN] = 20;
+        ps.stats[STAT_WEAPONS] |= 1_i32 << WP_SHOTGUN;
+    }
+    if let Some(ps) = combat.player_state_mut(1) {
+        ps.origin = [80.0, 0.0, 24.0];
+        ps.stats[STAT_HEALTH] = 5;
+        ps.stats[STAT_ARMOR] = 0;
+    }
+    if let Some(ps) = combat.player_state_mut(2) {
+        ps.origin = [-400.0, 0.0, 24.0];
+        ps.stats[STAT_HEALTH] = 100;
+        ps.stats[STAT_ARMOR] = 0;
+    }
+
+    let _ = combat.run_frame(50);
+    let _ = combat.client_think(
+        0,
+        UserCmd {
+            server_time: 100,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+    let _ = combat.run_frame(100);
+
+    let mg_victim = must_some(combat.player_state(1), "mg victim ps");
+    assert_eq!(mg_victim.pm_type, PM_DEAD);
+    let death_anim = mg_victim.legs_anim & !ANIM_TOGGLEBIT;
+    assert!(matches!(death_anim, 0 | 2 | 4));
+    assert_eq!(mg_victim.torso_anim & !ANIM_TOGGLEBIT, death_anim);
+    assert!(
+        mg_victim
+            .events
+            .iter()
+            .any(|&ev| matches!(ev & !0x300, EV_DEATH1 | EV_DEATH2 | EV_DEATH3))
+    );
+
+    // Now arm attacker with Quad Damage + Shotgun facing slot 2 (100 HP) at point blank (+X).
+    if let Some(ps) = combat.player_state_mut(0) {
+        ps.origin = [0.0, 0.0, 24.0];
+        ps.velocity = [0.0; 3];
+        ps.viewangles = [0.0, 0.0, 0.0];
+        ps.weapon = i32::try_from(WP_SHOTGUN).unwrap_or(3);
+        ps.weaponstate = 0; // WEAPON_READY
+        ps.weapon_time = 0;
+        ps.powerups[PW_QUAD] = 30_000;
+    }
+    if let Some(ps) = combat.player_state_mut(2) {
+        ps.origin = [64.0, 0.0, 24.0];
+        ps.velocity = [0.0; 3];
+    }
+    let _ = combat.client_think(
+        0,
+        UserCmd {
+            server_time: 200,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_SHOTGUN).unwrap_or(3),
+            ..UserCmd::default()
+        },
+    );
+    let _ = combat.run_frame(200);
+
+    let quad_victim = must_some(combat.player_state(2), "quad victim ps");
+    assert!(
+        quad_victim.stats[STAT_HEALTH] <= GIB_HEALTH,
+        "Quad Shotgun must apply pellets past 0 HP to <= -40, got {}",
+        quad_victim.stats[STAT_HEALTH]
+    );
+    let snap = combat.snapshot_entities();
+    assert!(
+        snap.iter()
+            .any(|e| e.state.e_type == ET_EVENTS + EV_GIB_PLAYER && e.state.client_num == 2)
+    );
+    let gibbed_ent = must_some(snap.iter().find(|e| e.number == 2), "victim 2 entity");
+    assert_eq!(gibbed_ent.state.e_type, ET_INVISIBLE);
 }

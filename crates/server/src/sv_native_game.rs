@@ -15,26 +15,26 @@ use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
 };
 use ioq3_game::bg_misc::{
-    BG_NUM_ITEMS, TR_INTERPOLATE, TR_SINE, TR_STATIONARY, bg_itemlist, bg_player_touches_item,
-    delta, item_index,
+    BG_NUM_ITEMS, TR_INTERPOLATE, TR_SINE, TR_STATIONARY, bg_add_predictable_event_to_playerstate,
+    bg_itemlist, bg_player_touches_item, delta, item_index,
 };
 use ioq3_game::bg_pmove::{
     BUTTON_ATTACK, BUTTON_USE_HOLDABLE, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove,
 };
 use ioq3_game::bg_public::{
-    CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
-    EF_NODRAW, ET_EVENTS, ET_INVISIBLE, ET_ITEM, ET_MOVER, ET_PLAYER, ET_PORTAL,
-    ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM,
-    EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE, EV_MISSILE_HIT, EV_MISSILE_MISS,
-    EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC, GIB_HEALTH, HI_MEDKIT, IT_AMMO,
-    IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID,
-    MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES, PERS_DEFEND_COUNT,
-    PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS, PERS_IMPRESSIVE_COUNT, PERS_KILLED,
-    PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED,
-    PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove,
-    STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET,
-    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
-    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    ANIM_TOGGLEBIT, CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEAD_HEIGHT,
+    DEFAULT_GRAVITY, EF_DEAD, EF_NODRAW, ET_EVENTS, ET_INVISIBLE, ET_ITEM, ET_MOVER, ET_PLAYER,
+    ET_PORTAL, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_DEATH1,
+    EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE, EV_MISSILE_HIT,
+    EV_MISSILE_MISS, EV_POWERUP_REGEN, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC,
+    GIB_HEALTH, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON,
+    MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
+    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
+    PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
+    PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS,
+    PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG,
+    WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN,
+    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
@@ -59,7 +59,8 @@ use ioq3_game::g_combat::{
     can_damage, compute_damage, radius_damage_points,
 };
 use ioq3_game::g_items::{
-    ItemRules, PickupPredictMode, finish_spawning_item, item_for_entity, respawn_item, touch_item,
+    GlobalPickupBroadcast, ItemRules, PickupPredictMode, finish_spawning_item, item_for_entity,
+    respawn_item, touch_item,
 };
 use ioq3_game::g_main::{
     DEFAULT_CAPTURE_LIMIT, DEFAULT_FRAG_LIMIT, ExitDecision, ExitReason, GameType, MatchLimits,
@@ -144,8 +145,8 @@ use crate::sv_main::{
     is_oob_packet, parse_oob_packet, sv_netchan_encode,
 };
 use crate::sv_snapshot::{
-    ClientSnapshot, SNAPFLAG_NOT_ACTIVE, SNAPFLAG_RATE_DELAYED, SNAPFLAG_SERVERCOUNT, SVF_PORTAL,
-    build_client_snapshot, write_snapshot_to_msg,
+    ClientSnapshot, SNAPFLAG_NOT_ACTIVE, SNAPFLAG_RATE_DELAYED, SNAPFLAG_SERVERCOUNT,
+    SVF_BROADCAST, SVF_PORTAL, build_client_snapshot, write_snapshot_to_msg,
 };
 use crate::sv_world::SOLID_BMODEL;
 
@@ -558,7 +559,14 @@ struct ActiveMissile {
 struct NativeTempEvent {
     entity_num: usize,
     created_at_ms: i32,
+    sv_flags: i32,
     state: EntityState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColliderScope {
+    LivingOnly,
+    LivingAndIntactCorpses,
 }
 
 struct MissileDetonation {
@@ -839,6 +847,8 @@ struct NativeClient {
     cached_event: i32,
     cached_event_parm: i32,
     enter_time_ms: i32,
+    time_residual_ms: i32,
+    last_timer_ms: i32,
     respawn_at_ms: Option<i32>,
     respawn_input: RespawnInputState,
     corpse: CorpseState,
@@ -956,6 +966,7 @@ pub struct NativeGameBackend {
     missiles: Vec<ActiveMissile>,
     temp_events: Vec<NativeTempEvent>,
     next_temp_event_slot: usize,
+    next_death_anim: i32,
     level_time_ms: i32,
     level_start_time_ms: i32,
     force_respawn_secs: i32,
@@ -1071,6 +1082,7 @@ impl NativeGameBackend {
             missiles: Vec::new(),
             temp_events: Vec::new(),
             next_temp_event_slot: TEMP_EVENT_SLOT_START,
+            next_death_anim: 0,
             level_time_ms: 0,
             level_start_time_ms: 0,
             force_respawn_secs: DEFAULT_FORCE_RESPAWN_SECS,
@@ -1338,6 +1350,8 @@ impl NativeGameBackend {
                 client.cached_event = 0;
                 client.cached_event_parm = 0;
                 client.enter_time_ms = new_level_time_ms;
+                client.time_residual_ms = 0;
+                client.last_timer_ms = new_level_time_ms;
                 client.respawn_at_ms = None;
                 client.respawn_input = RespawnInputState::WaitingForPress;
                 client.corpse = CorpseState::Intact;
@@ -1642,18 +1656,24 @@ impl NativeGameBackend {
             .collect()
     }
 
-    fn build_player_colliders(&self) -> Vec<PlayerCollider> {
+    fn build_player_colliders(&self, scope: ColliderScope) -> Vec<PlayerCollider> {
         let mut colliders = Vec::new();
         for client in self.slots.iter().flatten() {
-            if !client.in_world
-                || client.team == Team::Spectator
-                || client.ps.stats[STAT_HEALTH] <= 0
-                || client.ps.pm_type != PM_NORMAL
-            {
+            if !client.in_world || client.team == Team::Spectator {
                 continue;
             }
+            let is_living = client.ps.stats[STAT_HEALTH] > 0 && client.ps.pm_type == PM_NORMAL;
+            let is_intact_corpse =
+                client.ps.stats[STAT_HEALTH] <= 0 && client.corpse == CorpseState::Intact;
+            let local_maxs = if is_living {
+                PLAYER_MAXS
+            } else if scope == ColliderScope::LivingAndIntactCorpses && is_intact_corpse {
+                [PLAYER_MAXS[0], PLAYER_MAXS[1], DEAD_HEIGHT]
+            } else {
+                continue;
+            };
             let mins = vector_add(&client.ps.origin, &PLAYER_MINS);
-            let maxs = vector_add(&client.ps.origin, &PLAYER_MAXS);
+            let maxs = vector_add(&client.ps.origin, &local_maxs);
             let center = [
                 f32::midpoint(mins[0], maxs[0]),
                 f32::midpoint(mins[1], maxs[1]),
@@ -1773,7 +1793,7 @@ impl NativeGameBackend {
         let pmove_fixed = self.pmove_fixed;
         let pmove_msec = self.pmove_msec.clamp(8, 33);
 
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingOnly);
         let gauntlet_hit = self.check_gauntlet_target_in_range(slot, &colliders);
 
         let (old_event_seq, ps_after, watertype, waterlevel) = {
@@ -2143,6 +2163,7 @@ impl NativeGameBackend {
             return;
         }
 
+        let mut pending_global_pickups: Vec<([f32; 3], GlobalPickupBroadcast)> = Vec::new();
         for item in &mut self.items {
             if !item.inuse || (item.s.e_flags & EF_NODRAW) != 0 {
                 continue;
@@ -2156,6 +2177,7 @@ impl NativeGameBackend {
                 continue;
             }
 
+            let item_origin = item.s.origin;
             let mut prng = self.prng_seed;
             let picked = if let Some(Some(client)) = self.slots.get_mut(slot) {
                 touch_item(
@@ -2177,6 +2199,35 @@ impl NativeGameBackend {
                     client_num: slot,
                     classname: outcome.classname.to_owned(),
                 });
+                if outcome.global_broadcast != GlobalPickupBroadcast::None {
+                    pending_global_pickups.push((item_origin, outcome.global_broadcast));
+                }
+            }
+        }
+
+        let picker_i32 = i32::try_from(slot).unwrap_or(0);
+        for (origin, global_broadcast) in pending_global_pickups {
+            match global_broadcast {
+                GlobalPickupBroadcast::None => {}
+                GlobalPickupBroadcast::AllClients {
+                    event, event_parm, ..
+                } => {
+                    self.emit_temp_event_with_flags(origin, event, SVF_BROADCAST, |state| {
+                        state.event_parm = event_parm;
+                        state.client_num = picker_i32;
+                    });
+                }
+                GlobalPickupBroadcast::SingleClient {
+                    event,
+                    event_parm,
+                    client_num,
+                    ..
+                } => {
+                    self.emit_temp_event_with_flags(origin, event, 0, |state| {
+                        state.event_parm = event_parm;
+                        state.client_num = client_num;
+                    });
+                }
             }
         }
     }
@@ -2364,7 +2415,7 @@ impl NativeGameBackend {
     }
 
     fn fire_gauntlet_attack(&mut self, ctx: ShotContext, effects: &mut NativeGameSideEffects) {
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let end = vector_ma(&ctx.muzzle, GAUNTLET_DISTANCE, &ctx.forward);
         let mut host =
             NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
@@ -2400,6 +2451,16 @@ impl NativeGameBackend {
         event_id: i32,
         configure: impl FnOnce(&mut EntityState),
     ) {
+        self.emit_temp_event_with_flags(origin, event_id, 0, configure);
+    }
+
+    fn emit_temp_event_with_flags(
+        &mut self,
+        origin: [f32; 3],
+        event_id: i32,
+        sv_flags: i32,
+        configure: impl FnOnce(&mut EntityState),
+    ) {
         let entity_num = self.next_temp_event_slot;
         self.next_temp_event_slot += 1;
         if self.next_temp_event_slot >= TEMP_EVENT_SLOT_END {
@@ -2423,6 +2484,7 @@ impl NativeGameBackend {
         self.temp_events.push(NativeTempEvent {
             entity_num,
             created_at_ms: self.level_time_ms,
+            sv_flags,
             state,
         });
     }
@@ -2461,7 +2523,7 @@ impl NativeGameBackend {
                 mins: [0.0; 3],
                 maxs: [0.0; 3],
                 contents: 0,
-                sv_flags: 0,
+                sv_flags: temp.sv_flags,
             });
         }
     }
@@ -2484,7 +2546,7 @@ impl NativeGameBackend {
             r,
             u,
         );
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let mut host =
             NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
         let (tr, hit_ent) = host.trace(
@@ -2551,7 +2613,7 @@ impl NativeGameBackend {
         });
 
         let endpoints = shotgun_pattern(muzzle, origin2, seed);
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let mut hits = Vec::new();
         {
             let mut host =
@@ -2585,7 +2647,7 @@ impl NativeGameBackend {
     }
 
     fn fire_lightning_attack(&mut self, ctx: ShotContext, effects: &mut NativeGameSideEffects) {
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let hit_ent = {
             let mut host =
                 NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
@@ -2612,7 +2674,7 @@ impl NativeGameBackend {
     }
 
     fn fire_railgun_attack(&mut self, ctx: ShotContext, effects: &mut NativeGameSideEffects) {
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let rail = {
             let mut host =
                 NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
@@ -2705,7 +2767,7 @@ impl NativeGameBackend {
         let victim_cl = self.slots.get(victim)?.as_ref()?;
         if !victim_cl.in_world
             || victim_cl.team == Team::Spectator
-            || victim_cl.ps.stats[STAT_HEALTH] <= 0
+            || (victim_cl.ps.stats[STAT_HEALTH] <= 0 && victim_cl.corpse == CorpseState::Gibbed)
         {
             return None;
         }
@@ -2846,6 +2908,7 @@ impl NativeGameBackend {
             if kill_transition == KillTransition::Killed {
                 victim.ps.pm_type = PM_DEAD;
                 victim.ps.e_flags |= EF_DEAD;
+                victim.ps.weapon = i32::try_from(WP_NONE).unwrap_or(0);
                 victim.deaths = victim.deaths.saturating_add(1);
                 victim.ps.persistant[PERS_KILLED] = victim.deaths;
                 victim.respawn_at_ms =
@@ -2861,6 +2924,25 @@ impl NativeGameBackend {
                         victim.ps.powerups[pw] = 0;
                     }
                     dropped_flag = Some((carried, victim.ps.origin));
+                }
+                victim.ps.powerups = [0; MAX_POWERUPS];
+                if victim.ps.stats[STAT_HEALTH] > GIB_HEALTH {
+                    let variant = self.next_death_anim.rem_euclid(3);
+                    self.next_death_anim = (variant + 1) % 3;
+                    let death_anim = variant * 2;
+                    let legs_toggle = (victim.ps.legs_anim & ANIM_TOGGLEBIT) ^ ANIM_TOGGLEBIT;
+                    let torso_toggle = (victim.ps.torso_anim & ANIM_TOGGLEBIT) ^ ANIM_TOGGLEBIT;
+                    victim.ps.legs_anim = legs_toggle | death_anim;
+                    victim.ps.torso_anim = torso_toggle | death_anim;
+                    let killer_i32 = req
+                        .attacker
+                        .and_then(|idx| i32::try_from(idx).ok())
+                        .unwrap_or(ENTITYNUM_WORLD);
+                    bg_add_predictable_event_to_playerstate(
+                        EV_DEATH1 + variant,
+                        killer_i32,
+                        &mut victim.ps,
+                    );
                 }
             }
             if victim.ps.stats[STAT_HEALTH] <= GIB_HEALTH && victim.corpse == CorpseState::Intact {
@@ -3006,7 +3088,7 @@ impl NativeGameBackend {
         let weapon = usize::try_from(spec.weapon).unwrap_or(WP_NONE);
         let base_damage = i32_to_f32(spec.splash_damage.saturating_mul(quad_mult));
         let radius = i32_to_f32(spec.splash_radius);
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let mut pending = Vec::new();
 
         for client in self.slots.iter().flatten() {
@@ -3059,7 +3141,7 @@ impl NativeGameBackend {
         if self.missiles.is_empty() {
             return;
         }
-        let colliders = self.build_player_colliders();
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
         let mut surviving = Vec::with_capacity(self.missiles.len());
         let mut bounced_positions = Vec::new();
         let mut impacts = Vec::new();
@@ -3228,6 +3310,8 @@ impl NativeGameBackend {
                 self.build_spawn_player_state(slot, &userinfo, team, &spot, Some(&prev_ps));
             if let Some(Some(client)) = self.slots.get_mut(slot) {
                 client.ps = new_ps;
+                client.time_residual_ms = 0;
+                client.last_timer_ms = self.level_time_ms;
                 client.respawn_at_ms = None;
                 client.respawn_input = RespawnInputState::WaitingForPress;
                 client.corpse = CorpseState::Intact;
@@ -3261,6 +3345,70 @@ impl NativeGameBackend {
                 .check_dropped_flag_timeouts(self.level_time_ms);
             if !returned.is_empty() {
                 effects.set_cs(CS_FLAGSTATUS, self.team_game.flag_status_configstring());
+            }
+        }
+    }
+
+    /// Authentic Q3A `ClientTimerActions` (`code/game/g_active.c:403-466`).
+    ///
+    /// Runs once per accumulated second on each living non-spectator player:
+    /// - When `PW_REGEN` is active, ticks health up (`+15` capped at `110%` of
+    ///   `max_health` when below `max_health`, or `+5` capped at `200%` of
+    ///   `max_health` when at/above `max_health`) and emits `EV_POWERUP_REGEN`.
+    /// - Otherwise, decays overstacked health above `STAT_MAX_HEALTH` by `-1`
+    ///   per second back down to `STAT_MAX_HEALTH` (`100`).
+    /// - Always decays overstacked armor above `STAT_MAX_HEALTH` by `-1` per
+    ///   second back down to `STAT_MAX_HEALTH` (`100`).
+    fn step_client_timer_actions(&mut self) {
+        let now_ms = self.level_time_ms;
+        for client in self.slots.iter_mut().flatten() {
+            let msec = now_ms.saturating_sub(client.last_timer_ms);
+            client.last_timer_ms = now_ms;
+            if msec <= 0 {
+                continue;
+            }
+            if !client.in_world
+                || client.team == Team::Spectator
+                || client.ps.pm_type != PM_NORMAL
+                || client.ps.stats[STAT_HEALTH] <= 0
+            {
+                client.time_residual_ms = 0;
+                continue;
+            }
+
+            client.time_residual_ms = client.time_residual_ms.saturating_add(msec);
+            while client.time_residual_ms >= 1_000 {
+                client.time_residual_ms -= 1_000;
+
+                let max_health = client.ps.stats[STAT_MAX_HEALTH].max(1);
+                let has_regen = client.ps.powerups.get(PW_REGEN).copied().unwrap_or(0) > now_ms;
+
+                if has_regen {
+                    let health = client.ps.stats[STAT_HEALTH];
+                    if health < max_health {
+                        let cap = (max_health.saturating_mul(11)) / 10;
+                        client.ps.stats[STAT_HEALTH] = health.saturating_add(15).min(cap);
+                        bg_add_predictable_event_to_playerstate(
+                            EV_POWERUP_REGEN,
+                            0,
+                            &mut client.ps,
+                        );
+                    } else if health < max_health.saturating_mul(2) {
+                        let cap = max_health.saturating_mul(2);
+                        client.ps.stats[STAT_HEALTH] = health.saturating_add(5).min(cap);
+                        bg_add_predictable_event_to_playerstate(
+                            EV_POWERUP_REGEN,
+                            0,
+                            &mut client.ps,
+                        );
+                    }
+                } else if client.ps.stats[STAT_HEALTH] > max_health {
+                    client.ps.stats[STAT_HEALTH] -= 1;
+                }
+
+                if client.ps.stats[STAT_ARMOR] > max_health {
+                    client.ps.stats[STAT_ARMOR] -= 1;
+                }
             }
         }
     }
@@ -3908,6 +4056,8 @@ impl NativeGameBackend {
                     client.team = new_team;
                     client.ps = new_ps;
                     client.switch_team_time_ms = self.level_time_ms.saturating_add(5_000);
+                    client.time_residual_ms = 0;
+                    client.last_timer_ms = self.level_time_ms;
                     client.respawn_at_ms = None;
                     client.corpse = CorpseState::Intact;
                     client.cheat_flags.clear_godmode();
@@ -4101,6 +4251,8 @@ impl ServerGameBackend for NativeGameBackend {
             cached_event: 0,
             cached_event_parm: 0,
             enter_time_ms: self.level_time_ms,
+            time_residual_ms: 0,
+            last_timer_ms: self.level_time_ms,
             respawn_at_ms: None,
             respawn_input: RespawnInputState::WaitingForPress,
             corpse: CorpseState::Intact,
@@ -4145,6 +4297,8 @@ impl ServerGameBackend for NativeGameBackend {
             client.in_world = true;
             client.ps = ps;
             client.enter_time_ms = self.level_time_ms;
+            client.time_residual_ms = 0;
+            client.last_timer_ms = self.level_time_ms;
             client.prev_origin = spot.origin;
             client.respawn_at_ms = None;
             client.corpse = CorpseState::Intact;
@@ -4330,6 +4484,7 @@ impl ServerGameBackend for NativeGameBackend {
 
         self.respawn_ready_players(&mut effects);
         self.expire_powerups_and_flags(&mut effects);
+        self.step_client_timer_actions();
         self.respawn_ready_items();
         self.step_movers();
         self.step_ai_bots(&mut effects);
@@ -6205,7 +6360,7 @@ impl NativeLocalServer {
         self.seed_cvar("gamename", "Quake3Arena", CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("protocol", &protocol_str, CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("timelimit", &time_str, CVAR_SERVERINFO);
-        self.seed_cvar("version", "ioq3 1.36 rust", CVAR_SERVERINFO | CVAR_ROM);
+        self.seed_cvar("version", "ioquake3-rs 1.36", CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("g_gametype", &gametype_str, CVAR_SERVERINFO | CVAR_LATCH);
         self.seed_cvar("mapname", &map_name, CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("sv_hostname", &hostname, CVAR_SERVERINFO | CVAR_ARCHIVE);

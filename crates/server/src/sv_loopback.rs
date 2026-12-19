@@ -3070,7 +3070,7 @@ fn seed_direct_cvars(direct: &mut DirectServerState, config: &LocalServerConfig,
     direct.seed_cvar("gamename", "Quake3Arena", CVAR_SERVERINFO | CVAR_ROM);
     direct.seed_cvar("protocol", &protocol_str, CVAR_SERVERINFO | CVAR_ROM);
     direct.seed_cvar("timelimit", "0", CVAR_SERVERINFO);
-    direct.seed_cvar("version", "ioq3 1.36 rust", CVAR_SERVERINFO | CVAR_ROM);
+    direct.seed_cvar("version", "ioquake3-rs 1.36", CVAR_SERVERINFO | CVAR_ROM);
     direct.seed_cvar("g_gametype", &gametype_str, CVAR_SERVERINFO | CVAR_LATCH);
     direct.seed_cvar("sv_keywords", "", CVAR_SERVERINFO);
     direct.seed_cvar("mapname", &config.map_name, CVAR_SERVERINFO | CVAR_ROM);
