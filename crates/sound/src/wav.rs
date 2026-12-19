@@ -5,6 +5,14 @@ use std::fmt;
 /// PCM format tag in RIFF WAVE headers (`WAVE_FORMAT_PCM`).
 pub const WAV_FORMAT_PCM: u16 = 1;
 
+/// Extensible WAVE format tag (`WAVE_FORMAT_EXTENSIBLE`).
+const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// `KSDATAFORMAT_SUBTYPE_PCM` GUID for `WAVE_FORMAT_EXTENSIBLE` PCM streams.
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
 /// Metadata extracted from a RIFF WAVE file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WavInfo {
@@ -160,10 +168,14 @@ pub fn parse_wav(bytes: &[u8]) -> Result<(WavInfo, Vec<i16>), SoundError> {
         return Err(SoundError::InvalidFmtChunk);
     }
 
-    let format = read_u16_le(bytes, fmt_offset)?;
-    if format != WAV_FORMAT_PCM {
-        return Err(SoundError::UnsupportedFormat(format));
+    let raw_format = read_u16_le(bytes, fmt_offset)?;
+    let is_extensible_pcm = raw_format == WAV_FORMAT_EXTENSIBLE
+        && fmt_len >= 40
+        && bytes.get(fmt_offset + 24..fmt_offset + 40) == Some(KSDATAFORMAT_SUBTYPE_PCM.as_slice());
+    if raw_format != WAV_FORMAT_PCM && !is_extensible_pcm {
+        return Err(SoundError::UnsupportedFormat(raw_format));
     }
+    let format = WAV_FORMAT_PCM;
 
     let channels = read_u16_le(bytes, fmt_offset + 2)?;
     if channels != 1 && channels != 2 {
@@ -181,15 +193,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<(WavInfo, Vec<i16>), SoundError> {
     }
     let width = bits / 8;
 
-    let padded_fmt_len = fmt_len
-        .checked_add(1)
-        .map(|v| v & !1)
-        .ok_or(SoundError::InvalidChunkLength)?;
-    let after_fmt = fmt_offset
-        .checked_add(padded_fmt_len)
-        .ok_or(SoundError::InvalidChunkLength)?;
-
-    let Some((data_offset, data_size)) = find_riff_chunk(bytes, after_fmt, *b"data")? else {
+    let Some((data_offset, data_size)) = find_riff_chunk(bytes, 12, *b"data")? else {
         return Err(SoundError::MissingDataChunk);
     };
 

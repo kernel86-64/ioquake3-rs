@@ -8,6 +8,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 
 use ioq3_qcommon::pak::PakSet;
 use ioq3_sound::codec_stream::resolve_codec_candidates;
@@ -15,9 +16,9 @@ use ioq3_sound::dma::{
     DEFAULT_SAMPLE_RATE, DEFAULT_SFX_HANDLE, ENTITYNUM_WORLD, LoopClearMode, SfxHandle,
     SoundChannelKind, SoundSystem, WaterState,
 };
-use ioq3_sound::music::MusicTrackPlayer;
 #[cfg(test)]
-use ioq3_sound::music::{DEFAULT_MUSIC_VOLUME, MusicPhase};
+use ioq3_sound::music::DEFAULT_MUSIC_VOLUME;
+use ioq3_sound::music::{MusicPhase, MusicTrackPlayer};
 #[cfg(test)]
 use ioq3_sound::wav::SoundError;
 
@@ -479,6 +480,7 @@ pub(crate) enum WeaponLoopActivity {
 pub(crate) struct ClientAudio {
     sound: SoundSystem,
     music: MusicTrackPlayer,
+    active_music_spec: Option<(String, String)>,
     effects: SoundEffects,
     device: Option<SdlAudioDevice>,
     mg_rotator: MachinegunSoundRotator,
@@ -505,6 +507,7 @@ impl ClientAudio {
         Self {
             sound,
             music: MusicTrackPlayer::new(),
+            active_music_spec: None,
             effects,
             device,
             mg_rotator: MachinegunSoundRotator::default(),
@@ -529,6 +532,7 @@ impl ClientAudio {
         Self {
             sound,
             music: MusicTrackPlayer::new(),
+            active_music_spec: None,
             effects,
             device: None,
             mg_rotator: MachinegunSoundRotator::default(),
@@ -537,6 +541,48 @@ impl ClientAudio {
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
         }
+    }
+
+    /// Restart the audio device and software mixer cleanly (`snd_restart`), closing
+    /// the previous SDL2 device before reopening so exclusive audio backends do not
+    /// fail, preserving `s_volume` / `s_musicvolume`, and resuming any active music track.
+    pub(crate) fn restart(&mut self, paks: &PakSet) -> Result<(), String> {
+        let prev_vol = self.sound.volume();
+        let prev_music_vol = self.music.volume();
+        let prev_music = self.active_music_spec.clone();
+        let reopen_device = self.device.is_some();
+
+        self.stop_all();
+        // Close existing SDL2 playback device BEFORE opening a replacement.
+        self.device = None;
+
+        let device = if reopen_device {
+            SdlAudioDevice::open_default()
+        } else {
+            None
+        };
+        let sample_rate = device
+            .as_ref()
+            .map_or(OUTPUT_SAMPLE_RATE, |dev| dev.sample_rate);
+        let mut sound = SoundSystem::with_sample_rate(sample_rate);
+        sound.set_double_start_window_ms(DOUBLE_START_WINDOW_MS);
+        sound.set_volume(prev_vol);
+        let effects = SoundEffects::load_from_paks(&mut sound, paks);
+
+        self.sound = sound;
+        self.music = MusicTrackPlayer::new();
+        self.music.set_volume(prev_music_vol);
+        self.active_music_spec = None;
+        self.effects = effects;
+        self.device = device;
+        self.lightning_firing = false;
+        self.last_mixed.clear();
+        self.pcm_bytes.clear();
+
+        if let Some((intro, loop_track)) = prev_music {
+            self.start_background_track(paks, &intro, &loop_track)?;
+        }
+        Ok(())
     }
 
     /// Return `true` when an SDL2 audio playback device is open.
@@ -559,6 +605,12 @@ impl ClientAudio {
     #[cfg(test)]
     pub(crate) fn last_mixed_pcm(&self) -> &[i16] {
         &self.last_mixed
+    }
+
+    /// Little-endian stereo `i16` PCM byte buffer most recently queued to SDL2.
+    #[cfg(test)]
+    pub(crate) fn last_queued_pcm_bytes(&self) -> &[u8] {
+        &self.pcm_bytes
     }
 
     /// Play a full-volume local (non-spatialized) sound effect.
@@ -792,9 +844,15 @@ impl ClientAudio {
     }
 
     /// Return the current background music playback phase.
-    #[cfg(test)]
     pub(crate) fn music_phase(&self) -> MusicPhase {
         self.music.phase()
+    }
+
+    /// Return the active `(intro, loop_track)` background track paths, if any.
+    pub(crate) fn active_music_track(&self) -> Option<(&str, &str)> {
+        self.active_music_spec
+            .as_ref()
+            .map(|(intro, lp)| (intro.as_str(), lp.as_str()))
     }
 
     /// Start streaming a `(intro, loop_track)` background music pair from `paks`
@@ -802,8 +860,10 @@ impl ClientAudio {
     ///
     /// - Empty `intro` stops any active background music track.
     /// - Empty `loop_track` (or one matching `intro`) loops `intro` indefinitely.
-    /// - Backslashes are normalized to `/` and extension-less names (such as
-    ///   `"music/win"`) automatically probe `.wav` via [`resolve_codec_candidates`].
+    /// - Backslashes are normalized to `/`, leading `/` is stripped, and extension-less
+    ///   names (such as `"music/win"`) automatically probe `.wav` via [`resolve_codec_candidates`].
+    /// - Searches loose files in `<basedir>/`, `<basedir>/baseq3/`, `<basedir>/../`,
+    ///   `./baseq3/`, `./`, and `.pk3` archives (case-insensitively).
     ///
     /// Returns `Err(warning)` when a requested music file cannot be opened or decoded.
     pub(crate) fn start_background_track(
@@ -811,6 +871,19 @@ impl ClientAudio {
         paks: &PakSet,
         intro: &str,
         loop_track: &str,
+    ) -> Result<(), String> {
+        let extra_roots = default_music_search_roots(paks);
+        self.start_background_track_with_roots(paks, intro, loop_track, &extra_roots)
+    }
+
+    /// Internal/testable variant of [`Self::start_background_track`] accepting explicit
+    /// loose-file search roots alongside `paks`.
+    pub(crate) fn start_background_track_with_roots(
+        &mut self,
+        paks: &PakSet,
+        intro: &str,
+        loop_track: &str,
+        extra_roots: &[PathBuf],
     ) -> Result<(), String> {
         let intro = intro.trim();
         let loop_track = loop_track.trim();
@@ -822,23 +895,32 @@ impl ClientAudio {
         // Mirror `S_OpenBackgroundStream`: stop any previous stream before opening the new one.
         self.stop_background_track();
 
-        let Some(intro_bytes) = read_music_wav_from_paks(paks, intro) else {
-            return Err(format!("WARNING: couldn't open music file {intro}"));
+        let Some(intro_bytes) = read_music_wav_with_search_roots(paks, intro, extra_roots) else {
+            return Err(missing_music_diagnostic(paks, intro, extra_roots));
         };
 
         let mut loop_warning: Option<String> = None;
         let loop_bytes = if loop_track.is_empty() || same_music_path(intro, loop_track) {
             None
-        } else if let Some(bytes) = read_music_wav_from_paks(paks, loop_track) {
+        } else if let Some(bytes) = read_music_wav_with_search_roots(paks, loop_track, extra_roots)
+        {
             Some(bytes)
         } else {
-            loop_warning = Some(format!("WARNING: couldn't open music file {loop_track}"));
+            loop_warning = Some(missing_music_diagnostic(paks, loop_track, extra_roots));
             None
         };
 
         self.music
             .start_from_wav_bytes(&intro_bytes, loop_bytes.as_deref())
             .map_err(|err| format!("WARNING: couldn't decode music file {intro}: {err}"))?;
+        self.active_music_spec = Some((
+            normalize_music_path(intro),
+            if loop_bytes.is_some() {
+                normalize_music_path(loop_track)
+            } else {
+                String::new()
+            },
+        ));
 
         if let Some(warning) = loop_warning {
             return Err(warning);
@@ -859,6 +941,7 @@ impl ClientAudio {
     /// Stop background music playback and release track buffers (`S_StopBackgroundTrack`).
     pub(crate) fn stop_background_track(&mut self) {
         self.music.stop();
+        self.active_music_spec = None;
     }
 
     /// Stop all playing sounds (including background music) and clear any audio queued in SDL2
@@ -866,6 +949,7 @@ impl ClientAudio {
     pub(crate) fn stop_all(&mut self) {
         self.lightning_firing = false;
         self.music.stop();
+        self.active_music_spec = None;
         self.sound.stop_all_sounds();
         if let Some(dev) = self.device.as_ref() {
             dev.clear_queued();
@@ -1050,13 +1134,11 @@ impl MapSpeakerAudio {
     }
 
     /// Number of registered continuous `LOOPED_ON` speakers.
-    #[cfg(test)]
     pub(crate) fn looped_count(&self) -> usize {
         self.looped.len()
     }
 
     /// Number of registered periodic (`wait > 0`) speakers.
-    #[cfg(test)]
     pub(crate) fn periodic_count(&self) -> usize {
         self.periodic.len()
     }
@@ -1102,7 +1184,10 @@ fn register_from_pak(sound: &mut SoundSystem, paks: &PakSet, path: &str) -> SfxH
 }
 
 fn normalize_music_path(path: &str) -> String {
-    path.trim().replace('\\', "/")
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_owned()
 }
 
 fn same_music_path(a: &str, b: &str) -> bool {
@@ -1111,14 +1196,149 @@ fn same_music_path(a: &str, b: &str) -> bool {
     norm_a.eq_ignore_ascii_case(&norm_b)
 }
 
-fn read_music_wav_from_paks(paks: &PakSet, path: &str) -> Option<Vec<u8>> {
+/// Resolve a relative asset path under `root` case-insensitively while rejecting
+/// path traversal (`..`), empty segments, and absolute paths.
+fn resolve_loose_under(root: &Path, entry_name: &str) -> Option<PathBuf> {
+    let normalized = normalize_music_path(entry_name);
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+            return None;
+        }
+        segments.push(seg);
+    }
+
+    let mut exact = root.to_path_buf();
+    for seg in &segments {
+        exact.push(seg);
+    }
+    if exact.is_file() {
+        return Some(exact);
+    }
+
+    let mut current = root.to_path_buf();
+    for seg in &segments {
+        let direct = current.join(seg);
+        if direct.exists() {
+            current = direct;
+            continue;
+        }
+        let entries = std::fs::read_dir(&current).ok()?;
+        let mut matched = None;
+        for entry in entries.filter_map(Result::ok) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(seg))
+            {
+                matched = Some(entry.path());
+                break;
+            }
+        }
+        current = matched?;
+    }
+    current.is_file().then_some(current)
+}
+
+fn default_music_search_roots(paks: &PakSet) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if candidate.is_dir() && !roots.iter().any(|existing| existing == &candidate) {
+            roots.push(candidate);
+        }
+    };
+    if let Some(basedir) = paks.basedir() {
+        push_unique(basedir.join("baseq3"));
+        if let Some(parent) = basedir.parent() {
+            push_unique(parent.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd.join("baseq3"));
+        push_unique(cwd);
+    }
+    roots
+}
+
+fn read_music_wav_with_search_roots(
+    paks: &PakSet,
+    path: &str,
+    extra_roots: &[PathBuf],
+) -> Option<Vec<u8>> {
     let normalized = normalize_music_path(path);
-    for candidate in resolve_codec_candidates(&normalized, &["wav"]) {
-        if let Ok(Some(bytes)) = paks.read_file_with_loose(&candidate) {
+    let candidates = resolve_codec_candidates(&normalized, &["wav"]);
+
+    // 1. Loose files directly inside `paks.basedir()` (`<basedir>/music/...`).
+    for candidate in &candidates {
+        if let Ok(Some(bytes)) = paks.read_loose_file(candidate) {
             return Some(bytes);
         }
     }
+
+    // 2. Loose files in auxiliary roots (`<basedir>/baseq3/`, `<basedir>/../`, `./baseq3/`, `./`).
+    for root in extra_roots {
+        for candidate in &candidates {
+            if let Some(found) = resolve_loose_under(root, candidate)
+                && let Ok(bytes) = std::fs::read(&found)
+            {
+                return Some(bytes);
+            }
+        }
+    }
+
+    // 3. `.pk3` archives in `paks` (highest priority first).
+    for candidate in &candidates {
+        if let Ok(Some(bytes)) = paks.read_file(candidate) {
+            return Some(bytes);
+        }
+    }
+
     None
+}
+
+fn has_unsupported_ogg_music(paks: &PakSet, path: &str, extra_roots: &[PathBuf]) -> Option<String> {
+    let normalized = normalize_music_path(path);
+    for candidate in resolve_codec_candidates(&normalized, &["wav", "ogg", "opus"]) {
+        if candidate
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wav"))
+        {
+            continue;
+        }
+        if paks.read_loose_file(&candidate).ok().flatten().is_some()
+            || paks.contains_file(&candidate)
+            || extra_roots
+                .iter()
+                .any(|root| resolve_loose_under(root, &candidate).is_some())
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn missing_music_diagnostic(paks: &PakSet, requested: &str, extra_roots: &[PathBuf]) -> String {
+    if let Some(ogg_path) = has_unsupported_ogg_music(paks, requested, extra_roots) {
+        return format!(
+            "WARNING: couldn't open music file {requested} (found {ogg_path}, but only uncompressed PCM .wav music playback is supported)"
+        );
+    }
+    let normalized = normalize_music_path(requested);
+    if normalized.to_ascii_lowercase().starts_with("music/")
+        && paks.file_list("music", "").is_empty()
+    {
+        let basedir_hint = paks.basedir().map_or_else(
+            || "./baseq3/music/".to_owned(),
+            |dir| format!("{}/music/ or ./baseq3/music/", dir.display()),
+        );
+        return format!(
+            "WARNING: couldn't open music file {requested} (loaded .pk3 archives contain no music/*.wav entries; install a full retail pak0.pk3 or place loose WAV files in {basedir_hint})"
+        );
+    }
+    format!("WARNING: couldn't open music file {requested}")
 }
 
 fn ms_to_frames(ms: u32, sample_rate: u32) -> usize {
@@ -2463,5 +2683,136 @@ mod tests {
         yard_audio.submit_frame(&mut audio, far_away, 100);
         audio.update(far_away, IDENTITY_AXIS, 0.05);
         assert_nonzero_stereo(&audio, "q3dm17 GLOBAL target_speaker ambient audio");
+
+        // Verify 100+ continuous frames on both q3dm1 torches and q3dm17 GLOBAL speakers
+        // never drop out across loop wraparounds.
+        for frame in 0..120_i32 {
+            let now_ms = 200 + frame * 16;
+            audio.clear_looping_sounds();
+            yard_audio.submit_frame(&mut audio, far_away, now_ms);
+            audio.update(far_away, IDENTITY_AXIS, 1.0 / 60.0);
+            assert_nonzero_stereo(
+                &audio,
+                &format!("q3dm17 GLOBAL ambient continuous frame {frame}"),
+            );
+        }
+    }
+
+    #[test]
+    fn real_sdl2_or_headless_music_queues_nonzero_pcm_at_default_volume() {
+        let basedir = make_temp_basedir("real_sdl_music");
+        let music_dir = basedir.join("music");
+        std::fs::create_dir_all(&music_dir).expect("create music dir");
+
+        // 1-second 22050 Hz stereo sine-like wave at realistic Q3A music level (~16000 peak).
+        let frames: Vec<[i16; 2]> = (0..4_410_usize)
+            .map(|i| {
+                let s = if (i / 16) % 2 == 0 { 16_000 } else { -16_000 };
+                [s, -s]
+            })
+            .collect();
+        let wav = build_stereo_wav(&frames, OUTPUT_SAMPLE_RATE);
+        std::fs::write(music_dir.join("sonic5.wav"), &wav).expect("write music/sonic5.wav");
+
+        let paks = PakSet::open(&basedir).expect("open synthetic basedir");
+        let mut audio = ClientAudio::open(&paks);
+        assert!(
+            (audio.music_volume() - DEFAULT_MUSIC_VOLUME).abs() < 1e-6,
+            "ClientAudio::open must start with default s_musicvolume = 0.25"
+        );
+
+        audio
+            .start_background_track(&paks, "/music\\sonic5", "")
+            .expect("leading slash + backslash + extensionless music path must resolve");
+        assert_eq!(audio.music_phase(), MusicPhase::Intro);
+        assert_eq!(
+            audio.active_music_track(),
+            Some(("music/sonic5", "")),
+            "active_music_track should record normalized path"
+        );
+
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_nonzero_stereo(&audio, "music playback at default s_musicvolume=0.25");
+        if audio.has_device() {
+            let queued = audio.last_queued_pcm_bytes();
+            assert!(
+                !queued.is_empty() && queued.iter().any(|&b| b != 0),
+                "real SDL2 audio device must receive non-zero stereo PCM bytes in self.pcm_bytes"
+            );
+        }
+
+        // Verify ClientAudio::restart preserves volumes and restarts active music cleanly.
+        audio.set_music_volume(0.6);
+        audio
+            .restart(&paks)
+            .expect("restart must preserve and resume active music track");
+        assert!((audio.music_volume() - 0.6).abs() < 1e-6);
+        assert_ne!(audio.music_phase(), MusicPhase::Stopped);
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+        assert_nonzero_stereo(&audio, "music playback after ClientAudio::restart");
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn auxiliary_loose_music_roots_and_stripped_pak_diagnostics() {
+        let basedir = make_temp_basedir("aux_music_base");
+        let aux_root = std::env::temp_dir().join(format!(
+            "ioq3_audio_aux_root_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let aux_music = aux_root.join("music");
+        std::fs::create_dir_all(&aux_music).expect("create aux music dir");
+
+        let wav = build_stereo_wav(&[[12_000, -12_000]; 512], 22_050);
+        std::fs::write(aux_music.join("SONIC5.WAV"), &wav).expect("write aux SONIC5.WAV");
+        std::fs::write(aux_music.join("ogg_only.ogg"), b"OggSfake").expect("write fake ogg");
+
+        let paks = PakSet::open(&basedir).expect("open empty pakset");
+        let mut audio = ClientAudio::open_headless(None);
+
+        // 1. Without aux root, missing music/*.wav reports actionable stripped-pak diagnostic.
+        let stripped_err = audio
+            .start_background_track_with_roots(&paks, "music/sonic5.wav", "", &[])
+            .expect_err("missing music track must return diagnostic");
+        assert!(
+            stripped_err.contains("couldn't open music file")
+                && stripped_err.contains("no music/*.wav entries"),
+            "stripped pak diagnostic should explain missing music/*.wav: {stripped_err}"
+        );
+
+        // 2. With aux root (e.g. ./baseq3/ or <basedir>/../), loose case-insensitive WAV loads.
+        audio
+            .start_background_track_with_roots(
+                &paks,
+                "music/sonic5.wav",
+                "",
+                std::slice::from_ref(&aux_root),
+            )
+            .expect("aux root loose music WAV must load case-insensitively");
+        for frame in 0..110_usize {
+            audio.update([0.0; 3], IDENTITY_AXIS, 1.0 / 60.0);
+            assert_nonzero_stereo(&audio, &format!("aux root music frame {frame}"));
+        }
+
+        // 3. When only an .ogg file exists, report explicit Ogg-unsupported diagnostic.
+        let ogg_err = audio
+            .start_background_track_with_roots(
+                &paks,
+                "music/ogg_only.wav",
+                "",
+                std::slice::from_ref(&aux_root),
+            )
+            .expect_err("ogg-only music file must return clear diagnostic");
+        assert!(
+            ogg_err.contains("ogg_only.ogg") && ogg_err.contains(".wav"),
+            "ogg diagnostic should explain WAV requirement: {ogg_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&basedir);
+        let _ = std::fs::remove_dir_all(&aux_root);
     }
 }

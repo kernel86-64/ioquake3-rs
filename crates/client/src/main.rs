@@ -20,7 +20,7 @@ mod weapon_select;
 mod weapons;
 mod world_sim;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -244,8 +244,46 @@ fn parse_args() -> Result<Options, String> {
     Ok(options)
 }
 
+fn dir_has_file_ci(dir: &Path, target_name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target_name))
+                && entry.path().is_file()
+        })
+    })
+}
+
+fn dir_has_any_pk3(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
+        })
+    })
+}
+
+/// Resolve `--basedir` so passing either the Q3A install root (`/path/to/q3a`) or
+/// its `baseq3` folder (`/path/to/q3a/baseq3`) opens the base game archives and
+/// loose `baseq3/music/` assets cleanly.
+fn resolve_game_basedir(basedir: &Path) -> PathBuf {
+    if !dir_has_file_ci(basedir, "pak0.pk3") {
+        let baseq3 = basedir.join("baseq3");
+        if baseq3.is_dir() && dir_has_any_pk3(&baseq3) {
+            return baseq3;
+        }
+    }
+    basedir.to_path_buf()
+}
+
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    let paks = Arc::new(ioq3_qcommon::pak::PakSet::open(&options.basedir)?);
+    let resolved_basedir = resolve_game_basedir(&options.basedir);
+    let paks = Arc::new(ioq3_qcommon::pak::PakSet::open(&resolved_basedir)?);
     let bsp_bytes = paks.load_bsp(&options.map)?;
     let collision = ioq3_qcommon::cm_load::ClipMap::load(&bsp_bytes)?;
     let config = platform::WindowConfig {
@@ -292,5 +330,43 @@ fn main() -> ExitCode {
             eprintln!("ioquake3: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY_ZIP_EOCD: [u8; 22] = [
+        0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn resolve_game_basedir_handles_q3a_root_and_baseq3_directly() {
+        let root = std::env::temp_dir().join(format!(
+            "ioq3_basedir_resolve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let baseq3 = root.join("baseq3");
+        std::fs::create_dir_all(&baseq3).expect("create baseq3");
+        // Even with a stray custom pk3 at the root, resolve_game_basedir picks baseq3/pak0.pk3.
+        std::fs::write(root.join("custom_map.pk3"), EMPTY_ZIP_EOCD).expect("write root pk3");
+        std::fs::write(baseq3.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write baseq3 pak0.pk3");
+
+        assert_eq!(
+            resolve_game_basedir(&root),
+            baseq3,
+            "Q3A install root must resolve to root/baseq3"
+        );
+        assert_eq!(
+            resolve_game_basedir(&baseq3),
+            baseq3,
+            "direct baseq3 path must remain unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

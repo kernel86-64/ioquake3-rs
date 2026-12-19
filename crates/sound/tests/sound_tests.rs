@@ -119,6 +119,62 @@ fn parses_16bit_signed_stereo_wav_with_odd_junk_and_extended_fmt() {
 }
 
 #[test]
+fn parses_data_before_fmt_and_wave_format_extensible_pcm() {
+    // 1. WAV where "data" chunk precedes "fmt " chunk.
+    let pcm_samples = [1200_i16, -1200, 3400, -3400];
+    let mut pcm_bytes = Vec::new();
+    for s in pcm_samples {
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    body.extend_from_slice(b"data");
+    let Ok(data_len) = u32::try_from(pcm_bytes.len()) else {
+        panic!("data len fits u32");
+    };
+    body.extend_from_slice(&data_len.to_le_bytes());
+    body.extend_from_slice(&pcm_bytes);
+    body.extend_from_slice(b"fmt ");
+    body.extend_from_slice(&16_u32.to_le_bytes());
+    body.extend_from_slice(&WAV_FORMAT_PCM.to_le_bytes());
+    body.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+    body.extend_from_slice(&44_100_u32.to_le_bytes());
+    body.extend_from_slice(&(44_100_u32 * 4).to_le_bytes());
+    body.extend_from_slice(&4_u16.to_le_bytes());
+    body.extend_from_slice(&16_u16.to_le_bytes());
+    let mut out = Vec::from(*b"RIFF");
+    let Ok(riff_len) = u32::try_from(body.len()) else {
+        panic!("riff len fits u32");
+    };
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(&body);
+
+    let Ok((info, decoded)) = parse_wav(&out) else {
+        panic!("WAV with data chunk before fmt chunk should parse cleanly");
+    };
+    assert_eq!(info.rate, 44_100);
+    assert_eq!(info.channels, 2);
+    assert_eq!(decoded, pcm_samples.to_vec());
+
+    // 2. WAVE_FORMAT_EXTENSIBLE (0xFFFE) wrapping PCM 16-bit stereo.
+    let mut extra_extensible = Vec::with_capacity(24);
+    extra_extensible.extend_from_slice(&22_u16.to_le_bytes()); // cbSize
+    extra_extensible.extend_from_slice(&16_u16.to_le_bytes()); // wValidBitsPerSample
+    extra_extensible.extend_from_slice(&3_u32.to_le_bytes()); // dwChannelMask (L+R)
+    extra_extensible.extend_from_slice(&[
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ]); // KSDATAFORMAT_SUBTYPE_PCM
+    let ext_wav = make_wav(0xFFFE, 2, 22_050, 16, &pcm_bytes, &[], &extra_extensible);
+    let Ok((ext_info, ext_decoded)) = parse_wav(&ext_wav) else {
+        panic!("WAVE_FORMAT_EXTENSIBLE PCM WAV should parse cleanly");
+    };
+    assert_eq!(ext_info.format, WAV_FORMAT_PCM);
+    assert_eq!(ext_info.rate, 22_050);
+    assert_eq!(ext_decoded, pcm_samples.to_vec());
+}
+
+#[test]
 fn rejects_malformed_wav_inputs_without_panicking() {
     let empty: &[u8] = &[];
     assert_eq!(

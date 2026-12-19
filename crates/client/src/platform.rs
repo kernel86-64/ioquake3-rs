@@ -1639,6 +1639,7 @@ fn start_music_track(
 ) {
     if let Err(warning) = audio.start_background_track(paks, intro, loop_track) {
         console.print(&format!("^3{warning}\n"));
+        eprintln!("ioquake3: {warning}");
     }
 }
 
@@ -3740,12 +3741,90 @@ fn apply_demo_or_browser_command(
     }
 }
 
-fn apply_audio_command(
-    lowered: &str,
-    rest: &str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioSessionKind {
+    LocalMap,
+    ExternalSession,
+}
+
+/// Restart the audio device/mixer cleanly (`snd_restart`), preserving `s_volume`,
+/// `s_musicvolume`, active background music, and rebuilding map `target_speaker` handles.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "restarts audio device and restores map speakers + music across client subsystems"
+)]
+fn restart_audio_subsystem(
+    conn_state: ClientConnState,
+    entity_string: &str,
+    speakers: &[MapSpeaker],
+    session_kind: AudioSessionKind,
     paks: &PakSet,
     audio: &mut ClientAudio,
     console: &mut ConsoleState,
+    now_ms: i32,
+) -> MapSpeakerAudio {
+    let restart_res = audio.restart(paks);
+    let vol = console.cvar_float("s_volume");
+    if vol.is_finite() {
+        audio.set_volume(vol.clamp(0.0, 4.0));
+    }
+    let music_vol = console.cvar_float("s_musicvolume");
+    if music_vol.is_finite() {
+        audio.set_music_volume(music_vol.clamp(0.0, 1.0));
+    }
+    if let Err(warning) = restart_res {
+        console.print(&format!("^3{warning}\n"));
+        eprintln!("ioquake3: {warning}");
+    } else if conn_state == ClientConnState::Active
+        && session_kind == AudioSessionKind::LocalMap
+        && audio.music_phase() == ioq3_sound::music::MusicPhase::Stopped
+    {
+        start_map_music(entity_string, paks, audio, console);
+    }
+    MapSpeakerAudio::from_speakers(speakers, paks, audio, now_ms)
+}
+
+fn print_sound_info(audio: &ClientAudio, speakers: &MapSpeakerAudio, console: &mut ConsoleState) {
+    let sound = audio.sound();
+    let device = if audio.has_device() {
+        "SDL2 audio active"
+    } else {
+        "software/headless mixer"
+    };
+    let music_status = match audio.active_music_track() {
+        Some((intro, lp)) if !lp.is_empty() => {
+            format!("{intro} / {lp} ({:?})", audio.music_phase())
+        }
+        Some((intro, _)) => format!("{intro} ({:?})", audio.music_phase()),
+        None => "stopped".to_owned(),
+    };
+    console.print(&format!(
+        "----- Sound Info -----\nbackend: {device}\nsample rate: {} Hz\nregistered sounds: {}\nactive channels: {}\nlooping sounds: {} (map speakers: {} looped, {} periodic)\nmusic: {music_status}\ns_volume: {:.2}, s_musicvolume: {:.2}\n",
+        sound.sample_rate(),
+        sound.sound_count(),
+        sound.active_channel_count(),
+        sound.active_loop_sound_count(),
+        speakers.looped_count(),
+        speakers.periodic_count(),
+        sound.volume(),
+        audio.music_volume(),
+    ));
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles console audio commands including snd_restart map speaker + music restoration"
+)]
+fn apply_audio_command(
+    lowered: &str,
+    rest: &str,
+    conn_state: ClientConnState,
+    map_world: &ActiveMapWorld,
+    sub: &mut ClientSubsystems,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+    now_i32: i32,
 ) -> bool {
     match lowered {
         "play" => {
@@ -3782,16 +3861,21 @@ fn apply_audio_command(
             true
         }
         "snd_restart" => {
-            audio.stop_all();
-            *audio = ClientAudio::open(paks);
-            let vol = console.cvar_float("s_volume");
-            if vol.is_finite() {
-                audio.set_volume(vol.clamp(0.0, 4.0));
-            }
-            let music_vol = console.cvar_float("s_musicvolume");
-            if music_vol.is_finite() {
-                audio.set_music_volume(music_vol.clamp(0.0, 1.0));
-            }
+            let session_kind = if sub.mp_client.is_some() || sub.demo_player.is_some() {
+                AudioSessionKind::ExternalSession
+            } else {
+                AudioSessionKind::LocalMap
+            };
+            sub.map_speakers = restart_audio_subsystem(
+                conn_state,
+                &map_world.entity_string,
+                map_world.world_sim.speakers(),
+                session_kind,
+                paks,
+                audio,
+                console,
+                now_i32,
+            );
             console.print("Sound subsystem restarted.\n");
             true
         }
@@ -3812,21 +3896,7 @@ fn apply_audio_command(
             true
         }
         "s_info" | "soundinfo" => {
-            let sound = audio.sound();
-            let device = if audio.has_device() {
-                "SDL2 audio active"
-            } else {
-                "software/headless mixer"
-            };
-            console.print(&format!(
-                "----- Sound Info -----\nbackend: {device}\nsample rate: {} Hz\nregistered sounds: {}\nactive channels: {}\nlooping sounds: {}\ns_volume: {:.2}, s_musicvolume: {:.2}\n",
-                sound.sample_rate(),
-                sound.sound_count(),
-                sound.active_channel_count(),
-                sound.active_loop_sound_count(),
-                sound.volume(),
-                audio.music_volume(),
-            ));
+            print_sound_info(audio, &sub.map_speakers, console);
             true
         }
         "s_stop" => {
@@ -4308,6 +4378,11 @@ fn sync_video_size_to_subsystems<'a>(
             open_ui_runtime_with_console(paks, updated_gl_config, Some(console), target_menu)
         {
             restarted.host.server_browser = saved_browser;
+            if conn_state != ClientConnState::Disconnected {
+                // Never allow a UI VM restart during `vid_restart` or window resize
+                // to leak init music stop/start commands or menu sounds over active gameplay.
+                discard_ui_sounds(&mut restarted);
+            }
             *ui_fullscreen = restarted.is_fullscreen().is_ok_and(|v| v != 0);
             *ui_runtime = Some(restarted);
             ui_shaders.clear();
@@ -4486,7 +4561,17 @@ fn apply_extended_host_command<'a>(
     if apply_bot_or_cheat_command(&lowered, rest, renderer, bot_ctx, session, console, now_i32) {
         return;
     }
-    if apply_audio_command(&lowered, rest, paks, audio, console) {
+    if apply_audio_command(
+        &lowered,
+        rest,
+        *conn_state,
+        map_world,
+        sub,
+        paks,
+        audio,
+        console,
+        now_i32,
+    ) {
         return;
     }
     if apply_fs_or_renderer_command(
@@ -5542,6 +5627,7 @@ pub(crate) fn run_window(
         // `globalservers` sets `numglobalservers = -1` before `ArenaServers_DoRefresh`,
         // and `vid_restart` always reads freshly written `r_mode`/`r_fullscreen`).
         if let Some(runtime) = ui_runtime.as_mut() {
+            drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
             drain_ui_host_to_console(&mut runtime.host, &mut console);
         }
         for cmd in console.drain_host_commands() {
@@ -8086,6 +8172,192 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn snd_restart_preserves_map_music_and_rebuilds_map_speakers() {
+        use ioq3_sound::music::MusicPhase;
+
+        use crate::world_sim::parse_target_speakers;
+
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let basedir = std::env::temp_dir().join(format!(
+            "ioq3_platform_snd_restart_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(basedir.join("music")).expect("create music dir");
+        std::fs::create_dir_all(basedir.join("sound").join("world")).expect("create sound dir");
+        std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+
+        let theme_wav = build_test_stereo_wav(&[[10_000, -10_000]; 1024], 22_050);
+        let ambient_wav = build_test_stereo_wav(&[[8_000, 8_000]; 512], 22_050);
+        std::fs::write(basedir.join("music").join("sonic5.wav"), &theme_wav)
+            .expect("write sonic5.wav");
+        std::fs::write(
+            basedir.join("sound").join("world").join("fire1.wav"),
+            &ambient_wav,
+        )
+        .expect("write fire1.wav");
+
+        let paks = PakSet::open(&basedir).expect("open temp pakset");
+        let mut audio = ClientAudio::open_headless(None);
+        let mut console = ConsoleState::new();
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let entity_lump = r#"
+        { "classname" "worldspawn" "music" "music\sonic5.wav" }
+        { "classname" "target_speaker" "origin" "10 0 0" "spawnflags" "1" "noise" "sound/world/fire1.wav" }
+        "#;
+        let speakers = parse_target_speakers(entity_lump);
+
+        let mut map_speakers = transition_map_audio(
+            entity_lump,
+            &speakers,
+            &paks,
+            &mut audio,
+            &mut console,
+            1000,
+        );
+        assert_ne!(audio.music_phase(), MusicPhase::Stopped);
+        console.set_cvar_external("s_musicvolume", "0.25");
+        audio.set_music_volume(console.cvar_float("s_musicvolume"));
+
+        for frame in 0..120_i32 {
+            let now_ms = 1000 + frame * 16;
+            audio.clear_looping_sounds();
+            map_speakers.submit_frame(&mut audio, [0.0; 3], now_ms);
+            audio.update([0.0; 3], axis, 1.0 / 60.0);
+            assert!(
+                audio.last_mixed_pcm().iter().any(|&s| s != 0),
+                "frame {frame}: loose baseq3/music/sonic5.wav must mix continuously"
+            );
+        }
+
+        let mut restarted_speakers = restart_audio_subsystem(
+            ClientConnState::Active,
+            entity_lump,
+            &speakers,
+            AudioSessionKind::LocalMap,
+            &paks,
+            &mut audio,
+            &mut console,
+            3000,
+        );
+        assert_ne!(
+            audio.music_phase(),
+            MusicPhase::Stopped,
+            "snd_restart must preserve active map music"
+        );
+        assert_eq!(
+            restarted_speakers.looped_count(),
+            1,
+            "snd_restart must rebuild MapSpeakerAudio handles against the new SoundSystem"
+        );
+
+        audio.set_music_volume(0.0);
+        audio.clear_looping_sounds();
+        restarted_speakers.submit_frame(&mut audio, [0.0; 3], 3016);
+        audio.update([0.0; 3], axis, 0.04);
+        assert!(
+            audio.last_mixed_pcm().iter().any(|&s| s != 0),
+            "rebuilt MapSpeakerAudio must mix audible PCM after snd_restart"
+        );
+
+        audio.set_music_volume(0.5);
+        audio.clear_looping_sounds();
+        audio.update([0.0; 3], axis, 0.04);
+        assert!(
+            audio.last_mixed_pcm().iter().any(|&s| s != 0),
+            "map music must remain audible after snd_restart"
+        );
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn ui_vid_restart_and_map_entry_do_not_kill_active_map_music() {
+        use ioq3_sound::music::MusicPhase;
+
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real ui.qvm music persistence test: assets directory missing");
+            return;
+        }
+        let real_paks = PakSet::open(basedir).expect("open baseq3 pak set");
+        let music_dir = std::env::temp_dir().join(format!(
+            "ioq3_ui_music_survive_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(music_dir.join("music")).expect("create temp music dir");
+        std::fs::write(music_dir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write empty pak0.pk3");
+        let wav = build_test_stereo_wav(&[[12_000, -12_000]; 1024], 22_050);
+        std::fs::write(music_dir.join("music").join("sonic5.wav"), &wav).expect("write sonic5.wav");
+        let music_paks = PakSet::open(&music_dir).expect("open music pakset");
+
+        let mut console = ConsoleState::new();
+        let mut audio = ClientAudio::open_headless(None);
+        let gl_cfg = UiGlConfig {
+            vid_width: 1280,
+            vid_height: 720,
+            window_aspect: 1280.0 / 720.0,
+            ..UiGlConfig::default()
+        };
+        let mut runtime =
+            open_ui_runtime_with_console(&real_paks, gl_cfg.clone(), Some(&console), UIMENU_MAIN)
+                .expect("load real ui.qvm");
+
+        // 1. Entering a map from UIMENU_MAIN starts map music, closes UI to UIMENU_NONE,
+        //    discards stale UI music events, and subsequent UI refreshes must NOT kill music.
+        start_music_track(
+            "music/sonic5.wav",
+            "",
+            &music_paks,
+            &mut audio,
+            &mut console,
+        );
+        assert_ne!(audio.music_phase(), MusicPhase::Stopped);
+        let _ = runtime.set_active_menu(UIMENU_NONE);
+        discard_ui_sounds(&mut runtime);
+        for frame in 0..10_i32 {
+            let now = 2000 + frame * 16;
+            runtime.set_time_ms(now);
+            let _ = runtime.refresh(now);
+            drain_ui_music_commands(&mut runtime, &music_paks, &mut audio, &mut console);
+            assert_ne!(
+                audio.music_phase(),
+                MusicPhase::Stopped,
+                "frame {frame}: ui.qvm refresh in UIMENU_NONE must not kill active map music"
+            );
+        }
+
+        // 2. Simulating `vid_restart` while active (re-initializing ui.qvm into UIMENU_INGAME
+        //    + calling `discard_ui_sounds`) must NOT kill active map music.
+        let mut restarted =
+            open_ui_runtime_with_console(&real_paks, gl_cfg, Some(&console), UIMENU_INGAME)
+                .expect("reload ui.qvm for vid_restart");
+        discard_ui_sounds(&mut restarted);
+        restarted.set_time_ms(3000);
+        let _ = restarted.refresh(3000);
+        drain_ui_music_commands(&mut restarted, &music_paks, &mut audio, &mut console);
+        assert_ne!(
+            audio.music_phase(),
+            MusicPhase::Stopped,
+            "vid_restart while active must preserve active map music"
+        );
+
+        let _ = std::fs::remove_dir_all(&music_dir);
     }
 
     #[test]
