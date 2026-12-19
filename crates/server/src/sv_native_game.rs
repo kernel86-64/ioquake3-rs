@@ -15,15 +15,18 @@ use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
 };
 use ioq3_game::bg_misc::{
-    BG_NUM_ITEMS, TR_INTERPOLATE, bg_itemlist, bg_player_touches_item, delta, item_index,
+    BG_NUM_ITEMS, TR_INTERPOLATE, TR_STATIONARY, bg_itemlist, bg_player_touches_item, delta,
+    item_index,
 };
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
-    EF_NODRAW, ET_EVENTS, ET_ITEM, ET_PLAYER, ET_TELEPORT_TRIGGER, EV_FALL_FAR, EV_FALL_MEDIUM,
-    EV_FIRE_WEAPON, EV_USE_ITEM0, EVENT_VALID_MSEC, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH,
-    IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS,
-    PERS_ASSIST_COUNT, PERS_CAPTURES, PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT,
+    EF_NODRAW, ET_EVENTS, ET_ITEM, ET_PLAYER, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH,
+    EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GRENADE_BOUNCE,
+    EV_MISSILE_HIT, EV_MISSILE_MISS, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC,
+    HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID,
+    MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
+    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT,
     PERS_GAUNTLET_FRAG_COUNT, PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD,
     PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT,
     PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH,
@@ -72,15 +75,15 @@ use ioq3_game::g_team::{
 };
 use ioq3_game::g_trigger::{
     CONTENTS_TRIGGER, JumpPadEventStatus, TRIGGER_TELEPORT_SPECTATOR, TeleportEffects,
-    TriggerHurtState, TriggerPushOutcome, aim_at_target, entity_abs_bounds, spawn_trigger_entity,
-    trigger_hurt_touch, trigger_push_touch, trigger_teleport_touch,
+    TeleportOutcome, TriggerHurtState, TriggerPushOutcome, aim_at_target, entity_abs_bounds,
+    spawn_trigger_entity, trigger_hurt_touch, trigger_push_touch, trigger_teleport_touch,
 };
 use ioq3_game::g_utils::GEntity;
 use ioq3_game::g_weapon::{
     DEFAULT_SHOTGUN_DAMAGE, GAUNTLET_DAMAGE, GAUNTLET_DISTANCE, LIGHTNING_DAMAGE,
-    MACHINEGUN_DAMAGE, MACHINEGUN_SPREAD, MACHINEGUN_TEAM_DAMAGE, RAILGUN_DAMAGE,
+    MACHINEGUN_DAMAGE, MACHINEGUN_SPREAD, MACHINEGUN_TEAM_DAMAGE, RAILGUN_DAMAGE, SURF_NOIMPACT,
     calc_muzzle_point, lightning_trace_endpoint, machinegun_spread_end, railgun_trace_endpoints,
-    shotgun_pattern,
+    shotgun_pattern, snap_vector, snap_vector_towards,
 };
 use ioq3_qcommon::cm_load::{CPlane, ClipMap, SURFACE_CLIP_EPSILON};
 use ioq3_qcommon::cm_test::flood_area_connections;
@@ -95,8 +98,8 @@ use ioq3_qcommon::net::{MAX_MSGLEN, NetAdr, NetAdrType, NetChanError, NetSrc};
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::{MAX_POWERUPS, PlayerState};
 use ioq3_qcommon::q_math::{
-    angle_vectors, bounds_intersect, dot_product, q_crandom, q_rand, vector_add, vector_length,
-    vector_ma, vector_scale, vector_subtract,
+    angle_vectors, bounds_intersect, dir_to_byte, dot_product, q_crandom, q_rand, vector_add,
+    vector_length, vector_ma, vector_scale, vector_subtract,
 };
 
 use crate::dedicated::{
@@ -147,6 +150,8 @@ pub const PROTOCOL_MODERN_71: i32 = 71;
 pub const CS_FLAGSTATUS: usize = 23;
 
 const MAX_GENTITIES_USIZE: usize = 1024;
+const TEMP_EVENT_SLOT_START: usize = 768;
+const TEMP_EVENT_SLOT_END: usize = 960;
 const PACKET_BACKUP_I32: i32 = 32;
 const RELIABLE_COMMAND_MASK: i32 = 63;
 const DEFAULT_NATIVE_SEED: i32 = 0x51a7_3c19;
@@ -537,9 +542,18 @@ struct ActiveMissile {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ActiveTempEvent {
+struct NativeTempEvent {
+    entity_num: usize,
+    created_at_ms: i32,
     state: EntityState,
-    expires_at_ms: i32,
+}
+
+struct MissileDetonation {
+    missile: ActiveMissile,
+    pos: [f32; 3],
+    normal: [f32; 3],
+    hit_entity: Option<i32>,
+    dir: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -831,7 +845,8 @@ pub struct NativeGameBackend {
     nav_nodes: Vec<NavNode>,
     slots: Vec<Option<NativeClient>>,
     missiles: Vec<ActiveMissile>,
-    temp_events: Vec<ActiveTempEvent>,
+    temp_events: Vec<NativeTempEvent>,
+    next_temp_event_slot: usize,
     level_time_ms: i32,
     level_start_time_ms: i32,
     ended: Option<ExitReason>,
@@ -939,6 +954,7 @@ impl NativeGameBackend {
             slots,
             missiles: Vec::new(),
             temp_events: Vec::new(),
+            next_temp_event_slot: TEMP_EVENT_SLOT_START,
             level_time_ms: 0,
             level_start_time_ms: 0,
             ended: None,
@@ -1829,15 +1845,7 @@ impl NativeGameBackend {
                 };
                 self.prng_seed = prng;
                 if let Some(outcome) = teleport_outcome {
-                    if let TeleportEffects::Standard {
-                        out_event,
-                        in_event,
-                    } = outcome.effects
-                    {
-                        let slot_i32 = i32::try_from(slot).unwrap_or(0);
-                        self.spawn_temp_event(outcome.source_origin, out_event, slot_i32);
-                        self.spawn_temp_event(outcome.destination_origin, in_event, slot_i32);
-                    }
+                    self.emit_teleport_temp_events(slot, outcome);
                     self.events
                         .push(NativeGameEvent::Teleported { client_num: slot });
                     break;
@@ -1888,21 +1896,6 @@ impl NativeGameBackend {
         }
     }
 
-    fn spawn_temp_event(&mut self, origin: [f32; 3], event: i32, client_num: i32) {
-        let mut state = EntityState {
-            e_type: ET_EVENTS + event,
-            event,
-            client_num,
-            origin,
-            ..EntityState::default()
-        };
-        state.pos.tr_base = origin;
-        self.temp_events.push(ActiveTempEvent {
-            state,
-            expires_at_ms: self.level_time_ms.saturating_add(EVENT_VALID_MSEC),
-        });
-    }
-
     fn append_trigger_snapshot_entities(
         &self,
         out: &mut Vec<NativeWorldEntity>,
@@ -1946,50 +1939,6 @@ impl NativeGameBackend {
                 mins: trigger.mins,
                 maxs: trigger.maxs,
                 contents: CONTENTS_TRIGGER,
-                sv_flags: 0,
-            });
-        }
-    }
-
-    fn append_dynamic_snapshot_entities(
-        &self,
-        out: &mut Vec<NativeWorldEntity>,
-        max_ents: usize,
-        next_ent_num: &mut usize,
-    ) {
-        for missile in &self.missiles {
-            if *next_ent_num >= max_ents {
-                break;
-            }
-            let ent_num = *next_ent_num;
-            *next_ent_num += 1;
-            let mut state = missile.ent.s;
-            state.number = i32::try_from(ent_num).unwrap_or(0);
-            state.origin = missile.ent.current_origin;
-            out.push(NativeWorldEntity {
-                number: ent_num,
-                state,
-                mins: [-4.0; 3],
-                maxs: [4.0; 3],
-                contents: 0,
-                sv_flags: 0,
-            });
-        }
-
-        for temp in &self.temp_events {
-            if *next_ent_num >= max_ents {
-                break;
-            }
-            let ent_num = *next_ent_num;
-            *next_ent_num += 1;
-            let mut state = temp.state;
-            state.number = i32::try_from(ent_num).unwrap_or(0);
-            out.push(NativeWorldEntity {
-                number: ent_num,
-                state,
-                mins: [0.0; 3],
-                maxs: [0.0; 3],
-                contents: 0,
                 sv_flags: 0,
             });
         }
@@ -2259,6 +2208,84 @@ impl NativeGameBackend {
         }
     }
 
+    fn emit_temp_event(
+        &mut self,
+        origin: [f32; 3],
+        event_id: i32,
+        configure: impl FnOnce(&mut EntityState),
+    ) {
+        let entity_num = self.next_temp_event_slot;
+        self.next_temp_event_slot += 1;
+        if self.next_temp_event_slot >= TEMP_EVENT_SLOT_END {
+            self.next_temp_event_slot = TEMP_EVENT_SLOT_START;
+        }
+        self.temp_events.retain(|ev| ev.entity_num != entity_num);
+
+        let mut snapped = origin;
+        snap_vector(&mut snapped);
+        let mut state = EntityState {
+            number: i32::try_from(entity_num).unwrap_or(0),
+            e_type: ET_EVENTS + event_id,
+            event: event_id,
+            origin: snapped,
+            ..EntityState::default()
+        };
+        state.pos.tr_type = TR_STATIONARY;
+        state.pos.tr_base = snapped;
+        configure(&mut state);
+
+        self.temp_events.push(NativeTempEvent {
+            entity_num,
+            created_at_ms: self.level_time_ms,
+            state,
+        });
+    }
+
+    fn emit_teleport_temp_events(&mut self, slot: usize, outcome: TeleportOutcome) {
+        if let TeleportEffects::Standard {
+            out_event,
+            in_event,
+        } = outcome.effects
+        {
+            let slot_i32 = i32::try_from(slot).unwrap_or(0);
+            self.emit_temp_event(outcome.source_origin, out_event, |state| {
+                state.client_num = slot_i32;
+            });
+            self.emit_temp_event(outcome.destination_origin, in_event, |state| {
+                state.client_num = slot_i32;
+            });
+        }
+    }
+
+    fn append_temp_event_snapshot_entities(
+        &self,
+        max_ents: usize,
+        out: &mut Vec<NativeWorldEntity>,
+    ) {
+        for temp in &self.temp_events {
+            if temp.entity_num >= max_ents {
+                continue;
+            }
+            let mut state = temp.state;
+            state.number = i32::try_from(temp.entity_num).unwrap_or(0);
+            state.pos.tr_base = state.origin;
+            out.push(NativeWorldEntity {
+                number: temp.entity_num,
+                state,
+                mins: [0.0; 3],
+                maxs: [0.0; 3],
+                contents: 0,
+                sv_flags: 0,
+            });
+        }
+    }
+
+    fn expire_temp_events(&mut self) {
+        let now_ms = self.level_time_ms;
+        self.temp_events
+            .retain(|ev| now_ms.saturating_sub(ev.created_at_ms) < EVENT_VALID_MSEC);
+    }
+
     fn fire_machinegun_attack(&mut self, ctx: ShotContext, effects: &mut NativeGameSideEffects) {
         let r = q_crandom(&mut self.prng_seed);
         let u = q_crandom(&mut self.prng_seed);
@@ -2282,48 +2309,70 @@ impl NativeGameBackend {
             ctx.attacker_i32,
             MASK_SHOT,
         );
-        if tr.fraction < 1.0
-            && let Some(victim) = self.valid_victim_slot(hit_ent, ctx.attacker)
-        {
-            let base_dmg = if self.gametype == GameType::Team {
-                MACHINEGUN_TEAM_DAMAGE
+        if (tr.surface_flags & SURF_NOIMPACT) != 0 {
+            return;
+        }
+        if tr.fraction < 1.0 {
+            let mut endpos = tr.endpos;
+            snap_vector_towards(&mut endpos, ctx.muzzle);
+            if let Some(victim) = self.valid_victim_slot(hit_ent, ctx.attacker) {
+                let victim_i32 = i32::try_from(victim).unwrap_or(0);
+                self.emit_temp_event(endpos, EV_BULLET_HIT_FLESH, |state| {
+                    state.event_parm = victim_i32;
+                    state.other_entity_num = ctx.attacker_i32;
+                    state.origin2 = ctx.muzzle;
+                });
+
+                let base_dmg = if self.gametype == GameType::Team {
+                    MACHINEGUN_TEAM_DAMAGE
+                } else {
+                    MACHINEGUN_DAMAGE
+                };
+                let dmg = base_dmg.saturating_mul(ctx.quad_mult);
+                self.apply_damage(
+                    DamageRequest {
+                        attacker: Some(ctx.attacker),
+                        victim,
+                        damage: dmg,
+                        knockback: dmg,
+                        dir: ctx.forward,
+                        dflags: 0,
+                        weapon: WP_MACHINEGUN,
+                    },
+                    effects,
+                );
             } else {
-                MACHINEGUN_DAMAGE
-            };
-            let dmg = base_dmg.saturating_mul(ctx.quad_mult);
-            self.apply_damage(
-                DamageRequest {
-                    attacker: Some(ctx.attacker),
-                    victim,
-                    damage: dmg,
-                    knockback: dmg,
-                    dir: ctx.forward,
-                    dflags: 0,
-                    weapon: WP_MACHINEGUN,
-                },
-                effects,
-            );
+                let normal_byte = dir_to_byte(Some(&tr.plane.normal));
+                self.emit_temp_event(endpos, EV_BULLET_HIT_WALL, |state| {
+                    state.event_parm = normal_byte;
+                    state.other_entity_num = ctx.attacker_i32;
+                    state.origin2 = ctx.muzzle;
+                });
+            }
         }
     }
 
     fn fire_shotgun_attack(&mut self, ctx: ShotContext, effects: &mut NativeGameSideEffects) {
         let seed = q_rand(&mut self.prng_seed) & 0xff;
-        let origin2 = vector_scale(&ctx.forward, 4096.0);
-        let endpoints = shotgun_pattern(ctx.muzzle, origin2, seed);
+        let mut origin2 = vector_scale(&ctx.forward, 4096.0);
+        snap_vector(&mut origin2);
+        let mut muzzle = ctx.muzzle;
+        snap_vector(&mut muzzle);
+        self.emit_temp_event(muzzle, EV_SHOTGUN, |state| {
+            state.origin2 = origin2;
+            state.event_parm = seed;
+            state.other_entity_num = ctx.attacker_i32;
+        });
+
+        let endpoints = shotgun_pattern(muzzle, origin2, seed);
         let colliders = self.build_player_colliders();
         let mut hits = Vec::new();
         {
             let mut host =
                 NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
             for end in endpoints {
-                let (tr, hit_ent) = host.trace(
-                    ctx.muzzle,
-                    end,
-                    [0.0; 3],
-                    [0.0; 3],
-                    ctx.attacker_i32,
-                    MASK_SHOT,
-                );
+                let (tr, hit_ent) =
+                    host.trace(muzzle, end, [0.0; 3], [0.0; 3], ctx.attacker_i32, MASK_SHOT);
                 if tr.fraction < 1.0 {
                     hits.push(hit_ent);
                 }
@@ -2378,7 +2427,7 @@ impl NativeGameBackend {
 
     fn fire_railgun_attack(&mut self, ctx: ShotContext, effects: &mut NativeGameSideEffects) {
         let colliders = self.build_player_colliders();
-        let hit_entities = {
+        let rail = {
             let mut host =
                 NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
             railgun_trace_endpoints(
@@ -2389,10 +2438,9 @@ impl NativeGameBackend {
                 ctx.up,
                 ctx.attacker_i32,
             )
-            .hit_entities
         };
         let dmg = RAILGUN_DAMAGE.saturating_mul(ctx.quad_mult);
-        for hit_ent in hit_entities {
+        for hit_ent in rail.hit_entities {
             if let Some(victim) = self.valid_victim_slot(hit_ent, ctx.attacker) {
                 self.apply_damage(
                     DamageRequest {
@@ -2408,16 +2456,28 @@ impl NativeGameBackend {
                 );
             }
         }
+        let event_parm = if rail.no_impact || rail.final_trace.fraction >= 1.0 {
+            255
+        } else {
+            dir_to_byte(Some(&rail.final_trace.plane.normal))
+        };
+        let rail_weapon = i32::try_from(WP_RAILGUN).unwrap_or(7);
+        self.emit_temp_event(rail.end, EV_RAILTRAIL, |state| {
+            state.origin2 = rail.trail_start;
+            state.client_num = ctx.attacker_i32;
+            state.event_parm = event_parm;
+            state.weapon = rail_weapon;
+        });
     }
 
     fn spawn_projectile(&mut self, ctx: ShotContext, spec: MissileSpec) {
         let ent = match spec.weapon {
-            4 => fire_grenade(
-                ctx.attacker_i32,
-                ctx.muzzle,
-                ctx.forward,
-                self.level_time_ms,
-            ),
+            4 => {
+                // Authentic `weapon_grenadelauncher_fire` upward arc (`forward[2] += 0.2f`).
+                let mut dir = ctx.forward;
+                dir[2] += 0.2;
+                fire_grenade(ctx.attacker_i32, ctx.muzzle, dir, self.level_time_ms)
+            }
             5 => fire_rocket(
                 ctx.attacker_i32,
                 ctx.muzzle,
@@ -2761,6 +2821,7 @@ impl NativeGameBackend {
         }
         let colliders = self.build_player_colliders();
         let mut surviving = Vec::with_capacity(self.missiles.len());
+        let mut bounced_positions = Vec::new();
         let mut impacts = Vec::new();
 
         let missiles = std::mem::take(&mut self.missiles);
@@ -2775,53 +2836,102 @@ impl NativeGameBackend {
             });
 
             match outcome {
-                MissileStepOutcome::InFlight { .. } | MissileStepOutcome::Bounced { .. } => {
+                MissileStepOutcome::InFlight { .. } => {
+                    surviving.push(missile);
+                }
+                MissileStepOutcome::Bounced { pos, stopped, .. } => {
+                    if !stopped {
+                        bounced_positions.push(pos);
+                    }
                     surviving.push(missile);
                 }
                 MissileStepOutcome::NoImpact { .. } => {}
                 MissileStepOutcome::Impact {
-                    pos, entity_num, ..
+                    pos,
+                    normal,
+                    entity_num,
+                    ..
                 } => {
                     let vel = delta(&missile.ent.s.pos, self.level_time_ms);
-                    impacts.push((missile, pos, Some(entity_num), vel));
+                    impacts.push(MissileDetonation {
+                        missile,
+                        pos,
+                        normal,
+                        hit_entity: Some(entity_num),
+                        dir: vel,
+                    });
                 }
                 MissileStepOutcome::Expired { pos } => {
-                    impacts.push((missile, pos, None, [0.0, 0.0, 1.0]));
+                    impacts.push(MissileDetonation {
+                        missile,
+                        pos,
+                        normal: [0.0, 0.0, 1.0],
+                        hit_entity: None,
+                        dir: [0.0, 0.0, 1.0],
+                    });
                 }
             }
         }
         self.missiles = surviving;
 
-        for (missile, pos, hit_entity, dir) in impacts {
-            let weapon = usize::try_from(missile.spec.weapon).unwrap_or(WP_NONE);
-            let mut direct_victim = None;
-            if let Some(ent_num) = hit_entity
-                && let Some(victim) = self.valid_victim_slot(ent_num, missile.owner)
-            {
-                let dmg = missile.spec.damage.saturating_mul(missile.quad_mult);
-                self.apply_damage(
-                    DamageRequest {
-                        attacker: Some(missile.owner),
-                        victim,
-                        damage: dmg,
-                        knockback: dmg,
-                        dir,
-                        dflags: 0,
-                        weapon,
-                    },
-                    effects,
-                );
-                direct_victim = Some(victim);
-            }
-            self.apply_splash_damage(
-                pos,
-                missile.owner,
-                missile.spec,
-                missile.quad_mult,
-                direct_victim,
+        for bounce_pos in bounced_positions {
+            self.emit_temp_event(bounce_pos, EV_GRENADE_BOUNCE, |_| {});
+        }
+
+        for det in &impacts {
+            self.detonate_missile(det, effects);
+        }
+    }
+
+    fn detonate_missile(&mut self, det: &MissileDetonation, effects: &mut NativeGameSideEffects) {
+        let weapon = usize::try_from(det.missile.spec.weapon).unwrap_or(WP_NONE);
+        let mut direct_victim = None;
+        if let Some(ent_num) = det.hit_entity
+            && let Some(victim) = self.valid_victim_slot(ent_num, det.missile.owner)
+        {
+            let dmg = det
+                .missile
+                .spec
+                .damage
+                .saturating_mul(det.missile.quad_mult);
+            self.apply_damage(
+                DamageRequest {
+                    attacker: Some(det.missile.owner),
+                    victim,
+                    damage: dmg,
+                    knockback: dmg,
+                    dir: det.dir,
+                    dflags: 0,
+                    weapon,
+                },
                 effects,
             );
+            direct_victim = Some(victim);
         }
+
+        let normal_byte = dir_to_byte(Some(&det.normal));
+        if let Some(victim) = direct_victim {
+            let victim_i32 = i32::try_from(victim).unwrap_or(0);
+            self.emit_temp_event(det.pos, EV_MISSILE_HIT, |state| {
+                state.event_parm = normal_byte;
+                state.weapon = det.missile.spec.weapon;
+                state.other_entity_num = victim_i32;
+            });
+        } else {
+            self.emit_temp_event(det.pos, EV_MISSILE_MISS, |state| {
+                state.event_parm = normal_byte;
+                state.weapon = det.missile.spec.weapon;
+            });
+        }
+
+        self.apply_splash_damage(
+            det.pos,
+            det.missile.owner,
+            det.missile.spec,
+            det.missile.quad_mult,
+            direct_victim,
+            effects,
+        );
     }
 
     fn respawn_ready_players(&mut self, effects: &mut NativeGameSideEffects) {
@@ -3812,6 +3922,7 @@ impl ServerGameBackend for NativeGameBackend {
     fn run_frame(&mut self, level_time_ms: i32) -> NativeGameSideEffects {
         let mut effects = NativeGameSideEffects::default();
         self.level_time_ms = level_time_ms;
+        self.expire_temp_events();
 
         if self.ended.is_some() {
             return effects;
@@ -3822,8 +3933,6 @@ impl ServerGameBackend for NativeGameBackend {
         self.respawn_ready_items();
         self.step_ai_bots(&mut effects);
         self.step_missiles(&mut effects);
-        self.temp_events
-            .retain(|ev| self.level_time_ms < ev.expires_at_ms);
         for client in self.slots.iter_mut().flatten() {
             if client.ps.external_event != 0 {
                 client.cached_event = client.ps.external_event;
@@ -3936,9 +4045,31 @@ impl ServerGameBackend for NativeGameBackend {
             });
         }
 
-        // 3. Active brush triggers, missiles, and freestanding temp event entities.
+        // 3. Active brush triggers (`ET_PUSH_TRIGGER` / `ET_TELEPORT_TRIGGER`).
         self.append_trigger_snapshot_entities(&mut out, max_ents, &mut next_ent_num);
-        self.append_dynamic_snapshot_entities(&mut out, max_ents, &mut next_ent_num);
+
+        // 4. Active in-flight missiles.
+        for missile in &self.missiles {
+            if next_ent_num >= max_ents {
+                break;
+            }
+            let ent_num = next_ent_num;
+            next_ent_num += 1;
+            let mut state = missile.ent.s;
+            state.number = i32::try_from(ent_num).unwrap_or(0);
+            state.origin = missile.ent.current_origin;
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: [-4.0; 3],
+                maxs: [4.0; 3],
+                contents: 0,
+                sv_flags: 0,
+            });
+        }
+
+        // 5. Active transient event entities (`G_TempEntity` / `ET_EVENTS + event`).
+        self.append_temp_event_snapshot_entities(max_ents, &mut out);
         out
     }
 

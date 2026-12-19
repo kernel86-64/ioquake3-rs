@@ -6,13 +6,15 @@ use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
+use ioq3_game::bg_misc::{TR_LINEAR, TR_STATIONARY};
 use ioq3_game::bg_pmove::BUTTON_ATTACK;
 use ioq3_game::bg_public::{
     CONTENTS_SOLID, EF_NODRAW, EF_TELEPORT_BIT, ET_EVENTS, ET_MISSILE, ET_PLAYER, ET_PUSH_TRIGGER,
-    ET_TELEPORT_TRIGGER, EV_JUMP_PAD, EV_PLAYER_TELEPORT_IN, EV_PLAYER_TELEPORT_OUT,
+    ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_JUMP_PAD, EV_MISSILE_HIT,
+    EV_MISSILE_MISS, EV_PLAYER_TELEPORT_IN, EV_PLAYER_TELEPORT_OUT, EV_RAILTRAIL, EV_SHOTGUN,
     EVENT_VALID_MSEC, GT_CTF, GT_FFA, GT_TEAM, MAX_PS_EVENTS, PERS_SCORE, PM_DEAD, PM_INTERMISSION,
     PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH, STAT_WEAPONS, WP_GAUNTLET, WP_MACHINEGUN,
-    WP_ROCKET_LAUNCHER,
+    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_client::angle_to_short;
 use ioq3_game::g_main::ExitReason;
@@ -23,7 +25,7 @@ use ioq3_qcommon::entity_state::{ENTITYNUM_NONE, EntityState, GENTITYNUM_BITS, M
 use ioq3_qcommon::msg::{Msg, UserCmd, hash_key};
 use ioq3_qcommon::net::{MAX_MSGLEN, NetAdr, NetChan, NetSrc};
 use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
-use ioq3_qcommon::q_math::{vectoangles, vector_subtract};
+use ioq3_qcommon::q_math::{dir_to_byte, vectoangles, vector_length, vector_subtract};
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_server::dedicated::socket_addr_to_net_adr;
 use ioq3_server::sv_client::{
@@ -3109,5 +3111,441 @@ fn duplicate_usercmd_timestamp_never_jumps_command_time_and_moves_execute_immedi
         ps_after_move.velocity[2] > 200.0,
         "immediate jump cmd must launch vertically without 50ms tick delay (vz={})",
         ps_after_move.velocity[2]
+    );
+}
+
+// ============================================================================
+// 14. Transient Event Entities (`G_TempEntity` / `ET_EVENTS + EV_*`)
+// ============================================================================
+
+fn setup_two_player_temp_event_game(bsp: &[u8]) -> NativeGameBackend {
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(bsp, NativeGameConfig::default()),
+        "backend load",
+    );
+    for (slot, name) in [(0, "\\name\\Gunner"), (1, "\\name\\Target")] {
+        let _ = must_ok(
+            game.client_connect(slot, name, ConnectTiming::FirstTime, ClientType::Human),
+            "client_connect",
+        );
+        let _ = game.client_begin(slot);
+    }
+    let _ = game.client_command(0, "give all", CheatPolicy::Enabled);
+    game
+}
+
+fn step_until_missile_detonates(game: &mut NativeGameBackend, start_ms: i32) -> i32 {
+    for step in 1..=15 {
+        let now_ms = start_ms + step * 50;
+        let _ = game.run_frame(now_ms);
+        if game.active_missile_count() == 0 {
+            return now_ms;
+        }
+    }
+    panic!("missile did not detonate within 15 ticks after {start_ms}ms");
+}
+
+#[test]
+fn temp_events_machinegun_wall_and_flesh_impacts_and_expiry() {
+    let bsp = synthetic_ffa_bsp();
+    let mut game = setup_two_player_temp_event_game(&bsp);
+    must_some(game.player_state_mut(0), "ps0").origin = [-100.0, 0.0, 24.0];
+    must_some(game.player_state_mut(1), "ps1").origin = [0.0, 256.0, 24.0];
+
+    let _ = game.run_frame(100);
+    let ps0 = *must_some(game.player_state(0), "ps0");
+    let wall_cmd = aim_cmd_toward(
+        ps0.origin,
+        ps0.viewheight,
+        ps0.delta_angles,
+        [512.0, 0.0, 50.0],
+        WP_MACHINEGUN,
+        BUTTON_ATTACK,
+        150,
+    );
+    let _ = game.client_think(0, wall_cmd);
+
+    let snap_wall = game.snapshot_entities();
+    let wall_ev = must_some(
+        snap_wall
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_BULLET_HIT_WALL),
+        "machinegun hitting wall must emit ET_EVENTS + EV_BULLET_HIT_WALL",
+    );
+    assert!(
+        (768..960).contains(&wall_ev.number),
+        "temp event slot must be in 768..960, got {}",
+        wall_ev.number
+    );
+    assert_eq!(wall_ev.state.number, usize_to_i32(wall_ev.number), "number");
+    assert_eq!(wall_ev.state.event, EV_BULLET_HIT_WALL, "event");
+    assert_eq!(wall_ev.state.pos.tr_type, TR_STATIONARY, "tr_type");
+    assert_eq!(wall_ev.state.pos.tr_base, wall_ev.state.origin, "tr_base");
+    assert_eq!(wall_ev.state.other_entity_num, 0, "attacker slot 0");
+    assert_eq!(
+        wall_ev.state.event_parm,
+        dir_to_byte(Some(&[-1.0, 0.0, 0.0])),
+        "wall normal byte"
+    );
+    assert!(
+        wall_ev.state.origin[0] > 400.0,
+        "wall impact must lie near +X wall, got {:?}",
+        wall_ev.state.origin
+    );
+    let wall_slot = wall_ev.number;
+
+    // Move player 1 directly in front of player 0 at point-blank range and fire again.
+    let _ = game.run_frame(200);
+    must_some(game.player_state_mut(1), "ps1").origin = [-30.0, 0.0, 24.0];
+    let ps0 = *must_some(game.player_state(0), "ps0");
+    let flesh_cmd = aim_cmd_toward(
+        ps0.origin,
+        ps0.viewheight,
+        ps0.delta_angles,
+        [-30.0, 0.0, 40.0],
+        WP_MACHINEGUN,
+        BUTTON_ATTACK,
+        300,
+    );
+    let _ = game.client_think(0, flesh_cmd);
+
+    let snap_flesh = game.snapshot_entities();
+    let flesh_ev = must_some(
+        snap_flesh
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_BULLET_HIT_FLESH),
+        "machinegun hitting player must emit ET_EVENTS + EV_BULLET_HIT_FLESH",
+    );
+    assert_ne!(flesh_ev.number, wall_slot, "distinct rotating entity slots");
+    assert_eq!(flesh_ev.state.event, EV_BULLET_HIT_FLESH, "event");
+    assert_eq!(flesh_ev.state.event_parm, 1, "victim slot 1");
+    assert_eq!(flesh_ev.state.other_entity_num, 0, "attacker slot 0");
+    assert_eq!(flesh_ev.state.pos.tr_base, flesh_ev.state.origin, "tr_base");
+
+    // Wall event created at t=100ms expires at t=400ms (EVENT_VALID_MSEC = 300ms).
+    let _ = game.run_frame(100 + EVENT_VALID_MSEC - 50);
+    assert!(
+        game.snapshot_entities()
+            .iter()
+            .any(|e| e.number == wall_slot),
+        "temp event must survive before EVENT_VALID_MSEC"
+    );
+    let _ = game.run_frame(100 + EVENT_VALID_MSEC);
+    assert!(
+        !game
+            .snapshot_entities()
+            .iter()
+            .any(|e| e.number == wall_slot),
+        "wall event must expire at EVENT_VALID_MSEC"
+    );
+    let _ = game.run_frame(200 + EVENT_VALID_MSEC);
+    assert!(
+        !game
+            .snapshot_entities()
+            .iter()
+            .any(|e| e.state.e_type >= ET_EVENTS),
+        "all temp events must expire after EVENT_VALID_MSEC"
+    );
+}
+
+#[test]
+fn temp_events_shotgun_and_railgun_fields_and_expiry() {
+    let bsp = synthetic_ffa_bsp();
+    let mut game = setup_two_player_temp_event_game(&bsp);
+    must_some(game.player_state_mut(1), "ps1").origin = [0.0, 256.0, 24.0];
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0");
+        ps0.origin = [-128.0, 0.0, 24.0];
+        ps0.weapon = usize_to_i32(WP_SHOTGUN);
+    }
+
+    let _ = game.run_frame(100);
+    let ps0 = *must_some(game.player_state(0), "ps0");
+    let sg_cmd = aim_cmd_toward(
+        ps0.origin,
+        ps0.viewheight,
+        ps0.delta_angles,
+        [512.0, 0.0, 50.0],
+        WP_SHOTGUN,
+        BUTTON_ATTACK,
+        150,
+    );
+    let _ = game.client_think(0, sg_cmd);
+
+    let snap_sg = game.snapshot_entities();
+    let sg_ev = must_some(
+        snap_sg
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_SHOTGUN),
+        "firing shotgun must emit ET_EVENTS + EV_SHOTGUN",
+    );
+    assert_eq!(sg_ev.state.event, EV_SHOTGUN, "event");
+    assert_eq!(sg_ev.state.pos.tr_base, sg_ev.state.origin, "tr_base");
+    assert_eq!(sg_ev.state.other_entity_num, 0, "attacker slot 0");
+    assert!(
+        (0..=255).contains(&sg_ev.state.event_parm),
+        "shotgun seed must be in 0..=255, got {}",
+        sg_ev.state.event_parm
+    );
+    for (axis, &c) in sg_ev.state.origin2.iter().enumerate() {
+        assert!(
+            (c - c.trunc()).abs() < 1.0e-5,
+            "EV_SHOTGUN origin2[{axis}] must be integer-snapped, got {c}"
+        );
+    }
+    let dir_len = vector_length(&sg_ev.state.origin2);
+    assert!(
+        (dir_len - 4096.0).abs() < 4.0,
+        "EV_SHOTGUN origin2 must encode forward*4096, got {dir_len:.1}"
+    );
+    let sg_slot = sg_ev.number;
+
+    // Fire Railgun at the +X wall and verify EV_RAILTRAIL.
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0");
+        ps0.weapon = usize_to_i32(WP_RAILGUN);
+        ps0.weapon_time = 0;
+    }
+    let _ = game.run_frame(200);
+    let ps0 = *must_some(game.player_state(0), "ps0");
+    let rail_cmd = aim_cmd_toward(
+        ps0.origin,
+        ps0.viewheight,
+        ps0.delta_angles,
+        [512.0, 0.0, 50.0],
+        WP_RAILGUN,
+        BUTTON_ATTACK,
+        250,
+    );
+    let _ = game.client_think(0, rail_cmd);
+
+    let snap_rail = game.snapshot_entities();
+    let rail_ev = must_some(
+        snap_rail
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_RAILTRAIL),
+        "firing railgun must emit ET_EVENTS + EV_RAILTRAIL",
+    );
+    assert_ne!(rail_ev.number, sg_slot, "distinct entity slots");
+    assert_eq!(rail_ev.state.event, EV_RAILTRAIL, "event");
+    assert_eq!(rail_ev.state.client_num, 0, "shooter client_num 0");
+    assert_eq!(rail_ev.state.weapon, usize_to_i32(WP_RAILGUN), "weapon");
+    assert_eq!(rail_ev.state.pos.tr_base, rail_ev.state.origin, "tr_base");
+    assert_eq!(
+        rail_ev.state.event_parm,
+        dir_to_byte(Some(&[-1.0, 0.0, 0.0])),
+        "rail wall normal byte"
+    );
+    assert!(
+        rail_ev.state.origin[0] > 400.0 && rail_ev.state.origin2[0] < -100.0,
+        "EV_RAILTRAIL must span muzzle {:?} -> wall {:?}",
+        rail_ev.state.origin2,
+        rail_ev.state.origin
+    );
+
+    let _ = game.run_frame(200 + EVENT_VALID_MSEC);
+    assert!(
+        !game
+            .snapshot_entities()
+            .iter()
+            .any(|e| e.state.e_type >= ET_EVENTS),
+        "shotgun and railgun temp events must expire after EVENT_VALID_MSEC"
+    );
+}
+
+fn fire_aimed_shot(
+    game: &mut NativeGameBackend,
+    slot: usize,
+    target: [f32; 3],
+    weapon: usize,
+    server_time: i32,
+) {
+    let ps = *must_some(game.player_state(slot), "shooter ps");
+    let cmd = aim_cmd_toward(
+        ps.origin,
+        ps.viewheight,
+        ps.delta_angles,
+        target,
+        weapon,
+        BUTTON_ATTACK,
+        server_time,
+    );
+    let _ = game.client_think(slot, cmd);
+}
+
+#[test]
+fn temp_events_rocket_hit_and_miss_and_expiry() {
+    let bsp = synthetic_ffa_bsp();
+    let mut game = setup_two_player_temp_event_game(&bsp);
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0");
+        ps0.origin = [-160.0, 0.0, 24.0];
+        ps0.weapon = usize_to_i32(WP_ROCKET_LAUNCHER);
+    }
+    must_some(game.player_state_mut(1), "ps1").origin = [80.0, 0.0, 24.0];
+
+    let _ = game.run_frame(50);
+    fire_aimed_shot(&mut game, 0, [80.0, 0.0, 32.0], WP_ROCKET_LAUNCHER, 100);
+
+    let rocket_ent = must_some(
+        game.snapshot_entities()
+            .into_iter()
+            .find(|e| e.state.e_type == ET_MISSILE),
+        "in-flight rocket must appear in snapshot_entities",
+    );
+    assert_eq!(
+        rocket_ent.state.weapon,
+        usize_to_i32(WP_ROCKET_LAUNCHER),
+        "weapon"
+    );
+    assert_eq!(rocket_ent.state.pos.tr_type, TR_LINEAR, "TR_LINEAR");
+    assert!(
+        (vector_length(&rocket_ent.state.pos.tr_delta) - 900.0).abs() < 4.0,
+        "rocket speed must be ~900 u/s"
+    );
+
+    let hit_time_ms = step_until_missile_detonates(&mut game, 50);
+    let hit_snap = game.snapshot_entities();
+    let hit_ev = must_some(
+        hit_snap
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_MISSILE_HIT),
+        "rocket hitting player must emit ET_EVENTS + EV_MISSILE_HIT",
+    );
+    assert_eq!(hit_ev.state.event, EV_MISSILE_HIT, "event");
+    assert_eq!(
+        hit_ev.state.weapon,
+        usize_to_i32(WP_ROCKET_LAUNCHER),
+        "weapon"
+    );
+    assert_eq!(hit_ev.state.other_entity_num, 1, "victim slot 1");
+    assert_eq!(hit_ev.state.pos.tr_base, hit_ev.state.origin, "tr_base");
+
+    let after_hit_expiry = hit_time_ms + EVENT_VALID_MSEC;
+    let _ = game.run_frame(after_hit_expiry);
+    assert!(
+        !game
+            .snapshot_entities()
+            .iter()
+            .any(|e| e.state.e_type == ET_EVENTS + EV_MISSILE_HIT),
+        "EV_MISSILE_HIT must expire after EVENT_VALID_MSEC"
+    );
+
+    // Fire a second rocket straight into the +X wall -> EV_MISSILE_MISS.
+    {
+        let ps0 = must_some(game.player_state_mut(0), "ps0");
+        ps0.origin = [260.0, 0.0, 24.0];
+        ps0.weapon_time = 0;
+    }
+    fire_aimed_shot(
+        &mut game,
+        0,
+        [512.0, 0.0, 50.0],
+        WP_ROCKET_LAUNCHER,
+        after_hit_expiry + 50,
+    );
+
+    let miss_time_ms = step_until_missile_detonates(&mut game, after_hit_expiry);
+    let miss_snap = game.snapshot_entities();
+    let miss_ev = must_some(
+        miss_snap
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_MISSILE_MISS),
+        "rocket hitting world wall must emit ET_EVENTS + EV_MISSILE_MISS",
+    );
+    assert_eq!(miss_ev.state.event, EV_MISSILE_MISS, "event");
+    assert_eq!(
+        miss_ev.state.weapon,
+        usize_to_i32(WP_ROCKET_LAUNCHER),
+        "weapon"
+    );
+    assert_eq!(
+        miss_ev.state.event_parm,
+        dir_to_byte(Some(&[-1.0, 0.0, 0.0])),
+        "wall normal byte"
+    );
+
+    let _ = game.run_frame(miss_time_ms + EVENT_VALID_MSEC);
+    assert!(
+        !game
+            .snapshot_entities()
+            .iter()
+            .any(|e| e.state.e_type >= ET_EVENTS),
+        "EV_MISSILE_MISS must expire after EVENT_VALID_MSEC"
+    );
+}
+
+#[test]
+fn temp_events_teleporter_out_and_in_flashes() {
+    let ents = concat!(
+        "{\n\"classname\" \"worldspawn\"\n\"message\" \"Teleport Arena\"\n}\n",
+        "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"-160 0 24\"\n\"angle\" \"0\"\n\"spawnflags\" \"1\"\n}\n",
+        "{\n\"classname\" \"trigger_teleport\"\n\"model\" \"*1\"\n\"target\" \"tp_dest\"\n}\n",
+        "{\n\"classname\" \"misc_teleporter_dest\"\n\"targetname\" \"tp_dest\"\n\"origin\" \"-240 240 32\"\n\"angle\" \"90\"\n}\n",
+    );
+    let bsp = build_synthetic_arena_bsp(ents, &[([120.0, 180.0, 0.0], [184.0, 244.0, 96.0])]);
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(&bsp, NativeGameConfig::default()),
+        "backend load",
+    );
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Jumper",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect 0",
+    );
+    let _ = game.client_begin(0);
+
+    let _ = game.run_frame(100);
+    let tp_src = [152.0, 212.0, 24.0];
+    must_some(game.player_state_mut(0), "ps0").origin = tp_src;
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 150,
+            weapon: u8::try_from(WP_MACHINEGUN).unwrap_or(2),
+            ..UserCmd::default()
+        },
+    );
+
+    let tp_snap = game.snapshot_entities();
+    let tp_out = must_some(
+        tp_snap
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_PLAYER_TELEPORT_OUT),
+        "teleporter must emit ET_EVENTS + EV_PLAYER_TELEPORT_OUT",
+    );
+    let tp_in = must_some(
+        tp_snap
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_PLAYER_TELEPORT_IN),
+        "teleporter must emit ET_EVENTS + EV_PLAYER_TELEPORT_IN",
+    );
+    assert_ne!(tp_out.number, tp_in.number, "distinct entity slots");
+    assert_eq!(tp_out.state.client_num, 0, "teleport out client_num");
+    assert_eq!(tp_in.state.client_num, 0, "teleport in client_num");
+    assert!(
+        (tp_out.state.origin[0] - tp_src[0]).abs() < 32.0
+            && (tp_out.state.origin[1] - tp_src[1]).abs() < 32.0,
+        "EV_PLAYER_TELEPORT_OUT must occur near source {tp_src:?}, got {:?}",
+        tp_out.state.origin
+    );
+    assert!(
+        (tp_in.state.origin[0] - (-240.0)).abs() < 4.0
+            && (tp_in.state.origin[1] - 240.0).abs() < 4.0,
+        "EV_PLAYER_TELEPORT_IN must occur at destination, got {:?}",
+        tp_in.state.origin
+    );
+
+    let _ = game.run_frame(100 + EVENT_VALID_MSEC);
+    assert!(
+        !game
+            .snapshot_entities()
+            .iter()
+            .any(|e| e.state.e_type >= ET_EVENTS),
+        "teleport temp events must expire after EVENT_VALID_MSEC"
     );
 }
