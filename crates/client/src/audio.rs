@@ -784,7 +784,6 @@ impl ClientAudio {
     }
 
     /// Interleaved stereo `i16` PCM samples produced by the most recent [`Self::update`].
-    #[cfg(test)]
     pub(crate) fn last_mixed_pcm(&self) -> &[i16] {
         &self.last_mixed
     }

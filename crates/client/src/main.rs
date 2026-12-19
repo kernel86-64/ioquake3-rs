@@ -5,6 +5,7 @@
 )]
 
 mod audio;
+mod avi_capture;
 mod bots;
 mod cinematic;
 mod clipboard;

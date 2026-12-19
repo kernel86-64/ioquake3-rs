@@ -1519,6 +1519,24 @@ impl ConsoleState {
         self.cvars.variable_integer_value(name.as_bytes())
     }
 
+    /// Configured AVI capture framerate (`cl_aviFrameRate`, default `25`).
+    #[must_use]
+    pub fn avi_frame_rate(&self) -> i32 {
+        self.cvar_int("cl_aviFrameRate")
+    }
+
+    /// Whether Motion JPEG (`MJPG`) encoding is enabled for AVI capture (`cl_aviMotionJpeg`, default `1`).
+    #[must_use]
+    pub fn avi_motion_jpeg(&self) -> bool {
+        self.cvar_int("cl_aviMotionJpeg") != 0
+    }
+
+    /// Motion JPEG quality (`r_aviMotionJpegQuality`, clamped to `1..=100`, default `90`).
+    #[must_use]
+    pub fn avi_motion_jpeg_quality(&self) -> u8 {
+        u8::try_from(self.cvar_int("r_aviMotionJpegQuality").clamp(1, 100)).unwrap_or(90)
+    }
+
     /// Read a cvar as a lossy UTF-8 string.
     #[must_use]
     pub fn cvar_string(&self, name: &str) -> String {
@@ -3178,6 +3196,8 @@ mod tests {
         "stopdemo",
         "record",
         "stoprecord",
+        "video",
+        "stopvideo",
         "timedemo",
         "addbot",
         "kick",
@@ -3726,5 +3746,48 @@ mod tests {
         let huge = "a".repeat(super::MAX_CHAT_INPUT_LEN + 20);
         prompt.paste_text(&huge);
         assert_eq!(prompt.input().len(), super::MAX_CHAT_INPUT_LEN);
+    }
+
+    #[test]
+    fn avi_cvars_and_video_commands_queue_for_host() {
+        let mut console = ConsoleState::new();
+        assert_eq!(
+            console.avi_frame_rate(),
+            25,
+            "cl_aviFrameRate must default to 25"
+        );
+        assert!(
+            console.avi_motion_jpeg(),
+            "cl_aviMotionJpeg must default to 1 (enabled)"
+        );
+        assert_eq!(
+            console.avi_motion_jpeg_quality(),
+            90,
+            "r_aviMotionJpegQuality must default to 90"
+        );
+
+        console.exec_ui_command("set cl_aviFrameRate 30");
+        console.exec_ui_command("set cl_aviMotionJpeg 0");
+        console.exec_ui_command("set r_aviMotionJpegQuality 80");
+        assert_eq!(console.avi_frame_rate(), 30, "cl_aviFrameRate updated");
+        assert!(!console.avi_motion_jpeg(), "cl_aviMotionJpeg disabled");
+        assert_eq!(
+            console.avi_motion_jpeg_quality(),
+            80,
+            "r_aviMotionJpegQuality updated"
+        );
+
+        console.exec_ui_command("video");
+        console.exec_ui_command("video fragmovie");
+        console.exec_ui_command("stopvideo");
+        assert_eq!(
+            console.drain_host_commands(),
+            vec![
+                "video".to_owned(),
+                "video fragmovie".to_owned(),
+                "stopvideo".to_owned()
+            ],
+            "video and stopvideo commands must queue cleanly for the platform host"
+        );
     }
 }

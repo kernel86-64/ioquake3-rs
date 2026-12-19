@@ -75,6 +75,7 @@ use crate::audio::{
     ClientAudio, DEFAULT_PLAYER_MODEL, FootstepSurface, MapSpeakerAudio, WATER_IN_SOUND_PATH,
     WATER_OUT_SOUND_PATH, WATER_UNDER_SOUND_PATH, WeaponLoopActivity,
 };
+use crate::avi_capture::{AviCaptureConfig, AviRecorder, DEFAULT_AVI_FRAME_RATE};
 use crate::bots::{
     AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
 };
@@ -1710,6 +1711,7 @@ struct ClientSubsystems {
     pak_downloader: PakDownloadManager,
     demo_player: Option<ClientDemoPlayer>,
     active_cinematic: Option<CinematicPlayer>,
+    avi_recorder: Option<AviRecorder>,
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
     chat_prompt: ChatPromptState,
@@ -1740,6 +1742,7 @@ impl ClientSubsystems {
             pak_downloader: PakDownloadManager::default(),
             demo_player: None,
             active_cinematic: None,
+            avi_recorder: None,
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
             chat_prompt: ChatPromptState::new(),
@@ -5295,6 +5298,136 @@ fn apply_demo_record_command(
     true
 }
 
+fn stop_avi_recording(sub: &mut ClientSubsystems, console: &mut ConsoleState) {
+    let Some(recorder) = sub.avi_recorder.take() else {
+        console.print("Not currently recording an AVI video.\n");
+        return;
+    };
+    match recorder.finish() {
+        Ok(summary) => {
+            console.print(&format!(
+                "Wrote {}:{} frames to {}\n",
+                summary.video_frames,
+                summary.audio_chunks,
+                summary.path.display()
+            ));
+        }
+        Err(err) => console.print(&format!("^1stopvideo failed: {err}\n")),
+    }
+}
+
+fn apply_avi_video_command(
+    lowered: &str,
+    rest: &str,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    audio: &ClientAudio,
+    width_i32: i32,
+    height_i32: i32,
+) -> bool {
+    match lowered {
+        "video" => {
+            if sub.avi_recorder.is_some() {
+                console.print("Already recording an AVI video. Use stopvideo first.\n");
+                return true;
+            }
+            let fps_i32 = console.avi_frame_rate();
+            if fps_i32 <= 0 {
+                console.print("^1cl_aviFrameRate must be >= 1\n");
+                return true;
+            }
+            let fps = u32::try_from(fps_i32).unwrap_or(DEFAULT_AVI_FRAME_RATE);
+            let width = u32::try_from(width_i32.max(1)).unwrap_or(1280);
+            let height = u32::try_from(height_i32.max(1)).unwrap_or(720);
+            let motion_jpeg = console.avi_motion_jpeg();
+            let quality = console.avi_motion_jpeg_quality();
+            let audio_sample_rate = audio.sound().sample_rate();
+            if audio_sample_rate > 0 && !audio_sample_rate.is_multiple_of(fps) {
+                let mut suggest = fps;
+                while suggest > 1 && !audio_sample_rate.is_multiple_of(suggest) {
+                    suggest -= 1;
+                }
+                console.print(&format!(
+                    "^3WARNING: cl_aviFrameRate is not a divisor of the audio rate ({audio_sample_rate} Hz), suggest {suggest}\n"
+                ));
+            }
+            let cfg = AviCaptureConfig {
+                fps,
+                width,
+                height,
+                audio_sample_rate,
+                audio_channels: if audio_sample_rate > 0 { 2 } else { 0 },
+                audio_bits: if audio_sample_rate > 0 { 16 } else { 0 },
+                motion_jpeg,
+            };
+            let requested = (!rest.trim().is_empty()).then_some(rest.trim());
+            match AviRecorder::open_with_quality(&sub.write_gamedir, requested, cfg, quality) {
+                Ok(recorder) => {
+                    let codec = if motion_jpeg { "MJPG" } else { "BI_RGB" };
+                    console.print(&format!(
+                        "Recording AVI video to {} ({width}x{height} @ {fps} fps, {codec})\n",
+                        recorder.path().display()
+                    ));
+                    sub.avi_recorder = Some(recorder);
+                }
+                Err(err) => console.print(&format!("^1video failed: {err}\n")),
+            }
+            true
+        }
+        "stopvideo" => {
+            stop_avi_recording(sub, console);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn push_avi_audio_frame(
+    audio: &ClientAudio,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+) {
+    let Some(recorder) = sub.avi_recorder.as_mut() else {
+        return;
+    };
+    let pcm = audio.last_mixed_pcm();
+    if pcm.is_empty() {
+        return;
+    }
+    if let Err(err) = recorder.write_audio_pcm(pcm) {
+        console.print(&format!("^1AVI audio capture failed: {err}\n"));
+        stop_avi_recording(sub, console);
+    }
+}
+
+fn capture_avi_video_frame<G: GlApi>(
+    renderer: &mut Q3Renderer<G>,
+    view_w: i32,
+    view_h: i32,
+    dt_secs: f64,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+) {
+    let Some(recorder) = sub.avi_recorder.as_mut() else {
+        return;
+    };
+    let frame_w = u32::try_from(view_w.max(1)).unwrap_or(1);
+    let frame_h = u32::try_from(view_h.max(1)).unwrap_or(1);
+    if recorder.config().width != frame_w || recorder.config().height != frame_h {
+        console.print("^3Video resolution changed; stopping AVI recording.\n");
+        stop_avi_recording(sub, console);
+        return;
+    }
+    if !recorder.should_capture_frame(dt_secs) {
+        return;
+    }
+    let rgba = renderer.read_pixels_rgba(0, 0, view_w, view_h);
+    if let Err(err) = recorder.write_video_frame_rgba(&rgba) {
+        console.print(&format!("^1AVI video capture failed: {err}\n"));
+        stop_avi_recording(sub, console);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "dispatches demo playback and LAN/master browser commands across renderer, paks, UI VM, and subsystems"
@@ -6686,6 +6819,17 @@ fn apply_extended_host_command(
     }
     if apply_fs_or_renderer_command(
         &lowered, rest, paks, renderer, map_world, sub, console, video,
+    ) {
+        return;
+    }
+    if apply_avi_video_command(
+        &lowered,
+        rest,
+        sub,
+        console,
+        audio,
+        video.width,
+        video.height,
     ) {
         return;
     }
@@ -9345,6 +9489,7 @@ pub(crate) fn run_window(
             (pose.origin, pose.angles, pose.axis)
         };
         audio.update(listener_eye, view_axis, audio_dt);
+        push_avi_audio_frame(&audio, &mut sub, &mut console);
 
         if frame.is_multiple_of(15) {
             let stats = renderer.last_frame_stats();
@@ -9955,6 +10100,15 @@ pub(crate) fn run_window(
             let shot_h = u32::try_from(video.height).unwrap_or(config.height);
             capture_screenshot(&mut renderer, shot_w, shot_h, path)?;
         }
+
+        capture_avi_video_frame(
+            &mut renderer,
+            video.width,
+            video.height,
+            f64::from(dt),
+            &mut sub,
+            &mut console,
+        );
 
         if frame_target == ScaledFrameStatus::ScaledFbo {
             video.present_render_target(&mut renderer);
@@ -15800,5 +15954,65 @@ mod tests {
         assert!((custom_flares.size - 64.0).abs() < 1e-6);
         assert!((custom_flares.fade - 12.0).abs() < 1e-6);
         assert!((custom_flares.coeff - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn avi_video_and_stopvideo_commands_capture_video_and_audio() {
+        let dir = std::env::temp_dir().join(format!(
+            "ioq3_platform_avi_cmd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp gamedir");
+
+        let mut sub = ClientSubsystems::with_write_gamedir(dir.clone());
+        let mut console = ConsoleState::new();
+        console.exec_ui_command("set cl_aviFrameRate 25");
+        console.exec_ui_command("set cl_aviMotionJpeg 0");
+        let mut audio = ClientAudio::open_headless(None);
+        let mut renderer = Q3Renderer::headless(MockGl::default(), 8, 4);
+
+        assert!(
+            apply_avi_video_command("video", "liveclip", &mut sub, &mut console, &audio, 8, 4),
+            "video command must be handled"
+        );
+        assert!(
+            sub.avi_recorder.is_some(),
+            "avi_recorder must be active after /video"
+        );
+
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for _ in 0..3 {
+            audio.update([0.0; 3], axis, 0.04);
+            push_avi_audio_frame(&audio, &mut sub, &mut console);
+            capture_avi_video_frame(&mut renderer, 8, 4, 0.04, &mut sub, &mut console);
+        }
+
+        assert!(
+            apply_avi_video_command("stopvideo", "", &mut sub, &mut console, &audio, 8, 4),
+            "stopvideo command must be handled"
+        );
+        assert!(
+            sub.avi_recorder.is_none(),
+            "avi_recorder must be cleared after /stopvideo"
+        );
+
+        let avi_path = dir.join("videos").join("liveclip.avi");
+        let bytes = std::fs::read(&avi_path).expect("read captured AVI");
+        assert_eq!(&bytes[0..4], b"RIFF", "captured AVI must start with RIFF");
+        assert_eq!(&bytes[8..12], b"AVI ", "captured AVI form must be AVI ");
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().expect("riff size bytes"));
+        assert_eq!(
+            usize::try_from(riff_size).expect("riff size usize"),
+            bytes.len() - 8,
+            "RIFF size must equal file length - 8"
+        );
+        let total_frames = u32::from_le_bytes(bytes[48..52].try_into().expect("dwTotalFrames"));
+        assert_eq!(total_frames, 3, "3 video frames must be recorded");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
