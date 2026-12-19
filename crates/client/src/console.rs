@@ -1958,6 +1958,7 @@ impl ConsoleState {
                 if tokens.len() < 2 {
                     self.print(&format!("usage: {name} <mapname>\n"));
                 } else {
+                    self.cvars.set(b"sv_cheats", b"0");
                     self.host_commands.push(format!("{name} {}", tokens[1]));
                 }
                 true

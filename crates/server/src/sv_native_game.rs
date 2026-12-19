@@ -5990,7 +5990,14 @@ impl NativeLocalServer {
         self.seed_cvar("sv_allowDownload", "0", CVAR_SERVERINFO);
         self.seed_cvar("sv_floodProtect", "1", CVAR_SERVERINFO | CVAR_ARCHIVE);
         self.seed_cvar("g_needpass", need_pass, CVAR_SERVERINFO);
-        self.seed_cvar("sv_cheats", cheats_str, CVAR_SYSTEMINFO | CVAR_ROM);
+        // Omit `sv_cheats` from `CS_SYSTEMINFO` when cheats are disabled so vanilla Q3A 1.32c
+        // `cgame.qvm` (`if (s[0])`) never displays "CHEATS ARE ENABLED" on normal `map` servers.
+        let cheats_flags = if self.config.allow_cheats == CheatPolicy::Enabled {
+            CVAR_SYSTEMINFO | CVAR_ROM
+        } else {
+            CVAR_ROM
+        };
+        self.seed_cvar("sv_cheats", cheats_str, cheats_flags);
         self.seed_cvar("sv_serverid", &server_id_str, CVAR_SYSTEMINFO | CVAR_ROM);
         self.seed_cvar("sv_pure", pure_str, CVAR_SYSTEMINFO);
         self.seed_cvar("pmove_fixed", "0", CVAR_SYSTEMINFO);
