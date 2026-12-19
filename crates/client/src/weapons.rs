@@ -11,6 +11,7 @@ use ioq3_game::bg_public::{
     MASK_SHOT, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_PLASMAGUN,
     WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
+use ioq3_game::g_client::{GT_FFA, GT_TEAM, MACHINEGUN_AMMO_FFA, MACHINEGUN_AMMO_TEAM};
 #[cfg(test)]
 use ioq3_game::g_combat;
 use ioq3_game::g_combat::{
@@ -180,7 +181,6 @@ impl WeaponSlot {
     }
 
     /// Human-readable Quake III weapon display name.
-    #[cfg(test)]
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Gauntlet => "Gauntlet",
@@ -642,15 +642,31 @@ impl Default for WeaponSystem {
 }
 
 impl WeaponSystem {
-    /// Construct a `WeaponSystem` with all 9 Quake III weapons owned and authentic starting ammo.
+    /// Construct a `WeaponSystem` with the authentic Quake III Arena FFA spawn
+    /// loadout (Gauntlet + Machinegun with 100 bullets, matching `ClientSpawn`).
     pub(crate) fn new() -> Self {
-        let mut owned_mask = 0_i32;
-        for slot in WeaponSlot::ALL {
-            owned_mask |= slot.wp_bit();
-        }
+        Self::starter_loadout()
+    }
+
+    /// Construct a classic FFA spawn loadout (Gauntlet + Machinegun with 100 bullets).
+    pub(crate) fn starter_loadout() -> Self {
+        Self::starter_loadout_for_gametype(GT_FFA)
+    }
+
+    /// Construct an authentic Quake III Arena spawn loadout for `gametype`
+    /// (`ClientSpawn` in `code/game/g_client.c`):
+    /// Gauntlet (`-1` infinite) + Machinegun (`50` in `GT_TEAM`, `100` otherwise).
+    pub(crate) fn starter_loadout_for_gametype(gametype: i32) -> Self {
+        let mut ammo = [0_i32; WEAPON_SLOT_COUNT];
+        ammo[WeaponSlot::Gauntlet.index()] = INFINITE_AMMO;
+        ammo[WeaponSlot::Machinegun.index()] = if gametype == GT_TEAM {
+            MACHINEGUN_AMMO_TEAM
+        } else {
+            MACHINEGUN_AMMO_FFA
+        };
         Self {
-            ammo: WeaponSlot::ALL.map(WeaponSlot::starting_ammo),
-            owned_mask,
+            ammo,
+            owned_mask: WeaponSlot::Gauntlet.wp_bit() | WeaponSlot::Machinegun.wp_bit(),
             next_fire_ms: 0,
             muzzle_flash_until_ms: 0,
             last_fired_slot: None,
@@ -666,14 +682,17 @@ impl WeaponSystem {
         }
     }
 
-    /// Construct a classic FFA spawn loadout (Gauntlet + Machinegun with 100 bullets).
-    pub(crate) fn starter_loadout() -> Self {
-        let mut ammo = [0_i32; WEAPON_SLOT_COUNT];
-        ammo[WeaponSlot::Gauntlet.index()] = INFINITE_AMMO;
-        ammo[WeaponSlot::Machinegun.index()] = WeaponSlot::Machinegun.starting_ammo();
+    /// Construct a `WeaponSystem` with all 9 Quake III weapons owned and starting ammo
+    /// (for tests exercising arbitrary weapon firing without picking up map items).
+    #[cfg(test)]
+    pub(crate) fn all_weapons() -> Self {
+        let mut owned_mask = 0_i32;
+        for slot in WeaponSlot::ALL {
+            owned_mask |= slot.wp_bit();
+        }
         Self {
-            ammo,
-            owned_mask: WeaponSlot::Gauntlet.wp_bit() | WeaponSlot::Machinegun.wp_bit(),
+            ammo: WeaponSlot::ALL.map(WeaponSlot::starting_ammo),
+            owned_mask,
             next_fire_ms: 0,
             muzzle_flash_until_ms: 0,
             last_fired_slot: None,
@@ -2780,7 +2799,7 @@ mod tests {
         let (fwd, right, up) = angle_vectors(&[0.0, 0.0, 0.0]);
         let eye = [0.0, 0.0, 50.0];
 
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         assert_eq!(
             ws.ammo_for_slot(WeaponSlot::Gauntlet.index()),
             INFINITE_AMMO,
@@ -2878,7 +2897,7 @@ mod tests {
         let renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
         let (fwd, right, up) = angle_vectors(&[0.0, 0.0, 0.0]);
         let eye = [0.0, 0.0, 50.0];
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
 
         ws.set_ammo_for_slot(WeaponSlot::Railgun.index(), 0);
         assert!(
@@ -2961,6 +2980,50 @@ mod tests {
             starter.can_fire(WeaponSlot::Railgun.index(), 100),
             "can fire railgun once owned with ammo"
         );
+    }
+
+    #[test]
+    fn default_weapon_system_and_tdm_loadout_match_q3a_client_spawn() {
+        for default_ws in [WeaponSystem::new(), WeaponSystem::default()] {
+            assert_eq!(
+                default_ws.owned_mask(),
+                WeaponSlot::Gauntlet.wp_bit() | WeaponSlot::Machinegun.wp_bit(),
+                "default WeaponSystem must only own Gauntlet + Machinegun"
+            );
+            assert_eq!(
+                default_ws.ammo_for_slot(WeaponSlot::Gauntlet.index()),
+                INFINITE_AMMO
+            );
+            assert_eq!(
+                default_ws.ammo_for_slot(WeaponSlot::Machinegun.index()),
+                100
+            );
+            for slot in &WeaponSlot::ALL[2..] {
+                assert!(
+                    !default_ws.owns_slot(slot.index()),
+                    "default WeaponSystem must not own {}",
+                    slot.name()
+                );
+                assert_eq!(
+                    default_ws.ammo_for_slot(slot.index()),
+                    0,
+                    "unowned {} must start with 0 ammo",
+                    slot.name()
+                );
+            }
+        }
+
+        // TDM starter loadout grants 50 Machinegun bullets instead of 100 (`ClientSpawn`).
+        let tdm = WeaponSystem::starter_loadout_for_gametype(super::GT_TEAM);
+        assert_eq!(
+            tdm.owned_mask(),
+            WeaponSlot::Gauntlet.wp_bit() | WeaponSlot::Machinegun.wp_bit()
+        );
+        assert_eq!(
+            tdm.ammo_for_slot(WeaponSlot::Gauntlet.index()),
+            INFINITE_AMMO
+        );
+        assert_eq!(tdm.ammo_for_slot(WeaponSlot::Machinegun.index()), 50);
     }
 
     #[test]
@@ -3157,7 +3220,7 @@ mod tests {
         let Some(mut fx) = load_q3dm1_fixture() else {
             return;
         };
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         let rl_vm = fx
             .renderer
             .register_model(model_for_slot(WeaponSlot::RocketLauncher.index()));
@@ -3250,7 +3313,7 @@ mod tests {
         let Some(fx) = load_q3dm1_fixture() else {
             return;
         };
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         let (down_fwd, down_right, down_up) = angle_vectors(&[89.0, 0.0, 0.0]);
         let _ = ws
             .try_fire(
@@ -3284,7 +3347,7 @@ mod tests {
         let Some(fx) = load_q3dm1_fixture() else {
             return;
         };
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         let (wall_yaw, _) = find_wall_aim(&fx.clip, fx.eye, 100.0, 900.0);
         let (fwd, right, up) = angle_vectors(&[20.0, wall_yaw, 0.0]);
 
@@ -3355,7 +3418,7 @@ mod tests {
         let Some(mut fx) = load_q3dm1_fixture() else {
             return;
         };
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         let (wall_yaw, _) = find_wall_aim(&fx.clip, fx.eye, 64.0, 1200.0);
         let (fwd, right, up) = angle_vectors(&[0.0, wall_yaw, 0.0]);
 
@@ -3431,7 +3494,7 @@ mod tests {
         let Some(fx) = load_q3dm1_fixture() else {
             return;
         };
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         let (wall_yaw, _) = find_wall_aim(&fx.clip, fx.eye, 40.0, 600.0);
         let (fwd, right, up) = angle_vectors(&[0.0, wall_yaw, 0.0]);
 
@@ -3463,7 +3526,7 @@ mod tests {
         let Some(mut fx) = load_q3dm1_fixture() else {
             return;
         };
-        let mut ws = WeaponSystem::new();
+        let mut ws = WeaponSystem::all_weapons();
         let (wall_yaw, _) = find_wall_aim(&fx.clip, fx.eye, 60.0, 600.0);
         let (fwd, right, up) = angle_vectors(&[0.0, wall_yaw, 0.0]);
         let view_axis = [fwd, [-right[0], -right[1], -right[2]], up];

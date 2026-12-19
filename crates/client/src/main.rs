@@ -45,7 +45,7 @@ struct Options {
     console_open: bool,
     console_cmd: Option<String>,
     no_ui: bool,
-    weapon_slot: usize,
+    weapon_slot: Option<usize>,
     auto_fire: platform::AutoFireMode,
     bots: usize,
     bot_skill: f32,
@@ -77,7 +77,7 @@ fn parse_args() -> Result<Options, String> {
         console_open: false,
         console_cmd: None,
         no_ui: false,
-        weapon_slot: crate::weapon_select::DEFAULT_WEAPON_SLOT,
+        weapon_slot: None,
         auto_fire: platform::AutoFireMode::Disabled,
         bots: 0,
         bot_skill: 2.0,
@@ -195,7 +195,7 @@ fn parse_args() -> Result<Options, String> {
                 if !(1..=9).contains(&key) {
                     return Err(format!("weapon {key} out of range 1..9"));
                 }
-                options.weapon_slot = usize::from(key - 1);
+                options.weapon_slot = Some(usize::from(key - 1));
             }
             "--yaw" => {
                 let v = value("--yaw")?;

@@ -1116,6 +1116,11 @@ impl WorldTriggerSim {
         self.item_rules = rules;
     }
 
+    /// Updates the active `g_gametype` used for weapon/item pickup rules (e.g. `GT_TEAM`).
+    pub(crate) const fn set_gametype(&mut self, gametype: i32) {
+        self.item_rules.gametype = gametype;
+    }
+
     /// Returns all resolved `trigger_push` jump pads on the map.
     pub(crate) fn jump_pads(&self) -> &[JumpPadTrigger] {
         &self.jump_pads

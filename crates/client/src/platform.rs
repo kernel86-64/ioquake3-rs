@@ -19,7 +19,9 @@ use ioq3_game::bg_public::{
     PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED, Pmove, STAT_ARMOR,
     STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
 };
+use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
+use ioq3_game::g_client::SPAWN_HEALTH_BONUS;
 use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
 use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::server_browser::ServerBrowserState;
@@ -205,7 +207,7 @@ pub(crate) struct WindowConfig<'a> {
     pub console_open: bool,
     pub console_cmd: Option<&'a str>,
     pub ui_enabled: bool,
-    pub initial_weapon: usize,
+    pub initial_weapon: Option<usize>,
     pub auto_fire: AutoFireMode,
     pub initial_bots: usize,
     pub bot_skill: f32,
@@ -1295,6 +1297,8 @@ struct GameplaySession {
     noclip: NoclipMode,
     death_state: PlayerDeathState,
     death_sound_index: usize,
+    timers: ClientTimers,
+    last_timer_ms: i32,
     score: i32,
     items_collected: u32,
     match_start_ms: i32,
@@ -1336,6 +1340,35 @@ impl GameplaySession {
         self.damage_flash_alpha = 0.0_f32;
         self.center_print = None;
         self.center_print_until_ms = 0;
+    }
+
+    /// Select weapon `slot` if owned, updating `pm.ps.weapon`, HUD weapon-select timer,
+    /// and first-person raise animation. Returns `false` when `slot` is unowned.
+    fn select_owned_weapon(&mut self, slot: usize, now_i32: i32) -> bool {
+        if !self.weapons.owns_slot(slot) {
+            return false;
+        }
+        self.weapon_select_time_ms = now_i32.max(1);
+        if self.selected_weapon != slot {
+            self.selected_weapon = slot;
+            if let Some(weapon) = WeaponSlot::from_index(slot)
+                && let Ok(wp_i32) = i32::try_from(weapon.wp_id())
+            {
+                self.pm.ps.weapon = wp_i32;
+            }
+            self.weapon_anim.record_weapon_switch(now_i32);
+        }
+        true
+    }
+
+    /// Advance authentic 1 Hz Q3A `ClientTimerActions` (over-100 health decay down to
+    /// `STAT_MAX_HEALTH`, over-100 armor decay, and `PW_REGEN`) while alive.
+    fn step_timers(&mut self, now_i32: i32) {
+        let msec = now_i32.saturating_sub(self.last_timer_ms).clamp(0, 200);
+        self.last_timer_ms = now_i32;
+        if !self.is_dead() && self.pm.ps.stats[STAT_HEALTH] > 0 && msec > 0 {
+            client_timer_actions(&mut self.pm.ps, &mut self.timers, msec);
+        }
     }
 }
 
@@ -1950,8 +1983,15 @@ fn load_map_world(
     })
 }
 
-fn sync_weapons_to_player_state(weapons: &WeaponSystem, ps: &mut PlayerState) {
+fn sync_weapons_to_player_state(
+    weapons: &WeaponSystem,
+    selected_slot: usize,
+    ps: &mut PlayerState,
+) {
     ps.stats[STAT_WEAPONS] = weapons.owned_mask();
+    ps.weapon = WeaponSlot::from_index(selected_slot)
+        .and_then(|slot| i32::try_from(slot.wp_id()).ok())
+        .unwrap_or_else(|| i32::try_from(WeaponSlot::Machinegun.wp_id()).unwrap_or(2));
     for slot in WeaponSlot::ALL {
         let wp_id = slot.wp_id();
         if wp_id < ps.ammo.len() {
@@ -2000,6 +2040,22 @@ fn select_weapon_on_pickup(
         return None;
     }
     Some(slot.index())
+}
+
+fn apply_item_pickup_to_session(
+    picked: &PickedUpItem,
+    session: &mut GameplaySession,
+    autoswitch: AutoswitchMode,
+    now_i32: i32,
+) {
+    session.items_collected = session.items_collected.saturating_add(1);
+    sync_pickup_into_weapons(picked, &session.pm.ps, &mut session.weapons);
+    if let Some(new_slot) = select_weapon_on_pickup(picked, session.selected_weapon, autoswitch) {
+        let _ = session.select_owned_weapon(new_slot, now_i32);
+    }
+    session.pickup_name = Some(picked.pickup_name.to_owned());
+    session.pickup_icon_slot = hud_icon_slot_for_pickup(picked);
+    session.pickup_time_ms = now_i32.max(1);
 }
 
 fn hud_icon_slot_for_pickup(picked: &PickedUpItem) -> Option<usize> {
@@ -2075,7 +2131,7 @@ fn is_single_player_map_command(raw_cmd: &str) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "session constructor bundles map, spawn overrides, initial weapon/bot settings, and clock"
+    reason = "session constructor bundles map, spawn overrides, initial weapon/bot settings, gametype, and clock"
 )]
 fn create_gameplay_session(
     map: &ActiveMapWorld,
@@ -2083,16 +2139,28 @@ fn create_gameplay_session(
     start_pos: Option<[f32; 3]>,
     start_yaw: Option<f32>,
     start_pitch: Option<f32>,
-    initial_weapon: usize,
+    initial_weapon: Option<usize>,
     bot_count: usize,
     bot_skill: f32,
     noclip: NoclipMode,
+    gametype: i32,
     now_i32: i32,
 ) -> GameplaySession {
     let player = start_pos.unwrap_or(map.spawn_feet);
     let yaw = start_yaw.unwrap_or(map.spawn_yaw);
     let pitch = start_pitch.unwrap_or(0.0_f32);
-    let weapons = WeaponSystem::new();
+    let mut weapons = WeaponSystem::starter_loadout_for_gametype(gametype);
+    let selected_weapon = if let Some(slot_idx) = initial_weapon {
+        let clamped = slot_idx.min(WEAPON_COUNT - 1);
+        if let Some(slot) = WeaponSlot::from_index(clamped)
+            && !weapons.owns_slot(clamped)
+        {
+            weapons.give_weapon(clamped, slot.starting_ammo());
+        }
+        clamped
+    } else {
+        WeaponSlot::Machinegun.index()
+    };
     let bots = BotArena::from_map_with_roster(
         &map.entity_string,
         bot_roster,
@@ -2114,10 +2182,10 @@ fn create_gameplay_session(
         tracemask: PLAYER_MASK,
         ..Pmove::default()
     };
-    pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
     pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
+    pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH + SPAWN_HEALTH_BONUS;
     pm.ps.stats[STAT_ARMOR] = 0;
-    sync_weapons_to_player_state(&weapons, &mut pm.ps);
+    sync_weapons_to_player_state(&weapons, selected_weapon, &mut pm.ps);
 
     GameplaySession {
         player,
@@ -2126,7 +2194,7 @@ fn create_gameplay_session(
         yaw,
         pitch,
         roll: 0.0_f32,
-        selected_weapon: initial_weapon.min(WEAPON_COUNT - 1),
+        selected_weapon,
         weapon_select_time_ms: 0,
         weapons,
         weapon_anim: ViewWeaponAnimState::new(),
@@ -2138,6 +2206,8 @@ fn create_gameplay_session(
         noclip,
         death_state: PlayerDeathState::Alive,
         death_sound_index: 0,
+        timers: ClientTimers::new(now_i32),
+        last_timer_ms: now_i32,
         score: 0,
         items_collected: 0,
         match_start_ms: now_i32,
@@ -2253,6 +2323,7 @@ fn respawn_player_at_pose(
     session: &mut GameplaySession,
     spawn_feet: [f32; 3],
     spawn_yaw: f32,
+    gametype: i32,
     now_i32: i32,
 ) {
     session.death_state = PlayerDeathState::Alive;
@@ -2271,22 +2342,33 @@ fn respawn_player_at_pose(
     session.pm.ps.origin = [spawn_feet[0], spawn_feet[1], spawn_feet[2] + 24.0_f32];
     session.pm.ps.velocity = [0.0; 3];
     session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
-    session.pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
     session.pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
+    session.pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH + SPAWN_HEALTH_BONUS;
     session.pm.ps.stats[STAT_ARMOR] = 0;
-    session.weapons = WeaponSystem::starter_loadout();
+    session.timers = ClientTimers::new(now_i32);
+    session.last_timer_ms = now_i32;
+    session.weapons = WeaponSystem::starter_loadout_for_gametype(gametype);
     session.selected_weapon = WeaponSlot::Machinegun.index();
     session.damage_flash_alpha = 0.0_f32;
     session.weapon_anim = ViewWeaponAnimState::new();
     session.view_state = CgViewState::new();
     session.center_print = Some("RESPAWNED".to_owned());
     session.center_print_until_ms = now_i32.saturating_add(1500);
-    sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+    sync_weapons_to_player_state(
+        &session.weapons,
+        session.selected_weapon,
+        &mut session.pm.ps,
+    );
 }
 
-fn respawn_player_in_place(session: &mut GameplaySession, map: &ActiveMapWorld, now_i32: i32) {
+fn respawn_player_in_place(
+    session: &mut GameplaySession,
+    map: &ActiveMapWorld,
+    gametype: i32,
+    now_i32: i32,
+) {
     let (spawn_feet, spawn_yaw) = select_player_respawn_pose(session, map);
-    respawn_player_at_pose(session, spawn_feet, spawn_yaw, now_i32);
+    respawn_player_at_pose(session, spawn_feet, spawn_yaw, gametype, now_i32);
 }
 
 fn apply_self_damage(ps: &mut PlayerState, damage: i32) {
@@ -3504,10 +3586,62 @@ fn exec_cfg_script(console: &mut ConsoleState, paks: &PakSet, filename: &str) {
     }
 }
 
+fn parse_give_weapon_slot(target: &str) -> Option<WeaponSlot> {
+    let normalized = target
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "gauntlet" | "weapon_gauntlet" => Some(WeaponSlot::Gauntlet),
+        "machinegun" | "mg" | "weapon_machinegun" => Some(WeaponSlot::Machinegun),
+        "shotgun" | "sg" | "weapon_shotgun" => Some(WeaponSlot::Shotgun),
+        "grenade"
+        | "grenades"
+        | "grenadelauncher"
+        | "grenade launcher"
+        | "gl"
+        | "weapon_grenadelauncher" => Some(WeaponSlot::GrenadeLauncher),
+        "rocket"
+        | "rockets"
+        | "rocketlauncher"
+        | "rocket launcher"
+        | "rl"
+        | "weapon_rocketlauncher" => Some(WeaponSlot::RocketLauncher),
+        "rail" | "railgun" | "rg" | "weapon_railgun" => Some(WeaponSlot::Railgun),
+        "lightning" | "lightninggun" | "lightning gun" | "lg" | "weapon_lightning" => {
+            Some(WeaponSlot::LightningGun)
+        }
+        "plasma" | "plasmagun" | "plasma gun" | "pg" | "weapon_plasmagun" => {
+            Some(WeaponSlot::PlasmaGun)
+        }
+        "bfg" | "bfg10k" | "weapon_bfg" => Some(WeaponSlot::Bfg10k),
+        _ => None,
+    }
+}
+
+fn parse_give_weapon_args(args: &str) -> Option<(WeaponSlot, Option<i32>)> {
+    let trimmed = args.trim();
+    if let Some(slot) = parse_give_weapon_slot(trimmed) {
+        return Some((slot, None));
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() >= 2
+        && let Some(last) = tokens.last()
+        && let Ok(explicit_ammo) = last.parse::<i32>()
+    {
+        let prefix = tokens[..tokens.len() - 1].join(" ");
+        if let Some(slot) = parse_give_weapon_slot(&prefix) {
+            return Some((slot, Some(explicit_ammo.clamp(0, 200))));
+        }
+    }
+    None
+}
+
 fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut ConsoleState) {
     let mut parts = args.split_whitespace();
     let Some(kind) = parts.next() else {
-        console.print("usage: give <all|health|armor|weapons|ammo> [amount]\n");
+        console.print("usage: give <all|health|armor|weapons|ammo|weapon_name> [amount]\n");
         return;
     };
     let amount = parts.next().and_then(|s| s.parse::<i32>().ok());
@@ -3522,7 +3656,11 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             for slot in WeaponSlot::ALL {
                 session.weapons.give_weapon(slot.index(), 200);
             }
-            sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+            sync_weapons_to_player_state(
+                &session.weapons,
+                session.selected_weapon,
+                &mut session.pm.ps,
+            );
             console.print("Gave all weapons, ammo, health, and armor.\n");
         }
         "health" => {
@@ -3542,7 +3680,11 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             for slot in WeaponSlot::ALL {
                 session.weapons.give_weapon(slot.index(), 0);
             }
-            sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+            sync_weapons_to_player_state(
+                &session.weapons,
+                session.selected_weapon,
+                &mut session.pm.ps,
+            );
             console.print("Gave all weapons.\n");
         }
         "ammo" => {
@@ -3550,10 +3692,27 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             for slot in WeaponSlot::ALL {
                 session.weapons.give_ammo(slot.index(), amt);
             }
-            sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+            sync_weapons_to_player_state(
+                &session.weapons,
+                session.selected_weapon,
+                &mut session.pm.ps,
+            );
             console.print(&format!("Gave +{amt} ammo.\n"));
         }
-        _ => console.print(&format!("give: unsupported target \"{kind}\"\n")),
+        _ => {
+            if let Some((slot, ammo_override)) = parse_give_weapon_args(args) {
+                let grant_ammo = ammo_override.unwrap_or_else(|| slot.starting_ammo());
+                session.weapons.give_weapon(slot.index(), grant_ammo);
+                sync_weapons_to_player_state(
+                    &session.weapons,
+                    session.selected_weapon,
+                    &mut session.pm.ps,
+                );
+                console.print(&format!("Gave {}.\n", slot.name()));
+            } else {
+                console.print(&format!("give: unsupported target \"{kind}\"\n"));
+            }
+        }
     }
 }
 
@@ -4257,9 +4416,7 @@ fn apply_gameplay_or_misc_command(
                 WeaponScrollDir::Next,
             );
             if next != session.selected_weapon {
-                session.selected_weapon = next;
-                session.weapon_select_time_ms = now_i32.max(1);
-                session.weapon_anim.record_weapon_switch(now_i32);
+                let _ = session.select_owned_weapon(next, now_i32);
             }
             true
         }
@@ -4270,9 +4427,7 @@ fn apply_gameplay_or_misc_command(
                 WeaponScrollDir::Prev,
             );
             if prev != session.selected_weapon {
-                session.selected_weapon = prev;
-                session.weapon_select_time_ms = now_i32.max(1);
-                session.weapon_anim.record_weapon_switch(now_i32);
+                let _ = session.select_owned_weapon(prev, now_i32);
             }
             true
         }
@@ -4280,12 +4435,7 @@ fn apply_gameplay_or_misc_command(
             if let Ok(num) = rest.parse::<usize>()
                 && (1..=WEAPON_COUNT).contains(&num)
             {
-                let slot = num - 1;
-                if session.weapons.owns_slot(slot) {
-                    session.selected_weapon = slot;
-                    session.weapon_select_time_ms = now_i32.max(1);
-                    session.weapon_anim.record_weapon_switch(now_i32);
-                }
+                let _ = session.select_owned_weapon(num - 1, now_i32);
             } else {
                 console.print("usage: weapon <1-9>\n");
             }
@@ -4759,18 +4909,21 @@ fn apply_extended_host_command(
         "map_restart" => {
             let bot_count = session.bots.bots().len();
             let noclip = session.noclip;
+            let gametype = console.cvar_int("g_gametype");
             map_world.world_sim =
                 WorldTriggerSim::from_map(&map_world.entity_string, map_world.collider.map());
+            map_world.world_sim.set_gametype(gametype);
             *session = create_gameplay_session(
                 map_world,
                 Arc::clone(bot_ctx.roster),
                 None,
                 None,
                 None,
-                session.selected_weapon,
+                None,
                 bot_count,
                 bot_skill,
                 noclip,
+                gametype,
                 now_i32,
             );
             sub.map_speakers = transition_map_audio(
@@ -5226,6 +5379,8 @@ fn apply_start_map_command(
     match load_result {
         Ok(new_world) => {
             *map_world = new_world;
+            let gametype = console.cvar_int("g_gametype");
+            map_world.world_sim.set_gametype(gametype);
             console.set_cvar_external("mapname", &map_world.map_name);
             // Never auto-spawn default sarge/visor bots on `map` / Skirmish loads:
             // `ui.qvm` follows `map <name>` with explicit `addbot <name> <skill>` commands,
@@ -5236,10 +5391,11 @@ fn apply_start_map_command(
                 None,
                 None,
                 None,
-                session.selected_weapon,
+                None,
                 0,
                 bot_ctx.default_skill,
                 noclip,
+                gametype,
                 now_i32,
             );
             if sp_campaign && let Some(arena) = bot_ctx.arenas.by_map(map_name) {
@@ -5594,6 +5750,8 @@ pub(crate) fn run_window(
         &mut audio,
         initial_now_i32,
     );
+    let initial_gametype = console.cvar_int("g_gametype");
+    map_world.world_sim.set_gametype(initial_gametype);
     let mut session = create_gameplay_session(
         &map_world,
         Arc::clone(&bot_roster),
@@ -5608,6 +5766,7 @@ pub(crate) fn run_window(
         } else {
             NoclipMode::Disabled
         },
+        initial_gametype,
         initial_now_i32,
     );
 
@@ -5829,15 +5988,12 @@ pub(crate) fn run_window(
                         && ui_runtime
                             .as_ref()
                             .is_none_or(|runtime| runtime.host.catcher & KEYCATCH_UI == 0)
-                        && session.weapons.owns_slot(slot)
                     {
-                        weapon_select_triggered = true;
-                        if session.selected_weapon != slot {
-                            session.selected_weapon = slot;
-                            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
-                            let switch_ms =
-                                i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
-                            session.weapon_anim.record_weapon_switch(switch_ms);
+                        // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                        let switch_ms =
+                            i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
+                        if session.select_owned_weapon(slot, switch_ms) {
+                            weapon_select_triggered = true;
                         }
                         continue;
                     }
@@ -5952,14 +6108,11 @@ pub(crate) fn run_window(
                             std::cmp::Ordering::Equal => None,
                         };
                         if let Some(slot) = next_slot {
-                            weapon_select_triggered = true;
-                            if slot != session.selected_weapon {
-                                session.selected_weapon = slot;
-                                // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
-                                let switch_ms =
-                                    i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff)
-                                        .unwrap_or(0);
-                                session.weapon_anim.record_weapon_switch(switch_ms);
+                            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                            let switch_ms =
+                                i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
+                            if session.select_owned_weapon(slot, switch_ms) {
+                                weapon_select_triggered = true;
                             }
                         }
                     }
@@ -6229,6 +6382,7 @@ pub(crate) fn run_window(
             audio.reset_weapon_trigger_state();
         } else if conn_state == ClientConnState::Active && sub.demo_player.is_none() {
             let force_respawn_secs = console.cvar_int("g_forcerespawn");
+            let current_gametype = console.cvar_int("g_gametype");
             if !session.is_dead() && session.pm.ps.stats[STAT_HEALTH] <= 0 {
                 enter_player_death(
                     &mut session,
@@ -6250,10 +6404,17 @@ pub(crate) fn run_window(
                         session.center_print_until_ms = now_i32.saturating_add(250);
                     }
                     RespawnDecision::ManualRespawn | RespawnDecision::AutoRespawn => {
-                        respawn_player_in_place(&mut session, &map_world, now_i32);
+                        respawn_player_in_place(
+                            &mut session,
+                            &map_world,
+                            current_gametype,
+                            now_i32,
+                        );
                     }
                 }
             }
+
+            session.step_timers(now_i32);
 
             let player_dead = session.is_dead();
             let command = build_movement_usercmd(&MovementInput {
@@ -6284,6 +6445,7 @@ pub(crate) fn run_window(
 
             // Real map triggers: jump pads (`trigger_push`), teleporters (`trigger_teleport`),
             // hurt volumes (`trigger_hurt`), and timed item pickups/respawns.
+            map_world.world_sim.set_gametype(current_gametype);
             let trig = map_world
                 .world_sim
                 .step_player_triggers(&mut session.pm.ps, now_i32);
@@ -6304,18 +6466,7 @@ pub(crate) fn run_window(
                 }
             }
             for picked in &trig.picked_up {
-                session.items_collected = session.items_collected.saturating_add(1);
-                sync_pickup_into_weapons(picked, &session.pm.ps, &mut session.weapons);
-                if let Some(new_slot) =
-                    select_weapon_on_pickup(picked, session.selected_weapon, live_cvars.autoswitch)
-                {
-                    session.selected_weapon = new_slot;
-                    session.weapon_select_time_ms = now_i32.max(1);
-                    session.weapon_anim.record_weapon_switch(now_i32);
-                }
-                session.pickup_name = Some(picked.pickup_name.to_owned());
-                session.pickup_icon_slot = hud_icon_slot_for_pickup(picked);
-                session.pickup_time_ms = now_i32.max(1);
+                apply_item_pickup_to_session(picked, &mut session, live_cvars.autoswitch, now_i32);
                 if picked.pickup_sound.is_empty() {
                     audio.play_pickup(picked.classname);
                 } else {
@@ -6396,7 +6547,11 @@ pub(crate) fn run_window(
                 if fire_ev.slot != WeaponSlot::Gauntlet {
                     audio.play_weapon_fire(fire_ev.slot.index());
                 }
-                sync_weapons_to_player_state(&session.weapons, &mut session.pm.ps);
+                sync_weapons_to_player_state(
+                    &session.weapons,
+                    session.selected_weapon,
+                    &mut session.pm.ps,
+                );
                 if !fire_ev.hit_positions.is_empty() {
                     session.hit_confirm_alpha = 0.75_f32;
                 }
@@ -8231,6 +8386,7 @@ mod tests {
 
         // Even with cg_autoswitch = 0, sync_pickup_into_weapons still grants the weapon & ammo.
         let mut weapons = WeaponSystem::new();
+        assert!(!weapons.owns_slot(WeaponSlot::RocketLauncher.index()));
         let mut ps = PlayerState::default();
         ps.ammo[WeaponSlot::RocketLauncher.wp_id()] = 10;
         sync_pickup_into_weapons(&rocket_pickup, &ps, &mut weapons);
@@ -8242,7 +8398,7 @@ mod tests {
     }
 
     fn make_test_session(now_i32: i32) -> GameplaySession {
-        let weapons = WeaponSystem::new();
+        let weapons = WeaponSystem::all_weapons();
         let bots = BotArena::from_map(
             r#"
             { "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "0" }
@@ -8269,7 +8425,8 @@ mod tests {
         pm.ps.stats[STAT_HEALTH] = DEFAULT_MAX_HEALTH;
         pm.ps.stats[STAT_MAX_HEALTH] = DEFAULT_MAX_HEALTH;
         pm.ps.stats[STAT_ARMOR] = 50;
-        sync_weapons_to_player_state(&weapons, &mut pm.ps);
+        let selected_weapon = WeaponSlot::RocketLauncher.index();
+        sync_weapons_to_player_state(&weapons, selected_weapon, &mut pm.ps);
 
         GameplaySession {
             player: [0.0, 0.0, 0.0],
@@ -8278,7 +8435,7 @@ mod tests {
             yaw: 45.0,
             pitch: 10.0,
             roll: 0.0,
-            selected_weapon: WeaponSlot::RocketLauncher.index(),
+            selected_weapon,
             weapon_select_time_ms: 0,
             weapons,
             weapon_anim: ViewWeaponAnimState::new(),
@@ -8290,6 +8447,8 @@ mod tests {
             noclip: NoclipMode::Disabled,
             death_state: PlayerDeathState::Alive,
             death_sound_index: 0,
+            timers: ClientTimers::new(now_i32),
+            last_timer_ms: now_i32,
             scoreboard: ScoreboardState::new(),
             score: 0,
             items_collected: 0,
@@ -8346,13 +8505,13 @@ mod tests {
         );
 
         // Respawn then die twice more to verify cycling death1 -> death2 -> death3.
-        respawn_player_at_pose(&mut session, [512.0, 0.0, 0.0], 180.0, 12_000);
+        respawn_player_at_pose(&mut session, [512.0, 0.0, 0.0], 180.0, 0, 12_000);
         session.pm.ps.stats[STAT_HEALTH] = 0;
         assert_eq!(
             transition_session_to_dead(&mut session, 13_000, RespawnInput::Released, 20),
             Some("sound/player/sarge/death2.wav")
         );
-        respawn_player_at_pose(&mut session, [0.0, 0.0, 0.0], 0.0, 15_000);
+        respawn_player_at_pose(&mut session, [0.0, 0.0, 0.0], 0.0, 0, 15_000);
         session.pm.ps.stats[STAT_HEALTH] = 0;
         assert_eq!(
             transition_session_to_dead(&mut session, 16_000, RespawnInput::Released, 20),
@@ -8983,11 +9142,15 @@ mod tests {
         assert_eq!(session.pm.ps.pm_type, PM_DEAD);
         assert!((session.roll - 40.0).abs() < 1e-5);
 
-        respawn_player_at_pose(&mut session, [512.0, 0.0, 0.0], 180.0, 6_000);
+        respawn_player_at_pose(&mut session, [512.0, 0.0, 0.0], 180.0, 0, 6_000);
         assert!(!session.is_dead());
         assert_eq!(session.death_state, PlayerDeathState::Alive);
         assert_eq!(session.pm.ps.pm_type, PM_NORMAL);
-        assert_eq!(session.pm.ps.stats[STAT_HEALTH], DEFAULT_MAX_HEALTH);
+        assert_eq!(
+            session.pm.ps.stats[STAT_HEALTH],
+            DEFAULT_MAX_HEALTH + SPAWN_HEALTH_BONUS
+        );
+        assert_eq!(session.pm.ps.stats[STAT_MAX_HEALTH], DEFAULT_MAX_HEALTH);
         assert_eq!(session.pm.ps.stats[STAT_ARMOR], 0);
         assert_eq!(session.pm.ps.viewheight, DEFAULT_VIEWHEIGHT_I32);
         assert_ne!(session.pm.ps.pm_flags & PMF_RESPAWNED, 0);
@@ -8996,6 +9159,10 @@ mod tests {
         assert!((session.yaw - 180.0).abs() < 1e-5);
         assert_eq!(session.player, [512.0, 0.0, 0.0]);
         assert_eq!(session.selected_weapon, WeaponSlot::Machinegun.index());
+        assert_eq!(
+            session.pm.ps.weapon,
+            i32::try_from(WeaponSlot::Machinegun.wp_id()).unwrap_or(2)
+        );
         assert!(session.weapons.owns_slot(WeaponSlot::Gauntlet.index()));
         assert!(session.weapons.owns_slot(WeaponSlot::Machinegun.index()));
         assert!(
@@ -9406,7 +9573,7 @@ mod tests {
             console_open: false,
             console_cmd: None,
             ui_enabled: true,
-            initial_weapon: 0,
+            initial_weapon: None,
             auto_fire: AutoFireMode::Disabled,
             initial_bots: 0,
             bot_skill: 2.0,
@@ -9632,6 +9799,397 @@ mod tests {
             "DisconnectedFullscreen console must cover full screen (640x480), got {}x{}",
             disc_renderer.pics[d_bg_idx].2,
             disc_renderer.pics[d_bg_idx].3
+        );
+    }
+
+    fn make_synthetic_map_world(entity_string: &str) -> ActiveMapWorld {
+        let clip = ClipMap::default();
+        let world_sim = WorldTriggerSim::from_map(entity_string, &clip);
+        ActiveMapWorld {
+            map_name: "test_map".to_owned(),
+            bsp_bytes: Vec::new(),
+            entity_string: entity_string.to_owned(),
+            collider: Collider::new(clip),
+            world_sim,
+            item_models: Vec::new(),
+            scene: SceneEntities {
+                spawn: None,
+                brushes: Vec::new(),
+                portals: Vec::new(),
+            },
+            map_center: [0.0; 3],
+            map_radius: 512.0,
+            spawn_feet: [0.0, 0.0, 0.0],
+            spawn_yaw: 0.0,
+            surf_count: 0,
+            lm_count: 0,
+            fog_count: 0,
+        }
+    }
+
+    #[test]
+    fn fresh_spawn_grants_authentic_q3a_starter_loadout_and_health_decay() {
+        use ioq3_game::bg_public::{GT_FFA, WP_GAUNTLET, WP_MACHINEGUN};
+
+        let map = make_synthetic_map_world(
+            r#"{ "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "90" }"#,
+        );
+        let mut session = create_gameplay_session(
+            &map,
+            Arc::new(BotRoster::default()),
+            None,
+            None,
+            None,
+            None,
+            0,
+            2.0,
+            NoclipMode::Disabled,
+            GT_FFA,
+            1_000,
+        );
+        assert_eq!(
+            session.selected_weapon,
+            WeaponSlot::Machinegun.index(),
+            "fresh spawn must select Machinegun (slot index 1 / key 2)"
+        );
+        assert_eq!(
+            session.pm.ps.weapon,
+            i32::try_from(WP_MACHINEGUN).unwrap_or(2),
+            "pm.ps.weapon must be WP_MACHINEGUN (2) on fresh spawn"
+        );
+        assert_eq!(
+            session.pm.ps.stats[STAT_WEAPONS],
+            (1 << WP_GAUNTLET) | (1 << WP_MACHINEGUN),
+            "fresh spawn STAT_WEAPONS must only contain Gauntlet + Machinegun"
+        );
+        assert_eq!(
+            session.weapons.ammo_for_slot(WeaponSlot::Gauntlet.index()),
+            -1
+        );
+        assert_eq!(
+            session
+                .weapons
+                .ammo_for_slot(WeaponSlot::Machinegun.index()),
+            100
+        );
+        assert_eq!(session.pm.ps.ammo[WP_GAUNTLET], -1);
+        assert_eq!(session.pm.ps.ammo[WP_MACHINEGUN], 100);
+        assert_eq!(session.pm.ps.stats[STAT_HEALTH], 125);
+        assert_eq!(session.pm.ps.stats[STAT_MAX_HEALTH], 100);
+        assert_eq!(session.pm.ps.stats[STAT_ARMOR], 0);
+        for slot in &WeaponSlot::ALL[2..] {
+            assert!(
+                !session.weapons.owns_slot(slot.index()),
+                "fresh spawn must not own {}",
+                slot.name()
+            );
+            assert_eq!(session.weapons.ammo_for_slot(slot.index()), 0);
+        }
+
+        // Authentic 1 Hz over-100 health decay ticks 125 -> 100 over 25 seconds and stops at 100.
+        for step in 1_i32..=150 {
+            session.step_timers(1_000 + step * 200);
+        }
+        assert_eq!(
+            session.pm.ps.stats[STAT_HEALTH], 100,
+            "1 Hz over-100 health decay must settle at STAT_MAX_HEALTH (100)"
+        );
+    }
+
+    #[test]
+    fn tdm_spawn_and_respawn_grant_50_machinegun_bullets() {
+        use ioq3_game::bg_public::GT_TEAM;
+
+        let map = make_synthetic_map_world(
+            r#"{ "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "90" }"#,
+        );
+        let mut tdm_session = create_gameplay_session(
+            &map,
+            Arc::new(BotRoster::default()),
+            None,
+            None,
+            None,
+            None,
+            0,
+            2.0,
+            NoclipMode::Disabled,
+            GT_TEAM,
+            2_000,
+        );
+        assert_eq!(
+            tdm_session
+                .weapons
+                .ammo_for_slot(WeaponSlot::Machinegun.index()),
+            50,
+            "TDM fresh spawn must grant 50 Machinegun bullets"
+        );
+        assert_eq!(tdm_session.pm.ps.stats[STAT_HEALTH], 125);
+        assert_eq!(tdm_session.pm.ps.stats[STAT_ARMOR], 0);
+
+        tdm_session
+            .weapons
+            .give_weapon(WeaponSlot::Railgun.index(), 10);
+        tdm_session.pm.ps.stats[STAT_ARMOR] = 75;
+        tdm_session.pm.ps.stats[STAT_HEALTH] = 0;
+        respawn_player_at_pose(&mut tdm_session, [0.0; 3], 0.0, GT_TEAM, 5_000);
+        assert_eq!(tdm_session.pm.ps.stats[STAT_HEALTH], 125);
+        assert_eq!(tdm_session.pm.ps.stats[STAT_ARMOR], 0);
+        assert_eq!(tdm_session.selected_weapon, WeaponSlot::Machinegun.index());
+        assert_eq!(
+            tdm_session
+                .weapons
+                .ammo_for_slot(WeaponSlot::Machinegun.index()),
+            50
+        );
+        assert!(!tdm_session.weapons.owns_slot(WeaponSlot::Railgun.index()));
+    }
+
+    #[test]
+    fn switching_to_unowned_slots_refused_until_given_and_give_cheats_work() {
+        use ioq3_game::bg_public::GT_FFA;
+
+        let map = make_synthetic_map_world(
+            r#"{ "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "0" }"#,
+        );
+        let mut session = create_gameplay_session(
+            &map,
+            Arc::new(BotRoster::default()),
+            None,
+            None,
+            None,
+            None,
+            0,
+            2.0,
+            NoclipMode::Disabled,
+            GT_FFA,
+            1_000,
+        );
+        let mut console = ConsoleState::new();
+
+        // Attempting to switch to unowned slots 3..=9 (indices 2..=8) must be refused.
+        for slot_idx in 2..WEAPON_COUNT {
+            assert!(
+                !session.select_owned_weapon(slot_idx, 1_100),
+                "unowned slot index {slot_idx} must be refused"
+            );
+            assert_eq!(
+                session.selected_weapon,
+                WeaponSlot::Machinegun.index(),
+                "selected weapon must remain Machinegun after refusing slot index {slot_idx}"
+            );
+        }
+        // Switching to owned Gauntlet (slot 1 / index 0) succeeds.
+        assert!(session.select_owned_weapon(WeaponSlot::Gauntlet.index(), 1_200));
+        assert_eq!(session.selected_weapon, WeaponSlot::Gauntlet.index());
+        assert!(session.select_owned_weapon(WeaponSlot::Machinegun.index(), 1_300));
+        assert_eq!(session.selected_weapon, WeaponSlot::Machinegun.index());
+
+        // `/give <weapon>` grants that weapon + authentic starter ammo, unlocking selection.
+        apply_give_cheat("rocket launcher", &mut session, &mut console);
+        assert!(
+            session
+                .weapons
+                .owns_slot(WeaponSlot::RocketLauncher.index())
+        );
+        assert_eq!(
+            session
+                .weapons
+                .ammo_for_slot(WeaponSlot::RocketLauncher.index()),
+            10
+        );
+        assert!(session.select_owned_weapon(WeaponSlot::RocketLauncher.index(), 1_400));
+        assert_eq!(session.selected_weapon, WeaponSlot::RocketLauncher.index());
+
+        apply_give_cheat("weapon_lightning", &mut session, &mut console);
+        assert!(session.weapons.owns_slot(WeaponSlot::LightningGun.index()));
+        assert_eq!(
+            session
+                .weapons
+                .ammo_for_slot(WeaponSlot::LightningGun.index()),
+            100
+        );
+
+        // `/give all` grants all 9 weapons with 200 ammo, 200 health, and 200 armor.
+        apply_give_cheat("all", &mut session, &mut console);
+        assert_eq!(session.pm.ps.stats[STAT_HEALTH], 200);
+        assert_eq!(session.pm.ps.stats[STAT_ARMOR], 200);
+        for slot in WeaponSlot::ALL {
+            assert!(
+                session.weapons.owns_slot(slot.index()),
+                "/give all must grant {}",
+                slot.name()
+            );
+            let expected_ammo = if slot.has_infinite_ammo() { -1 } else { 200 };
+            assert_eq!(session.weapons.ammo_for_slot(slot.index()), expected_ammo);
+        }
+    }
+
+    #[test]
+    fn explicit_cli_weapon_flag_equips_requested_weapon_with_starter_ammo() {
+        use ioq3_game::bg_public::{GT_FFA, WP_LIGHTNING};
+
+        let map = make_synthetic_map_world(
+            r#"{ "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "0" }"#,
+        );
+        // CLI `--weapon 7` maps to slot index 6 (Lightning Gun).
+        let session = create_gameplay_session(
+            &map,
+            Arc::new(BotRoster::default()),
+            None,
+            None,
+            None,
+            Some(WeaponSlot::LightningGun.index()),
+            0,
+            2.0,
+            NoclipMode::Disabled,
+            GT_FFA,
+            1_000,
+        );
+        assert_eq!(
+            session.selected_weapon,
+            WeaponSlot::LightningGun.index(),
+            "explicit --weapon 7 must select Lightning Gun"
+        );
+        assert_eq!(
+            session.pm.ps.weapon,
+            i32::try_from(WP_LIGHTNING).unwrap_or(6)
+        );
+        assert!(session.weapons.owns_slot(WeaponSlot::Gauntlet.index()));
+        assert!(session.weapons.owns_slot(WeaponSlot::Machinegun.index()));
+        assert!(session.weapons.owns_slot(WeaponSlot::LightningGun.index()));
+        assert_eq!(
+            session
+                .weapons
+                .ammo_for_slot(WeaponSlot::LightningGun.index()),
+            WeaponSlot::LightningGun.starting_ammo()
+        );
+        assert!(
+            !session
+                .weapons
+                .owns_slot(WeaponSlot::RocketLauncher.index()),
+            "explicit --weapon 7 must not silently grant unrelated weapons"
+        );
+        assert!(
+            !session.weapons.owns_slot(WeaponSlot::Railgun.index()),
+            "explicit --weapon 7 must not silently grant unrelated weapons"
+        );
+    }
+
+    fn run_q3dm1_rocket_pickup(clip: &ClipMap, autoswitch: AutoswitchMode) -> GameplaySession {
+        use ioq3_game::bg_public::GT_FFA;
+
+        let mut world = ActiveMapWorld {
+            map_name: "q3dm1".to_owned(),
+            bsp_bytes: Vec::new(),
+            entity_string: clip.entity_string.clone(),
+            collider: Collider::new(clip.clone()),
+            world_sim: WorldTriggerSim::from_map(&clip.entity_string, clip),
+            item_models: Vec::new(),
+            scene: SceneEntities {
+                spawn: None,
+                brushes: Vec::new(),
+                portals: Vec::new(),
+            },
+            map_center: [0.0; 3],
+            map_radius: 1024.0,
+            spawn_feet: [0.0; 3],
+            spawn_yaw: 0.0,
+            surf_count: 0,
+            lm_count: 0,
+            fog_count: 0,
+        };
+        let rl_origin = world
+            .world_sim
+            .items()
+            .iter()
+            .find(|item| item.classname() == "weapon_rocketlauncher")
+            .expect("q3dm1 contains weapon_rocketlauncher")
+            .origin();
+        let mut session = create_gameplay_session(
+            &world,
+            Arc::new(BotRoster::default()),
+            None,
+            None,
+            None,
+            None,
+            0,
+            2.0,
+            NoclipMode::Disabled,
+            GT_FFA,
+            1_000,
+        );
+        assert!(
+            !session
+                .weapons
+                .owns_slot(WeaponSlot::RocketLauncher.index()),
+            "fresh q3dm1 spawn must not own Rocket Launcher"
+        );
+        assert_eq!(session.selected_weapon, WeaponSlot::Machinegun.index());
+
+        session.pm.ps.origin = rl_origin;
+        let trig = world
+            .world_sim
+            .step_player_triggers(&mut session.pm.ps, 1_500);
+        let picked_rl = trig
+            .picked_up
+            .iter()
+            .find(|p| p.classname == "weapon_rocketlauncher")
+            .expect("walking onto q3dm1 rocket launcher must trigger pickup");
+        apply_item_pickup_to_session(picked_rl, &mut session, autoswitch, 1_500);
+        session
+    }
+
+    #[test]
+    fn q3dm1_weapon_pickup_grants_ownership_ammo_and_honors_cg_autoswitch() {
+        let base_dir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        let Ok(paks) = PakSet::open(base_dir) else {
+            return;
+        };
+        let Ok(bsp_bytes) = paks.load_bsp("q3dm1") else {
+            return;
+        };
+        let Ok(clip) = ClipMap::load(&bsp_bytes) else {
+            return;
+        };
+
+        let session_on = run_q3dm1_rocket_pickup(&clip, AutoswitchMode::Enabled);
+        assert!(
+            session_on
+                .weapons
+                .owns_slot(WeaponSlot::RocketLauncher.index()),
+            "picking up weapon_rocketlauncher must grant ownership"
+        );
+        assert_eq!(
+            session_on
+                .weapons
+                .ammo_for_slot(WeaponSlot::RocketLauncher.index()),
+            10,
+            "picking up weapon_rocketlauncher must grant 10 rockets"
+        );
+        assert_eq!(
+            session_on.selected_weapon,
+            WeaponSlot::RocketLauncher.index(),
+            "cg_autoswitch = 1 must switch to newly picked-up Rocket Launcher"
+        );
+
+        let session_off = run_q3dm1_rocket_pickup(&clip, AutoswitchMode::Disabled);
+        assert!(
+            session_off
+                .weapons
+                .owns_slot(WeaponSlot::RocketLauncher.index()),
+            "cg_autoswitch = 0 must still grant weapon ownership"
+        );
+        assert_eq!(
+            session_off
+                .weapons
+                .ammo_for_slot(WeaponSlot::RocketLauncher.index()),
+            10,
+            "cg_autoswitch = 0 must still grant 10 rockets"
+        );
+        assert_eq!(
+            session_off.selected_weapon,
+            WeaponSlot::Machinegun.index(),
+            "cg_autoswitch = 0 must keep Machinegun selected"
         );
     }
 }
