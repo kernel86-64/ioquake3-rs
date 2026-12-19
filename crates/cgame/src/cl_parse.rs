@@ -30,6 +30,13 @@ pub const SVC_DOWNLOAD: i32 = 6;
 pub const SVC_SNAPSHOT: i32 = 7;
 /// `svc_EOF` — end-of-message / end-of-gamestate marker.
 pub const SVC_EOF: i32 = 8;
+/// `svc_voipSpeex` — legacy Speex `VoIP` server packet (protocol 71, ignored).
+pub const SVC_VOIP_SPEEX: i32 = 9;
+/// `svc_voipOpus` — Opus `VoIP` server packet (protocol 71).
+pub const SVC_VOIP_OPUS: i32 = 10;
+
+const VOIP_FLAGCNT: i32 = 2;
+const VOIP_MAX_PACKET_BYTES: usize = 4000;
 
 /// `PACKET_BACKUP` — number of snapshots retained in the delta ring buffer.
 pub const PACKET_BACKUP: usize = 32;
@@ -160,6 +167,23 @@ impl ParsedSnapshot {
     }
 }
 
+/// Decoded `SVC_VOIP_OPUS` packet parsed from a Protocol 71 server message (`CL_ParseVoip`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedVoipPacket {
+    /// Client slot of the speaker (`0..64`).
+    pub sender: u16,
+    /// Talk-spurt generation counter (`1..=255`).
+    pub generation: u8,
+    /// Frame sequence counter within the current generation.
+    pub sequence: i32,
+    /// Number of 20 ms frames carried by this packet.
+    pub frames: u8,
+    /// Delivery flags (`VOIP_SPATIAL = 0x01`, `VOIP_DIRECT = 0x02`).
+    pub flags: i32,
+    /// Encoded audio payload bytes.
+    pub data: Vec<u8>,
+}
+
 /// Summary of items decoded from a single call to [`ClientMessageParser::parse_server_message`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParseOutcome {
@@ -177,6 +201,8 @@ pub struct ParseOutcome {
     pub dropped_invalid_snapshot: bool,
     /// `SVC_DOWNLOAD` blocks decoded from this message while a UDP download session is active.
     pub download_blocks: Vec<DownloadBlock>,
+    /// Protocol 71 `SVC_VOIP_OPUS` packets received in this server message.
+    pub voip_packets: Vec<ParsedVoipPacket>,
 }
 
 /// Stateful Quake III server-message parser (`code/client/cl_parse.c`).
@@ -357,6 +383,14 @@ impl ClientMessageParser {
                         active_dl_expected = Some(expected_block.wrapping_add(1));
                     }
                     outcome.download_blocks.push(block);
+                }
+                SVC_VOIP_SPEEX => {
+                    let _ = parse_svc_voip_packet(&mut msg)?;
+                }
+                SVC_VOIP_OPUS => {
+                    if let Some(voip_pkt) = parse_svc_voip_packet(&mut msg)? {
+                        outcome.voip_packets.push(voip_pkt);
+                    }
                 }
                 other => {
                     return Err(ParseError::BadServerCommand(other));
@@ -656,6 +690,57 @@ fn check_msg_overrun(msg: &Msg) -> Result<(), ParseError> {
         return Err(ParseError::ReadPastEnd);
     }
     Ok(())
+}
+
+fn parse_svc_voip_packet(msg: &mut Msg) -> Result<Option<ParsedVoipPacket>, ParseError> {
+    let sender_raw = msg.read_short();
+    let generation_raw = msg.read_byte();
+    let sequence = msg.read_long();
+    let frames_raw = msg.read_byte();
+    let packet_size = msg.read_short();
+    let Ok(flags) = msg.read_bits(VOIP_FLAGCNT) else {
+        return Err(ParseError::ReadPastEnd);
+    };
+    check_msg_overrun(msg)?;
+
+    let Ok(len) = usize::try_from(packet_size) else {
+        return Ok(None);
+    };
+    if len > VOIP_MAX_PACKET_BYTES {
+        let mut remaining = len;
+        let mut scratch = [0_u8; 256];
+        while remaining > 0 {
+            let step = remaining.min(scratch.len());
+            msg.read_data(&mut scratch[..step]);
+            check_msg_overrun(msg)?;
+            remaining -= step;
+        }
+        return Ok(None);
+    }
+
+    let mut data = vec![0_u8; len];
+    msg.read_data(&mut data);
+    check_msg_overrun(msg)?;
+
+    let (Ok(sender), Ok(generation), Ok(frames)) = (
+        u16::try_from(sender_raw),
+        u8::try_from(generation_raw),
+        u8::try_from(frames_raw),
+    ) else {
+        return Ok(None);
+    };
+    if sequence < 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(ParsedVoipPacket {
+        sender,
+        generation,
+        sequence,
+        frames,
+        flags: flags & 0x03,
+        data,
+    }))
 }
 
 fn snapshot_slot(message_num: i32) -> usize {

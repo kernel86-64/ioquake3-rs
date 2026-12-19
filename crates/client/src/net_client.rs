@@ -28,6 +28,7 @@ use ioq3_qcommon::msg::{MAX_STRING_CHARS, Msg, UserCmd, hash_key};
 use ioq3_qcommon::net::{MAX_MSGLEN, MAX_PACKETLEN, NetChan, NetSrc};
 use ioq3_qcommon::net_ip::socket_addr_to_net_adr;
 use ioq3_qcommon::q_shared::{MAX_INFO_STRING, info_value_for_key, q_isprint};
+use ioq3_server::sv_voip::ClientVoipPacket;
 
 /// Default Quake III Arena server UDP port (`PORT_SERVER`).
 pub(crate) const DEFAULT_SERVER_PORT: u16 = 27960;
@@ -551,6 +552,7 @@ pub(crate) struct UdpClientSession {
     client_reliable_commands: Vec<String>,
     server_commands: Vec<String>,
     recv_buf: Vec<u8>,
+    pending_voip_packet: Option<ClientVoipPacket>,
 }
 
 impl UdpClientSession {
@@ -659,6 +661,7 @@ impl UdpClientSession {
             client_reliable_commands: vec![String::new(); MAX_RELIABLE_COMMANDS],
             server_commands: vec![String::new(); MAX_RELIABLE_COMMANDS],
             recv_buf: vec![0_u8; MAX_MSGLEN],
+            pending_voip_packet: None,
         };
 
         let pkt = build_getchallenge_packet(client_challenge);
@@ -863,6 +866,14 @@ impl UdpClientSession {
         events
     }
 
+    /// Queue a Protocol 71 `CLC_VOIP_OPUS` packet to attach to the next transmitted
+    /// client command datagram (`CL_WritePacket`). Ignored on legacy Protocol 68 sessions.
+    pub(crate) fn queue_voip_packet(&mut self, packet: ClientVoipPacket) {
+        if self.protocol_mode == ProtocolMode::Ioq3 {
+            self.pending_voip_packet = Some(packet);
+        }
+    }
+
     /// Encode and transmit a Quake III client command packet containing `CLC_CLIENTCOMMAND`
     /// entries and a `CLC_MOVE` keyed-delta `UserCmd` batch over `NetChan`.
     ///
@@ -919,6 +930,12 @@ impl UdpClientSession {
         }
 
         let ack_server_cmd = self.server_command_for_ack(reliable_ack).to_owned();
+        let pending_voip = if self.protocol_mode == ProtocolMode::Ioq3 {
+            self.pending_voip_packet.take()
+        } else {
+            self.pending_voip_packet = None;
+            None
+        };
         let mut payload = encode_client_command_payload(&ClientCommandPacket {
             server_id,
             msg_ack,
@@ -928,6 +945,7 @@ impl UdpClientSession {
             cmds,
             reliable_cmds,
             delta_mode,
+            voip_packet: pending_voip.as_ref(),
         })?;
 
         let now_ms = self.last_poll_ms;
@@ -1640,6 +1658,7 @@ struct ClientCommandPacket<'a> {
     cmds: &'a [UserCmd],
     reliable_cmds: &'a [(i32, &'a str)],
     delta_mode: MoveDeltaMode,
+    voip_packet: Option<&'a ClientVoipPacket>,
 }
 
 fn encode_client_command_payload(pkt: &ClientCommandPacket<'_>) -> Result<Vec<u8>, NetClientError> {
@@ -1654,6 +1673,10 @@ fn encode_client_command_payload(pkt: &ClientCommandPacket<'_>) -> Result<Vec<u8
         msg.write_byte(CLC_CLIENTCOMMAND);
         msg.write_long(seq);
         msg.write_string(text);
+    }
+
+    if let Some(voip_pkt) = pkt.voip_packet {
+        voip_pkt.write_to_msg(&mut msg);
     }
 
     if !pkt.cmds.is_empty() {

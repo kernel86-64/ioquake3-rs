@@ -29,7 +29,9 @@ use ioq3_cgame::cg_snapshot::{
 use ioq3_cgame::cg_view::{CameraMode, DEFAULT_FOV, PmovePredictor};
 use ioq3_cgame::cl_demo_rec::DemoWriteGate;
 use ioq3_cgame::cl_input::{MAX_PACKET_USERCMDS, PITCH, YAW, angle_to_short};
-use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS, ParseOutcome};
+use ioq3_cgame::cl_parse::{
+    ClientMessageParser, MAX_RELIABLE_COMMANDS, ParseOutcome, ParsedVoipPacket,
+};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::entity_state::EntityState;
 use ioq3_qcommon::msg::{MAX_STRING_CHARS, UserCmd};
@@ -37,6 +39,7 @@ use ioq3_qcommon::paks_download::DownloadBlock;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::RefExport;
+use ioq3_server::sv_voip::{ClientVoipPacket, ServerVoipPacket};
 
 use crate::demo_play::{ClientDemoRecorder, DemoPlayError};
 use crate::net_client::{MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession};
@@ -429,6 +432,7 @@ pub(crate) struct MpWorldClient {
     reliable_dirty: bool,
     pending_gamestate: Option<MpGamestateReady>,
     pending_download_blocks: Vec<DownloadBlock>,
+    pending_voip_packets: Vec<ServerVoipPacket>,
     demo_recorder: Option<ClientDemoRecorder>,
 }
 
@@ -489,6 +493,7 @@ impl MpWorldClient {
             reliable_dirty: false,
             pending_gamestate: None,
             pending_download_blocks: Vec::new(),
+            pending_voip_packets: Vec::new(),
             demo_recorder: None,
         }
     }
@@ -1298,6 +1303,32 @@ impl MpWorldClient {
         Some((rec.demo_name(), rec.bytes_written()))
     }
 
+    /// Queue a Protocol 71 `CLC_VOIP_OPUS` packet for outbound transmission on the next netchan tick.
+    pub(crate) fn queue_outgoing_voip(&mut self, packet: ClientVoipPacket) {
+        self.session.queue_voip_packet(packet);
+    }
+
+    /// Drain incoming `SVC_VOIP_OPUS` packets received since the last call.
+    pub(crate) fn drain_incoming_voip_packets(&mut self) -> Vec<ServerVoipPacket> {
+        std::mem::take(&mut self.pending_voip_packets)
+    }
+
+    /// Return the server's advertised `sv_voipProtocol` from `CS_SYSTEMINFO` (e.g. `"opus"`).
+    #[must_use]
+    pub(crate) fn sv_voip_protocol(&self) -> String {
+        self.cgame
+            .configstrings
+            .get(CS_SYSTEMINFO)
+            .and_then(|sysinfo| extract_info_key(sysinfo, b"sv_voipProtocol"))
+            .unwrap_or_default()
+    }
+
+    /// Return the local client slot number received in `SVC_GAMESTATE` (`clc.clientNum`).
+    #[must_use]
+    pub(crate) fn local_client_num(&self) -> Option<u16> {
+        u16::try_from(self.parser.client_num).ok()
+    }
+
     /// Current network lifecycle state of the underlying [`UdpClientSession`].
     #[must_use]
     pub(crate) const fn state(&self) -> NetSessionState {
@@ -1442,6 +1473,7 @@ impl MpWorldClient {
         if !outcome.download_blocks.is_empty() {
             self.pending_download_blocks.extend(outcome.download_blocks);
         }
+        self.record_incoming_voip_packets(outcome.voip_packets);
 
         let mut cmd_strings = Vec::with_capacity(outcome.server_commands.len());
         for (_, raw_cmd) in &outcome.server_commands {
@@ -1479,6 +1511,21 @@ impl MpWorldClient {
             }
             0
         }
+    }
+
+    fn record_incoming_voip_packets(&mut self, voip_packets: Vec<ParsedVoipPacket>) {
+        if voip_packets.is_empty() {
+            return;
+        }
+        self.pending_voip_packets
+            .extend(voip_packets.into_iter().map(|pkt| ServerVoipPacket {
+                sender: pkt.sender,
+                generation: pkt.generation,
+                sequence: pkt.sequence,
+                frames: pkt.frames,
+                flags: pkt.flags,
+                data: pkt.data,
+            }));
     }
 
     fn record_incoming_demo_packet(

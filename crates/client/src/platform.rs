@@ -137,6 +137,7 @@ use crate::view_bob::{
     DrawGunMode, FireTrigger, ViewWeaponAnimState, ViewWeaponModels, ViewWeaponParams,
     bob_metrics_from_ps, calc_fov_in_world, powerups_bitmask_from_ps, submit_view_weapon,
 };
+use crate::voip::{CaptureFlushMode, VoipClient, VoipConfig, VoipPlaybackContext};
 use crate::weapons::{
     DEFAULT_TRACER_CHANCE, DEFAULT_TRACER_LENGTH, DEFAULT_TRACER_WIDTH, TracerConfig,
     WallMarksMode, WeaponAssets, WeaponFireModifiers, WeaponSlot, WeaponSystem,
@@ -1719,6 +1720,7 @@ struct ClientSubsystems {
     demo_player: Option<ClientDemoPlayer>,
     active_cinematic: Option<CinematicPlayer>,
     avi_recorder: Option<AviRecorder>,
+    voip: VoipClient,
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
     chat_prompt: ChatPromptState,
@@ -1750,6 +1752,7 @@ impl ClientSubsystems {
             demo_player: None,
             active_cinematic: None,
             avi_recorder: None,
+            voip: VoipClient::new_headless(),
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
             chat_prompt: ChatPromptState::new(),
@@ -1775,6 +1778,7 @@ impl ClientSubsystems {
         self.listen_server = None;
         self.demo_player = None;
         self.active_cinematic = None;
+        self.voip.reset_session();
         self.chat_prompt.cancel();
         self.gamepad_zoom = MpZoomState::Normal;
     }
@@ -5315,6 +5319,48 @@ fn apply_avi_video_command(
     }
 }
 
+fn apply_voip_host_command(
+    lowered: &str,
+    rest: &str,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+) -> bool {
+    match lowered {
+        "+voiprecord" => {
+            console.set_cvar_external("cl_voipSend", "1");
+            if console.cvar_int("cl_voip") != 0 && sub.voip.server_voip_enabled() {
+                let _ = sub.voip.open_capture_device();
+            }
+            let cfg = VoipConfig::from_console(console);
+            let _ = sub.voip.sync_capture_state(&cfg, audio);
+            true
+        }
+        "-voiprecord" => {
+            console.set_cvar_external("cl_voipSend", "0");
+            let cfg = VoipConfig::from_console(console);
+            if let Some(final_pkt) = sub.voip.sync_capture_state(&cfg, audio)
+                && let Some(mp) = sub.mp_client.as_mut()
+            {
+                mp.queue_outgoing_voip(final_pkt);
+            }
+            true
+        }
+        "voip" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            let feedback = sub.voip.handle_voip_command(&args);
+            console.print(&feedback.message);
+            if let Some(server_cmd) = feedback.server_command
+                && let Some(mp) = sub.mp_client.as_mut()
+            {
+                mp.send_reliable_command(&server_cmd);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn push_avi_audio_frame(
     audio: &ClientAudio,
     sub: &mut ClientSubsystems,
@@ -5358,6 +5404,36 @@ fn capture_avi_video_frame<G: GlApi>(
     if let Err(err) = recorder.write_video_frame_rgba(&rgba) {
         console.print(&format!("^1AVI video capture failed: {err}\n"));
         stop_avi_recording(sub, console);
+    }
+}
+
+fn tick_mp_voip(
+    mp: &mut MpWorldClient,
+    voip: &mut VoipClient,
+    console: &ConsoleState,
+    audio: &mut ClientAudio,
+) {
+    let server_proto = mp.sv_voip_protocol();
+    voip.set_server_voip_protocol(&server_proto);
+    voip.set_local_client_num(mp.local_client_num());
+    voip.set_playback_context(VoipPlaybackContext::LiveMatch);
+
+    let cfg = VoipConfig::from_console(console);
+    if cfg.enabled && (cfg.send || cfg.use_vad) && voip.server_voip_enabled() {
+        let _ = voip.open_capture_device();
+    }
+    if let Some(final_pkt) = voip.sync_capture_state(&cfg, audio) {
+        mp.queue_outgoing_voip(final_pkt);
+    }
+    let _ = voip.poll_hardware_capture();
+    if voip.server_voip_enabled()
+        && let Some(pkt) = voip.capture_packet(&cfg, CaptureFlushMode::Normal)
+    {
+        mp.queue_outgoing_voip(pkt);
+    }
+
+    for incoming in mp.drain_incoming_voip_packets() {
+        let _ = voip.receive_and_play(&cfg, &incoming, audio);
     }
 }
 
@@ -5432,6 +5508,9 @@ fn apply_demo_or_browser_command(
             true
         }
         "record" | "stoprecord" => apply_demo_record_command(lowered, rest, paks, sub, console),
+        "+voiprecord" | "-voiprecord" | "voip" => {
+            apply_voip_host_command(lowered, rest, sub, console, audio)
+        }
         "cinematic" | "stopcinematic" | "ui_cinematics" => apply_cinematic_command(
             lowered,
             rest,
@@ -9700,6 +9779,7 @@ pub(crate) fn run_window(
                         &mut audio,
                     );
                     sync_mp_player_state_to_session(mp, &mut session);
+                    tick_mp_voip(mp, &mut sub.voip, &console, &mut audio);
                 }
                 // Never fall back to rendering offline q3dm1 while attached to an MP session.
                 external_world_rendered = true;
@@ -9976,6 +10056,9 @@ pub(crate) fn run_window(
                     scoreboard_state: hud_scoreboard_state,
                     powerups: session.pm.ps.powerups,
                     recording_status: None,
+                    voip_meter: sub
+                        .voip
+                        .hud_meter_power(&VoipConfig::from_console(&console)),
                 };
                 draw_hud(
                     &mut renderer,
@@ -9991,9 +10074,12 @@ pub(crate) fn run_window(
             && console.cvar_int("cg_draw2D") != 0
             && let Some(mp) = sub.mp_client.as_ref()
             && mp.is_ready_to_render_world()
-            && let Some((hud_snap, effective_time, local_model)) =
+            && let Some((mut hud_snap, effective_time, local_model)) =
                 build_mp_hud_snapshot(mp, &console, fps, icon_mode, hud_scoreboard_state)
         {
+            hud_snap.voip_meter = sub
+                .voip
+                .hud_meter_power(&VoipConfig::from_console(&console));
             let mp_hud_assets =
                 resolve_mp_hud_assets(&hud_assets, &mut bot_assets, &mut renderer, &local_model);
             draw_hud(
@@ -10797,6 +10883,7 @@ fn build_mp_hud_snapshot(
         recording_status: mp
             .demo_recording_status()
             .map(|(name, bytes)| format!("RECORDING {name}: {}k", bytes / 1024)),
+        voip_meter: None,
     };
 
     Some((hud_snap, effective_time, local_model))

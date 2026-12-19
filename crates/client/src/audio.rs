@@ -651,6 +651,8 @@ pub(crate) struct ClientAudio {
     sound: SoundSystem,
     music: MusicTrackPlayer,
     cinematic_raw: RawSampleStream,
+    voip_raw: RawSampleStream,
+    voip_capture_gain: f32,
     active_music_spec: Option<(String, String)>,
     effects: SoundEffects,
     device: Option<SdlAudioDevice>,
@@ -682,6 +684,8 @@ impl ClientAudio {
             sound,
             music: MusicTrackPlayer::new(),
             cinematic_raw: RawSampleStream::new(sample_rate),
+            voip_raw: RawSampleStream::new(sample_rate),
+            voip_capture_gain: 1.0,
             active_music_spec: None,
             effects,
             device,
@@ -711,6 +715,8 @@ impl ClientAudio {
             sound,
             music: MusicTrackPlayer::new(),
             cinematic_raw: RawSampleStream::new(sample_rate),
+            voip_raw: RawSampleStream::new(sample_rate),
+            voip_capture_gain: 1.0,
             active_music_spec: None,
             effects,
             device: None,
@@ -753,6 +759,9 @@ impl ClientAudio {
         self.sound = sound;
         self.music = MusicTrackPlayer::new();
         self.cinematic_raw.clear();
+        self.voip_raw.clear();
+        self.voip_raw.set_target_rate(sample_rate);
+        self.voip_capture_gain = 1.0;
         self.music.set_volume(prev_music_vol);
         self.active_music_spec = None;
         self.effects = effects;
@@ -1356,12 +1365,40 @@ impl ClientAudio {
         self.cinematic_raw.clear();
     }
 
+    /// Queue decoded `VoIP` mono PCM audio (`S_RawSamples` from `CL_PlayVoip`),
+    /// resampling from `sample_rate` (48,000 Hz) to the mixer output rate.
+    pub(crate) fn push_voip_audio(
+        &mut self,
+        samples: &[i16],
+        sample_rate: u32,
+        gain: f32,
+    ) -> usize {
+        if samples.is_empty() || !gain.is_finite() || gain <= 0.0 {
+            return 0;
+        }
+        let vol = (self.sound.volume() * gain).clamp(0.0, 4.0);
+        self.voip_raw
+            .push_i16(samples, sample_rate, ChannelLayout::Mono, vol)
+    }
+
+    /// Set the master game-audio gain ducking factor applied while `VoIP` capture is
+    /// active (`S_MasterGain(Com_Clamp(0.0f, 1.0f, cl_voipGainDuringCapture->value))`).
+    pub(crate) fn set_voip_capture_gain(&mut self, gain: f32) {
+        self.voip_capture_gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
     /// Stop all playing sounds (including background music) and clear any audio queued in SDL2
     /// (`S_Base_StopAllSounds` in `code/client/snd_dma.c`).
     pub(crate) fn stop_all(&mut self) {
         self.lightning_firing = false;
         self.music.stop();
         self.cinematic_raw.clear();
+        self.voip_raw.clear();
+        self.voip_capture_gain = 1.0;
         self.active_music_spec = None;
         self.sound.stop_all_sounds();
         if let Some(dev) = self.device.as_ref() {
@@ -1405,6 +1442,10 @@ impl ClientAudio {
         let mut mixed = self.sound.update(frames);
         self.music.mix_into_stereo_i16(&mut mixed, sample_rate);
         let _ = self.cinematic_raw.mix_into_stereo_i16(&mut mixed);
+        if self.voip_capture_gain < 0.999 {
+            scale_pcm_buffer(&mut mixed, self.voip_capture_gain);
+        }
+        let _ = self.voip_raw.mix_into_stereo_i16(&mut mixed);
         if let Some(dev) = self.device.as_ref() {
             self.pcm_bytes.clear();
             self.pcm_bytes.reserve(mixed.len().saturating_mul(2));
@@ -1875,6 +1916,20 @@ fn f64_to_usize_trunc(v: f64) -> usize {
     let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
     let shift = 52 - exp;
     usize::try_from(mantissa >> shift).unwrap_or(usize::MAX)
+}
+
+fn scale_pcm_buffer(samples: &mut [i16], gain: f32) {
+    let clamped = if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let q15 = i32::try_from(f64_to_usize_trunc(f64::from(clamped) * 32_768.0)).unwrap_or(32_768);
+    for sample in samples {
+        let scaled = (i32::from(*sample) * q15) >> 15;
+        *sample =
+            i16::try_from(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0);
+    }
 }
 
 #[cfg(test)]

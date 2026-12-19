@@ -347,6 +347,9 @@ pub(crate) struct HudSnapshot {
     /// Live demo recording overlay label (`"RECORDING demo0000.dm_68: 12k"`), matching
     /// `SCR_DrawDemoRecording` (`code/client/cl_scrn.c`).
     pub(crate) recording_status: Option<String>,
+    /// Normalized `VoIP` microphone power (`0.0..=1.0`) for `SCR_DrawVoipMeter`
+    /// (`code/client/cl_scrn.c`); `None` hides the meter.
+    pub(crate) voip_meter: Option<f32>,
 }
 
 impl Default for HudSnapshot {
@@ -381,6 +384,7 @@ impl Default for HudSnapshot {
             scoreboard_state: HudScoreboardState::Closed,
             powerups: [0; MAX_POWERUPS],
             recording_status: None,
+            voip_meter: None,
         }
     }
 }
@@ -532,6 +536,7 @@ pub(crate) fn draw_hud<R: RefExport>(
         draw_center_print(renderer, assets, &layout, snap);
     }
     draw_demo_recording_banner(renderer, assets, &layout, snap);
+    draw_voip_meter(renderer, assets, &layout, snap);
 
     renderer.set_color(None);
 }
@@ -1646,6 +1651,42 @@ fn draw_demo_recording_banner<R: RefExport>(
     );
 }
 
+/// Authentic `SCR_DrawVoipMeter` (`code/client/cl_scrn.c`): draws
+/// `"VoIP: [***       ]"` centered near the top (`x = 320 - len * 4`, `y = 10`, `8x8`).
+fn draw_voip_meter<R: RefExport>(
+    renderer: &mut R,
+    assets: &HudAssets,
+    layout: &HudLayout,
+    snap: &HudSnapshot,
+) {
+    const CHAR_SIZE: f32 = 8.0;
+    const METER_Y: f32 = 10.0;
+
+    let Some(power) = snap.voip_meter else {
+        return;
+    };
+    let text = crate::voip::format_voip_meter(power);
+    let len = visible_char_count(&text);
+    if len == 0 {
+        return;
+    }
+    let vx = (VIRTUAL_WIDTH - usize_to_f32(len) * CHAR_SIZE) * 0.5;
+    let rect = layout.rect_center(vx, METER_Y, CHAR_SIZE, CHAR_SIZE);
+    draw_string(
+        renderer,
+        assets.bigchars,
+        &text,
+        rect[0],
+        rect[1],
+        TextStyle {
+            char_w: rect[2],
+            char_h: rect[3],
+            color: COLOR_WHITE,
+            color_mode: TextColorMode::Fixed,
+        },
+    );
+}
+
 pub(crate) fn visible_char_count(text: &str) -> usize {
     parse_colored(text.as_bytes()).len()
 }
@@ -2028,6 +2069,7 @@ mod tests {
             scoreboard_state: HudScoreboardState::Closed,
             powerups: [0; super::MAX_POWERUPS],
             recording_status: None,
+            voip_meter: None,
         }
     }
 
@@ -3165,6 +3207,49 @@ mod tests {
         assert_eq!(
             banner_pics, 54,
             "SCR_DrawDemoRecording banner must render centered near y=20"
+        );
+    }
+
+    #[test]
+    fn hud_draws_voip_meter_when_transmitting() {
+        let mut spy_idle = RecordingRefExport::new();
+        let assets_idle = HudAssets::register(&mut spy_idle);
+        let idle_snap = HudSnapshot {
+            draw_status: false,
+            crosshair_mode: CrosshairMode::Hidden,
+            ..HudSnapshot::default()
+        };
+        draw_hud(&mut spy_idle, &assets_idle, &idle_snap, 640, 480, 1_000);
+        let idle_meter_pics = spy_idle
+            .pics
+            .iter()
+            .filter(|p| p.shader == assets_idle.bigchars && p.y >= 9.0 && p.y <= 12.0)
+            .count();
+        assert_eq!(idle_meter_pics, 0, "hidden VoIP meter must draw 0 glyphs");
+
+        let mut spy_active = RecordingRefExport::new();
+        let assets_active = HudAssets::register(&mut spy_active);
+        let active_snap = HudSnapshot {
+            voip_meter: Some(0.5),
+            ..idle_snap
+        };
+        draw_hud(
+            &mut spy_active,
+            &assets_active,
+            &active_snap,
+            640,
+            480,
+            1_000,
+        );
+        let meter_pics = spy_active
+            .pics
+            .iter()
+            .filter(|p| p.shader == assets_active.bigchars && p.y >= 9.0 && p.y <= 12.0)
+            .count();
+        // "VoIP: [*****     ]" has 12 non-space chars drawn twice (shadow + foreground) = 24 pics.
+        assert_eq!(
+            meter_pics, 24,
+            "SCR_DrawVoipMeter must draw centered VoIP bar near y=10"
         );
     }
 }

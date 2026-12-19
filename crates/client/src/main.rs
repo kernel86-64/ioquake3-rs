@@ -29,6 +29,7 @@ mod scoreboard;
 mod server_browser;
 mod ui_3d_scene;
 mod view_bob;
+mod voip;
 mod weapon_select;
 mod weapons;
 mod world_sim;

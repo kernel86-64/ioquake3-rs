@@ -122,6 +122,7 @@ use ioq3_qcommon::q_math::{
     angle_vectors, bounds_intersect, dir_to_byte, dot_product, q_crandom, q_rand, vector_add,
     vector_length, vector_ma, vector_scale, vector_subtract,
 };
+use ioq3_qcommon::q_shared::info_value_for_key;
 
 use crate::dedicated::{
     DedicatedError, DedicatedTickStats, FLATLINE_TOKEN, HEARTBEAT_TOKEN, MASTER_HEARTBEAT_MSEC,
@@ -158,6 +159,9 @@ use crate::sv_main::{
 use crate::sv_snapshot::{
     ClientSnapshot, SNAPFLAG_NOT_ACTIVE, SNAPFLAG_RATE_DELAYED, SNAPFLAG_SERVERCOUNT,
     SVF_BROADCAST, SVF_PORTAL, build_client_snapshot, write_snapshot_to_msg,
+};
+use crate::sv_voip::{
+    ClientVoipCapability, ClientVoipPacket, ServerVoip, VOIP_PROTOCOL_OPUS, VoipMode,
 };
 use crate::sv_world::SOLID_BMODEL;
 
@@ -5693,6 +5697,7 @@ pub struct NativeLocalServer {
     config: LocalServerConfig,
     protocol_policy: ProtocolPolicy,
     local_host: Option<StatusPlayer>,
+    voip: Option<ServerVoip>,
 }
 
 /// Spawn a 100%-native Rust Quake III Arena server ([`NativeLocalServer`])
@@ -5806,6 +5811,7 @@ impl NativeLocalServer {
             config,
             protocol_policy: ProtocolPolicy::CrossPlay68And71,
             local_host: None,
+            voip: Some(ServerVoip::new(max_clients, VoipMode::Enabled)),
         };
 
         server.seed_initial_cvars();
@@ -5913,6 +5919,40 @@ impl NativeLocalServer {
         }
         self.config.pure_mode = pure_mode;
         self.seed_cvar("sv_pure", pure_mode.as_cvar_str(), CVAR_SYSTEMINFO);
+        let systeminfo = self.build_info_for_flag(CVAR_SYSTEMINFO, InfoStringKind::Big);
+        let _ = self.configstrings.set(CS_SYSTEMINFO, &systeminfo);
+    }
+
+    /// Borrow the active server-side `VoIP` router when `sv_voip` is enabled.
+    #[must_use]
+    pub const fn voip(&self) -> Option<&ServerVoip> {
+        self.voip.as_ref()
+    }
+
+    /// Mutably borrow the active server-side `VoIP` router when `sv_voip` is enabled.
+    pub const fn voip_mut(&mut self) -> Option<&mut ServerVoip> {
+        self.voip.as_mut()
+    }
+
+    /// Enable or disable server-side Protocol 71 `VoIP` (`sv_voip` / `sv_voipProtocol`)
+    /// and refresh `CS_SYSTEMINFO`.
+    pub fn set_voip_mode(&mut self, mode: VoipMode) {
+        let max_clients = self.clients.len();
+        match mode {
+            VoipMode::Enabled => {
+                if let Some(voip) = self.voip.as_mut() {
+                    voip.set_mode(VoipMode::Enabled);
+                } else {
+                    self.voip = Some(ServerVoip::new(max_clients, VoipMode::Enabled));
+                }
+            }
+            VoipMode::Disabled => {
+                self.voip = None;
+            }
+        }
+        let proto = self.voip.as_ref().map_or("", ServerVoip::protocol);
+        self.seed_cvar("sv_voip", mode.as_cvar_str(), CVAR_LATCH);
+        self.seed_cvar("sv_voipProtocol", proto, CVAR_SYSTEMINFO | CVAR_ROM);
         let systeminfo = self.build_info_for_flag(CVAR_SYSTEMINFO, InfoStringKind::Big);
         let _ = self.configstrings.set(CS_SYSTEMINFO, &systeminfo);
     }
@@ -6376,7 +6416,7 @@ impl NativeLocalServer {
             gametype: self.config.gametype,
             pure: self.config.pure_mode.as_i32(),
             need_pass: i32::from(self.effective_password().is_some()),
-            voip: None,
+            voip: self.voip.as_ref().and_then(ServerVoip::info_protocol),
             min_ping: 0,
             max_ping: 0,
             game,
@@ -6491,6 +6531,10 @@ impl NativeLocalServer {
         if let Some(extra) = self.client_extras.get_mut(slot) {
             extra.reset();
         }
+        if let Some(voip) = self.voip.as_mut() {
+            voip.reset_client(slot);
+        }
+        self.sync_client_voip_capability(slot, client_compat, &req.userinfo);
 
         match self.game.client_connect(
             slot,
@@ -6505,6 +6549,9 @@ impl NativeLocalServer {
                 }
                 if let Some(extra) = self.client_extras.get_mut(slot) {
                     extra.reset();
+                }
+                if let Some(voip) = self.voip.as_mut() {
+                    voip.reset_client(slot);
                 }
                 return vec![OutboundDatagram {
                     to: from,
@@ -6674,6 +6721,10 @@ impl NativeLocalServer {
             return outbound;
         }
 
+        if !outcome.voip_packets.is_empty() {
+            self.route_client_voip_packets(slot, &outcome.voip_packets);
+        }
+
         self.handle_client_moves_and_enter_world(slot, &outcome);
         outbound
     }
@@ -6776,11 +6827,29 @@ impl NativeLocalServer {
         if verb.eq_ignore_ascii_case("userinfo") {
             let new_info = String::from_utf8_lossy(cmd_sys.argv(1)).into_owned();
             let userinfo_cfg = self.userinfo_config();
-            if let Some(client) = self.clients.get_mut(slot) {
+            let compat = if let Some(client) = self.clients.get_mut(slot) {
                 client.update_userinfo_with_config(&new_info, userinfo_cfg);
-            }
+                if client.netchan.compat {
+                    ProtocolCompat::Legacy
+                } else {
+                    ProtocolCompat::Modern
+                }
+            } else {
+                ProtocolCompat::Legacy
+            };
+            self.sync_client_voip_capability(slot, compat, &new_info);
             let effects = self.game.client_userinfo_changed(slot, &new_info);
             self.apply_side_effects(effects);
+        } else if verb.eq_ignore_ascii_case("voip") {
+            let sub = String::from_utf8_lossy(cmd_sys.argv(1)).into_owned();
+            let arg = String::from_utf8_lossy(cmd_sys.argv(2)).into_owned();
+            if let Some(voip) = self.voip.as_mut() {
+                if arg.is_empty() {
+                    voip.handle_voip_command(slot, &[sub.as_str()]);
+                } else {
+                    voip.handle_voip_command(slot, &[sub.as_str(), arg.as_str()]);
+                }
+            }
         } else if verb.eq_ignore_ascii_case("disconnect") {
             self.drop_client_slot(slot, "disconnected", outbound);
         } else if verb.eq_ignore_ascii_case("cp") {
@@ -6878,10 +6947,13 @@ impl NativeLocalServer {
             match client.state {
                 ClientState::Free => {}
                 ClientState::Zombie => {
-                    if client.check_zombie_expiry(svs_time, zombie_timeout_ms)
-                        && let Some(extra) = self.client_extras.get_mut(slot)
-                    {
-                        extra.reset();
+                    if client.check_zombie_expiry(svs_time, zombie_timeout_ms) {
+                        if let Some(extra) = self.client_extras.get_mut(slot) {
+                            extra.reset();
+                        }
+                        if let Some(voip) = self.voip.as_mut() {
+                            voip.reset_client(slot);
+                        }
                     }
                 }
                 ClientState::Connected | ClientState::Primed | ClientState::Active => {
@@ -6965,6 +7037,10 @@ impl NativeLocalServer {
             last_frame,
             &self.baselines,
         );
+
+        if let Some(voip) = self.voip.as_mut() {
+            let _ = voip.write_queued_to_msg(slot, &mut msg);
+        }
 
         let message_size = msg.cursize();
         if let Some(client) = self.clients.get_mut(slot) {
@@ -7140,6 +7216,9 @@ impl NativeLocalServer {
         self.apply_side_effects(effects);
         self.sync_world_entities();
         let _ = self.challenges.remove_addr(addr);
+        if let Some(voip) = self.voip.as_mut() {
+            voip.reset_client(slot);
+        }
 
         let svs_time = self.timer.svs_time();
         let last_cmd_str = if let Some(client) = self.clients.get_mut(slot) {
@@ -7393,6 +7472,14 @@ impl NativeLocalServer {
         self.seed_cvar("sv_cheats", cheats_str, cheats_flags);
         self.seed_cvar("sv_serverid", &server_id_str, CVAR_SYSTEMINFO | CVAR_ROM);
         self.seed_cvar("sv_pure", pure_str, CVAR_SYSTEMINFO);
+        let voip_mode = if self.voip.as_ref().is_some_and(ServerVoip::is_enabled) {
+            VoipMode::Enabled
+        } else {
+            VoipMode::Disabled
+        };
+        let voip_proto = self.voip.as_ref().map_or("", ServerVoip::protocol);
+        self.seed_cvar("sv_voip", voip_mode.as_cvar_str(), CVAR_LATCH);
+        self.seed_cvar("sv_voipProtocol", voip_proto, CVAR_SYSTEMINFO | CVAR_ROM);
         self.seed_cvar("pmove_fixed", "0", CVAR_SYSTEMINFO);
         self.seed_cvar("pmove_msec", "8", CVAR_SYSTEMINFO);
         self.seed_cvar("g_synchronousClients", "0", CVAR_SYSTEMINFO);
@@ -7444,6 +7531,38 @@ impl NativeLocalServer {
         UserinfoConfig {
             sv_fps: self.config.sv_fps,
             lan_force_rate: self.config.lan_force_rate,
+        }
+    }
+
+    fn sync_client_voip_capability(&mut self, slot: usize, compat: ProtocolCompat, userinfo: &str) {
+        let Some(voip) = self.voip.as_mut() else {
+            return;
+        };
+        let capability = if compat == ProtocolCompat::Legacy {
+            ClientVoipCapability::Unsupported
+        } else if info_value_for_key(userinfo.as_bytes(), b"cl_voipProtocol")
+            .is_ok_and(|val| val.eq_ignore_ascii_case(VOIP_PROTOCOL_OPUS.as_bytes()))
+        {
+            ClientVoipCapability::Opus
+        } else {
+            ClientVoipCapability::Unsupported
+        };
+        voip.set_client_capability(slot, capability);
+    }
+
+    fn route_client_voip_packets(&mut self, sender: usize, packets: &[ClientVoipPacket]) {
+        if self.voip.is_none() {
+            return;
+        }
+        let active_mask: Vec<bool> = self
+            .clients
+            .iter()
+            .map(|cl| cl.state == ClientState::Active && cl.addr.kind != NetAdrType::Bot)
+            .collect();
+        if let Some(voip) = self.voip.as_mut() {
+            for pkt in packets {
+                let _ = voip.route_client_packet(sender, pkt, &active_mask);
+            }
         }
     }
 

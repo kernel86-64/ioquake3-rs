@@ -14,6 +14,9 @@ use ioq3_qcommon::q_shared::{
 };
 
 use crate::sv_snapshot::ClientSnapshot;
+use crate::sv_voip::{
+    CLC_VOIP_OPUS, CLC_VOIP_SPEEX, ClientVoipPacket, SVC_VOIP_OPUS, SVC_VOIP_SPEEX,
+};
 
 /// Maximum pending challenge slots (`MAX_CHALLENGES` in `code/server/server.h`).
 pub const MAX_CHALLENGES: usize = 2048;
@@ -48,6 +51,10 @@ pub const CLC_MOVENODELTA: i32 = 3;
 pub const CLC_CLIENTCOMMAND: i32 = 4;
 /// `clc_EOF` — end-of-message marker.
 pub const CLC_EOF: i32 = 5;
+/// `clc_voipSpeex` — legacy Speex `VoIP` packet (protocol 71, ignored).
+pub const CLC_VOIP_SPEEX_OP: i32 = CLC_VOIP_SPEEX;
+/// `clc_voipOpus` — Opus `VoIP` packet (protocol 71).
+pub const CLC_VOIP_OPUS_OP: i32 = CLC_VOIP_OPUS;
 
 /// `svc_bad` — invalid server-to-client opcode.
 pub const SVC_BAD: i32 = 0;
@@ -67,6 +74,10 @@ pub const SVC_DOWNLOAD: i32 = 6;
 pub const SVC_SNAPSHOT: i32 = 7;
 /// `svc_EOF` — end-of-gamestate / end-of-message marker.
 pub const SVC_EOF: i32 = 8;
+/// `svc_voipSpeex` — legacy Speex `VoIP` server packet (protocol 71).
+pub const SVC_VOIP_SPEEX_OP: i32 = SVC_VOIP_SPEEX;
+/// `svc_voipOpus` — Opus `VoIP` server packet (protocol 71).
+pub const SVC_VOIP_OPUS_OP: i32 = SVC_VOIP_OPUS;
 
 /// Default client rate in bytes/second when `rate` is absent from userinfo.
 pub const DEFAULT_RATE: i32 = 3000;
@@ -924,6 +935,8 @@ pub struct ClientPacketOutcome {
     pub move_mode: Option<MoveDeltaMode>,
     /// Number of `CLC_NOP` bytes skipped.
     pub nop_count: usize,
+    /// Protocol 71 `CLC_VOIP_OPUS` packets decoded from this client message.
+    pub voip_packets: Vec<ClientVoipPacket>,
 }
 
 /// One entry in [`SvClient::frames`] (`clientSnapshot_t` history slot).
@@ -1415,6 +1428,8 @@ impl SvClient {
             }
         };
 
+        let cmd_byte = read_optional_client_voip(&mut msg, cmd_byte, &mut outcome)?;
+
         let mut next_delta_message = self.delta_message;
         let mut next_last_usercmd = self.last_usercmd;
         let mut next_has_received_usercmd = self.has_received_usercmd;
@@ -1771,4 +1786,35 @@ fn c_atoi(bytes: &[u8]) -> i32 {
     }
     let signed = if negative { -acc } else { acc };
     i32::try_from(signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
+}
+
+/// Read optional Protocol 71 `CLC_VOIP_SPEEX` (discarded) and `CLC_VOIP_OPUS` blocks
+/// between `CLC_CLIENTCOMMAND` and `CLC_MOVE` (`SV_ExecuteClientMessage`).
+fn read_optional_client_voip(
+    msg: &mut Msg,
+    mut cmd_byte: i32,
+    outcome: &mut ClientPacketOutcome,
+) -> Result<i32, ClientParseError> {
+    if cmd_byte == CLC_VOIP_SPEEX {
+        let _ = ClientVoipPacket::read_body_from_msg(msg);
+        if msg.readcount() > msg.cursize() {
+            return Err(ClientParseError::ReadPastEnd);
+        }
+        cmd_byte = msg.read_byte();
+        check_msg_overrun(msg)?;
+    }
+
+    if cmd_byte == CLC_VOIP_OPUS {
+        match ClientVoipPacket::read_body_from_msg(msg) {
+            Ok(pkt) => outcome.voip_packets.push(pkt),
+            Err(crate::sv_voip::VoipWireError::Truncated) => {
+                return Err(ClientParseError::ReadPastEnd);
+            }
+            Err(_) => {}
+        }
+        cmd_byte = msg.read_byte();
+        check_msg_overrun(msg)?;
+    }
+
+    Ok(cmd_byte)
 }

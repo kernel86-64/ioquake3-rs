@@ -4283,3 +4283,54 @@ fn mg_kill_animates_death_and_quad_shotgun_gibs_across_pellets() {
     let gibbed_ent = must_some(snap.iter().find(|e| e.number == 2), "victim 2 entity");
     assert_eq!(gibbed_ent.state.e_type, ET_INVISIBLE);
 }
+
+#[test]
+fn native_server_initializes_sv_voip_and_advertises_opus_protocol() {
+    use ioq3_server::sv_main::format_oob_packet;
+    use ioq3_server::sv_voip::{ServerVoip, VoipMode};
+
+    let bsp = synthetic_ffa_bsp();
+    let mut server = must_ok(
+        spawn_native_local_server(
+            "voip_arena",
+            &bsp,
+            LocalServerConfig::default(),
+            NativeGameConfig::default(),
+        ),
+        "spawn native server with default sv_voip enabled",
+    );
+
+    assert!(
+        server.voip().is_some_and(ServerVoip::is_enabled),
+        "NativeLocalServer must initialize ServerVoip when sv_voip != 0"
+    );
+
+    let sysinfo = must_some(server.configstrings().get(CS_SYSTEMINFO), "CS_SYSTEMINFO");
+    assert!(
+        sysinfo.contains("\\sv_voipProtocol\\opus"),
+        "CS_SYSTEMINFO must advertise sv_voipProtocol opus, got: {sysinfo}"
+    );
+
+    let client_addr = NetAdr::loopback();
+    let reply = server.handle_packet(client_addr, &format_oob_packet("getinfo voip_chk"), 100);
+    assert_eq!(reply.len(), 1, "getinfo must return 1 infoResponse");
+    let body = String::from_utf8_lossy(&reply[0].payload[4..]);
+    assert!(
+        body.contains("\\voip\\opus"),
+        "infoResponse must advertise \\voip\\opus when sv_voip != 0, got: {body}"
+    );
+
+    // Disabling sv_voip clears ServerVoip and removes \\voip\\opus from infoResponse.
+    server.set_voip_mode(VoipMode::Disabled);
+    assert!(
+        server.voip().is_none(),
+        "set_voip_mode(Disabled) must tear down ServerVoip"
+    );
+    let reply2 = server.handle_packet(client_addr, &format_oob_packet("getinfo voip_off"), 200);
+    assert_eq!(reply2.len(), 1, "getinfo must return 1 infoResponse");
+    let body2 = String::from_utf8_lossy(&reply2[0].payload[4..]);
+    assert!(
+        !body2.contains("\\voip\\opus"),
+        "infoResponse must omit \\voip\\opus when sv_voip == 0, got: {body2}"
+    );
+}

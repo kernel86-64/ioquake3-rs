@@ -12,4 +12,5 @@ pub mod sv_native_game;
 pub mod sv_qvm_game;
 pub mod sv_rotation;
 pub mod sv_snapshot;
+pub mod sv_voip;
 pub mod sv_world;

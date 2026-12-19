@@ -83,6 +83,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "+scores",
     "+speed",
     "+strafe",
+    "+voiprecord",
     "+zoom",
     "-attack",
     "-back",
@@ -114,6 +115,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "-scores",
     "-speed",
     "-strafe",
+    "-voiprecord",
     "-zoom",
     "addbot",
     "banClient",
@@ -259,6 +261,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "vid_restart",
     "video",
     "viewpos",
+    "voip",
     "vote",
     "vsay",
     "vsay_team",
@@ -382,6 +385,15 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("cl_timedemoLog", "", CVAR_ARCHIVE),
     ("cl_packetdelay", "0", CVAR_CHEAT),
     ("cl_guid", "", CVAR_USERINFO | CVAR_ROM),
+    ("cl_voip", "1", CVAR_ARCHIVE),
+    ("cl_voipSend", "0", 0),
+    ("cl_voipShowMeter", "1", CVAR_ARCHIVE),
+    ("cl_voipGainDuringCapture", "0.2", CVAR_ARCHIVE),
+    ("cl_voipCaptureMult", "2.0", CVAR_ARCHIVE),
+    ("cl_voipUseVAD", "0", CVAR_ARCHIVE),
+    ("cl_voipVADThreshold", "0.25", CVAR_ARCHIVE),
+    ("cl_voipSendTarget", "spatial", 0),
+    ("cl_voipProtocol", "opus", CVAR_USERINFO | CVAR_ROM),
     ("rconAddress", "", 0),
     ("rconPassword", "", CVAR_TEMP),
     ("activeAction", "", CVAR_TEMP),
@@ -651,6 +663,8 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("sv_floodProtect", "1", CVAR_ARCHIVE | CVAR_SERVERINFO),
     ("sv_keywords", "", CVAR_SERVERINFO),
     ("sv_pure", "1", CVAR_SYSTEMINFO),
+    ("sv_voip", "1", CVAR_LATCH),
+    ("sv_voipProtocol", "opus", CVAR_SYSTEMINFO | CVAR_ROM),
     ("sv_serverid", "0", CVAR_SYSTEMINFO | CVAR_ROM),
     ("sv_fps", "20", CVAR_TEMP),
     ("sv_timeout", "200", CVAR_TEMP),
@@ -2058,6 +2072,16 @@ impl ConsoleState {
                 }
                 true
             }
+            "+voiprecord" => {
+                self.set_cvar_external("cl_voipSend", "1");
+                self.host_commands.push("+voiprecord".to_owned());
+                true
+            }
+            "-voiprecord" => {
+                self.set_cvar_external("cl_voipSend", "0");
+                self.host_commands.push("-voiprecord".to_owned());
+                true
+            }
             "disconnect" | "reconnect" | "vid_restart" | "snd_restart" | "in_restart"
             | "net_restart" | "game_restart" | "map_restart" | "god" | "noclip" | "notarget"
             | "kill" | "status" | "stopdemo" | "stopmusic" | "stoprecord" | "stopvideo"
@@ -2100,7 +2124,7 @@ impl ConsoleState {
             | "globalservers" | "ping" | "serverstatus" | "play" | "screenshot"
             | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile" | "weapon"
             | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker" | "testgun"
-            | "testmodel" | "setenv" => {
+            | "testmodel" | "setenv" | "voip" => {
                 self.push_host_command(name, &tokens[1..].join(" "));
                 true
             }
@@ -3795,6 +3819,69 @@ mod tests {
                 "stopvideo".to_owned()
             ],
             "video and stopvideo commands must queue cleanly for the platform host"
+        );
+    }
+
+    #[test]
+    fn voip_cvars_and_record_commands_are_registered() {
+        let mut console = ConsoleState::new();
+        assert_eq!(console.cvar_int("cl_voip"), 1, "cl_voip defaults to 1");
+        assert_eq!(
+            console.cvar_int("cl_voipSend"),
+            0,
+            "cl_voipSend defaults to 0"
+        );
+        assert_eq!(
+            console.cvar_int("cl_voipShowMeter"),
+            1,
+            "cl_voipShowMeter defaults to 1"
+        );
+        assert!(
+            (console.cvar_float("cl_voipGainDuringCapture") - 0.2).abs() < 1e-4,
+            "cl_voipGainDuringCapture defaults to 0.2"
+        );
+        assert!(
+            (console.cvar_float("cl_voipCaptureMult") - 2.0).abs() < 1e-4,
+            "cl_voipCaptureMult defaults to 2.0"
+        );
+        assert_eq!(
+            console.cvar_int("cl_voipUseVAD"),
+            0,
+            "cl_voipUseVAD defaults to 0"
+        );
+        assert!(
+            (console.cvar_float("cl_voipVADThreshold") - 0.25).abs() < 1e-4,
+            "cl_voipVADThreshold defaults to 0.25"
+        );
+        assert_eq!(
+            console.cvar_string("cl_voipSendTarget"),
+            "spatial",
+            "cl_voipSendTarget defaults to spatial"
+        );
+        assert_eq!(console.cvar_int("sv_voip"), 1, "sv_voip defaults to 1");
+
+        console.execute_line("+voiprecord");
+        assert_eq!(
+            console.cvar_int("cl_voipSend"),
+            1,
+            "+voiprecord must set cl_voipSend to 1"
+        );
+        assert_eq!(
+            console.drain_host_commands(),
+            vec!["+voiprecord".to_owned()],
+            "+voiprecord must queue host command"
+        );
+
+        console.execute_line("-voiprecord");
+        assert_eq!(
+            console.cvar_int("cl_voipSend"),
+            0,
+            "-voiprecord must reset cl_voipSend to 0"
+        );
+        assert_eq!(
+            console.drain_host_commands(),
+            vec!["-voiprecord".to_owned()],
+            "-voiprecord must queue host command"
         );
     }
 }
