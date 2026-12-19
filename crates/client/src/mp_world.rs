@@ -31,9 +31,7 @@ use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::RefExport;
 
-use crate::net_client::{
-    MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession,
-};
+use crate::net_client::{MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession};
 
 /// `STAT_HEALTH` index inside `PlayerState::stats`.
 const STAT_HEALTH: usize = 0;
@@ -324,6 +322,15 @@ enum ActivePacketState {
     Transmitted,
 }
 
+/// Tracks whether at least one active (non-`SNAPFLAG_NOT_ACTIVE`) snapshot has been received
+/// after `SVC_GAMESTATE` (`CL_FirstSnapshot`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ActiveSnapshotState {
+    #[default]
+    AwaitingFirstActive,
+    ReceivedActive,
+}
+
 /// Live multiplayer client bridging UDP network packets, message parsing, and 3D/2D cgame
 /// rendering over [`RefExport`].
 #[derive(Debug)]
@@ -343,7 +350,7 @@ pub(crate) struct MpWorldClient {
     extrapolated_snapshot: bool,
     last_clock_advance_ms: Option<i32>,
     latest_valid_snap_message_num: Option<i32>,
-    has_received_active_snapshot: bool,
+    active_snapshot_state: ActiveSnapshotState,
     selected_wp_id: u8,
     last_spawn_count: Option<i32>,
     time_nudge_ms: i32,
@@ -408,7 +415,7 @@ impl MpWorldClient {
             extrapolated_snapshot: false,
             last_clock_advance_ms: None,
             latest_valid_snap_message_num: None,
-            has_received_active_snapshot: false,
+            active_snapshot_state: ActiveSnapshotState::AwaitingFirstActive,
             selected_wp_id: 0,
             last_spawn_count: None,
             time_nudge_ms: 0,
@@ -670,8 +677,7 @@ impl MpWorldClient {
         );
         self.last_frame_report = Some(frame_report);
 
-        let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) =
-            self.extract_hud_readout();
+        let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) = self.extract_hud_readout();
 
         MpFrameSummary {
             render_time_ms: frame_report.render_time_ms,
@@ -782,12 +788,11 @@ impl MpWorldClient {
     /// the multiplayer 3D world.
     #[must_use]
     pub(crate) const fn is_ready_to_render_world(&self) -> bool {
-        matches!(self.session.state(), NetSessionState::Active) && self.has_received_active_snapshot
-    }
-
-    /// Configure `cl_packetdup` (clamped to `0..=5`, matching `CL_WritePacket`).
-    pub(crate) fn set_packet_dup(&mut self, dup: i32) {
-        self.packet_dup = dup.clamp(0, MAX_PACKET_DUP);
+        matches!(self.session.state(), NetSessionState::Active)
+            && matches!(
+                self.active_snapshot_state,
+                ActiveSnapshotState::ReceivedActive
+            )
     }
 
     /// Read-only view of the client's synchronized server clock (`cl.serverTime = now_ms + serverTimeDelta`).
@@ -902,12 +907,6 @@ impl MpWorldClient {
             }
         }
         self.selected_wp_id
-    }
-
-    /// Recent `UserCmd` history retained for client-side prediction replay (`CMD_BACKUP`).
-    #[must_use]
-    pub(crate) fn recent_usercmds(&self) -> &[UserCmd] {
-        &self.cmd_history
     }
 
     /// Human-readable connecting phase string for the authentic Q3A connecting overlay.
@@ -1135,7 +1134,7 @@ impl MpWorldClient {
             self.extrapolated_snapshot = false;
             self.last_clock_advance_ms = None;
             self.latest_valid_snap_message_num = None;
-            self.has_received_active_snapshot = false;
+            self.active_snapshot_state = ActiveSnapshotState::AwaitingFirstActive;
             self.selected_wp_id = 0;
             self.last_spawn_count = None;
             self.cmd_history.clear();
@@ -1188,7 +1187,7 @@ impl MpWorldClient {
             self.update_server_time_anchor(parsed_snap.server_time, now_ms);
             self.latest_valid_snap_message_num = Some(parsed_snap.message_num);
             if (parsed_snap.snap_flags & SNAPFLAG_NOT_ACTIVE) == 0 {
-                self.has_received_active_snapshot = true;
+                self.active_snapshot_state = ActiveSnapshotState::ReceivedActive;
                 self.sync_weapon_from_player_state(&parsed_snap.ps);
             }
             let cg_snap = parsed_snap.to_cgame_snapshot(self.parser.server_command_sequence);
@@ -1725,7 +1724,7 @@ impl MpWorldClient {
         self.extrapolated_snapshot = false;
         self.last_clock_advance_ms = None;
         self.latest_valid_snap_message_num = None;
-        self.has_received_active_snapshot = false;
+        self.active_snapshot_state = ActiveSnapshotState::AwaitingFirstActive;
         self.selected_wp_id = 0;
         self.last_spawn_count = None;
         self.pmove_fixed = 0;

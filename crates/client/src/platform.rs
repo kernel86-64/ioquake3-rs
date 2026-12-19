@@ -3990,45 +3990,10 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
             );
             console.print(&format!("Gave +{amt} ammo.\n"));
         }
-        "quad" | "quaddamage" => give_timed_powerup(
-            session,
-            console,
-            PW_QUAD,
-            "Quad Damage",
-            amount.unwrap_or(30),
-        ),
-        "battlesuit" | "enviro" | "envirosuit" => {
-            give_timed_powerup(
-                session,
-                console,
-                PW_BATTLESUIT,
-                "Battle Suit",
-                amount.unwrap_or(30),
-            );
-        }
-        "haste" | "speed" => {
-            give_timed_powerup(session, console, PW_HASTE, "Haste", amount.unwrap_or(30));
-        }
-        "invis" | "invisibility" => {
-            give_timed_powerup(
-                session,
-                console,
-                PW_INVIS,
-                "Invisibility",
-                amount.unwrap_or(30),
-            );
-        }
-        "regen" | "regeneration" => {
-            give_timed_powerup(
-                session,
-                console,
-                PW_REGEN,
-                "Regeneration",
-                amount.unwrap_or(30),
-            );
-        }
-        "flight" => give_timed_powerup(session, console, PW_FLIGHT, "Flight", amount.unwrap_or(60)),
         _ => {
+            if try_give_powerup(kind, amount, session, console) {
+                return;
+            }
             if let Some((slot, ammo_override)) = parse_give_weapon_args(args) {
                 let grant_ammo = ammo_override.unwrap_or_else(|| slot.starting_ammo());
                 session.weapons.give_weapon(slot.index(), grant_ammo);
@@ -4042,6 +4007,35 @@ fn apply_give_cheat(args: &str, session: &mut GameplaySession, console: &mut Con
                 console.print(&format!("give: unsupported target \"{kind}\"\n"));
             }
         }
+    }
+}
+
+fn try_give_powerup(
+    kind: &str,
+    amount: Option<i32>,
+    session: &mut GameplaySession,
+    console: &mut ConsoleState,
+) -> bool {
+    let spec = match kind {
+        "quad" | "quaddamage" => Some((PW_QUAD, "Quad Damage", 30)),
+        "battlesuit" | "enviro" | "envirosuit" => Some((PW_BATTLESUIT, "Battle Suit", 30)),
+        "haste" | "speed" => Some((PW_HASTE, "Haste", 30)),
+        "invis" | "invisibility" => Some((PW_INVIS, "Invisibility", 30)),
+        "regen" | "regeneration" => Some((PW_REGEN, "Regeneration", 30)),
+        "flight" => Some((PW_FLIGHT, "Flight", 60)),
+        _ => None,
+    };
+    if let Some((slot, label, default_secs)) = spec {
+        give_timed_powerup(
+            session,
+            console,
+            slot,
+            label,
+            amount.unwrap_or(default_secs),
+        );
+        true
+    } else {
+        false
     }
 }
 
