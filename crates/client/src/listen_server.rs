@@ -1529,4 +1529,693 @@ mod tests {
             "GT_SINGLE_PLAYER must not advertise on LAN"
         );
     }
+
+    fn test_bhop_arena_bsp() -> Vec<u8> {
+        const HEADER_LUMPS: usize = 17;
+        const HEADER_SIZE: usize = 8 + HEADER_LUMPS * 8;
+        const LUMP_ENTITIES: usize = 0;
+        const LUMP_SHADERS: usize = 1;
+        const LUMP_PLANES: usize = 2;
+        const LUMP_NODES: usize = 3;
+        const LUMP_LEAFS: usize = 4;
+        const LUMP_LEAFBRUSHES: usize = 6;
+        const LUMP_MODELS: usize = 7;
+        const LUMP_BRUSHES: usize = 8;
+        const LUMP_BRUSHSIDES: usize = 9;
+        const LUMP_VISIBILITY: usize = 16;
+
+        let mut lumps: [Vec<u8>; HEADER_LUMPS] = std::array::from_fn(|_| Vec::new());
+
+        let entities = concat!(
+            "{\n",
+            "\"classname\" \"worldspawn\"\n",
+            "\"message\" \"Bhop Physics Arena\"\n",
+            "}\n",
+            "{\n",
+            "\"classname\" \"info_player_deathmatch\"\n",
+            "\"origin\" \"0 0 24\"\n",
+            "\"angle\" \"0\"\n",
+            "}\n\0",
+        );
+        lumps[LUMP_ENTITIES].extend_from_slice(entities.as_bytes());
+
+        let mut shader = [0_u8; 72];
+        let name = b"textures/base_floor/metal";
+        shader[..name.len()].copy_from_slice(name);
+        shader[68..72].copy_from_slice(&1_i32.to_le_bytes()); // CONTENTS_SOLID
+        lumps[LUMP_SHADERS].extend_from_slice(&shader);
+
+        // Huge flat floor brush: [-16384..16384, -16384..16384, -64..0]
+        let planes: [([f32; 3], f32); 6] = [
+            ([-1.0, 0.0, 0.0], 16384.0),
+            ([1.0, 0.0, 0.0], 16384.0),
+            ([0.0, -1.0, 0.0], 16384.0),
+            ([0.0, 1.0, 0.0], 16384.0),
+            ([0.0, 0.0, -1.0], 64.0),
+            ([0.0, 0.0, 1.0], 0.0),
+        ];
+        for (idx, (normal, dist)) in planes.iter().enumerate() {
+            for c in normal {
+                lumps[LUMP_PLANES].extend_from_slice(&c.to_le_bytes());
+            }
+            lumps[LUMP_PLANES].extend_from_slice(&dist.to_le_bytes());
+            let plane_idx = i32::try_from(idx).expect("plane idx");
+            lumps[LUMP_BRUSHSIDES].extend_from_slice(&plane_idx.to_le_bytes());
+            lumps[LUMP_BRUSHSIDES].extend_from_slice(&0_i32.to_le_bytes());
+        }
+        lumps[LUMP_BRUSHES].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_BRUSHES].extend_from_slice(&6_i32.to_le_bytes());
+        lumps[LUMP_BRUSHES].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_LEAFBRUSHES].extend_from_slice(&0_i32.to_le_bytes());
+
+        lumps[LUMP_LEAFS].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_LEAFS].extend_from_slice(&0_i32.to_le_bytes());
+        for c in [-16384_i32, -16384, -64, 16384, 16384, 1024] {
+            lumps[LUMP_LEAFS].extend_from_slice(&c.to_le_bytes());
+        }
+        for v in [0_i32, 0, 0, 1] {
+            lumps[LUMP_LEAFS].extend_from_slice(&v.to_le_bytes());
+        }
+
+        lumps[LUMP_NODES].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_NODES].extend_from_slice(&(-1_i32).to_le_bytes());
+        lumps[LUMP_NODES].extend_from_slice(&(-1_i32).to_le_bytes());
+        for c in [-16384_i32, -16384, -64, 16384, 16384, 1024] {
+            lumps[LUMP_NODES].extend_from_slice(&c.to_le_bytes());
+        }
+
+        for c in [-16384.0_f32, -16384.0, -64.0, 16384.0, 16384.0, 1024.0] {
+            lumps[LUMP_MODELS].extend_from_slice(&c.to_le_bytes());
+        }
+        for v in [0_i32, 0, 0, 1] {
+            lumps[LUMP_MODELS].extend_from_slice(&v.to_le_bytes());
+        }
+
+        lumps[LUMP_VISIBILITY].extend_from_slice(&1_i32.to_le_bytes());
+        lumps[LUMP_VISIBILITY].extend_from_slice(&1_i32.to_le_bytes());
+        lumps[LUMP_VISIBILITY].push(0xff);
+
+        let mut bsp = Vec::with_capacity(HEADER_SIZE + 512);
+        bsp.extend_from_slice(b"IBSP");
+        bsp.extend_from_slice(&46_i32.to_le_bytes());
+
+        let mut offset = HEADER_SIZE;
+        let mut dir = Vec::with_capacity(HEADER_LUMPS * 8);
+        for lump in &lumps {
+            let off_i32 = i32::try_from(offset).expect("offset fits i32");
+            let len_i32 = i32::try_from(lump.len()).expect("len fits i32");
+            dir.extend_from_slice(&off_i32.to_le_bytes());
+            dir.extend_from_slice(&len_i32.to_le_bytes());
+            offset += lump.len();
+        }
+        bsp.extend_from_slice(&dir);
+        for lump in &lumps {
+            bsp.extend_from_slice(lump);
+        }
+        bsp
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reproduces and verifies 125 FPS strafe-jump bhop parity between offline pmove and live ListenServer + MpWorldClient"
+    )]
+    fn listen_server_mpworld_strafe_jump_bhop_parity_125fps() {
+        use ioq3_cgame::cg_runtime::PredictionMode;
+        use ioq3_cgame::cl_input::angle_to_short;
+        use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
+        use ioq3_game::bg_public::{MASK_PLAYERSOLID, PM_NORMAL, Pmove};
+        use ioq3_qcommon::cm_load::ClipMap;
+        use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
+        use ioq3_qcommon::player_state::PlayerState;
+        use ioq3_renderer::Q3Renderer;
+        use ioq3_renderer::gl_state::MockGl;
+        use ioq3_server::sv_native_game::ServerGameBackend;
+
+        use crate::mp_world::{MpNetCvars, MpWorldClient, MpWorldConfig};
+
+        struct TestClipHost<'a> {
+            clip: &'a ClipMap,
+        }
+        impl PmoveHost for TestClipHost<'_> {
+            fn trace(
+                &mut self,
+                start: [f32; 3],
+                end: [f32; 3],
+                mins: [f32; 3],
+                maxs: [f32; 3],
+                _pass: i32,
+                mask: i32,
+            ) -> (TraceResult, i32) {
+                let tr = box_trace(self.clip, start, end, mins, maxs, 0, mask, false);
+                let ent = if tr.fraction < 1.0 || tr.startsolid || tr.allsolid {
+                    ENTITYNUM_WORLD
+                } else {
+                    ENTITYNUM_NONE
+                };
+                (tr, ent)
+            }
+            fn point_contents(&mut self, point: [f32; 3], _pass: i32) -> i32 {
+                self.clip.point_contents(point, 0)
+            }
+        }
+
+        /// Compute optimal Q3A strafe-jump yaw for `W + D` (side = -1) or `W + A` (side = +1)
+        /// given current horizontal velocity.
+        fn optimal_strafe_yaw(vel: [f32; 3], side: f32) -> f32 {
+            let speed = vel[0].hypot(vel[1]);
+            if speed < 50.0 {
+                return 0.0;
+            }
+            let vel_angle = vel[1].atan2(vel[0]);
+            // Wish vector in local coords for W+D (right=127) is -45 deg from view yaw;
+            // for W+A (right=-127) is +45 deg from view yaw.
+            // Optimal Q3A air acceleration angle between wishdir and velocity is
+            // acos((wishspeed - accel_add) / speed), slightly past cos_theta = 320 / speed.
+            let target_cos = ((320.0_f32 - 320.0_f32 * 0.008_f32) / speed).clamp(-0.99, 0.99);
+            let opt_angle = target_cos.acos() + 0.02_f32;
+            // wishdir angle = yaw + side * 45 deg. We want wishdir_angle = vel_angle + side * opt_angle
+            // => yaw = vel_angle + side * (opt_angle - 45 deg).
+            let yaw_rad = vel_angle + side * (opt_angle - std::f32::consts::FRAC_PI_4);
+            yaw_rad.to_degrees()
+        }
+
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ClipMap::load(&bsp).expect("load bhop ClipMap");
+
+        // 1. Offline pmove baseline at 125 FPS (dt = 8ms) across 5 strafe-jumps.
+        let dt_ms = 8_i32;
+        let mut offline_pm = Pmove {
+            ps: PlayerState {
+                origin: [0.0, 0.0, 24.0],
+                gravity: 800,
+                speed: 320,
+                viewheight: 26,
+                pm_type: PM_NORMAL,
+                ground_entity_num: ENTITYNUM_WORLD,
+                command_time: 1000,
+                stats: [100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                ..PlayerState::default()
+            },
+            tracemask: MASK_PLAYERSOLID,
+            ..Pmove::default()
+        };
+        let mut offline_time = 1000_i32;
+        let mut offline_jumps = 0_u32;
+        let mut offline_was_grounded = true;
+        let mut offline_side = -1.0_f32;
+        let mut offline_jump_speeds = Vec::new();
+        for frame in 0..500_i32 {
+            offline_time += dt_ms;
+            let grounded = offline_pm.ps.ground_entity_num != ENTITYNUM_NONE;
+            if grounded && !offline_was_grounded {
+                offline_side = -offline_side;
+            }
+            let speed = offline_pm.ps.velocity[0].hypot(offline_pm.ps.velocity[1]);
+            // Run forward for 20 frames (160ms) to reach ~320 u/s, then bhop!
+            let want_jump = frame >= 20 && grounded;
+            let yaw = if frame < 20 {
+                0.0
+            } else {
+                optimal_strafe_yaw(offline_pm.ps.velocity, offline_side)
+            };
+            offline_pm.cmd = UserCmd {
+                server_time: offline_time,
+                angles: [0, angle_to_short(yaw), 0],
+                forward_move: 127,
+                right_move: if frame < 20 {
+                    0
+                } else if offline_side < 0.0 {
+                    127
+                } else {
+                    -127
+                },
+                up_move: if want_jump { 127 } else { 0 },
+                ..UserCmd::default()
+            };
+            let prev_g = offline_pm.ps.ground_entity_num;
+            pmove(&mut offline_pm, &mut TestClipHost { clip: &clip_map });
+            if prev_g != ENTITYNUM_NONE && offline_pm.ps.ground_entity_num == ENTITYNUM_NONE {
+                offline_jumps += 1;
+                offline_jump_speeds.push((offline_jumps, speed));
+                if offline_jumps >= 6 {
+                    break;
+                }
+            }
+            offline_was_grounded = grounded;
+        }
+        let offline_final_speed = offline_pm.ps.velocity[0].hypot(offline_pm.ps.velocity[1]);
+        assert!(
+            offline_final_speed > 500.0,
+            "offline pmove baseline must accelerate >500 u/s, got {offline_final_speed:.1}"
+        );
+
+        // 2. Live loopback ListenServer + MpWorldClient at 125 FPS (dt = 8ms, cl_maxpackets = 125, sv_fps = 20).
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("sv_hostname", "Bhop Parity Host");
+        console.set_cvar_external("sv_maxclients", "8");
+        console.set_cvar_external("g_gametype", "0");
+        console.set_cvar_external("sv_fps", "20");
+
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0;
+        let mut server =
+            ListenServer::start("bhop_arena", &bsp, &cfg).expect("start bhop listen server");
+        let server_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        let mut sim_ms = 500_i32;
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo {
+                name: "BhopPlayer".to_owned(),
+                model: "sarge".to_owned(),
+                rate: 25_000,
+                snaps: 20,
+                handicap: 100,
+            },
+            BindScope::LoopbackOnly,
+            sim_ms,
+        )
+        .expect("connect bhop host client");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        mp.set_net_cvars(MpNetCvars {
+            max_packets: 125,
+            packet_dup: 1,
+            time_nudge_ms: 0,
+            error_decay_ms: 100,
+            prediction_mode: PredictionMode::Enabled,
+        });
+
+        // Fast-pump handshake just like `start_and_connect_listen_server`.
+        for step in 0..32_i32 {
+            let step_dt = if step == 0 { 20 } else { 10 };
+            sim_ms += step_dt;
+            let _ = server.poll_and_step(sim_ms, step_dt).expect("handshake sv");
+            let _ = mp.poll_incoming(sim_ms);
+            if mp.state() == NetSessionState::Active && !mp.is_ready_to_render_world() {
+                let _ = mp.push_local_usercmd(UserCmd::default(), sim_ms);
+            }
+            mp.flush_outgoing_packet(sim_ms);
+            if mp.is_ready_to_render_world() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            mp.is_ready_to_render_world(),
+            "mp client must become active"
+        );
+
+        let mut live_jumps = 0_u32;
+        let mut live_was_grounded = true;
+        let mut live_side = -1.0_f32;
+        let mut live_pred_jump_speeds = Vec::new();
+        let mut live_sv_jump_speeds = Vec::new();
+        let mut repeated_cmd_times = 0_u32;
+        let mut sv_executed_steps = 0_u32;
+        let mut total_client_frames = 0_u32;
+        let mut max_sv_cmd_jump = 0_i32;
+        let mut prev_client_cmd_time = i32::MIN;
+        let mut prev_sv_cmd_time = server
+            .runner
+            .server()
+            .game()
+            .player_state(0)
+            .map_or(0, |ps| ps.command_time);
+        let mut max_vel_err = 0.0_f32;
+
+        for frame in 0..600_i32 {
+            sim_ms += dt_ms;
+            total_client_frames += 1;
+
+            // Exact `platform.rs` frame order:
+            let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv tick");
+            let _ = mp.poll_incoming(sim_ms);
+
+            // Inspect predicted state to choose strafe direction + jump on landing (like human eyes).
+            let cur_ps = mp
+                .cgame()
+                .last_predicted_ps
+                .or_else(|| mp.current_player_state().copied())
+                .expect("player state");
+            let grounded = cur_ps.ground_entity_num != ENTITYNUM_NONE;
+            if grounded && !live_was_grounded {
+                live_side = -live_side;
+            }
+            let want_jump = frame >= 20 && grounded;
+            let yaw = if frame < 20 {
+                0.0
+            } else {
+                optimal_strafe_yaw(cur_ps.velocity, live_side)
+            };
+            let cmd = UserCmd {
+                server_time: 0,
+                angles: [0, angle_to_short(yaw), 0],
+                forward_move: 127,
+                right_move: if frame < 20 {
+                    0
+                } else if live_side < 0.0 {
+                    127
+                } else {
+                    -127
+                },
+                up_move: if want_jump { 127 } else { 0 },
+                ..UserCmd::default()
+            };
+            let stamped = mp.push_local_usercmd(cmd, sim_ms);
+            if stamped.server_time == prev_client_cmd_time {
+                repeated_cmd_times += 1;
+            }
+            prev_client_cmd_time = stamped.server_time;
+
+            mp.flush_outgoing_packet(sim_ms);
+            let _ = server.poll_and_step(sim_ms, 0).expect("sv immediate poll");
+
+            let sv_ps = server
+                .runner
+                .server()
+                .game()
+                .player_state(0)
+                .copied()
+                .expect("sv ps");
+            let sv_step = sv_ps.command_time - prev_sv_cmd_time;
+            if sv_step > 0 {
+                sv_executed_steps += 1;
+            }
+            if sv_step > max_sv_cmd_jump {
+                max_sv_cmd_jump = sv_step;
+            }
+            prev_sv_cmd_time = sv_ps.command_time;
+
+            let mut predictor = |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
+                if let Some(cm) = clip {
+                    let mut pm = Pmove {
+                        ps: *ps,
+                        cmd: *cmd,
+                        tracemask: MASK_PLAYERSOLID,
+                        ..Pmove::default()
+                    };
+                    pmove(&mut pm, &mut TestClipHost { clip: cm });
+                    *ps = pm.ps;
+                }
+            };
+            let _ = mp.render_world_predicted(sim_ms, &clip_map, &mut predictor, &mut renderer);
+
+            let pred_ps = mp
+                .cgame()
+                .last_predicted_ps
+                .expect("predicted ps after render");
+            let pred_speed = pred_ps.velocity[0].hypot(pred_ps.velocity[1]);
+            let sv_speed = sv_ps.velocity[0].hypot(sv_ps.velocity[1]);
+            if sv_ps.command_time == pred_ps.command_time {
+                let vel_err = (pred_ps.velocity[0] - sv_ps.velocity[0])
+                    .hypot(pred_ps.velocity[1] - sv_ps.velocity[1]);
+                max_vel_err = max_vel_err.max(vel_err);
+            }
+
+            if live_was_grounded && pred_ps.ground_entity_num == ENTITYNUM_NONE {
+                live_jumps += 1;
+                live_pred_jump_speeds.push((live_jumps, frame, pred_speed));
+                live_sv_jump_speeds.push((live_jumps, frame, sv_speed));
+                if live_jumps >= 6 {
+                    break;
+                }
+            }
+            live_was_grounded = pred_ps.ground_entity_num != ENTITYNUM_NONE;
+        }
+
+        let final_sv_ps = server
+            .runner
+            .server()
+            .game()
+            .player_state(0)
+            .copied()
+            .expect("final sv ps");
+        let final_pred_ps = mp.cgame().last_predicted_ps.expect("final pred ps");
+        let final_sv_speed = final_sv_ps.velocity[0].hypot(final_sv_ps.velocity[1]);
+        let final_pred_speed = final_pred_ps.velocity[0].hypot(final_pred_ps.velocity[1]);
+
+        mp.disconnect();
+
+        assert_eq!(live_jumps, 6, "must complete 5 full strafe-jump cycles");
+        assert!(
+            live_sv_jump_speeds
+                .windows(2)
+                .all(|w| w[1].2 > w[0].2 + 40.0),
+            "every strafe-jump must accelerate cleanly: sv={live_sv_jump_speeds:?}, offline={offline_jump_speeds:?}"
+        );
+        assert!(
+            final_sv_speed > 500.0,
+            "live ListenServer authoritative speed must accelerate >500 u/s across 5 strafe-jumps, got {final_sv_speed:.1}"
+        );
+        assert!(
+            final_pred_speed > 500.0,
+            "live MpWorldClient predicted speed must accelerate >500 u/s across 5 strafe-jumps, got {final_pred_speed:.1}"
+        );
+        assert!(
+            (final_sv_speed - final_pred_speed).abs() < 1.0 && max_vel_err < 1.0,
+            "client-predicted and server-authoritative velocity must match (sv={final_sv_speed:.2}, pred={final_pred_speed:.2}, max_err={max_vel_err:.2})"
+        );
+        assert_eq!(
+            repeated_cmd_times, 0,
+            "125 FPS strafe-jumping must not stall/overwrite cl.serverTime"
+        );
+        assert_eq!(
+            sv_executed_steps, total_client_frames,
+            "server must execute every single 125 FPS usercmd immediately with zero dropped commands"
+        );
+        assert!(
+            max_sv_cmd_jump <= 12,
+            "server must not execute spurious 50ms friction spikes (max_sv_cmd_jump={max_sv_cmd_jump})"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 250 FPS (4ms) zero-stall strafe-jumping and zero-drop mid-match respawn command_time continuity"
+    )]
+    fn listen_server_mpworld_strafe_jump_250fps_and_respawn_zero_friction_spikes() {
+        use ioq3_cgame::cg_runtime::PredictionMode;
+        use ioq3_cgame::cl_input::angle_to_short;
+        use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
+        use ioq3_game::bg_public::{MASK_PLAYERSOLID, Pmove};
+        use ioq3_qcommon::cm_load::ClipMap;
+        use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
+        use ioq3_qcommon::player_state::PlayerState;
+        use ioq3_renderer::Q3Renderer;
+        use ioq3_renderer::gl_state::MockGl;
+        use ioq3_server::sv_native_game::ServerGameBackend;
+
+        use crate::mp_world::{MpNetCvars, MpWorldClient, MpWorldConfig};
+
+        struct TestClipHost<'a> {
+            clip: &'a ClipMap,
+        }
+        impl PmoveHost for TestClipHost<'_> {
+            fn trace(
+                &mut self,
+                start: [f32; 3],
+                end: [f32; 3],
+                mins: [f32; 3],
+                maxs: [f32; 3],
+                _pass: i32,
+                mask: i32,
+            ) -> (TraceResult, i32) {
+                let tr = box_trace(self.clip, start, end, mins, maxs, 0, mask, false);
+                let ent = if tr.fraction < 1.0 || tr.startsolid || tr.allsolid {
+                    ENTITYNUM_WORLD
+                } else {
+                    ENTITYNUM_NONE
+                };
+                (tr, ent)
+            }
+            fn point_contents(&mut self, point: [f32; 3], _pass: i32) -> i32 {
+                self.clip.point_contents(point, 0)
+            }
+        }
+
+        fn optimal_strafe_yaw_4ms(vel: [f32; 3], side: f32) -> f32 {
+            let speed = vel[0].hypot(vel[1]);
+            if speed < 50.0 {
+                return 0.0;
+            }
+            let vel_angle = vel[1].atan2(vel[0]);
+            let target_cos = ((320.0_f32 - 320.0_f32 * 0.004_f32) / speed).clamp(-0.99, 0.99);
+            let opt_angle = target_cos.acos() + 0.02_f32;
+            (vel_angle + side * (opt_angle - std::f32::consts::FRAC_PI_4)).to_degrees()
+        }
+
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ClipMap::load(&bsp).expect("load bhop ClipMap");
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("sv_fps", "20");
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0;
+        let mut server = ListenServer::start("bhop_250", &bsp, &cfg).expect("start 250fps server");
+        let server_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        let mut sim_ms = 500_i32;
+        let session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo {
+                name: "Fast250".to_owned(),
+                model: "sarge".to_owned(),
+                rate: 25_000,
+                snaps: 20,
+                handicap: 100,
+            },
+            BindScope::LoopbackOnly,
+            sim_ms,
+        )
+        .expect("connect 250fps host client");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        mp.set_net_cvars(MpNetCvars {
+            max_packets: 125,
+            packet_dup: 1,
+            time_nudge_ms: 0,
+            error_decay_ms: 100,
+            prediction_mode: PredictionMode::Enabled,
+        });
+
+        for step in 0..32_i32 {
+            let step_dt = if step == 0 { 20 } else { 10 };
+            sim_ms += step_dt;
+            let _ = server.poll_and_step(sim_ms, step_dt).expect("handshake");
+            let _ = mp.poll_incoming(sim_ms);
+            if mp.state() == NetSessionState::Active && !mp.is_ready_to_render_world() {
+                let _ = mp.push_local_usercmd(UserCmd::default(), sim_ms);
+            }
+            mp.flush_outgoing_packet(sim_ms);
+            if mp.is_ready_to_render_world() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(mp.is_ready_to_render_world());
+
+        let dt_ms = 4_i32;
+        let mut jumps = 0_u32;
+        let mut was_grounded = true;
+        let mut side = -1.0_f32;
+        let mut repeated_cmd_times = 0_u32;
+        let mut max_sv_cmd_jump = 0_i32;
+        let mut prev_client_time = i32::MIN;
+        let mut prev_sv_time = server
+            .runner
+            .server()
+            .game()
+            .player_state(0)
+            .map_or(0, |ps| ps.command_time);
+        let mut max_vel_err = 0.0_f32;
+
+        for frame in 0..1200_i32 {
+            sim_ms += dt_ms;
+            let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv tick");
+            let _ = mp.poll_incoming(sim_ms);
+            let cur_ps = mp
+                .cgame()
+                .last_predicted_ps
+                .or_else(|| mp.current_player_state().copied())
+                .expect("ps");
+            let grounded = cur_ps.ground_entity_num != ENTITYNUM_NONE;
+            if grounded && !was_grounded {
+                side = -side;
+            }
+            let want_jump = frame >= 40 && grounded;
+            let yaw = if frame < 40 {
+                0.0
+            } else {
+                optimal_strafe_yaw_4ms(cur_ps.velocity, side)
+            };
+            let stamped = mp.push_local_usercmd(
+                UserCmd {
+                    angles: [0, angle_to_short(yaw), 0],
+                    forward_move: 127,
+                    right_move: if frame < 40 {
+                        0
+                    } else if side < 0.0 {
+                        127
+                    } else {
+                        -127
+                    },
+                    up_move: if want_jump { 127 } else { 0 },
+                    ..UserCmd::default()
+                },
+                sim_ms,
+            );
+            if stamped.server_time == prev_client_time {
+                repeated_cmd_times += 1;
+            }
+            prev_client_time = stamped.server_time;
+            mp.flush_outgoing_packet(sim_ms);
+            let _ = server.poll_and_step(sim_ms, 0).expect("sv immediate");
+
+            let sv_ps = server
+                .runner
+                .server()
+                .game()
+                .player_state(0)
+                .copied()
+                .expect("sv ps");
+            max_sv_cmd_jump = max_sv_cmd_jump.max(sv_ps.command_time - prev_sv_time);
+            prev_sv_time = sv_ps.command_time;
+
+            let mut predictor = |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
+                if let Some(cm) = clip {
+                    let mut pm = Pmove {
+                        ps: *ps,
+                        cmd: *cmd,
+                        tracemask: MASK_PLAYERSOLID,
+                        ..Pmove::default()
+                    };
+                    pmove(&mut pm, &mut TestClipHost { clip: cm });
+                    *ps = pm.ps;
+                }
+            };
+            let _ = mp.render_world_predicted(sim_ms, &clip_map, &mut predictor, &mut renderer);
+            let pred_ps = mp.cgame().last_predicted_ps.expect("pred ps");
+            if sv_ps.command_time == pred_ps.command_time {
+                let err = (pred_ps.velocity[0] - sv_ps.velocity[0])
+                    .hypot(pred_ps.velocity[1] - sv_ps.velocity[1]);
+                max_vel_err = max_vel_err.max(err);
+            }
+            if was_grounded && pred_ps.ground_entity_num == ENTITYNUM_NONE {
+                jumps += 1;
+                if jumps >= 6 {
+                    break;
+                }
+            }
+            was_grounded = pred_ps.ground_entity_num != ENTITYNUM_NONE;
+        }
+
+        let sv_speed = server
+            .runner
+            .server()
+            .game()
+            .player_state(0)
+            .map_or(0.0, |ps| ps.velocity[0].hypot(ps.velocity[1]));
+        mp.disconnect();
+
+        assert_eq!(
+            repeated_cmd_times, 0,
+            "250 FPS must never stall cl.serverTime"
+        );
+        assert!(
+            max_sv_cmd_jump <= 8,
+            "250 FPS must never incur >8ms server steps (got {max_sv_cmd_jump})"
+        );
+        assert!(
+            sv_speed > 500.0,
+            "250 FPS strafe-jumping must accelerate >500 u/s (got {sv_speed:.1})"
+        );
+        assert!(
+            max_vel_err < 1.0,
+            "250 FPS prediction must match server velocity (err={max_vel_err:.2})"
+        );
+    }
 }

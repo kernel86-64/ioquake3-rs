@@ -535,11 +535,23 @@ impl MpWorldClient {
             cmd.weapon = self.selected_wp_id;
         }
 
-        if let Some(last) = self.cmd_history.last_mut()
+        // Never overwrite the first recorded command at a given `server_time` (it may already
+        // have been transmitted to the server or predicted locally — overwriting it would erase
+        // a 1-frame jump press/release and desync client vs server). If multiple ultra-high-FPS
+        // frames share the same `server_time`, keep the executed first entry intact and update
+        // only a single trailing unexecuted duplicate so viewangles stay live without overflowing
+        // `CMD_BACKUP`.
+        if let Some(last) = self.cmd_history.last()
             && last.server_time == cmd.server_time
         {
-            *last = cmd;
-            return cmd;
+            let len = self.cmd_history.len();
+            if len >= 2
+                && self.cmd_history[len - 2].server_time == cmd.server_time
+                && let Some(trailing_dup) = self.cmd_history.last_mut()
+            {
+                *trailing_dup = cmd;
+                return cmd;
+            }
         }
 
         self.cmd_number = self.cmd_number.wrapping_add(1);
@@ -634,10 +646,12 @@ impl MpWorldClient {
             || self.active_packet_state == ActivePacketState::AwaitingInitialAck
             || self.snapshot_sync == SnapshotSyncMode::NeedsFullSnapshot;
 
+        let is_loopback = self.session.remote_addr().ip().is_loopback();
         let min_interval_ms = 1000 / self.max_packets.clamp(MIN_MAX_PACKETS, MAX_MAX_PACKETS);
-        let rate_ready = self
-            .last_usercmd_packet_ms
-            .is_none_or(|prev| now_ms.wrapping_sub(prev) >= min_interval_ms);
+        let rate_ready = is_loopback
+            || self
+                .last_usercmd_packet_ms
+                .is_none_or(|prev| now_ms.wrapping_sub(prev) >= min_interval_ms);
 
         if !urgent_send && !rate_ready {
             return;
@@ -1613,7 +1627,9 @@ impl MpWorldClient {
     pub(crate) fn advance_server_time(&mut self, now_ms: i32) -> i32 {
         self.last_clock_advance_ms = Some(now_ms);
         let Some(delta) = self.server_time_delta else {
-            return self.latest_server_time.unwrap_or(now_ms);
+            // Authentic Q3A `CA_PRIMED`: before `CL_FirstSnapshot`, `cl.serverTime` stays at `0`
+            // rather than leaking local client uptime `now_ms` into pre-active `UserCmd`s.
+            return self.latest_server_time.unwrap_or(0);
         };
 
         let tn = self
@@ -1664,11 +1680,11 @@ impl MpWorldClient {
             self.server_time_delta = Some(delta.wrapping_add(new_delta.wrapping_sub(delta) / 2));
         } else if self.extrapolated_snapshot {
             self.extrapolated_snapshot = false;
-            // Converge swiftly over the first ~15 snapshots to open a full 1-snapshot
-            // interpolation buffer without pausing monotonic clock progression, then
-            // match exact ioq3 `-2ms` / `+1ms` steady-state feedback.
-            let step = if self.total_snapshots_received <= 16 {
-                4
+            // Converge cleanly into a 1-snapshot interpolation buffer over the first ~18
+            // snapshots using `-3ms` (never stalling even at 250 FPS / 4ms frames), then
+            // match exact ioq3 `-2ms` / `+1ms` steady-state drift (`cl_cgame.c:838-845`).
+            let step = if self.total_snapshots_received <= 18 {
+                3
             } else {
                 2
             };
@@ -1686,7 +1702,7 @@ impl MpWorldClient {
                     .clamp(-MAX_TIME_NUDGE_MS, MAX_TIME_NUDGE_MS);
                 now_ms.wrapping_add(delta).wrapping_sub(tn)
             }
-            None => self.latest_server_time.unwrap_or(now_ms),
+            None => self.latest_server_time.unwrap_or(0),
         }
     }
 
@@ -3503,6 +3519,61 @@ mod tests {
             super::PredictionMode::Disabled,
             "cg_nopredict propagated to CgRuntime"
         );
+    }
+
+    #[test]
+    fn push_local_usercmd_never_overwrites_executed_cmd_on_same_timestamp() {
+        let (_server_sock, mut client, _renderer) = bind_dummy_client();
+        client.update_server_time_anchor(10_000, 1_000);
+
+        // First command at server_time = 10_008 releases jump (`up_move = 0`).
+        let first = client.push_local_usercmd(
+            UserCmd {
+                forward_move: 127,
+                up_move: 0,
+                angles: [0, 100, 0],
+                ..UserCmd::default()
+            },
+            1_008,
+        );
+        assert_eq!(first.server_time, 10_008);
+
+        // Simulate a stalled clock (same `now_ms = 1_008`, e.g. ultra-high FPS during `-2ms` drift)
+        // with a new jump press (`up_move = 127`) and rotated yaw: the first recorded entry MUST
+        // stay intact so client prediction never diverges from the command already sent to server.
+        let second = client.push_local_usercmd(
+            UserCmd {
+                forward_move: 127,
+                up_move: 127,
+                angles: [0, 200, 0],
+                ..UserCmd::default()
+            },
+            1_008,
+        );
+        assert_eq!(second.server_time, 10_008);
+        assert_eq!(client.usercmd_history().len(), 2);
+        assert_eq!(
+            client.usercmd_history()[0].up_move,
+            0,
+            "first recorded command at timestamp 10_008 must not be overwritten"
+        );
+        assert_eq!(client.usercmd_history()[1].up_move, 127);
+
+        // A third frame at the exact same timestamp updates only the trailing unexecuted duplicate
+        // so `CMD_BACKUP` never overflows at 1000+ FPS.
+        let third = client.push_local_usercmd(
+            UserCmd {
+                forward_move: 127,
+                up_move: 127,
+                angles: [0, 300, 0],
+                ..UserCmd::default()
+            },
+            1_008,
+        );
+        assert_eq!(third.server_time, 10_008);
+        assert_eq!(client.usercmd_history().len(), 2);
+        assert_eq!(client.usercmd_history()[0].up_move, 0);
+        assert_eq!(client.usercmd_history()[1].angles[1], 300);
     }
 
     #[test]

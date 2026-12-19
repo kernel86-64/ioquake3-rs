@@ -2982,3 +2982,132 @@ fn real_pak0_all_stock_maps_native_backend_resolves_all_valid_triggers() {
         "all stock teleporters across 30 pak0 maps must load in NativeGameBackend"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end UDP test verifying duplicate-timestamp guard and immediate SV_UserMove execution"
+)]
+fn duplicate_usercmd_timestamp_never_jumps_command_time_and_moves_execute_immediately() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    let bsp = synthetic_ffa_bsp();
+    let local_cfg = LocalServerConfig {
+        max_clients: 4,
+        sv_fps: 20,
+        hostname: "Bhop Server Guard".to_owned(),
+        map_name: "bhop_guard".to_owned(),
+        protocol: PROTOCOL_LEGACY_68,
+        protocol_compat: ProtocolCompat::Legacy,
+        ..LocalServerConfig::default()
+    };
+    let game_cfg = NativeGameConfig {
+        map_name: "bhop_guard".to_owned(),
+        gametype: 0,
+        frag_limit: 20,
+        max_clients: 4,
+        bot_count: 0,
+        ..NativeGameConfig::default()
+    };
+    let mut runner = must_ok(
+        NativeDedicatedRunner::bind_native(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            "bhop_guard",
+            &bsp,
+            local_cfg,
+            game_cfg,
+        ),
+        "bind bhop guard runner",
+    );
+    let server_addr = must_ok(runner.local_addr(), "local addr");
+    for step in 0..10 {
+        let _ = must_ok(runner.poll_and_step(step * 50, 50), "warmup");
+    }
+
+    let mut client = UdpTestClient::new(server_addr, 31099, "BhopGuard", PROTOCOL_LEGACY_68);
+    client.connect_handshake(&mut runner, 600, 20);
+    let sv_t0 = runner.server().server_time();
+    client.send_client_packet(
+        600,
+        &[],
+        Some((
+            MoveDeltaMode::NoDelta,
+            &[UserCmd {
+                server_time: sv_t0,
+                ..UserCmd::default()
+            }],
+        )),
+    );
+    let _ = must_ok(runner.poll_and_step(600, 50), "enter world");
+    client.recv_at_least_one_and_drain();
+
+    // Advance server level_time by +50ms while client stays ~50ms behind (normal snapshot buffer).
+    let _ = must_ok(runner.poll_and_step(650, 50), "advance level_time +50ms");
+    let ps_before = *must_some(
+        runner.server().game().player_state(0),
+        "slot 0 player state",
+    );
+    let level_time = runner.server().game().level_time_ms();
+    assert!(
+        level_time > ps_before.command_time,
+        "level_time ({level_time}) must be ahead of client command_time ({})",
+        ps_before.command_time
+    );
+
+    // Give player high horizontal speed (600 u/s) on the ground, then feed a duplicate
+    // `cmd.server_time == ps.command_time` directly to `client_think`: authentic `g_active.c`
+    // must ignore `msec < 1` with ZERO friction loss and ZERO jump to `level_time_ms`!
+    if let Some(ps) = runner.server_mut().game_mut().player_state_mut(0) {
+        ps.velocity = [600.0, 0.0, 0.0];
+    }
+    let dup_cmd = UserCmd {
+        server_time: ps_before.command_time,
+        forward_move: 127,
+        ..UserCmd::default()
+    };
+    let _ = runner.server_mut().game_mut().client_think(0, dup_cmd);
+    let ps_after_dup = *must_some(
+        runner.server().game().player_state(0),
+        "slot 0 after dup cmd",
+    );
+    assert_eq!(
+        ps_after_dup.command_time, ps_before.command_time,
+        "duplicate server_time must NEVER jump ps.command_time to level_time_ms"
+    );
+    assert!(
+        (ps_after_dup.velocity[0] - 600.0).abs() < 0.01,
+        "duplicate server_time must NOT apply a 50ms ground-friction step (vx={})",
+        ps_after_dup.velocity[0]
+    );
+
+    // Send a fresh +8ms UserCmd over UDP and call `poll_and_step(..., dt_ms = 0)`:
+    // authentic `SV_UserMove` executes it IMMEDIATELY without waiting up to 50ms for `step.ticks > 0`.
+    let next_time = ps_before.command_time + 8;
+    client.send_client_packet(
+        658,
+        &[],
+        Some((
+            MoveDeltaMode::Delta,
+            &[UserCmd {
+                server_time: next_time,
+                forward_move: 127,
+                up_move: 127,
+                ..UserCmd::default()
+            }],
+        )),
+    );
+    let _ = must_ok(runner.poll_and_step(658, 0), "immediate SV_UserMove poll");
+    let ps_after_move = *must_some(
+        runner.server().game().player_state(0),
+        "slot 0 after immediate move",
+    );
+    assert_eq!(
+        ps_after_move.command_time, next_time,
+        "CLC_MOVE must execute immediately in SV_UserMove even when dt_ms == 0"
+    );
+    assert!(
+        ps_after_move.velocity[2] > 200.0,
+        "immediate jump cmd must launch vertically without 50ms tick delay (vz={})",
+        ps_after_move.velocity[2]
+    );
+}

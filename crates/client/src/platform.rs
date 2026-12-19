@@ -1668,25 +1668,29 @@ impl ClientSubsystems {
                 // Fast-pump the loopback handshake (`getchallenge` -> `connect` ->
                 // `SVC_GAMESTATE` -> `CLC_MOVE` -> initial `SVC_SNAPSHOT`) so the local
                 // host spawns immediately as `client_num = 0` without a connecting delay.
+                // Anchor `MpWorldClient` to real `SDL_GetTicks()` (never a fabricated future
+                // timestamp) so `cl.serverTime` advances cleanly from frame 0 without stalling.
                 if let Some(listen) = self.listen_server.as_mut() {
-                    let mut pump_ms = now_i32;
+                    let mut real_ms = now_i32;
                     for step in 0..32_i32 {
-                        let dt_ms = if step == 0 { 20 } else { 10 };
-                        pump_ms = pump_ms.saturating_add(dt_ms);
-                        let _ = listen.poll_and_step(pump_ms, dt_ms);
-                        let _ = mp.poll_incoming(pump_ms);
+                        let sv_dt_ms = if step == 0 { 20 } else { 10 };
+                        // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                        let ticks = unsafe { SDL_GetTicks() };
+                        real_ms = i32::try_from(ticks & 0x7fff_ffff).unwrap_or(now_i32);
+                        let _ = listen.poll_and_step(real_ms, sv_dt_ms);
+                        let _ = mp.poll_incoming(real_ms);
                         if mp.state() == NetSessionState::Active && !mp.is_ready_to_render_world() {
-                            let _ = mp.push_local_usercmd(UserCmd::default(), pump_ms);
+                            let _ = mp.push_local_usercmd(UserCmd::default(), real_ms);
                         }
-                        mp.flush_outgoing_packet(pump_ms);
+                        mp.flush_outgoing_packet(real_ms);
                         if mp.is_ready_to_render_world() {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     mp.send_reliable_command("score");
-                    mp.flush_outgoing_packet(pump_ms);
-                    let _ = listen.poll_and_step(pump_ms, 0);
+                    mp.flush_outgoing_packet(real_ms);
+                    let _ = listen.poll_and_step(real_ms, 0);
                 }
 
                 sync_mp_player_state_to_session(&mp, session);
@@ -7723,7 +7727,7 @@ pub(crate) fn run_window(
         // fresh snapshots with zero extra frame latency.
         if let Some(listen) = sub.listen_server.as_mut() {
             listen.sync_from_client(&console, session.score);
-            let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
+            let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(0, 100);
             if let Err(err) = listen.poll_and_step(now_i32, listen_dt_ms) {
                 console.print(&format!("^3Listen server error: {err}\n"));
             }

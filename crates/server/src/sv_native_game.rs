@@ -6,7 +6,7 @@
 //! client commands, and Protocol 68/71 UDP cross-play **without** loading
 //! `vm/qagame.qvm`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -122,8 +122,8 @@ use crate::sv_init::{
 };
 use crate::sv_loopback::{
     CheatPolicy, ClientSnapshotHistory, DEFAULT_HOSTNAME, DEFAULT_SERVER_ID, LocalServerConfig,
-    LocalServerError, MAX_PENDING_USERCMDS, OutboundDatagram, PureMode, ServerBan,
-    SnapshotEntityPool, SnapshotHistoryEntry,
+    LocalServerError, OutboundDatagram, PureMode, ServerBan, SnapshotEntityPool,
+    SnapshotHistoryEntry,
 };
 use crate::sv_main::{
     AddressRateLimiter, OOB_ADDR_RATE_BURST, OOB_ADDR_RATE_PERIOD_MS, OobRequest, RateBucket,
@@ -1425,7 +1425,17 @@ impl NativeGameBackend {
         ps.gravity = DEFAULT_GRAVITY_INT;
         ps.speed = DEFAULT_PLAYER_SPEED;
         ps.viewheight = DEFAULT_VIEWHEIGHT_INT;
-        ps.command_time = self.level_time_ms;
+        // Preserve the client's active command_time across mid-match respawns when within the
+        // server's recent clock window so post-respawn usercmds are not dropped for 50ms.
+        ps.command_time = match previous {
+            Some(prev)
+                if prev.command_time > self.level_time_ms.saturating_sub(200)
+                    && prev.command_time <= self.level_time_ms =>
+            {
+                prev.command_time
+            }
+            _ => self.level_time_ms,
+        };
 
         // Drop cleanly onto a floor immediately below the `+9` spawn clearance offset
         // (matching `ClientSpawn` in `g_client.c`) so players start grounded when spawned over
@@ -1566,14 +1576,11 @@ impl NativeGameBackend {
             cmd.server_time = min_server_time;
         }
 
-        // Ensure forward progress if client sends a timestamp equal to command_time during tick.
-        if cmd.server_time < prev_cmd_time {
-            return;
-        }
-        if cmd.server_time == prev_cmd_time && self.level_time_ms > prev_cmd_time {
-            cmd.server_time = self.level_time_ms;
-        }
-        if cmd.server_time <= prev_cmd_time {
+        // Authentic `ClientThink_real` (`code/game/g_active.c:780-785`): ignore stale or
+        // duplicate-timestamp commands rather than jumping `ps.command_time` to `level_time_ms`
+        // (which would execute a spurious 50ms ground-friction step and drop the next ~6 cmds).
+        let msec = cmd.server_time.wrapping_sub(prev_cmd_time);
+        if msec < 1 {
             return;
         }
 
@@ -3970,7 +3977,6 @@ impl ServerGameBackend for NativeGameBackend {
 struct NativeSlotExtra {
     netchan_queue: SvNetchanQueue,
     snapshot_history: ClientSnapshotHistory,
-    pending_usercmds: VecDeque<UserCmd>,
     has_sent_snapshot: bool,
 }
 
@@ -3979,7 +3985,6 @@ impl NativeSlotExtra {
         Self {
             netchan_queue: SvNetchanQueue::new(),
             snapshot_history: ClientSnapshotHistory::new(),
-            pending_usercmds: VecDeque::new(),
             has_sent_snapshot: false,
         }
     }
@@ -3987,7 +3992,6 @@ impl NativeSlotExtra {
     fn reset(&mut self) {
         self.netchan_queue.clear();
         self.snapshot_history.clear();
-        self.pending_usercmds.clear();
         self.has_sent_snapshot = false;
     }
 }
@@ -4398,7 +4402,6 @@ impl NativeLocalServer {
 
         let step = self.timer.advance(dt_ms);
         if step.ticks > 0 {
-            self.process_buffered_usercmds();
             for _ in 0..step.ticks {
                 self.time_ms = self.time_ms.saturating_add(step.frame_msec);
                 let effects = self.game.run_frame(self.time_ms);
@@ -5027,24 +5030,49 @@ impl NativeLocalServer {
         // Never allow an out-of-domain client timestamp (e.g. pre-FirstSnapshot `cls.realtime`)
         // to push `client.last_usercmd.server_time` far ahead of `self.time_ms`.
         let max_valid_cmd_time = self.time_ms.saturating_add(200);
+        let awaiting_first_snapshot = self
+            .client_extras
+            .get(slot)
+            .is_some_and(|extra| !extra.has_sent_snapshot);
         if let Some(client) = self.clients.get_mut(slot)
             && client.last_usercmd.server_time > max_valid_cmd_time
         {
-            client.last_usercmd.server_time = max_valid_cmd_time;
+            client.last_usercmd.server_time = if is_primed || awaiting_first_snapshot {
+                self.time_ms
+            } else {
+                max_valid_cmd_time
+            };
         }
 
-        if !outcome.new_usercmds.is_empty()
-            && let Some(extra) = self.client_extras.get_mut(slot)
-        {
-            for &cmd in &outcome.new_usercmds {
-                // Skip out-of-domain pre-active cmds that were generated before `CL_FirstSnapshot`.
-                if is_primed && cmd.server_time > max_valid_cmd_time {
+        // Authentic `SV_UserMove` (`code/server/sv_client.c:1787`): execute incoming
+        // `new_usercmds` immediately via `SV_ClientThink` rather than buffering up to 50ms
+        // until the next `sv_fps` tick.
+        let is_active_human = self
+            .clients
+            .get(slot)
+            .is_some_and(|cl| cl.state == ClientState::Active && cl.addr.kind != NetAdrType::Bot);
+        if is_active_human && !outcome.new_usercmds.is_empty() {
+            let mut ran_think = false;
+            for &raw_cmd in &outcome.new_usercmds {
+                // Skip out-of-domain pre-active cmds generated before `CL_FirstSnapshot`.
+                if (is_primed || awaiting_first_snapshot)
+                    && raw_cmd.server_time > max_valid_cmd_time
+                {
                     continue;
                 }
-                if extra.pending_usercmds.len() >= MAX_PENDING_USERCMDS {
-                    let _ = extra.pending_usercmds.pop_front();
+                let mut cmd = raw_cmd;
+                if cmd.server_time > max_valid_cmd_time {
+                    cmd.server_time = max_valid_cmd_time;
                 }
-                extra.pending_usercmds.push_back(cmd);
+                if let Some(client) = self.clients.get_mut(slot) {
+                    client.last_usercmd = cmd;
+                }
+                let effects = self.game.client_think(slot, cmd);
+                self.apply_side_effects(effects);
+                ran_think = true;
+            }
+            if ran_think {
+                self.sync_world_entities();
             }
         }
     }
@@ -5087,34 +5115,6 @@ impl NativeLocalServer {
                 .client_command(slot, command_text, self.config.allow_cheats);
             self.apply_side_effects(effects);
             self.sync_world_entities();
-        }
-    }
-
-    fn process_buffered_usercmds(&mut self) {
-        let slot_count = self.clients.len();
-        for slot in 0..slot_count {
-            if self
-                .clients
-                .get(slot)
-                .is_none_or(|cl| cl.state != ClientState::Active || cl.addr.kind == NetAdrType::Bot)
-            {
-                continue;
-            }
-            let cmds: Vec<UserCmd> = self
-                .client_extras
-                .get_mut(slot)
-                .map_or_default(|extra| extra.pending_usercmds.drain(..).collect());
-            let max_cmd_time = self.time_ms.saturating_add(200);
-            for mut cmd in cmds {
-                if cmd.server_time > max_cmd_time {
-                    cmd.server_time = max_cmd_time;
-                }
-                if let Some(client) = self.clients.get_mut(slot) {
-                    client.last_usercmd = cmd;
-                }
-                let effects = self.game.client_think(slot, cmd);
-                self.apply_side_effects(effects);
-            }
         }
     }
 
@@ -5633,7 +5633,6 @@ impl NativeLocalServer {
             self.snapshot_entities.clear();
             for extra in &mut self.client_extras {
                 extra.snapshot_history.clear();
-                extra.pending_usercmds.clear();
                 extra.has_sent_snapshot = false;
             }
             for client in &mut self.clients {
