@@ -232,6 +232,7 @@ pub struct UiVmHost {
     pub time_ms: i32,
     pub gl_config: UiGlConfig,
     pub client_state: UiClientState,
+    pub clipboard: String,
     pub configstrings: HashMap<i32, String>,
     pub argv: Vec<Vec<u8>>,
     pub unhandled: Vec<i32>,
@@ -363,6 +364,32 @@ fn write_str(image: &mut [u8], ptr: i32, mask: u32, cap: i32, text: &str) {
     bytes.truncate(cap - 1);
     bytes.push(0);
     write_bytes(image, ptr, mask, &bytes);
+}
+
+fn sanitize_clipboard_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if ch == '\t' {
+            if out.len() >= max_len {
+                break;
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch.is_ascii_graphic() || ch == ' ' {
+            if out.len() >= max_len {
+                break;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn write_cstr_slot(dst: &mut [u8], text: &str) {
@@ -800,6 +827,11 @@ impl UiVmHost {
     /// Clear all configstrings exposed via `UI_GETCONFIGSTRING`.
     pub fn clear_configstrings(&mut self) {
         self.configstrings.clear();
+    }
+
+    /// Update clipboard text exposed to `vm/ui.qvm` via `UI_GETCLIPBOARDDATA` (syscall 42).
+    pub fn set_clipboard(&mut self, text: &str) {
+        self.clipboard = sanitize_clipboard_text(text, usize::MAX);
     }
 
     /// Look up a populated configstring slot.
@@ -1278,8 +1310,13 @@ impl UiVmHost {
                 self.catcher = parms[1];
                 0
             }
+            // UI_GETCLIPBOARDDATA (42)
             42 => {
-                write_str(image, parms[1], mask, parms[2], "");
+                let cap = usize::try_from(parms[2].max(0)).unwrap_or(0);
+                if cap > 0 {
+                    let sanitized = sanitize_clipboard_text(&self.clipboard, cap - 1);
+                    write_str(image, parms[1], mask, parms[2], &sanitized);
+                }
                 0
             }
             43 => {
@@ -3203,5 +3240,69 @@ mod tests {
                 .is_some_and(|name| name.contains("banner5")),
             "returning from server to UIMENU_MAIN must still render banner5.md3, got {returned_banner:?}"
         );
+    }
+
+    #[test]
+    fn ui_getclipboarddata_copies_sanitizes_truncates_and_nul_terminates() {
+        let mut host = UiVmHost::default();
+        let mut image = vec![0xAA_u8; 256];
+        let mask = 0xFF_u32;
+
+        // 1. Empty clipboard writes NUL terminator at buf[0].
+        let mut parms = [0_i32; 16];
+        parms[0] = 42;
+        parms[1] = 32;
+        parms[2] = 16;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(image[32], 0);
+        assert_eq!(read_cstr(&image, 32, mask), "");
+
+        // 2. Normal single-line text via `set_clipboard` copies cleanly and NUL-terminates.
+        host.set_clipboard("192.168.1.42:27960");
+        parms[1] = 64;
+        parms[2] = 32;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(read_cstr(&image, 64, mask), "192.168.1.42:27960");
+        assert_eq!(image[64 + "192.168.1.42:27960".len()], 0);
+
+        // 3. Direct clipboard mutation with CRLF, second line, tabs, controls, and non-ASCII
+        //    is sanitized on syscall 42.
+        host.clipboard = "\r\nquake3\tarena\x03\x16\x7fé\r\nsecond line".to_owned();
+        parms[1] = 128;
+        parms[2] = 32;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(read_cstr(&image, 128, mask), "quake3 arena");
+
+        // 4. Truncation respects `bufsize`, preserves NUL terminator, and never overwrites past `bufsize`.
+        image[192..208].fill(0x55);
+        host.set_clipboard("0123456789abcdef");
+        parms[1] = 192;
+        parms[2] = 8;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(&image[192..200], b"0123456\0");
+        assert_eq!(image[200], 0x55);
+
+        // 5. Edge cases: `bufsize == 1` writes only NUL; `bufsize <= 0` and `ptr == 0` are no-ops.
+        image[208..212].fill(0x77);
+        parms[1] = 208;
+        parms[2] = 1;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(image[208], 0);
+        assert_eq!(image[209], 0x77);
+
+        image[212..216].fill(0x88);
+        parms[1] = 212;
+        parms[2] = 0;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(&image[212..216], &[0x88; 4]);
+
+        parms[1] = 212;
+        parms[2] = -4;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
+        assert_eq!(&image[212..216], &[0x88; 4]);
+
+        parms[1] = 0;
+        parms[2] = 16;
+        assert_eq!(host.syscall(&mut parms, &mut image, mask, None), 0);
     }
 }

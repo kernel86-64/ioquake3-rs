@@ -960,6 +960,21 @@ impl ChatPromptState {
         self.cursor = cursor + 1;
     }
 
+    /// Insert sanitized single-line clipboard text at the cursor in the active chat prompt.
+    pub fn paste_text(&mut self, text: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let remaining = MAX_CHAT_INPUT_LEN.saturating_sub(self.input.len());
+        if remaining == 0 {
+            return;
+        }
+        let sanitized = crate::clipboard::sanitize_single_line_paste(text, remaining);
+        for ch in sanitized.chars() {
+            self.handle_char(ch);
+        }
+    }
+
     /// Handle a Quake key code while the chat prompt is active (`Message_Key`).
     pub fn handle_key(&mut self, key: i32) -> ChatPromptAction {
         let Some(mode) = self.mode else {
@@ -1295,6 +1310,21 @@ impl ConsoleState {
         self.completion = None;
     }
 
+    /// Insert sanitized single-line clipboard text at the current cursor position.
+    pub fn paste_text(&mut self, text: &str) {
+        if !self.open {
+            return;
+        }
+        let remaining = MAX_INPUT_LEN.saturating_sub(self.input.len());
+        if remaining == 0 {
+            return;
+        }
+        let sanitized = crate::clipboard::sanitize_single_line_paste(text, remaining);
+        for ch in sanitized.chars() {
+            self.handle_char(ch);
+        }
+    }
+
     /// Submit an interactive console line using authentic `Console_Key` routing:
     ///
     /// - When **not in-game** (`in_game == false`, e.g., main menu / disconnected / connecting):
@@ -1404,6 +1434,12 @@ impl ConsoleState {
     #[must_use]
     pub fn input(&self) -> &[u8] {
         &self.input
+    }
+
+    /// Current input line as UTF-8 text.
+    #[must_use]
+    pub fn input_line(&self) -> &str {
+        std::str::from_utf8(&self.input).unwrap_or("")
     }
 
     /// Current input cursor byte offset.
@@ -3637,5 +3673,54 @@ mod tests {
         prompt.handle_char(' ');
         assert_eq!(prompt.handle_key(KEY_ENTER), ChatPromptAction::Cancelled);
         assert!(!prompt.is_active());
+    }
+
+    #[test]
+    fn console_clipboard_paste_inserts_at_cursor_sanitizes_and_clamps() {
+        let mut console = ConsoleState::new();
+
+        // Pasting while closed is ignored.
+        console.paste_text("ignored");
+        assert_eq!(console.input_line(), "");
+
+        // Open console, type prefix+suffix, move cursor between them, and paste.
+        console.open();
+        type_text(&mut console, "/connect :27960");
+        for _ in 0..6 {
+            console.handle_key(KEY_LEFTARROW, false, false);
+        }
+        assert_eq!(console.cursor(), 9);
+        console.paste_text("\r\n192.168.1.5\x03\x16\nquit");
+        assert_eq!(console.input_line(), "/connect 192.168.1.5:27960");
+        assert_eq!(console.cursor(), 9 + "192.168.1.5".len());
+
+        // Oversized paste clamps cleanly to MAX_INPUT_LEN.
+        let huge = "x".repeat(super::MAX_INPUT_LEN + 50);
+        console.paste_text(&huge);
+        assert_eq!(console.input().len(), super::MAX_INPUT_LEN);
+        assert_eq!(console.input_line().len(), super::MAX_INPUT_LEN);
+    }
+
+    #[test]
+    fn chat_prompt_clipboard_paste_inserts_at_cursor_and_clamps() {
+        let mut prompt = ChatPromptState::new();
+
+        // Pasting while closed is ignored.
+        prompt.paste_text("ignored");
+        assert_eq!(prompt.input(), b"");
+
+        prompt.open(ChatPromptMode::Say);
+        for ch in "gg !".chars() {
+            prompt.handle_char(ch);
+        }
+        assert_eq!(prompt.handle_key(KEY_LEFTARROW), ChatPromptAction::Consumed);
+        prompt.paste_text("wp\tteam\x07\r\n/quit");
+        assert_eq!(prompt.input(), b"gg wp team!");
+        assert_eq!(prompt.cursor(), 10);
+
+        // Oversized paste clamps cleanly to MAX_CHAT_INPUT_LEN.
+        let huge = "a".repeat(super::MAX_CHAT_INPUT_LEN + 20);
+        prompt.paste_text(&huge);
+        assert_eq!(prompt.input().len(), super::MAX_CHAT_INPUT_LEN);
     }
 }

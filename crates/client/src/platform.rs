@@ -23,7 +23,7 @@ use ioq3_cgame::cg_view::{
     offset_first_person_view,
 };
 use ioq3_cgame::cg_weapons::CgameEffect;
-use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
+use ioq3_cgame::cl_keys::{K_CHAR_FLAG, K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
 use ioq3_game::bg_pmove::{
     BUTTON_ATTACK, BUTTON_TALK, BUTTON_USE_HOLDABLE, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost,
@@ -150,6 +150,7 @@ const SDL_QUIT: u32 = 0x100;
 const SDL_WINDOWEVENT: u32 = 0x200;
 const SDL_WINDOWEVENT_RESIZED: u8 = 5;
 const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
+const SDL_WINDOWEVENT_FOCUS_GAINED: u8 = 12;
 const SDL_KEYDOWN: u32 = 0x300;
 const SDL_KEYUP: u32 = 0x301;
 const SDL_MOUSEMOTION: u32 = 0x400;
@@ -157,6 +158,10 @@ const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
 const SDL_MOUSEWHEEL: u32 = 0x403;
 const SDL_TEXTINPUT: u32 = 0x303;
+const SDLK_INSERT: i32 = 0x4000_0049;
+const SDLK_KP_0: i32 = 0x4000_0062;
+const SDL_KMOD_NUM: u16 = 0x1000;
+const UI_CTRL_V_CHAR: i32 = 22;
 const DEFAULT_M_PITCH: f32 = 0.022;
 const DEFAULT_M_YAW: f32 = 0.022;
 const Q3CONFIG_PATH: &str = "q3config.cfg";
@@ -3027,6 +3032,36 @@ fn console_key_from_sym(sym: i32) -> Option<i32> {
         0x4000_0052 => Some(132),
         0x4000_0058 => Some(169),
         _ => None,
+    }
+}
+
+fn is_ctrl_v_shortcut(sym: i32, mods: u16) -> bool {
+    let ctrl = mods & 0x00C0 != 0;
+    let alt = mods & 0x0300 != 0;
+    ctrl && !alt && (sym == i32::from(b'v') || sym == i32::from(b'V'))
+}
+
+fn is_clipboard_paste_shortcut(sym: i32, mods: u16) -> bool {
+    let shift = mods & 0x0003 != 0;
+    let ctrl = mods & 0x00C0 != 0;
+    let alt = mods & 0x0300 != 0;
+    let num_lock = mods & SDL_KMOD_NUM != 0;
+    let is_shift_ins =
+        shift && !ctrl && !alt && (sym == SDLK_INSERT || (sym == SDLK_KP_0 && !num_lock));
+    is_ctrl_v_shortcut(sym, mods) || is_shift_ins
+}
+
+fn is_clipboard_copy_shortcut(sym: i32, mods: u16) -> bool {
+    let ctrl = mods & 0x00C0 != 0;
+    let alt = mods & 0x0300 != 0;
+    ctrl && !alt && (sym == i32::from(b'c') || sym == i32::from(b'C'))
+}
+
+fn sync_system_clipboard_to_ui_host(host: &mut UiVmHost) {
+    if let Some(text) = crate::clipboard::get_clipboard_text() {
+        host.set_clipboard(&text);
+    } else {
+        host.clipboard.clear();
     }
 }
 
@@ -7546,6 +7581,7 @@ pub(crate) fn run_window(
     let mut fps = 60.0_f32;
     let mut swallow_text_input = false;
     let mut swallow_chat_char: Option<u8> = None;
+    let mut ui_was_focused = false;
 
     loop {
         let mut weapon_select_triggered = false;
@@ -7559,6 +7595,11 @@ pub(crate) fn run_window(
             match event.kind {
                 SDL_WINDOWEVENT => {
                     let sub_event = event.data_u8(12);
+                    if sub_event == SDL_WINDOWEVENT_FOCUS_GAINED
+                        && let Some(runtime) = ui_runtime.as_mut()
+                    {
+                        sync_system_clipboard_to_ui_host(&mut runtime.host);
+                    }
                     if sub_event == SDL_WINDOWEVENT_SIZE_CHANGED
                         || sub_event == SDL_WINDOWEVENT_RESIZED
                     {
@@ -7661,6 +7702,7 @@ pub(crate) fn run_window(
                                 if let Some(runtime) = ui_runtime.as_mut() {
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
+                                    sync_system_clipboard_to_ui_host(&mut runtime.host);
                                     if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
                                         eprintln!("ioquake3-rs: UI in-game menu: {error}");
                                     } else {
@@ -7696,6 +7738,19 @@ pub(crate) fn run_window(
                         continue;
                     }
                     if console.is_open() {
+                        if down && is_clipboard_paste_shortcut(sym, mods) {
+                            if let Some(text) = crate::clipboard::get_clipboard_text() {
+                                console.paste_text(&text);
+                            }
+                            continue;
+                        }
+                        if down && is_clipboard_copy_shortcut(sym, mods) {
+                            let line = console.input_line();
+                            if !line.is_empty() {
+                                let _ = crate::clipboard::set_clipboard_text(line);
+                            }
+                            continue;
+                        }
                         if down && let Some(key) = console_key_from_sym(sym) {
                             console.handle_key_with_context(
                                 key,
@@ -7711,6 +7766,12 @@ pub(crate) fn run_window(
                         continue;
                     }
                     if sub.chat_prompt.is_active() {
+                        if down && is_clipboard_paste_shortcut(sym, mods) {
+                            if let Some(text) = crate::clipboard::get_clipboard_text() {
+                                sub.chat_prompt.paste_text(&text);
+                            }
+                            continue;
+                        }
                         if down && let Some(key) = console_key_from_sym(sym) {
                             match sub.chat_prompt.handle_key(key) {
                                 ChatPromptAction::Submit(cmd) => {
@@ -7769,8 +7830,21 @@ pub(crate) fn run_window(
                                 .or_else(|| q3_key_from_sym(sym))
                         {
                             sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+                            if down && is_clipboard_paste_shortcut(sym, mods) {
+                                sync_system_clipboard_to_ui_host(&mut runtime.host);
+                                if shift {
+                                    runtime.host.keys_down.insert(K_SHIFT);
+                                }
+                            }
                             if let Err(error) = runtime.key_event(key, i32::from(down)) {
                                 eprintln!("ioquake3-rs: UI key event: {error}");
+                            }
+                            if down
+                                && is_ctrl_v_shortcut(sym, mods)
+                                && let Err(error) =
+                                    runtime.key_event(UI_CTRL_V_CHAR | K_CHAR_FLAG, 1)
+                            {
+                                eprintln!("ioquake3-rs: UI clipboard paste char event: {error}");
                             }
                             drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
                             sync_host_cvars_to_console(&mut runtime.host, &mut console);
@@ -8051,6 +8125,11 @@ pub(crate) fn run_window(
             );
             runtime.set_time_ms(now_i32);
             sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+            let ui_focused_now = (runtime.host.catcher & KEYCATCH_UI) != 0 && !console.is_open();
+            if ui_focused_now && !ui_was_focused {
+                sync_system_clipboard_to_ui_host(&mut runtime.host);
+            }
+            ui_was_focused = ui_focused_now;
             match runtime.refresh(now_i32) {
                 Ok(_) => {
                     drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
@@ -8069,6 +8148,9 @@ pub(crate) fn run_window(
                     refresh_error = Some(error);
                 }
             }
+        }
+        if ui_runtime.is_none() {
+            ui_was_focused = false;
         }
         if let Some(error) = refresh_error {
             eprintln!("ioquake3-rs: UI refresh: {error}");
@@ -14929,6 +15011,67 @@ mod tests {
         assert_eq!(
             host.key_bindings.get(&i32::from(b'e')).map(String::as_str),
             Some("+forward")
+        );
+    }
+
+    #[test]
+    fn clipboard_shortcuts_detect_ctrl_v_shift_insert_and_ctrl_c() {
+        const LCTRL: u16 = 0x0040;
+        const RCTRL: u16 = 0x0080;
+        const LSHIFT: u16 = 0x0001;
+        const RSHIFT: u16 = 0x0002;
+        const LALT: u16 = 0x0100;
+
+        // Paste shortcuts: Ctrl+V, Ctrl+Shift+V, Shift+Insert, Shift+KP_0 (NumLock off).
+        assert!(
+            is_clipboard_paste_shortcut(i32::from(b'v'), LCTRL),
+            "LCtrl+v must trigger paste"
+        );
+        assert!(
+            is_clipboard_paste_shortcut(i32::from(b'V'), RCTRL | LSHIFT),
+            "RCtrl+Shift+V must trigger paste"
+        );
+        assert!(
+            is_ctrl_v_shortcut(i32::from(b'v'), LCTRL),
+            "LCtrl+v must be recognized as Ctrl+V"
+        );
+        assert!(
+            is_clipboard_paste_shortcut(SDLK_INSERT, LSHIFT),
+            "LShift+Insert must trigger paste"
+        );
+        assert!(
+            is_clipboard_paste_shortcut(SDLK_KP_0, RSHIFT),
+            "RShift+KP_0 with NumLock off must trigger paste"
+        );
+        assert!(
+            !is_clipboard_paste_shortcut(SDLK_KP_0, RSHIFT | SDL_KMOD_NUM),
+            "Shift+KP_0 with NumLock on must not trigger paste"
+        );
+        assert!(
+            !is_clipboard_paste_shortcut(i32::from(b'v'), LCTRL | LALT),
+            "Ctrl+Alt+V must not trigger paste"
+        );
+        assert!(
+            !is_clipboard_paste_shortcut(SDLK_INSERT, 0),
+            "plain Insert must not trigger paste"
+        );
+
+        // Copy shortcuts: Ctrl+C / Ctrl+Shift+C.
+        assert!(
+            is_clipboard_copy_shortcut(i32::from(b'c'), LCTRL),
+            "LCtrl+c must trigger copy"
+        );
+        assert!(
+            is_clipboard_copy_shortcut(i32::from(b'C'), RCTRL | LSHIFT),
+            "RCtrl+Shift+C must trigger copy"
+        );
+        assert!(
+            !is_clipboard_copy_shortcut(i32::from(b'c'), 0),
+            "plain c must not trigger copy"
+        );
+        assert!(
+            !is_clipboard_copy_shortcut(i32::from(b'c'), LCTRL | LALT),
+            "Ctrl+Alt+C must not trigger copy"
         );
     }
 }

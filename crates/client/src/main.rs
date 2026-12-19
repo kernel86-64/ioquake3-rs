@@ -7,6 +7,7 @@
 mod audio;
 mod bots;
 mod cinematic;
+mod clipboard;
 mod collision;
 mod console;
 mod console_font;
