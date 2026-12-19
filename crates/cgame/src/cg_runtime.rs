@@ -69,10 +69,9 @@ use crate::cg_snapshot::{
 use crate::cg_view::{
     CROUCH_VIEWHEIGHT, CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV,
     DEFAULT_VIEWHEIGHT, DF_FIXED_FOV, FixedFovMode, InterpolateAngleMode, MAX_FOV, MIN_FOV,
-    PM_DEAD, PM_INTERMISSION,
-    PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity,
-    StepSmoothingMode, ViewConfig, ZoomState, build_damage_blend_entity, calc_view_values,
-    effective_camera_mode,
+    PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL,
+    STAT_HEALTH, SolidEntity, StepSmoothingMode, ViewConfig, ZoomState, build_damage_blend_entity,
+    calc_view_values, effective_camera_mode,
 };
 use crate::cg_weapons::{
     ANIM_TOGGLEBIT, CgameEffect, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_EVENT_BITS,

@@ -9,12 +9,12 @@ use std::time::Duration;
 use ioq3_game::bg_misc::{TR_LINEAR, TR_STATIONARY};
 use ioq3_game::bg_pmove::BUTTON_ATTACK;
 use ioq3_game::bg_public::{
-    CONTENTS_SOLID, EF_NODRAW, EF_TELEPORT_BIT, ET_EVENTS, ET_MISSILE, ET_MOVER, ET_PLAYER, ET_PORTAL, ET_PUSH_TRIGGER,
-    ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_JUMP_PAD, EV_MISSILE_HIT,
-    EV_MISSILE_MISS, EV_PLAYER_TELEPORT_IN, EV_PLAYER_TELEPORT_OUT, EV_RAILTRAIL, EV_SHOTGUN,
-    EVENT_VALID_MSEC, GT_CTF, GT_FFA, GT_TEAM, MAX_PS_EVENTS, PERS_HITS, PERS_SCORE, PM_DEAD, PM_INTERMISSION,
-    PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH, STAT_WEAPONS, WP_GAUNTLET, WP_MACHINEGUN,
-    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    CONTENTS_SOLID, EF_NODRAW, EF_TELEPORT_BIT, ET_EVENTS, ET_MISSILE, ET_MOVER, ET_PLAYER,
+    ET_PORTAL, ET_PUSH_TRIGGER, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
+    EV_JUMP_PAD, EV_MISSILE_HIT, EV_MISSILE_MISS, EV_PLAYER_TELEPORT_IN, EV_PLAYER_TELEPORT_OUT,
+    EV_RAILTRAIL, EV_SHOTGUN, EVENT_VALID_MSEC, GT_CTF, GT_FFA, GT_TEAM, MAX_PS_EVENTS, PERS_HITS,
+    PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, STAT_ARMOR, STAT_HEALTH,
+    STAT_WEAPONS, WP_GAUNTLET, WP_MACHINEGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_client::angle_to_short;
 use ioq3_game::g_main::ExitReason;
@@ -1053,10 +1053,18 @@ fn weapon_fire_consumes_ammo_and_damages_and_frags_opponent() {
         "events must include NativeGameEvent::Frag for killer 0 -> victim 1"
     );
 
+    assert_authentic_human_respawn_after_frag(&mut game, 1, frag_time);
+}
+
+fn assert_authentic_human_respawn_after_frag(
+    game: &mut NativeGameBackend,
+    slot: usize,
+    frag_time: i32,
+) {
     // Before MIN_RESPAWN_DELAY_MS (1700 ms), human stays PM_DEAD even if clicking attack.
     let _ = game.run_frame(frag_time + 1_100);
     let _ = game.client_think(
-        1,
+        slot,
         UserCmd {
             server_time: frag_time + 1_100,
             buttons: BUTTON_ATTACK,
@@ -1064,7 +1072,7 @@ fn weapon_fire_consumes_ammo_and_damages_and_frags_opponent() {
         },
     );
     assert_eq!(
-        must_some(game.player_state(1), "dead target ps before 1.7s").pm_type,
+        must_some(game.player_state(slot), "dead target ps before 1.7s").pm_type,
         PM_DEAD,
         "dead human must stay PM_DEAD during 1.7s minimum death delay"
     );
@@ -1072,21 +1080,21 @@ fn weapon_fire_consumes_ammo_and_damages_and_frags_opponent() {
     // After 1700 ms without pressing attack (and before g_forcerespawn 20s), human still stays PM_DEAD.
     let _ = game.run_frame(frag_time + 1_800);
     assert_eq!(
-        must_some(game.player_state(1), "dead target ps at 1.8s").pm_type,
+        must_some(game.player_state(slot), "dead target ps at 1.8s").pm_type,
         PM_DEAD,
         "dead human must not auto-respawn before g_forcerespawn (20s)"
     );
 
     // Pressing BUTTON_ATTACK after 1.7s respawns the player immediately to PM_NORMAL with 100 HP.
     let _ = game.client_think(
-        1,
+        slot,
         UserCmd {
             server_time: frag_time + 1_800,
             buttons: BUTTON_ATTACK,
             ..UserCmd::default()
         },
     );
-    let respawned = must_some(game.player_state(1), "respawned target ps");
+    let respawned = must_some(game.player_state(slot), "respawned target ps");
     assert_eq!(
         respawned.pm_type, PM_NORMAL,
         "dead player must respawn to PM_NORMAL when pressing attack after 1.7s"
@@ -3583,7 +3591,6 @@ fn temp_events_teleporter_out_and_in_flashes() {
         "teleport temp events must expire after EVENT_VALID_MSEC"
     );
 }
-
 
 fn vec3_approx_eq(a: [f32; 3], b: [f32; 3]) -> bool {
     (a[0] - b[0]).abs() < 1.0e-3 && (a[1] - b[1]).abs() < 1.0e-3 && (a[2] - b[2]).abs() < 1.0e-3

@@ -27,14 +27,14 @@ use ioq3_game::bg_public::{
     ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM,
     EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE, EV_MISSILE_HIT, EV_MISSILE_MISS,
     EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC, GIB_HEALTH, HI_MEDKIT, IT_AMMO,
-    IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON,
-    MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
-    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
-    PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
-    PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS,
-    PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG,
-    WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN,
-    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID,
+    MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES, PERS_DEFEND_COUNT,
+    PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS, PERS_IMPRESSIVE_COUNT, PERS_KILLED,
+    PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED,
+    PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove,
+    STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET,
+    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
+    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
@@ -816,6 +816,13 @@ enum KillTransition {
     Killed,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct VictimDamageResult {
+    origin: [f32; 3],
+    dropped_flag: Option<(Team, [f32; 3])>,
+    should_gib: bool,
+}
+
 #[derive(Clone, Debug)]
 struct NativeClient {
     slot: usize,
@@ -848,6 +855,65 @@ struct NativeClient {
     stuck_ticks: u32,
     unstuck_until_ms: i32,
     unstuck_yaw_dir: i8,
+}
+
+fn player_snapshot_entity(client: &NativeClient) -> NativeWorldEntity {
+    let slot_i32 = i32::try_from(client.slot).unwrap_or(0);
+    let mut e_flags = client.ps.e_flags;
+    if client.ps.stats[STAT_HEALTH] <= 0 {
+        e_flags |= EF_DEAD;
+    } else {
+        e_flags &= !EF_DEAD;
+    }
+    let mut powerups = 0_i32;
+    for (idx, &timer) in client.ps.powerups.iter().enumerate().take(MAX_POWERUPS) {
+        if timer != 0 {
+            powerups |= 1_i32 << idx;
+        }
+    }
+    let e_type = if client.corpse == CorpseState::Gibbed {
+        ET_INVISIBLE
+    } else {
+        ET_PLAYER
+    };
+    let contents = if client.corpse == CorpseState::Gibbed {
+        0
+    } else {
+        CONTENTS_BODY
+    };
+    let mut state = EntityState {
+        number: slot_i32,
+        e_type,
+        e_flags,
+        client_num: slot_i32,
+        origin: client.ps.origin,
+        angles: client.ps.viewangles,
+        angles2: [0.0, i32_to_f32(client.ps.movement_dir), 0.0],
+        modelindex: 0,
+        weapon: client.ps.weapon,
+        legs_anim: client.ps.legs_anim,
+        torso_anim: client.ps.torso_anim,
+        ground_entity_num: client.ps.ground_entity_num,
+        powerups,
+        event: client.cached_event,
+        event_parm: client.cached_event_parm,
+        loop_sound: client.ps.loop_sound,
+        generic1: client.ps.generic1,
+        ..EntityState::default()
+    };
+    state.pos.tr_type = TR_INTERPOLATE;
+    state.pos.tr_base = client.ps.origin;
+    state.pos.tr_delta = client.ps.velocity;
+    state.apos.tr_type = TR_INTERPOLATE;
+    state.apos.tr_base = client.ps.viewangles;
+    NativeWorldEntity {
+        number: client.slot,
+        state,
+        mins: PLAYER_MINS,
+        maxs: PLAYER_MAXS,
+        contents,
+        sv_flags: 0,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1618,6 +1684,25 @@ impl NativeGameBackend {
         tr.fraction < 1.0 && hit_ent >= 0 && hit_ent != ENTITYNUM_WORLD && hit_ent != ENTITYNUM_NONE
     }
 
+    fn update_dead_respawn_input(client: &mut NativeClient, cmd_buttons: i32, level_time_ms: i32) {
+        if client.ps.pm_type != PM_DEAD {
+            return;
+        }
+        let Some(ready_at) = client.respawn_at_ms else {
+            return;
+        };
+        let pressed = (cmd_buttons & (BUTTON_ATTACK | BUTTON_USE_HOLDABLE)) != 0;
+        if !pressed {
+            if client.respawn_input == RespawnInputState::HeldAtDeath {
+                client.respawn_input = RespawnInputState::WaitingForPress;
+            }
+        } else if client.respawn_input == RespawnInputState::WaitingForPress
+            && level_time_ms >= ready_at
+        {
+            client.respawn_input = RespawnInputState::Requested;
+        }
+    }
+
     fn execute_client_think_inner(
         &mut self,
         slot: usize,
@@ -1707,20 +1792,7 @@ impl NativeGameBackend {
             pmove(&mut pm, &mut host);
             client.ps = pm.ps;
             client.last_cmd = cmd;
-            if client.ps.pm_type == PM_DEAD
-                && let Some(ready_at) = client.respawn_at_ms
-            {
-                let pressed = (cmd.buttons & (BUTTON_ATTACK | BUTTON_USE_HOLDABLE)) != 0;
-                if !pressed {
-                    if client.respawn_input == RespawnInputState::HeldAtDeath {
-                        client.respawn_input = RespawnInputState::WaitingForPress;
-                    }
-                } else if client.respawn_input == RespawnInputState::WaitingForPress
-                    && self.level_time_ms >= ready_at
-                {
-                    client.respawn_input = RespawnInputState::Requested;
-                }
-            }
+            Self::update_dead_respawn_input(client, cmd.buttons, self.level_time_ms);
             (old_seq, client.ps, pm.watertype, pm.waterlevel)
         };
 
@@ -2695,23 +2767,22 @@ impl NativeGameBackend {
             self.record_attacker_hit(req.attacker, req.victim, victim_team);
         }
 
-        let (victim_origin, dropped_flag_info, should_gib) =
-            self.apply_victim_damage_outcome(req, outcome, kill_transition);
-        if should_gib {
+        let result = self.apply_victim_damage_outcome(req, outcome, kill_transition);
+        if result.should_gib {
             let slot_i32 = i32::try_from(req.victim).unwrap_or(0);
-            self.emit_temp_event(victim_origin, EV_GIB_PLAYER, |state| {
+            self.emit_temp_event(result.origin, EV_GIB_PLAYER, |state| {
                 state.client_num = slot_i32;
             });
         }
 
-        self.record_ctf_carrier_hurt_and_drop(req, victim_team, dropped_flag_info, effects);
+        self.record_ctf_carrier_hurt_and_drop(req, victim_team, result.dropped_flag, effects);
         if kill_transition == KillTransition::Killed {
-            let victim_carry = if dropped_flag_info.is_some() {
+            let victim_carry = if result.dropped_flag.is_some() {
                 FlagCarryState::CarryingEnemyFlag
             } else {
                 FlagCarryState::NotCarrying
             };
-            self.record_kill_or_suicide(req, victim_team, victim_origin, victim_carry);
+            self.record_kill_or_suicide(req, victim_team, result.origin, victim_carry);
         }
     }
 
@@ -2734,12 +2805,12 @@ impl NativeGameBackend {
         req: DamageRequest,
         outcome: ioq3_game::g_combat::DamageOutcome,
         kill_transition: KillTransition,
-    ) -> ([f32; 3], Option<(Team, [f32; 3])>, bool) {
-        let mut dropped_flag_info = None;
-        let mut victim_origin = [0.0_f32; 3];
+    ) -> VictimDamageResult {
+        let mut dropped_flag = None;
+        let mut origin = [0.0_f32; 3];
         let mut should_gib = false;
         if let Some(Some(victim)) = self.slots.get_mut(req.victim) {
-            victim_origin = victim.ps.origin;
+            origin = victim.ps.origin;
             victim.ps.stats[STAT_HEALTH] =
                 victim.ps.stats[STAT_HEALTH].saturating_add(outcome.health_delta);
             victim.ps.stats[STAT_ARMOR] = victim.ps.stats[STAT_ARMOR]
@@ -2771,7 +2842,7 @@ impl NativeGameBackend {
                     if let Some(pw) = carried.flag_powerup() {
                         victim.ps.powerups[pw] = 0;
                     }
-                    dropped_flag_info = Some((carried, victim.ps.origin));
+                    dropped_flag = Some((carried, victim.ps.origin));
                 }
             }
             if victim.ps.stats[STAT_HEALTH] <= GIB_HEALTH && victim.corpse == CorpseState::Intact {
@@ -2779,7 +2850,11 @@ impl NativeGameBackend {
                 should_gib = true;
             }
         }
-        (victim_origin, dropped_flag_info, should_gib)
+        VictimDamageResult {
+            origin,
+            dropped_flag,
+            should_gib,
+        }
     }
 
     fn record_ctf_carrier_hurt_and_drop(
@@ -4267,62 +4342,7 @@ impl ServerGameBackend for NativeGameBackend {
             if !client.in_world || client.team == Team::Spectator {
                 continue;
             }
-            let slot_i32 = i32::try_from(client.slot).unwrap_or(0);
-            let mut e_flags = client.ps.e_flags;
-            if client.ps.stats[STAT_HEALTH] <= 0 {
-                e_flags |= EF_DEAD;
-            } else {
-                e_flags &= !EF_DEAD;
-            }
-            let mut powerups = 0_i32;
-            for (idx, &timer) in client.ps.powerups.iter().enumerate().take(MAX_POWERUPS) {
-                if timer != 0 {
-                    powerups |= 1_i32 << idx;
-                }
-            }
-            let e_type = if client.corpse == CorpseState::Gibbed {
-                ET_INVISIBLE
-            } else {
-                ET_PLAYER
-            };
-            let contents = if client.corpse == CorpseState::Gibbed {
-                0
-            } else {
-                CONTENTS_BODY
-            };
-            let mut state = EntityState {
-                number: slot_i32,
-                e_type,
-                e_flags,
-                client_num: slot_i32,
-                origin: client.ps.origin,
-                angles: client.ps.viewangles,
-                angles2: [0.0, i32_to_f32(client.ps.movement_dir), 0.0],
-                modelindex: 0,
-                weapon: client.ps.weapon,
-                legs_anim: client.ps.legs_anim,
-                torso_anim: client.ps.torso_anim,
-                ground_entity_num: client.ps.ground_entity_num,
-                powerups,
-                event: client.cached_event,
-                event_parm: client.cached_event_parm,
-                loop_sound: client.ps.loop_sound,
-                generic1: client.ps.generic1,
-                ..EntityState::default()
-            };
-            state.pos.tr_type = TR_INTERPOLATE;
-            state.pos.tr_base = client.ps.origin;
-            state.pos.tr_delta = client.ps.velocity;
-            state.apos.tr_type = TR_INTERPOLATE;
-            state.apos.tr_base = client.ps.viewangles;
-            out.push(NativeWorldEntity {
-                number: client.slot,
-                state,
-                mins: PLAYER_MINS,
-                maxs: PLAYER_MAXS,
-                contents,
-                sv_flags: 0,
-            });
+            out.push(player_snapshot_entity(client));
         }
 
         // 2. Active map pickup items at `max_clients..`.

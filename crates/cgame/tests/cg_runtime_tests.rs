@@ -2295,7 +2295,8 @@ mod world_entities_fx_tests {
 
         // Remote player 2 ("ghostbot/red") fails registration -> falls back to "sarge" with PW_INVIS shader.
         assert!(
-            renderer.has_model_with_shader("models/players/sarge/lower.md3", "powerups/invisibility"),
+            renderer
+                .has_model_with_shader("models/players/sarge/lower.md3", "powerups/invisibility"),
             "unknown model must fall back to sarge and PW_INVIS must replace shader with powerups/invisibility"
         );
     }
@@ -2509,7 +2510,8 @@ mod world_entities_fx_tests {
 
         // 3. Toggling `cg_marks 0` (`MarksMode::Disabled`) suppresses rendering and spawning wall marks.
         runtime.set_marks_mode(MarksMode::Disabled);
-        let report_disabled = runtime.draw_active_frame(1050, &[], None, &mut predictor, &mut renderer);
+        let report_disabled =
+            runtime.draw_active_frame(1050, &[], None, &mut predictor, &mut renderer);
         assert_eq!(
             report_disabled.marks_drawn, 0,
             "MarksMode::Disabled (cg_marks 0) must suppress wall mark rendering"
@@ -2588,8 +2590,7 @@ mod world_entities_fx_tests {
             ..CgameSnapshot::default()
         });
         renderer.entities.clear();
-        let _ =
-            runtime_disabled.draw_active_frame(2000, &[], None, &mut predictor, &mut renderer);
+        let _ = runtime_disabled.draw_active_frame(2000, &[], None, &mut predictor, &mut renderer);
         let gib_count_disabled = renderer
             .entities
             .iter()
