@@ -100,7 +100,7 @@ use crate::listen_server::{
 };
 use crate::mp_world::{
     MpFrameEvent, MpFreelook, MpGamestateReady, MpNetCvars, MpWeaponCycleDir, MpWorldClient,
-    MpWorldConfig,
+    MpWorldConfig, MpZoomState,
 };
 use crate::net_client::{BindScope, ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::pak_downloader::{
@@ -6304,6 +6304,15 @@ fn step_multiplayer_network(
             console.cvar_float("cg_tracerChance"),
             console.cvar_float("cg_tracerWidth"),
             console.cvar_float("cg_tracerLength"),
+        );
+        mp.set_zoom(
+            if session.zoomed {
+                MpZoomState::Zoomed
+            } else {
+                MpZoomState::Normal
+            },
+            console.cvar_float("cg_zoomfov"),
+            now_i32,
         );
         let poll = mp.poll_incoming(now_i32);
         sync_mp_player_state_to_session(mp, session);
