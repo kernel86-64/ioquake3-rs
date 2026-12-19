@@ -792,6 +792,11 @@ impl ClientAudio {
         &self.sound
     }
 
+    /// Mutably borrow the underlying [`SoundSystem`] (used by `cgame.qvm` audio forwarding).
+    pub(crate) const fn sound_mut(&mut self) -> &mut SoundSystem {
+        &mut self.sound
+    }
+
     /// Interleaved stereo `i16` PCM samples produced by the most recent [`Self::update`].
     pub(crate) fn last_mixed_pcm(&self) -> &[i16] {
         &self.last_mixed

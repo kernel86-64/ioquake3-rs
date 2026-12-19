@@ -7,6 +7,7 @@
 mod audio;
 mod avi_capture;
 mod bots;
+mod cgame_vm_bridge;
 mod cinematic;
 mod clipboard;
 mod collision;

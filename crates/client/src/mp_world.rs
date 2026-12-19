@@ -38,9 +38,14 @@ use ioq3_qcommon::msg::{MAX_STRING_CHARS, UserCmd};
 use ioq3_qcommon::paks_download::DownloadBlock;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_shared::info_value_for_key;
+use ioq3_qcommon::vm::VmError;
 use ioq3_renderer::RefExport;
+use ioq3_renderer::gl_state::GlApi;
+use ioq3_renderer::types::StereoFrame;
 use ioq3_server::sv_voip::{ClientVoipPacket, ServerVoipPacket};
 
+use crate::audio::ClientAudio;
+use crate::cgame_vm_bridge::{CgameVmFrameStats, CgameVmMode, CgameVmResources, LiveCgameVmBridge};
 use crate::demo_play::{ClientDemoRecorder, DemoPlayError};
 use crate::net_client::{MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession};
 
@@ -382,6 +387,7 @@ pub(crate) struct MpWorldClient {
     session: UdpClientSession,
     parser: ClientMessageParser,
     cgame: CgRuntime,
+    cgame_vm: Option<LiveCgameVmBridge>,
     config: MpWorldConfig,
     current_map: Option<String>,
     current_music: Option<String>,
@@ -452,6 +458,7 @@ impl MpWorldClient {
             session,
             parser: ClientMessageParser::new(),
             cgame,
+            cgame_vm: None,
             config,
             current_map: initial_map,
             current_music: None,
@@ -1195,6 +1202,7 @@ impl MpWorldClient {
     /// finalize any active `.dm_68`/`.dm_71` demo recording, shut down the cgame runtime,
     /// and clear pending multiplayer state.
     pub(crate) fn disconnect(&mut self) {
+        self.cgame_vm = None;
         if let Some(recorder) = self.demo_recorder.take() {
             let _ = recorder.stop();
         }
@@ -1398,6 +1406,116 @@ impl MpWorldClient {
     /// Mutably borrow the underlying [`CgRuntime`].
     pub(crate) const fn cgame_mut(&mut self) -> &mut CgRuntime {
         &mut self.cgame
+    }
+
+    /// Whether a live `vm/cgame.qvm` bridge is active for this session.
+    #[must_use]
+    pub(crate) const fn has_cgame_vm(&self) -> bool {
+        self.cgame_vm.is_some()
+    }
+
+    /// Initialize or disable the optional `vm/cgame.qvm` bridge according to `cl_vm_cgame`
+    /// and `fs_game`, leaving native [`CgRuntime`] untouched when inactive.
+    pub(crate) fn maybe_init_cgame_vm<G: GlApi>(
+        &mut self,
+        res: &mut CgameVmResources<'_, G>,
+    ) -> Result<bool, String> {
+        let mode = CgameVmMode::from_cvar_int(res.console.cvar_int("cl_vm_cgame"));
+        let fs_game = res.console.cvar_string("fs_game");
+        if !mode.should_use_qvm(&fs_game, res.paks) {
+            self.shutdown_cgame_vm(res);
+            return Ok(false);
+        }
+        self.shutdown_cgame_vm(res);
+        let mut bridge = LiveCgameVmBridge::from_mod_or_pak_set(&fs_game, res.paks)
+            .map_err(|err| err.to_string())?;
+        bridge.sync_from_parser(&self.parser);
+        bridge.sync_user_cmds(&self.cmd_history, &self.cmd_history_nums);
+        bridge
+            .init(
+                res,
+                self.parser.server_message_sequence,
+                self.parser.server_command_sequence,
+                self.parser.client_num,
+            )
+            .map_err(|err| format!("CG_INIT trapped: {err}"))?;
+        for cmd in bridge.drain_client_commands() {
+            self.send_reliable_command(&cmd);
+        }
+        for cmd in bridge.drain_console_commands() {
+            res.console.exec_ui_command(&cmd);
+        }
+        self.cgame_vm = Some(bridge);
+        Ok(true)
+    }
+
+    /// Render the active frame via `vm/cgame.qvm` when enabled, flushing audio and commands.
+    pub(crate) fn render_world_cgame_vm<G: GlApi>(
+        &mut self,
+        now_ms: i32,
+        stereo_frame: StereoFrame,
+        res: &mut CgameVmResources<'_, G>,
+        audio: &mut ClientAudio,
+    ) -> Result<Option<CgameVmFrameStats>, VmError> {
+        if self.cgame_vm.is_none() {
+            return Ok(None);
+        }
+        let render_time_ms = self.ensure_server_time_for_frame(now_ms);
+        let Some(bridge) = self.cgame_vm.as_mut() else {
+            return Ok(None);
+        };
+        bridge.set_time_ms(now_ms);
+        bridge.sync_from_parser(&self.parser);
+        bridge.sync_user_cmds(&self.cmd_history, &self.cmd_history_nums);
+        let stats = bridge.draw_active_frame(res, render_time_ms, stereo_frame)?;
+        let _ = bridge.flush_sounds(audio, res.paks);
+        let selected_wp = bridge.selected_weapon();
+        let client_cmds = bridge.drain_client_commands();
+        let console_cmds = bridge.drain_console_commands();
+        if let Ok(wp_u8) = u8::try_from(selected_wp)
+            && wp_u8 > 0
+        {
+            self.selected_wp_id = wp_u8;
+        }
+        for cmd in client_cmds {
+            self.send_reliable_command(&cmd);
+        }
+        for cmd in console_cmds {
+            res.console.exec_ui_command(&cmd);
+        }
+        Ok(Some(stats))
+    }
+
+    /// Forward a console command to `vm/cgame.qvm` (`CG_CONSOLE_COMMAND`) if active and registered.
+    pub(crate) fn cgame_vm_console_command<G: GlApi>(
+        &mut self,
+        res: &mut CgameVmResources<'_, G>,
+        command_line: &str,
+    ) -> Result<bool, VmError> {
+        let Some(bridge) = self.cgame_vm.as_mut() else {
+            return Ok(false);
+        };
+        let first_tok = command_line.split_whitespace().next().unwrap_or("");
+        if first_tok.is_empty() || !bridge.handles_console_command(first_tok) {
+            return Ok(false);
+        }
+        let handled = bridge.console_command(res, command_line)?;
+        let client_cmds = bridge.drain_client_commands();
+        let console_cmds = bridge.drain_console_commands();
+        for cmd in client_cmds {
+            self.send_reliable_command(&cmd);
+        }
+        for cmd in console_cmds {
+            res.console.exec_ui_command(&cmd);
+        }
+        Ok(handled)
+    }
+
+    /// Shut down and drop any active `vm/cgame.qvm` bridge (`CG_SHUTDOWN`).
+    pub(crate) fn shutdown_cgame_vm<G: GlApi>(&mut self, res: &mut CgameVmResources<'_, G>) {
+        if let Some(mut bridge) = self.cgame_vm.take() {
+            let _ = bridge.shutdown(res);
+        }
     }
 
     /// Parse one raw server message bitstream payload, feed gamestate/snapshots/commands into
@@ -2114,6 +2232,7 @@ impl MpWorldClient {
         self.last_connected_probe_ms = None;
         self.last_reliable_tx_ms = None;
         self.reliable_dirty = false;
+        self.cgame_vm = None;
         if let Some(recorder) = self.demo_recorder.take() {
             let _ = recorder.stop();
         }

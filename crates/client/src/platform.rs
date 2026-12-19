@@ -79,6 +79,7 @@ use crate::avi_capture::{AviCaptureConfig, AviRecorder, DEFAULT_AVI_FRAME_RATE};
 use crate::bots::{
     AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
 };
+use crate::cgame_vm_bridge::CgameVmResources;
 use crate::cinematic::{
     CinematicPlayer, CinematicStatus, STARTUP_INTRO_CINEMATIC, STARTUP_LOGO_CINEMATIC,
     letterbox_4_3_rect, parse_cinematic_args, roq_audio_channel_count,
@@ -6829,6 +6830,17 @@ fn apply_extended_host_command(
         return;
     }
     let trimmed = raw_cmd.trim();
+    if let Some(mp) = sub.mp_client.as_mut().filter(|mp| mp.has_cgame_vm()) {
+        let mut vm_res = CgameVmResources {
+            renderer,
+            clip: map_world.collider.map(),
+            paks,
+            console,
+        };
+        if matches!(mp.cgame_vm_console_command(&mut vm_res, trimmed), Ok(true)) {
+            return;
+        }
+    }
     let (cmd, rest) = trimmed
         .split_once(char::is_whitespace)
         .map_or((trimmed, ""), |(c, r)| (c, r.trim()));
@@ -7290,6 +7302,25 @@ fn finalize_mp_gamestate_load(
                 now_i32,
             );
             apply_mp_gamestate_music(&gs.music, &map_world.entity_string, paks, audio, console);
+        }
+    }
+    let mut vm_res = CgameVmResources {
+        renderer,
+        clip: map_world.collider.map(),
+        paks,
+        console,
+    };
+    match mp.maybe_init_cgame_vm(&mut vm_res) {
+        Ok(true) => {
+            vm_res
+                .console
+                .print("cgame QVM bridge active (vm/cgame.qvm).\n");
+        }
+        Ok(false) => {}
+        Err(err) => {
+            vm_res.console.print(&format!(
+                "^3WARNING: vm/cgame.qvm failed to initialize ({err}); falling back to native cgame.\n"
+            ));
         }
     }
     Ok(())
@@ -9737,47 +9768,75 @@ pub(crate) fn run_window(
             } else if let Some(mp) = sub.mp_client.as_mut() {
                 if mp.is_ready_to_render_world() {
                     mp.set_screen_size(video.width, video.height);
-                    sync_mp_cgame_cvars(mp, &console);
-                    sync_mp_player_animations(mp, &paks);
-                    mp.cgame_mut()
-                        .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
-                    let (pmove_fixed, pmove_msec) = mp.pmove_params();
-                    let mut predictor =
-                        |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
-                            if let Some(cm) = clip {
-                                let mut tracemask = PLAYER_MASK;
-                                if ps.pm_type == PM_DEAD
-                                    || ps.persistant[PERS_TEAM] == TEAM_SPECTATOR
-                                {
-                                    tracemask &= !CONTENTS_BODY;
-                                }
-                                let mut pm = Pmove {
-                                    ps: *ps,
-                                    cmd: *cmd,
-                                    tracemask,
-                                    pmove_fixed,
-                                    pmove_msec,
-                                    ..Pmove::default()
-                                };
-                                pmove(&mut pm, &mut ClientPmoveHost { map: cm });
-                                *ps = pm.ps;
-                            }
+                    let mut rendered_by_qvm = false;
+                    if mp.has_cgame_vm() {
+                        let mut vm_res = CgameVmResources {
+                            renderer: &mut renderer,
+                            clip: map_world.collider.map(),
+                            paks: &paks,
+                            console: &mut console,
                         };
-                    let _ = mp.render_world_predicted(
-                        now_i32,
-                        map_world.collider.map(),
-                        &mut predictor,
-                        &mut renderer,
-                    );
-                    let local_model = console.cvar_string("model");
-                    let cgame = mp.cgame();
-                    let _ = play_cgame_effects(
-                        &cgame.last_effects,
-                        cgame,
-                        &local_model,
-                        &paks,
-                        &mut audio,
-                    );
+                        match mp.render_world_cgame_vm(
+                            now_i32,
+                            StereoFrame::Center,
+                            &mut vm_res,
+                            &mut audio,
+                        ) {
+                            Ok(Some(_)) => {
+                                rendered_by_qvm = true;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                mp.shutdown_cgame_vm(&mut vm_res);
+                                vm_res.console.print(&format!(
+                                    "^1vm/cgame.qvm trap ({err}); falling back to native cgame.\n"
+                                ));
+                            }
+                        }
+                    }
+                    if !rendered_by_qvm {
+                        sync_mp_cgame_cvars(mp, &console);
+                        sync_mp_player_animations(mp, &paks);
+                        mp.cgame_mut()
+                            .set_scoreboard_visibility(ScoreboardVisibility::Hidden);
+                        let (pmove_fixed, pmove_msec) = mp.pmove_params();
+                        let mut predictor =
+                            |ps: &mut PlayerState, cmd: &UserCmd, clip: Option<&ClipMap>| {
+                                if let Some(cm) = clip {
+                                    let mut tracemask = PLAYER_MASK;
+                                    if ps.pm_type == PM_DEAD
+                                        || ps.persistant[PERS_TEAM] == TEAM_SPECTATOR
+                                    {
+                                        tracemask &= !CONTENTS_BODY;
+                                    }
+                                    let mut pm = Pmove {
+                                        ps: *ps,
+                                        cmd: *cmd,
+                                        tracemask,
+                                        pmove_fixed,
+                                        pmove_msec,
+                                        ..Pmove::default()
+                                    };
+                                    pmove(&mut pm, &mut ClientPmoveHost { map: cm });
+                                    *ps = pm.ps;
+                                }
+                            };
+                        let _ = mp.render_world_predicted(
+                            now_i32,
+                            map_world.collider.map(),
+                            &mut predictor,
+                            &mut renderer,
+                        );
+                        let local_model = console.cvar_string("model");
+                        let cgame = mp.cgame();
+                        let _ = play_cgame_effects(
+                            &cgame.last_effects,
+                            cgame,
+                            &local_model,
+                            &paks,
+                            &mut audio,
+                        );
+                    }
                     sync_mp_player_state_to_session(mp, &mut session);
                     tick_mp_voip(mp, &mut sub.voip, &console, &mut audio);
                 }
@@ -10074,6 +10133,7 @@ pub(crate) fn run_window(
             && console.cvar_int("cg_draw2D") != 0
             && let Some(mp) = sub.mp_client.as_ref()
             && mp.is_ready_to_render_world()
+            && !mp.has_cgame_vm()
             && let Some((mut hud_snap, effective_time, local_model)) =
                 build_mp_hud_snapshot(mp, &console, fps, icon_mode, hud_scoreboard_state)
         {

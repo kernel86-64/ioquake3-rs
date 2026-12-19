@@ -343,6 +343,7 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     // --- Client, Input, Mouse, Network (cl_main.c, cl_input.c, sdl_input.c, net_ip.c) ---
     ("cl_protocol", "68", CVAR_ARCHIVE),
     ("cl_renderer", "opengl1", CVAR_ARCHIVE | CVAR_LATCH),
+    ("cl_vm_cgame", "0", CVAR_ARCHIVE),
     ("cl_noprint", "0", 0),
     ("cl_motd", "1", 0),
     ("cl_motdString", "", CVAR_ROM),
@@ -1577,6 +1578,11 @@ impl ConsoleState {
     #[must_use]
     pub const fn cvars(&self) -> &CvarSystem {
         &self.cvars
+    }
+
+    /// Mutable access to the underlying [`CvarSystem`] (used by `cgame.qvm` cvar registration).
+    pub const fn cvars_mut(&mut self) -> &mut CvarSystem {
+        &mut self.cvars
     }
 
     /// All cvar names as lossy UTF-8 strings.
