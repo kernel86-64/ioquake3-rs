@@ -12,6 +12,61 @@ pub const MAX_FLARES: usize = 128;
 /// Default flare distance-falloff coefficient (`FLARE_STDCOEFF` in `tr_local.h`).
 pub const FLARE_STD_COEFF: f32 = 150.0;
 
+/// Default lens flare size (`r_flareSize` default `40`).
+pub const DEFAULT_FLARE_SIZE: f32 = 40.0;
+
+/// Default lens flare fade rate in intensity-per-second (`r_flareFade` default `7`).
+pub const DEFAULT_FLARE_FADE: f32 = 7.0;
+
+/// Runtime lens-flare configuration mirroring `r_flares`, `r_flareSize`, `r_flareFade`,
+/// and `r_flareCoeff` (`tr_flares.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlareConfig {
+    pub enabled: bool,
+    pub size: f32,
+    pub fade: f32,
+    pub coeff: f32,
+}
+
+impl Default for FlareConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            size: DEFAULT_FLARE_SIZE,
+            fade: DEFAULT_FLARE_FADE,
+            coeff: FLARE_STD_COEFF,
+        }
+    }
+}
+
+impl FlareConfig {
+    /// Sanitize non-finite or out-of-range flare parameters to safe Quake III defaults.
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        let size = if self.size.is_finite() && self.size >= 0.0 {
+            self.size
+        } else {
+            DEFAULT_FLARE_SIZE
+        };
+        let fade = if self.fade.is_finite() && self.fade >= 0.0 {
+            self.fade
+        } else {
+            DEFAULT_FLARE_FADE
+        };
+        let coeff = if self.coeff.is_finite() && self.coeff > 0.0 {
+            self.coeff
+        } else {
+            FLARE_STD_COEFF
+        };
+        Self {
+            enabled: self.enabled,
+            size,
+            fade,
+            coeff,
+        }
+    }
+}
+
 /// Depth tolerance in world units allowing a flare embedded on a light fixture to remain visible.
 const FLARE_DEPTH_BIAS: f32 = 24.0;
 

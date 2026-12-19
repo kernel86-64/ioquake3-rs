@@ -11,14 +11,16 @@ use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::q_math::{dot_product, vector_length, vector_subtract};
 
 use crate::curve::{DEFAULT_LOD_CURVE_ERROR, lod_error_for_volume};
-use crate::effects::{VideoMapTexture, VideoMapUpdate};
-use crate::flares::{FlareManager, IqmModel};
+use crate::effects::{
+    DEFAULT_GAMMA, GammaTable, MAX_GAMMA, MIN_GAMMA, VideoMapTexture, VideoMapUpdate,
+};
+use crate::flares::{FlareConfig, FlareManager, IqmModel};
 use crate::frustum::{
     CullResult, ViewParms, cull_local_box, rotate_for_entity, rotate_for_viewer, setup_projection,
 };
 use crate::gl_state::{
-    DepthRangeMode, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GlApi, GlStateTracker, MipmapFilter,
-    PolygonOffsetMode, TextureWrapMode, WindingMode,
+    DepthRangeMode, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_MODELVIEW, GL_PROJECTION, GlApi,
+    GlStateTracker, MipmapFilter, MultisampleMode, PolygonOffsetMode, TextureWrapMode, WindingMode,
 };
 use crate::image_proc::{
     RgbaImageData, create_default_image, create_dlight_image, create_fog_image, create_white_image,
@@ -56,6 +58,7 @@ const MIN_ZFAR: f32 = 2048.0;
 const DEFAULT_NO_WORLD_ZFAR: f32 = 8192.0;
 const DEFAULT_MAP_OVERBRIGHT_BITS: u8 = 2;
 const DEFAULT_WINDOWED_OVERBRIGHT_BITS: u8 = 0;
+const DLIGHT_FLARE_ID_BASE: usize = 1 << 30;
 const Q3_IMAGE_EXTENSIONS: [&str; 4] = [".tga", ".jpg", ".png", ".jpeg"];
 
 /// Asset lookup abstraction used by [`Q3Renderer`] to load BSP maps, MD3/IQM models,
@@ -154,7 +157,16 @@ pub struct RenderFrameStats {
     pub triangles_drawn: usize,
     pub portals_rendered: usize,
     pub cmds_2d_drawn: usize,
+    pub flares_drawn: usize,
     pub sky_drawn: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingWorldFlare {
+    surface_id: usize,
+    origin: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -303,6 +315,7 @@ pub struct Q3Renderer<G: GlApi> {
     wave_tables: WaveTables,
     noise: NoiseTable,
     flares: FlareManager,
+    flare_config: FlareConfig,
     models: Vec<RegisteredModel>,
     model_by_name: HashMap<String, QHandle>,
     skins: Vec<Skin>,
@@ -318,6 +331,8 @@ pub struct Q3Renderer<G: GlApi> {
     draw_color_2d: [f32; 4],
     map_overbright_bits: u8,
     overbright_bits: u8,
+    software_gamma: f32,
+    software_gamma_table: GammaTable,
     picmip: u32,
     vertex_light: VertexLightMode,
     sky_mode: SkyRenderMode,
@@ -444,6 +459,7 @@ impl<G: GlApi> Q3Renderer<G> {
             wave_tables: WaveTables::new(),
             noise: NoiseTable::new(1001),
             flares: FlareManager::new(),
+            flare_config: FlareConfig::default(),
             models: Vec::new(),
             model_by_name: HashMap::new(),
             skins: Vec::new(),
@@ -459,6 +475,8 @@ impl<G: GlApi> Q3Renderer<G> {
             draw_color_2d: [1.0, 1.0, 1.0, 1.0],
             map_overbright_bits: DEFAULT_MAP_OVERBRIGHT_BITS,
             overbright_bits: DEFAULT_WINDOWED_OVERBRIGHT_BITS,
+            software_gamma: DEFAULT_GAMMA,
+            software_gamma_table: GammaTable::new(DEFAULT_GAMMA, 0),
             picmip: 0,
             vertex_light: VertexLightMode::Lightmap,
             sky_mode: SkyRenderMode::Normal,
@@ -526,8 +544,112 @@ impl<G: GlApi> Q3Renderer<G> {
     /// Configure BSP lightmap shift (`map_overbright_bits`) and multitexture combine scale
     /// (`overbright_bits`).
     pub const fn set_overbright(&mut self, map_overbright_bits: u8, overbright_bits: u8) {
-        self.map_overbright_bits = map_overbright_bits;
-        self.overbright_bits = overbright_bits;
+        self.map_overbright_bits = if map_overbright_bits > 3 {
+            3
+        } else {
+            map_overbright_bits
+        };
+        self.overbright_bits = if overbright_bits > 2 {
+            2
+        } else {
+            overbright_bits
+        };
+    }
+
+    /// Configure `r_overBrightBits` (clamped to `0..=2`).
+    ///
+    /// Applied both to multitexture `GL_RGB_SCALE` and to the effective BSP lightmap shift
+    /// (`map_overbright_bits.saturating_sub(overbright_bits)`) on map load, matching
+    /// `R_ColorShiftLightingBytes` in `tr_bsp.c`.
+    pub const fn set_overbright_bits(&mut self, bits: i32) {
+        self.overbright_bits = if bits <= 0 {
+            0
+        } else if bits >= 2 {
+            2
+        } else {
+            1
+        };
+    }
+
+    /// Current `r_overBrightBits` setting (`0..=2`).
+    #[must_use]
+    pub const fn overbright_bits(&self) -> u8 {
+        self.overbright_bits
+    }
+
+    /// Current `r_mapOverBrightBits` setting (`0..=3`).
+    #[must_use]
+    pub const fn map_overbright_bits(&self) -> u8 {
+        self.map_overbright_bits
+    }
+
+    /// Effective BSP lightmap shift (`r_mapOverBrightBits - r_overBrightBits`, saturated at `0`)
+    /// applied on map load (`R_ColorShiftLightingBytes` in `tr_bsp.c`).
+    #[must_use]
+    pub const fn effective_map_overbright_bits(&self) -> u8 {
+        self.map_overbright_bits
+            .saturating_sub(self.overbright_bits)
+    }
+
+    /// Configure software gamma fallback (`r_gamma`, clamped to `0.5..=3.0`).
+    ///
+    /// Used when hardware `SDL_SetWindowBrightness` fails (common on Wayland): updates the
+    /// 256-entry [`GammaTable`] LUT and applies a fullscreen fixed-function brightness/gamma
+    /// modulation pass in [`RefExport::end_frame`] whenever `gamma != 1.0`.
+    pub fn set_software_gamma(&mut self, gamma: f32) {
+        let clamped = if gamma.is_finite() {
+            gamma.clamp(MIN_GAMMA, MAX_GAMMA)
+        } else {
+            DEFAULT_GAMMA
+        };
+        self.software_gamma = clamped;
+        self.software_gamma_table = GammaTable::new(clamped, 0);
+    }
+
+    /// Current clamped software gamma value (`0.5..=3.0`, default `1.0`).
+    #[must_use]
+    pub const fn software_gamma(&self) -> f32 {
+        self.software_gamma
+    }
+
+    /// 256-entry RGB software gamma lookup table computed for [`Self::software_gamma`].
+    #[must_use]
+    pub const fn software_gamma_table(&self) -> &GammaTable {
+        &self.software_gamma_table
+    }
+
+    /// Apply the active software gamma lookup table in place to RGBA8 pixels when `gamma != 1.0`.
+    pub fn apply_software_gamma_rgba(&self, rgba: &mut [u8]) {
+        if (self.software_gamma - DEFAULT_GAMMA).abs() > 0.001 {
+            self.software_gamma_table.apply_rgba(rgba);
+        }
+    }
+
+    /// Configure live lens-flare corona rendering (`r_flares`, `r_flareSize`, `r_flareFade`,
+    /// `r_flareCoeff`).
+    pub fn set_flare_config(&mut self, config: FlareConfig) {
+        let sanitized = config.sanitized();
+        if !sanitized.enabled {
+            self.flares.clear();
+        }
+        self.flare_config = sanitized;
+    }
+
+    /// Current live lens-flare configuration.
+    #[must_use]
+    pub const fn flare_config(&self) -> FlareConfig {
+        self.flare_config
+    }
+
+    /// Enable or disable hardware MSAA (`GL_MULTISAMPLE`, `r_ext_multisample`).
+    pub fn set_multisample(&mut self, mode: MultisampleMode) {
+        self.gl.set_multisample(mode);
+    }
+
+    /// Whether hardware MSAA (`GL_MULTISAMPLE`) is enabled on this renderer.
+    #[must_use]
+    pub const fn is_multisample_enabled(&self) -> bool {
+        self.gl.is_multisample_enabled()
     }
 
     /// Configure texture detail reduction (`r_picmip`, clamped to `0..=16`).
@@ -709,10 +831,11 @@ impl<G: GlApi> Q3Renderer<G> {
             found
         };
 
+        let effective_map_overbright = self.effective_map_overbright_bits();
         let world = RenderWorld::load_with_images(
             bsp_bytes,
             &mut self.shaders,
-            self.map_overbright_bits,
+            effective_map_overbright,
             &image_exists,
         )?;
 
@@ -1200,6 +1323,10 @@ impl<G: GlApi> Q3Renderer<G> {
         let mut surf_dlight_bits: HashMap<(usize, usize), u32> = HashMap::new();
         let mut sky_shader: Option<QHandle> = None;
         let mut portal_plane: Option<([f32; 3], f32)> = None;
+        let mut pending_flares: Vec<PendingWorldFlare> = Vec::new();
+        let collect_flares = self.flare_config.enabled
+            && !view.is_portal
+            && (refdef.rdflags & RDF_NOWORLDMODEL) == 0;
 
         if (refdef.rdflags & RDF_NOWORLDMODEL) == 0
             && let Some(world) = &self.world
@@ -1207,6 +1334,22 @@ impl<G: GlApi> Q3Renderer<G> {
             let visible = world.collect_visible_surfaces(view, &refdef.areamask, &world_dlights);
             view_draw_surfs.reserve(visible.len());
             for vis in visible {
+                if collect_flares
+                    && let Some(WorldSurface::Flare {
+                        origin,
+                        normal,
+                        color,
+                        ..
+                    }) = world.surfaces().get(vis.surface_index)
+                {
+                    pending_flares.push(PendingWorldFlare {
+                        surface_id: vis.surface_index,
+                        origin: *origin,
+                        normal: *normal,
+                        color: *color,
+                    });
+                    continue;
+                }
                 self.push_world_visible_surf(
                     world,
                     vis,
@@ -1433,6 +1576,148 @@ impl<G: GlApi> Q3Renderer<G> {
         self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
         self.gl.set_depth_range(DepthRangeMode::Normal);
         self.gl.set_polygon_offset(PolygonOffsetMode::Disabled);
+
+        // Evaluate depth visibility and draw additive lens-flare coronas (`RB_RenderFlares`).
+        if collect_flares {
+            self.render_flares(&pending_flares, view, refdef.time);
+        }
+    }
+
+    fn render_flares(
+        &mut self,
+        world_flares: &[PendingWorldFlare],
+        view: &ViewParms,
+        view_time: i32,
+    ) {
+        for wf in world_flares {
+            self.flares.add_flare(
+                wf.surface_id,
+                wf.origin,
+                wf.color,
+                Some(wf.normal),
+                view,
+                self.frame_count,
+            );
+        }
+        for (dl_idx, light) in self.scene.lights.iter().enumerate().take(MAX_DLIGHTS) {
+            if light.radius <= 0.0 {
+                continue;
+            }
+            self.flares.add_flare(
+                DLIGHT_FLARE_ID_BASE.saturating_add(dl_idx),
+                light.origin,
+                light.color,
+                None,
+                view,
+                self.frame_count,
+            );
+        }
+
+        let samples: Vec<(usize, f32, f32, bool)> = self
+            .flares
+            .flares()
+            .iter()
+            .filter(|f| f.in_portal == view.is_portal)
+            .map(|f| {
+                (
+                    f.surface_id,
+                    f.window_x,
+                    f.window_y,
+                    f.added_frame == self.frame_count,
+                )
+            })
+            .collect();
+
+        let min_x = view.viewport_x;
+        let max_x = view
+            .viewport_x
+            .saturating_add(view.viewport_width.saturating_sub(1));
+        let min_y = view.viewport_y;
+        let max_y = view
+            .viewport_y
+            .saturating_add(view.viewport_height.saturating_sub(1));
+
+        for (surface_id, wx, wy, active_this_frame) in samples {
+            let depth = if active_this_frame {
+                let px = f32_to_i32_round(wx).clamp(min_x, max_x);
+                let py = f32_to_i32_round(wy).clamp(min_y, max_y);
+                self.gl.read_depth_pixel(px, py)
+            } else {
+                0.0
+            };
+            self.flares.update_flare_visibility(
+                surface_id,
+                depth,
+                view_time,
+                self.flare_config.fade,
+            );
+        }
+
+        let quads = self.flares.build_flare_quads(
+            self.flare_config.size,
+            self.flare_config.coeff,
+            i32_to_f32(view.viewport_height),
+        );
+        if quads.is_empty() {
+            return;
+        }
+
+        self.gl.set_flare_ortho([
+            view.viewport_x,
+            view.viewport_y,
+            view.viewport_width,
+            view.viewport_height,
+        ]);
+        let state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHTEST_DISABLE;
+        let indices = [0_u32, 1, 2, 0, 2, 3];
+        for quad in &quads {
+            let colors = [quad.color; 4];
+            self.gl.draw_single_stage(
+                state_bits,
+                CullType::TwoSided,
+                self.dlight_tex_id,
+                &quad.verts,
+                &quad.uv,
+                &colors,
+                &indices,
+            );
+            self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+            self.stats.triangles_drawn = self.stats.triangles_drawn.saturating_add(2);
+            self.stats.flares_drawn = self.stats.flares_drawn.saturating_add(1);
+        }
+
+        self.gl.gl_mut().matrix_mode(GL_PROJECTION);
+        self.gl.gl_mut().load_matrix_f(&view.projection_matrix);
+        self.gl.gl_mut().matrix_mode(GL_MODELVIEW);
+        self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
+    }
+
+    fn render_software_gamma_pass(&mut self) {
+        let Some((state_bits, channel)) = software_gamma_overlay_params(self.software_gamma) else {
+            return;
+        };
+        let width = self.gl_config.vid_width;
+        let height = self.gl_config.vid_height;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let w = i32_to_f32(width);
+        let h = i32_to_f32(height);
+        self.gl.set_2d_view(width, height);
+        let xyz = [[0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, h, 0.0], [0.0, h, 0.0]];
+        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let c = float_color_to_u8(channel);
+        let colors = [[c, c, c, 255]; 4];
+        let indices = [3_u32, 0, 2, 2, 0, 1];
+        self.gl.draw_single_stage(
+            state_bits,
+            CullType::TwoSided,
+            self.white_tex_id,
+            &xyz,
+            &uv,
+            &colors,
+            &indices,
+        );
     }
 
     fn push_world_visible_surf(
@@ -2425,6 +2710,7 @@ impl<G: GlApi> RefExport for Q3Renderer<G> {
 
     fn end_frame(&mut self) -> (i32, i32) {
         self.flush_2d();
+        self.render_software_gamma_pass();
         self.flares.prune_stale(self.frame_count);
         (self.frame_count, self.last_time_ms)
     }
@@ -2797,6 +3083,50 @@ fn compute_portal_clip_plane(
 )]
 fn i32_to_f32(value: i32) -> f32 {
     value as f32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "clamped finite window pixel coordinates rounded to i32 for depth readback"
+)]
+fn f32_to_i32_round(value: f32) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value
+        .round()
+        .clamp(i32_to_f32(i32::MIN / 2), i32_to_f32(i32::MAX / 2)) as i32
+}
+
+/// Compute fixed-function GL blend state and gray channel for fullscreen software gamma
+/// modulation when hardware `SDL_SetWindowBrightness` is unavailable (e.g. Wayland).
+///
+/// Returns `None` when `gamma` is effectively identity (`1.0`).
+/// - `gamma > 1.0`: `GL_DST_COLOR + GL_ONE` (`dst * (1 + c)`), boosting midtones by `2^(1 - 1/gamma)`.
+/// - `gamma < 1.0`: `GL_DST_COLOR + GL_ZERO` (`dst * c`), darkening midtones by `2^(1 - 1/gamma)`.
+fn software_gamma_overlay_params(gamma: f32) -> Option<(u32, f32)> {
+    if !gamma.is_finite() {
+        return None;
+    }
+    let clamped = gamma.clamp(MIN_GAMMA, MAX_GAMMA);
+    if (clamped - DEFAULT_GAMMA).abs() <= 0.001 {
+        return None;
+    }
+    let gain = 2.0_f32.powf(1.0 - 1.0 / clamped);
+    if clamped > DEFAULT_GAMMA {
+        let boost = (gain - 1.0).clamp(0.0, 1.0);
+        Some((
+            GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHTEST_DISABLE,
+            boost,
+        ))
+    } else {
+        let scale = gain.clamp(0.0, 1.0);
+        Some((
+            GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO | GLS_DEPTHTEST_DISABLE,
+            scale,
+        ))
+    }
 }
 
 #[expect(
@@ -3434,6 +3764,102 @@ mod tests {
         }
     }
 
+    fn build_synthetic_flare_and_lightmap_bsp(
+        flare_origin: [f32; 3],
+        flare_normal: [f32; 3],
+        flare_color: [f32; 3],
+        lightmap_rgb: [u8; 3],
+    ) -> Vec<u8> {
+        let mut lumps: [Vec<u8>; 17] = std::array::from_fn(|_| Vec::new());
+
+        // Lump 1: 1 shader (`textures/test/flare`, 72 bytes).
+        let mut shader = vec![0_u8; 72];
+        let name = b"textures/test/flare";
+        shader[..name.len()].copy_from_slice(name);
+        lumps[1] = shader;
+
+        // Lump 4: 1 leaf (48 bytes) covering [-512..512]^3 with 1 marksurface.
+        let mut leaf = Vec::with_capacity(48);
+        leaf.extend_from_slice(&0_i32.to_le_bytes()); // cluster
+        leaf.extend_from_slice(&0_i32.to_le_bytes()); // area
+        for &m in &[-512_i32, -512, -512, 512, 512, 512] {
+            leaf.extend_from_slice(&m.to_le_bytes());
+        }
+        leaf.extend_from_slice(&0_i32.to_le_bytes()); // first_leaf_surface
+        leaf.extend_from_slice(&1_i32.to_le_bytes()); // num_leaf_surfaces
+        leaf.extend_from_slice(&0_i32.to_le_bytes()); // first_leaf_brush
+        leaf.extend_from_slice(&0_i32.to_le_bytes()); // num_leaf_brushes
+        lumps[4] = leaf;
+
+        // Lump 5: 1 leafsurface pointing to surface 0.
+        lumps[5].extend_from_slice(&0_i32.to_le_bytes());
+
+        // Lump 7: 1 world model (40 bytes).
+        let mut model = Vec::with_capacity(40);
+        for &b in &[-512.0_f32, -512.0, -512.0, 512.0, 512.0, 512.0] {
+            model.extend_from_slice(&b.to_le_bytes());
+        }
+        model.extend_from_slice(&0_i32.to_le_bytes()); // first_surface
+        model.extend_from_slice(&1_i32.to_le_bytes()); // num_surfaces
+        model.extend_from_slice(&0_i32.to_le_bytes()); // first_brush
+        model.extend_from_slice(&0_i32.to_le_bytes()); // num_brushes
+        lumps[7] = model;
+
+        // Lump 13: 1 MST_FLARE surface (104 bytes).
+        let mut surf = vec![0_u8; 104];
+        surf[0..4].copy_from_slice(&0_i32.to_le_bytes()); // shader_num
+        surf[4..8].copy_from_slice(&(-1_i32).to_le_bytes()); // fog_num
+        surf[8..12].copy_from_slice(&4_i32.to_le_bytes()); // MST_FLARE
+        surf[28..32].copy_from_slice(&(-3_i32).to_le_bytes()); // LIGHTMAP_BY_VERTEX
+        for (i, &c) in flare_origin.iter().enumerate() {
+            surf[48 + i * 4..52 + i * 4].copy_from_slice(&c.to_le_bytes());
+        }
+        for (i, &c) in flare_color.iter().enumerate() {
+            surf[60 + i * 4..64 + i * 4].copy_from_slice(&c.to_le_bytes());
+        }
+        for (i, &c) in flare_normal.iter().enumerate() {
+            surf[84 + i * 4..88 + i * 4].copy_from_slice(&c.to_le_bytes());
+        }
+        lumps[13] = surf;
+
+        // Lump 14: 1 lightmap page (128 * 128 * 3 bytes).
+        let mut lm = Vec::with_capacity(128 * 128 * 3);
+        for _ in 0..(128 * 128) {
+            lm.extend_from_slice(&lightmap_rgb);
+        }
+        lumps[14] = lm;
+
+        let mut bsp = Vec::new();
+        bsp.extend_from_slice(b"IBSP");
+        bsp.extend_from_slice(&46_i32.to_le_bytes());
+        let mut offset = 8 + 17 * 8;
+        for lump in &lumps {
+            bsp.extend_from_slice(&i32::try_from(offset).unwrap_or(0).to_le_bytes());
+            bsp.extend_from_slice(&i32::try_from(lump.len()).unwrap_or(0).to_le_bytes());
+            offset += lump.len();
+        }
+        for lump in &lumps {
+            bsp.extend_from_slice(lump);
+        }
+        bsp
+    }
+
+    fn standard_world_refdef(time: i32, rdflags: i32) -> RefDef {
+        RefDef {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+            fov_x: 90.0,
+            fov_y: 90.0,
+            vieworg: [0.0, 0.0, 0.0],
+            viewaxis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            time,
+            rdflags,
+            ..RefDef::default()
+        }
+    }
+
     fn make_monitor_poly() -> [PolyVert; 4] {
         [
             PolyVert {
@@ -3578,5 +4004,238 @@ mod tests {
             "missing videoMap shader must bind default_tex_id cleanly"
         );
         assert_eq!(renderer.video_maps().active_count(), 0);
+    }
+
+    #[test]
+    fn flares_enabled_renders_additive_corona_quads_and_disabled_renders_none() {
+        use crate::gl_state::{GL_DEPTH_TEST, GL_ONE};
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let dlight_tex = renderer.dlight_tex_id();
+
+        // 1. Default `r_flares = 0` renders no flare quads for active dynamic lights.
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.add_light_to_scene([128.0, 0.0, 0.0], 200.0, [1.0, 0.8, 0.4]);
+        renderer.render_scene(&standard_world_refdef(1000, 0));
+        let _ = renderer.end_frame();
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 0);
+
+        // 2. `r_flares = 1` renders an additive corona quad using `dlight_tex_id`.
+        renderer.set_flare_config(FlareConfig {
+            enabled: true,
+            size: 40.0,
+            fade: 7.0,
+            coeff: 150.0,
+        });
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.add_light_to_scene([128.0, 0.0, 0.0], 200.0, [1.0, 0.8, 0.4]);
+        renderer.render_scene(&standard_world_refdef(1000, 0));
+        let _ = renderer.end_frame();
+
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 1);
+        let calls = renderer.gl_state().gl().calls();
+        assert!(calls.contains(&GlCall::BindTexture2d(dlight_tex)));
+        assert!(calls.contains(&GlCall::BlendFunc {
+            src: GL_ONE,
+            dst: GL_ONE,
+        }));
+        assert!(calls.contains(&GlCall::Disable(GL_DEPTH_TEST)));
+        assert!(calls.contains(&GlCall::ReadDepthPixel { x: 320, y: 240 }));
+
+        // 3. `RDF_NOWORLDMODEL` suppresses flare rendering even when `r_flares = 1`.
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.add_light_to_scene([128.0, 0.0, 0.0], 200.0, [1.0, 0.8, 0.4]);
+        renderer.render_scene(&standard_world_refdef(1200, RDF_NOWORLDMODEL));
+        let _ = renderer.end_frame();
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 0);
+
+        // 4. Turning `r_flares` back to 0 clears flares and renders none.
+        renderer.set_flare_config(FlareConfig::default());
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.add_light_to_scene([128.0, 0.0, 0.0], 200.0, [1.0, 0.8, 0.4]);
+        renderer.render_scene(&standard_world_refdef(1400, 0));
+        let _ = renderer.end_frame();
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 0);
+    }
+
+    #[test]
+    fn flares_render_for_bsp_world_flare_surfaces_and_respect_depth_occlusion() {
+        let bsp = build_synthetic_flare_and_lightmap_bsp(
+            [128.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.6, 0.2],
+            [40, 40, 40],
+        );
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        renderer
+            .load_world_bytes(&bsp)
+            .expect("synthetic BSP with flare surface must load");
+
+        // Disabled -> 0 flares.
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.render_scene(&standard_world_refdef(1000, 0));
+        let _ = renderer.end_frame();
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 0);
+
+        // Enabled -> BSP WorldSurface::Flare renders 1 corona quad.
+        renderer.set_flare_config(FlareConfig {
+            enabled: true,
+            size: 40.0,
+            fade: 7.0,
+            coeff: 150.0,
+        });
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.render_scene(&standard_world_refdef(1000, 0));
+        let _ = renderer.end_frame();
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 1);
+
+        // Depth buffer occluded (depth = 0.0 at near plane) -> fades out to 0 quads.
+        renderer
+            .gl_state_mut()
+            .gl_mut()
+            .set_depth_pixel_response(0.0);
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.render_scene(&standard_world_refdef(1500, 0));
+        let _ = renderer.end_frame();
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.clear_scene();
+        renderer.render_scene(&standard_world_refdef(2500, 0));
+        let _ = renderer.end_frame();
+        assert_eq!(renderer.last_frame_stats().flares_drawn, 0);
+    }
+
+    #[test]
+    fn overbright_bits_clamps_and_adjusts_map_overbright_on_bsp_load() {
+        let bsp = build_synthetic_flare_and_lightmap_bsp(
+            [128.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [40, 40, 40],
+        );
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+
+        renderer.set_overbright_bits(-4);
+        assert_eq!(renderer.overbright_bits(), 0);
+        assert_eq!(renderer.effective_map_overbright_bits(), 2);
+        renderer.load_world_bytes(&bsp).expect("load ob=0");
+        assert_eq!(renderer.world().expect("world").lightmaps()[0].rgba[0], 160);
+
+        renderer.set_overbright_bits(1);
+        assert_eq!(renderer.overbright_bits(), 1);
+        assert_eq!(renderer.effective_map_overbright_bits(), 1);
+        renderer.load_world_bytes(&bsp).expect("load ob=1");
+        assert_eq!(renderer.world().expect("world").lightmaps()[0].rgba[0], 80);
+
+        renderer.set_overbright_bits(9);
+        assert_eq!(renderer.overbright_bits(), 2);
+        assert_eq!(renderer.effective_map_overbright_bits(), 0);
+        renderer.load_world_bytes(&bsp).expect("load ob=2");
+        assert_eq!(renderer.world().expect("world").lightmaps()[0].rgba[0], 40);
+    }
+
+    #[test]
+    fn software_gamma_clamps_range_and_emits_fullscreen_modulation() {
+        use crate::gl_state::{GL_DST_COLOR, GL_ONE, GL_ZERO};
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+
+        // Clamping checks (`0.5..=3.0`, NaN -> `1.0`).
+        renderer.set_software_gamma(0.1);
+        assert!((renderer.software_gamma() - 0.5).abs() < 1e-6);
+        assert!(renderer.software_gamma_table().is_monotonic());
+        assert!(renderer.software_gamma_table().red[128] < 128);
+
+        renderer.set_software_gamma(5.0);
+        assert!((renderer.software_gamma() - 3.0).abs() < 1e-6);
+        assert!(renderer.software_gamma_table().is_monotonic());
+        assert!(renderer.software_gamma_table().red[128] > 128);
+
+        renderer.set_software_gamma(f32::NAN);
+        assert!((renderer.software_gamma() - 1.0).abs() < 1e-6);
+        assert!(renderer.software_gamma_table().is_identity());
+
+        // Identity gamma emits no fullscreen modulation pass.
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        let _ = renderer.end_frame();
+        assert!(
+            !renderer
+                .gl_state()
+                .gl()
+                .calls()
+                .iter()
+                .any(|c| matches!(c, GlCall::DrawArraysStage { .. }))
+        );
+
+        // Brightening gamma (> 1.0) emits `GL_DST_COLOR + GL_ONE` fullscreen quad.
+        renderer.set_software_gamma(2.0);
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        let _ = renderer.end_frame();
+        let bright_calls = renderer.gl_state().gl().calls();
+        assert!(bright_calls.contains(&GlCall::BlendFunc {
+            src: GL_DST_COLOR,
+            dst: GL_ONE,
+        }));
+        assert!(bright_calls.contains(&GlCall::BindTexture2d(renderer.white_tex_id())));
+
+        // Darkening gamma (< 1.0) emits `GL_DST_COLOR + GL_ZERO` fullscreen quad.
+        renderer.set_software_gamma(0.5);
+        renderer.begin_frame(StereoFrame::Center);
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        let _ = renderer.end_frame();
+        let dark_calls = renderer.gl_state().gl().calls();
+        assert!(dark_calls.contains(&GlCall::BlendFunc {
+            src: GL_DST_COLOR,
+            dst: GL_ZERO,
+        }));
+    }
+
+    #[test]
+    fn multisample_enables_gl_multisample_and_persists_across_begin_frame() {
+        use crate::gl_state::GL_MULTISAMPLE;
+
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        assert!(!renderer.is_multisample_enabled());
+
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.set_multisample(MultisampleMode::Enabled);
+        assert!(renderer.is_multisample_enabled());
+        assert!(
+            renderer
+                .gl_state()
+                .gl()
+                .calls()
+                .contains(&GlCall::Enable(GL_MULTISAMPLE))
+        );
+
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.begin_frame(StereoFrame::Center);
+        assert!(
+            renderer
+                .gl_state()
+                .gl()
+                .calls()
+                .contains(&GlCall::Enable(GL_MULTISAMPLE))
+        );
+
+        renderer.gl_state_mut().gl_mut().clear_calls();
+        renderer.set_multisample(MultisampleMode::Disabled);
+        assert!(!renderer.is_multisample_enabled());
+        assert!(
+            renderer
+                .gl_state()
+                .gl()
+                .calls()
+                .contains(&GlCall::Disable(GL_MULTISAMPLE))
+        );
     }
 }

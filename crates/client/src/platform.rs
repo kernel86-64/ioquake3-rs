@@ -58,13 +58,15 @@ use ioq3_qcommon::pak::{PakSet, default_q3_homepath, resolve_writable_gamedir};
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_vectors, angles_to_axis, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
+use ioq3_renderer::flares::{DEFAULT_FLARE_FADE, DEFAULT_FLARE_SIZE, FLARE_STD_COEFF, FlareConfig};
 use ioq3_renderer::gl_state::{
     GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl, clear_gl_proc_loader,
     is_valid_gl_proc_ptr, register_gl_proc_loader,
 };
 use ioq3_renderer::{
-    DynamicLightMode, FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef,
-    RefEntity, RefEntityType, RefExport, SkyRenderMode, StereoFrame, VertexLightMode,
+    DynamicLightMode, FullscreenMode, MultisampleMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL,
+    RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, SkyRenderMode, StereoFrame,
+    VertexLightMode,
 };
 use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
@@ -150,6 +152,9 @@ const SDL_GL_ALPHA_SIZE: c_int = 3;
 const SDL_GL_DEPTH_SIZE: c_int = 6;
 const SDL_GL_STENCIL_SIZE: c_int = 7;
 const SDL_GL_STEREO: c_int = 12;
+const SDL_GL_MULTISAMPLEBUFFERS: c_int = 13;
+const SDL_GL_MULTISAMPLESAMPLES: c_int = 14;
+const MAX_MULTISAMPLE_SAMPLES: i32 = 16;
 const SDL_QUIT: u32 = 0x100;
 const SDL_WINDOWEVENT: u32 = 0x200;
 const SDL_WINDOWEVENT_RESIZED: u8 = 5;
@@ -399,6 +404,7 @@ unsafe extern "C" {
     fn SDL_GL_DeleteContext(context: *mut c_void);
     fn SDL_GL_MakeCurrent(window: *mut c_void, context: *mut c_void) -> c_int;
     fn SDL_GL_SetSwapInterval(interval: c_int) -> c_int;
+    fn SDL_GL_SetAttribute(attr: c_int, value: c_int) -> c_int;
     fn SDL_GL_GetAttribute(attr: c_int, value: *mut c_int) -> c_int;
     fn SDL_GL_GetDrawableSize(window: *mut c_void, w: *mut c_int, h: *mut c_int);
     fn SDL_GL_SwapWindow(window: *mut c_void);
@@ -1124,6 +1130,93 @@ enum ScaledFrameStatus {
     FallbackToDrawable,
 }
 
+/// Clamp `r_ext_multisample` to `0..=16` (default `0`).
+const fn clamp_multisample_samples(raw: i32) -> i32 {
+    if raw <= 0 {
+        0
+    } else if raw > MAX_MULTISAMPLE_SAMPLES {
+        MAX_MULTISAMPLE_SAMPLES
+    } else {
+        raw
+    }
+}
+
+/// Requested SDL2 MSAA attribute pair (`SDL_GL_MULTISAMPLEBUFFERS`, `SDL_GL_MULTISAMPLESAMPLES`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MsaaRequest {
+    buffers: i32,
+    samples: i32,
+}
+
+impl MsaaRequest {
+    const fn from_samples(raw: i32) -> Self {
+        let samples = clamp_multisample_samples(raw);
+        if samples > 0 {
+            Self {
+                buffers: 1,
+                samples,
+            }
+        } else {
+            Self::disabled()
+        }
+    }
+
+    const fn disabled() -> Self {
+        Self {
+            buffers: 0,
+            samples: 0,
+        }
+    }
+}
+
+/// Attempt to create an SDL2 GL window/context with `requested_samples` MSAA, cleanly falling
+/// back to `0` samples if hardware multisample context creation fails.
+fn create_gl_window_with_msaa_fallback<T, E, F>(
+    requested_samples: i32,
+    mut try_create: F,
+) -> Result<(T, i32), E>
+where
+    F: FnMut(MsaaRequest) -> Result<T, E>,
+{
+    let req = MsaaRequest::from_samples(requested_samples);
+    match try_create(req) {
+        Ok(created) => Ok((created, req.samples)),
+        Err(first_err) => {
+            if req.samples > 0 {
+                try_create(MsaaRequest::disabled()).map(|created| (created, 0))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+/// Outcome of calling hardware `SDL_SetWindowBrightness`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HwGammaOutcome {
+    Applied,
+    Failed,
+}
+
+/// Clamp `r_gamma` to `[0.5, 3.0]` (default `1.0` when non-finite or non-positive).
+fn clamp_gamma(gamma: f32) -> f32 {
+    if gamma.is_finite() && gamma > 0.0 {
+        gamma.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+/// Choose the software gamma value to feed to [`Q3Renderer::set_software_gamma`]:
+/// returns `1.0` (identity) when hardware `SDL_SetWindowBrightness` succeeded, or
+/// the clamped gamma in `[0.5, 3.0]` when hardware brightness failed (e.g. Wayland).
+fn resolve_software_gamma_fallback(gamma: f32, hw_outcome: HwGammaOutcome) -> f32 {
+    match hw_outcome {
+        HwGammaOutcome::Applied => 1.0,
+        HwGammaOutcome::Failed => clamp_gamma(gamma),
+    }
+}
+
 /// Live SDL2 window & drawable state shared across `vid_restart`, resize events, and gamma sync.
 struct VideoHostState {
     window_ptr: *mut c_void,
@@ -1137,6 +1230,7 @@ struct VideoHostState {
     render_size_policy: RenderSizePolicy,
     scaled_fbo: ScaledFramebuffer,
     last_applied_gamma: f32,
+    hw_gamma_supported: bool,
     last_applied_swap_interval: Option<i32>,
     ui_cursor: UiCursorState,
 }
@@ -1168,12 +1262,19 @@ impl VideoHostState {
             .present_to_drawable(renderer, self.drawable_width, self.drawable_height);
     }
 
-    fn apply_gamma(&mut self, gamma: f32) {
-        let clamped = gamma.clamp(0.5, 3.0);
+    fn apply_gamma<G: GlApi>(&mut self, gamma: f32, renderer: &mut Q3Renderer<G>) {
+        let clamped = clamp_gamma(gamma);
         if !self.last_applied_gamma.is_finite() || (self.last_applied_gamma - clamped).abs() > 0.001
         {
             // SAFETY: window_ptr is a live SDL window; clamped is finite in [0.5, 3.0].
-            let _ = unsafe { SDL_SetWindowBrightness(self.window_ptr, clamped) };
+            let hw_outcome = if unsafe { SDL_SetWindowBrightness(self.window_ptr, clamped) } == 0 {
+                HwGammaOutcome::Applied
+            } else {
+                HwGammaOutcome::Failed
+            };
+            let sw_gamma = resolve_software_gamma_fallback(clamped, hw_outcome);
+            renderer.set_software_gamma(sw_gamma);
+            self.hw_gamma_supported = hw_outcome == HwGammaOutcome::Applied;
             self.last_applied_gamma = clamped;
         }
     }
@@ -2005,6 +2106,34 @@ fn tracer_config_from_console(console: &ConsoleState) -> TracerConfig {
     }
 }
 
+fn flare_config_from_console(console: &ConsoleState) -> FlareConfig {
+    let enabled = console.cvar_int("r_flares") != 0;
+    let size_raw = console.cvar_float("r_flareSize");
+    let size = if size_raw.is_finite() && size_raw >= 0.0 {
+        size_raw
+    } else {
+        DEFAULT_FLARE_SIZE
+    };
+    let fade_raw = console.cvar_float("r_flareFade");
+    let fade = if fade_raw.is_finite() && fade_raw >= 0.0 {
+        fade_raw
+    } else {
+        DEFAULT_FLARE_FADE
+    };
+    let coeff_raw = console.cvar_float("r_flareCoeff");
+    let coeff = if coeff_raw.is_finite() && coeff_raw > 0.0 {
+        coeff_raw
+    } else {
+        FLARE_STD_COEFF
+    };
+    FlareConfig {
+        enabled,
+        size,
+        fade,
+        coeff,
+    }
+}
+
 fn sync_live_cvars(
     console: &ConsoleState,
     renderer: &mut Q3Renderer<SystemGl>,
@@ -2056,8 +2185,9 @@ fn sync_live_cvars(
         console.cvar_int("r_vertexLight"),
     ));
     let map_ob = u8::try_from(console.cvar_int("r_mapOverBrightBits").clamp(0, 3)).unwrap_or(2);
-    let ob = u8::try_from(console.cvar_int("r_overBrightBits").clamp(0, 2)).unwrap_or(0);
-    renderer.set_overbright(map_ob, ob);
+    renderer.set_overbright(map_ob, 0);
+    renderer.set_overbright_bits(console.cvar_int("r_overBrightBits"));
+    renderer.set_flare_config(flare_config_from_console(console));
     let fastsky = if console.cvar_int("r_fastsky") != 0 {
         SkyRenderMode::Fast
     } else {
@@ -6023,7 +6153,7 @@ fn apply_vid_restart(
         console,
     );
     video.last_applied_gamma = f32::NAN;
-    video.apply_gamma(live.gamma);
+    video.apply_gamma(live.gamma, renderer);
     video.last_applied_swap_interval = None;
     video.apply_swap_interval(live.swap_interval);
 
@@ -7343,45 +7473,61 @@ pub(crate) fn run_window(
 
     let window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | initial_presentation.sdl_create_flags();
+    let requested_msaa = clamp_multisample_samples(console.cvar_int("r_ext_multisample"));
+    let display_refresh = console.cvar_int("r_displayRefresh");
 
-    // SAFETY: title is a valid CString and dimensions are valid ints.
-    let window_ptr = unsafe {
-        SDL_CreateWindow(
-            title.as_ptr(),
-            SDL_WINDOWPOS_CENTERED,
-            SDL_WINDOWPOS_CENTERED,
-            initial_w,
-            initial_h,
-            window_flags,
-        )
-    };
-    if window_ptr.is_null() {
-        return Err(sdl_error("SDL_CreateWindow"));
-    }
-    let _window = WindowGuard(window_ptr);
+    let ((window_guard, _context), active_msaa) =
+        create_gl_window_with_msaa_fallback(requested_msaa, |msaa| {
+            // SAFETY: SDL video is initialized; configuring MSAA buffers before SDL_CreateWindow.
+            let _ = unsafe { SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, msaa.buffers) };
+            // SAFETY: SDL video is initialized; configuring MSAA samples before SDL_CreateWindow.
+            let _ = unsafe { SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, msaa.samples) };
+            // SAFETY: title is a valid CString and dimensions are valid ints.
+            let win_ptr = unsafe {
+                SDL_CreateWindow(
+                    title.as_ptr(),
+                    SDL_WINDOWPOS_CENTERED,
+                    SDL_WINDOWPOS_CENTERED,
+                    initial_w,
+                    initial_h,
+                    window_flags,
+                )
+            };
+            if win_ptr.is_null() {
+                return Err(sdl_error("SDL_CreateWindow"));
+            }
+            let win_guard = WindowGuard(win_ptr);
 
-    if initial_presentation == WindowPresentation::ExclusiveFullscreen {
-        // SAFETY: window_ptr is a live SDL window.
-        let display_index = unsafe { SDL_GetWindowDisplayIndex(window_ptr) };
-        apply_exclusive_display_mode(
-            window_ptr,
-            display_index,
-            initial_w,
-            initial_h,
-            console.cvar_int("r_displayRefresh"),
-        );
-    }
+            if initial_presentation == WindowPresentation::ExclusiveFullscreen {
+                // SAFETY: win_ptr is a live SDL window.
+                let display_index = unsafe { SDL_GetWindowDisplayIndex(win_ptr) };
+                apply_exclusive_display_mode(
+                    win_ptr,
+                    display_index,
+                    initial_w,
+                    initial_h,
+                    display_refresh,
+                );
+            }
 
-    // SAFETY: window_ptr is a live SDL window.
-    let context_ptr = unsafe { SDL_GL_CreateContext(window_ptr) };
-    if context_ptr.is_null() {
-        return Err(sdl_error("SDL_GL_CreateContext"));
-    }
-    let _context = ContextGuard(context_ptr);
+            // SAFETY: win_ptr is a live SDL window.
+            let ctx_ptr = unsafe { SDL_GL_CreateContext(win_ptr) };
+            if ctx_ptr.is_null() {
+                return Err(sdl_error("SDL_GL_CreateContext"));
+            }
+            let ctx_guard = ContextGuard(ctx_ptr);
 
-    // SAFETY: both pointers are live SDL objects.
-    if unsafe { SDL_GL_MakeCurrent(window_ptr, context_ptr) } != 0 {
-        return Err(sdl_error("SDL_GL_MakeCurrent"));
+            // SAFETY: both pointers are live SDL objects.
+            if unsafe { SDL_GL_MakeCurrent(win_ptr, ctx_ptr) } != 0 {
+                return Err(sdl_error("SDL_GL_MakeCurrent"));
+            }
+            Ok((win_guard, ctx_guard))
+        })?;
+    let window_ptr = window_guard.0;
+    if requested_msaa > 0 && active_msaa == 0 {
+        console.print(&format!(
+            "^3MSAA ({requested_msaa}x) context creation failed; falling back to 0x\n"
+        ));
     }
     // Load OpenGL 1.2+ / ARB multitexture entry points via SDL_GL_GetProcAddress
     // (required on Windows where opengl32.dll only statically exports OpenGL 1.1).
@@ -7403,6 +7549,7 @@ pub(crate) fn run_window(
         render_size_policy: RenderSizePolicy::FollowDrawable,
         scaled_fbo: ScaledFramebuffer::probe(),
         last_applied_gamma: f32::NAN,
+        hw_gamma_supported: true,
         last_applied_swap_interval: None,
         ui_cursor: UiCursorState::centered(initial_w, initial_h),
     };
@@ -7430,9 +7577,17 @@ pub(crate) fn run_window(
     )
     .map_err(|e| PlatformError(format!("renderer init: {e}")))?;
     renderer.set_fullscreen(video.fullscreen);
+    let actual_msaa_buffers = sdl_gl_attribute(SDL_GL_MULTISAMPLEBUFFERS);
+    let actual_msaa_samples = sdl_gl_attribute(SDL_GL_MULTISAMPLESAMPLES);
+    let msaa_mode = if active_msaa > 0 && actual_msaa_buffers > 0 && actual_msaa_samples > 0 {
+        MultisampleMode::Enabled
+    } else {
+        MultisampleMode::Disabled
+    };
+    renderer.set_multisample(msaa_mode);
     let mut audio = ClientAudio::open(&paks);
     let initial_live = sync_live_cvars(&console, &mut renderer, &mut audio);
-    video.apply_gamma(initial_live.gamma);
+    video.apply_gamma(initial_live.gamma, &mut renderer);
     video.apply_swap_interval(initial_live.swap_interval);
 
     let initial_gametype = console.cvar_int("g_gametype");
@@ -7458,6 +7613,7 @@ pub(crate) fn run_window(
 
     let mut gl_config = query_gl_config(window_ptr, video.width, video.height);
     gl_config.is_fullscreen = video.fullscreen.is_fullscreen();
+    gl_config.device_supports_gamma = video.hw_gamma_supported;
     sub.gl_config = gl_config.clone();
 
     let mut ui_runtime = if config.ui_enabled {
@@ -7637,7 +7793,7 @@ pub(crate) fn run_window(
     }
 
     let startup_live = sync_live_cvars(&console, &mut renderer, &mut audio);
-    video.apply_gamma(startup_live.gamma);
+    video.apply_gamma(startup_live.gamma, &mut renderer);
     video.apply_swap_interval(startup_live.swap_interval);
     if let Some(runtime) = ui_runtime.as_mut() {
         if conn_state == ClientConnState::Active {
@@ -8315,7 +8471,7 @@ pub(crate) fn run_window(
             }
         }
         let live_cvars = sync_live_cvars(&console, &mut renderer, &mut audio);
-        video.apply_gamma(live_cvars.gamma);
+        video.apply_gamma(live_cvars.gamma, &mut renderer);
         video.apply_swap_interval(live_cvars.swap_interval);
         session
             .weapons
@@ -15317,5 +15473,124 @@ mod tests {
             "formatted status response must include server settings and player row: {}",
             status_polled[0]
         );
+    }
+
+    #[test]
+    fn msaa_clamping_and_context_fallback_to_zero() {
+        assert_eq!(clamp_multisample_samples(-8), 0);
+        assert_eq!(clamp_multisample_samples(0), 0);
+        assert_eq!(clamp_multisample_samples(4), 4);
+        assert_eq!(clamp_multisample_samples(16), 16);
+        assert_eq!(clamp_multisample_samples(32), 16);
+
+        assert_eq!(
+            MsaaRequest::from_samples(0),
+            MsaaRequest {
+                buffers: 0,
+                samples: 0,
+            }
+        );
+        assert_eq!(
+            MsaaRequest::from_samples(4),
+            MsaaRequest {
+                buffers: 1,
+                samples: 4,
+            }
+        );
+        assert_eq!(
+            MsaaRequest::from_samples(64),
+            MsaaRequest {
+                buffers: 1,
+                samples: 16,
+            }
+        );
+
+        // Succeeds on first attempt with 4x MSAA.
+        let mut attempts = Vec::new();
+        let (handle, active) =
+            create_gl_window_with_msaa_fallback(4, |req| -> Result<&'static str, &'static str> {
+                attempts.push(req);
+                Ok("ok")
+            })
+            .expect("4x MSAA succeeds");
+        assert_eq!(handle, "ok");
+        assert_eq!(active, 4);
+        assert_eq!(
+            attempts,
+            vec![MsaaRequest {
+                buffers: 1,
+                samples: 4,
+            }]
+        );
+
+        // Fails on 8x MSAA -> cleanly retries with (0, 0) and reports 0 active samples.
+        attempts.clear();
+        let (handle, active) =
+            create_gl_window_with_msaa_fallback(8, |req| -> Result<&'static str, &'static str> {
+                attempts.push(req);
+                if req.samples > 0 {
+                    Err("unsupported MSAA")
+                } else {
+                    Ok("fallback")
+                }
+            })
+            .expect("fallback to 0x succeeds");
+        assert_eq!(handle, "fallback");
+        assert_eq!(active, 0);
+        assert_eq!(
+            attempts,
+            vec![
+                MsaaRequest {
+                    buffers: 1,
+                    samples: 8,
+                },
+                MsaaRequest {
+                    buffers: 0,
+                    samples: 0,
+                },
+            ]
+        );
+
+        // When 0x fails immediately, does not retry and propagates error.
+        attempts.clear();
+        let res = create_gl_window_with_msaa_fallback(0, |req| -> Result<(), &'static str> {
+            attempts.push(req);
+            Err("no gl context")
+        });
+        assert_eq!(res, Err("no gl context"));
+        assert_eq!(attempts.len(), 1);
+    }
+
+    #[test]
+    fn software_gamma_fallback_and_flare_cvars_from_console() {
+        assert!((clamp_gamma(0.1) - 0.5).abs() < 1e-6);
+        assert!((clamp_gamma(4.5) - 3.0).abs() < 1e-6);
+        assert!((clamp_gamma(f32::NAN) - 1.0).abs() < 1e-6);
+        assert!((clamp_gamma(-2.0) - 1.0).abs() < 1e-6);
+        assert!((clamp_gamma(1.75) - 1.75).abs() < 1e-6);
+
+        // Hardware gamma succeeded -> software gamma stays identity (1.0).
+        assert!((resolve_software_gamma_fallback(2.2, HwGammaOutcome::Applied) - 1.0).abs() < 1e-6);
+        // Hardware gamma failed (Wayland) -> software gamma takes clamped target.
+        assert!((resolve_software_gamma_fallback(2.2, HwGammaOutcome::Failed) - 2.2).abs() < 1e-6);
+        assert!((resolve_software_gamma_fallback(9.0, HwGammaOutcome::Failed) - 3.0).abs() < 1e-6);
+        assert!((resolve_software_gamma_fallback(0.2, HwGammaOutcome::Failed) - 0.5).abs() < 1e-6);
+
+        let mut console = ConsoleState::new();
+        let default_flares = flare_config_from_console(&console);
+        assert!(!default_flares.enabled);
+        assert!((default_flares.size - DEFAULT_FLARE_SIZE).abs() < 1e-6);
+        assert!((default_flares.fade - DEFAULT_FLARE_FADE).abs() < 1e-6);
+        assert!((default_flares.coeff - FLARE_STD_COEFF).abs() < 1e-6);
+
+        console.set_cvar_external("r_flares", "1");
+        console.set_cvar_external("r_flareSize", "64");
+        console.set_cvar_external("r_flareFade", "12");
+        console.set_cvar_external("r_flareCoeff", "200");
+        let custom_flares = flare_config_from_console(&console);
+        assert!(custom_flares.enabled);
+        assert!((custom_flares.size - 64.0).abs() < 1e-6);
+        assert!((custom_flares.fade - 12.0).abs() < 1e-6);
+        assert!((custom_flares.coeff - 200.0).abs() < 1e-6);
     }
 }

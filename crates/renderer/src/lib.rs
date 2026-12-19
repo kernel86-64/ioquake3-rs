@@ -32,6 +32,8 @@ pub mod types;
 pub mod video_map_player;
 pub mod world;
 
+pub use flares::FlareConfig;
+pub use gl_state::MultisampleMode;
 pub use renderer::{
     AssetSource, DynamicLightMode, EmptyAssets, FullscreenMode, MemoryAssets, Q3Renderer,
     RenderFrameStats, SkyRenderMode, VertexLightMode,

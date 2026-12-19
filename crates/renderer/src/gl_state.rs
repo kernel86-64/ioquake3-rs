@@ -61,6 +61,7 @@ pub const GL_SCISSOR_TEST: u32 = 0x0c11;
 pub const GL_TEXTURE_2D: u32 = 0x0de1;
 pub const GL_CLIP_PLANE0: u32 = 0x3000;
 pub const GL_POLYGON_OFFSET_FILL: u32 = 0x8037;
+pub const GL_MULTISAMPLE: u32 = 0x809d;
 
 // Pixel storage modes
 pub const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
@@ -77,6 +78,7 @@ pub const GL_PROJECTION: u32 = 0x1701;
 pub const GL_TEXTURE: u32 = 0x1702;
 
 // Pixel formats
+pub const GL_DEPTH_COMPONENT: u32 = 0x1902;
 pub const GL_RGBA: u32 = 0x1908;
 pub const GL_RGBA8: u32 = 0x8058;
 
@@ -177,6 +179,22 @@ pub enum WindingMode {
     Mirrored,
 }
 
+/// Hardware MSAA toggle (`GL_MULTISAMPLE`, `r_ext_multisample`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum MultisampleMode {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl MultisampleMode {
+    /// Returns `true` when hardware multisampling is active.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// Polygon depth-offset mode for decal surfaces (`shader->polygonOffset`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PolygonOffsetMode {
@@ -234,6 +252,11 @@ pub trait GlApi {
         indices: &[u32],
     );
     fn read_pixels_rgba(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8>;
+    /// Read a single depth-buffer sample in `[0.0, 1.0]` at OpenGL window coordinates `(x, y)`
+    /// (`RB_TestFlare` in `tr_flares.c`).
+    fn read_depth_pixel(&mut self, _x: i32, _y: i32) -> f32 {
+        1.0
+    }
 }
 
 /// Function pointer type matching `SDL_GL_GetProcAddress` / `wglGetProcAddress`
@@ -1070,6 +1093,28 @@ impl GlApi for SystemGl {
         }
         buf
     }
+
+    fn read_depth_pixel(&mut self, x: i32, y: i32) -> f32 {
+        let mut depth = 1.0_f32;
+        // SAFETY: `depth` is a valid writable `f32` for a 1x1 `GL_DEPTH_COMPONENT`/`GL_FLOAT`
+        // `glReadPixels` query on the active OpenGL context.
+        unsafe {
+            glReadPixels(
+                x,
+                y,
+                1,
+                1,
+                GL_DEPTH_COMPONENT,
+                GL_FLOAT,
+                (&raw mut depth).cast::<c_void>(),
+            );
+        }
+        if depth.is_finite() {
+            depth.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Recorded OpenGL call produced by [`MockGl`] for headless state-machine tests.
@@ -1169,6 +1214,10 @@ pub enum GlCall {
         width: i32,
         height: i32,
     },
+    ReadDepthPixel {
+        x: i32,
+        y: i32,
+    },
 }
 
 /// Headless mock OpenGL implementation recording every [`GlApi`] call in order.
@@ -1177,6 +1226,7 @@ pub struct MockGl {
     calls: Vec<GlCall>,
     next_tex_id: u32,
     read_pixels_response: Vec<u8>,
+    depth_pixel_response: f32,
 }
 
 impl Default for MockGl {
@@ -1192,6 +1242,7 @@ impl MockGl {
             calls: Vec::new(),
             next_tex_id: 1,
             read_pixels_response: Vec::new(),
+            depth_pixel_response: 1.0,
         }
     }
 
@@ -1213,6 +1264,11 @@ impl MockGl {
     /// Configure the RGBA bytes returned by subsequent [`GlApi::read_pixels_rgba`] calls.
     pub fn set_read_pixels_response(&mut self, pixels: Vec<u8>) {
         self.read_pixels_response = pixels;
+    }
+
+    /// Configure the depth sample returned by subsequent [`GlApi::read_depth_pixel`] calls.
+    pub const fn set_depth_pixel_response(&mut self, depth: f32) {
+        self.depth_pixel_response = depth;
     }
 }
 
@@ -1400,6 +1456,15 @@ impl GlApi for MockGl {
         buf.resize(len, 0_u8);
         buf
     }
+
+    fn read_depth_pixel(&mut self, x: i32, y: i32) -> f32 {
+        self.calls.push(GlCall::ReadDepthPixel { x, y });
+        if self.depth_pixel_response.is_finite() {
+            self.depth_pixel_response.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Cached unit-0 2D texturing enable state so `draw_single_stage` avoids redundant enables.
@@ -1424,6 +1489,7 @@ pub struct GlStateTracker<G: GlApi> {
     unit0_tex_2d: Tex2dCache,
     tex_env_mode: [Option<i32>; 2],
     viewport_size: [i32; 2],
+    multisample_enabled: bool,
 }
 
 impl<G: GlApi> GlStateTracker<G> {
@@ -1444,6 +1510,7 @@ impl<G: GlApi> GlStateTracker<G> {
             unit0_tex_2d: Tex2dCache::Unknown,
             tex_env_mode: [None, None],
             viewport_size: [0, 0],
+            multisample_enabled: false,
         }
     }
 
@@ -1497,6 +1564,20 @@ impl<G: GlApi> GlStateTracker<G> {
         self.mirror_winding
     }
 
+    /// Whether hardware MSAA (`GL_MULTISAMPLE`) is enabled on this state tracker.
+    pub const fn is_multisample_enabled(&self) -> bool {
+        self.multisample_enabled
+    }
+
+    /// Enable or disable `GL_MULTISAMPLE` (`0x809D`) for hardware MSAA (`r_ext_multisample`).
+    pub fn set_multisample(&mut self, mode: MultisampleMode) {
+        self.multisample_enabled = mode.is_enabled();
+        match mode {
+            MultisampleMode::Enabled => self.gl.enable(GL_MULTISAMPLE),
+            MultisampleMode::Disabled => self.gl.disable(GL_MULTISAMPLE),
+        }
+    }
+
     /// Push Quake III's default OpenGL state to the backend (`GL_SetDefaultState`).
     pub fn set_default_state(&mut self) {
         self.gl.cull_face(GL_FRONT);
@@ -1529,6 +1610,9 @@ impl<G: GlApi> GlStateTracker<G> {
         self.gl.disable(GL_BLEND);
         self.gl.disable(GL_ALPHA_TEST);
         self.gl.depth_range(0.0, 1.0);
+        if self.multisample_enabled {
+            self.gl.enable(GL_MULTISAMPLE);
+        }
 
         self.current_state_bits = INITIAL_GL_STATE_BITS;
         self.current_cull = Some(CullType::TwoSided);
@@ -1856,6 +1940,23 @@ impl<G: GlApi> GlStateTracker<G> {
         self.gl.disable(GL_CLIP_PLANE0);
     }
 
+    /// Configure OpenGL bottom-up window-coordinate orthographic projection matching
+    /// `RB_RenderFlares` (`tr_flares.c`) so [`crate::flares::FlareQuad`] vertices align with
+    /// OpenGL viewport coordinates.
+    pub fn set_flare_ortho(&mut self, viewport: [i32; 4]) {
+        self.in_2d_mode = false;
+        let left = f64::from(viewport[0]);
+        let right = f64::from(viewport[0].saturating_add(viewport[2]));
+        let bottom = f64::from(viewport[1]);
+        let top = f64::from(viewport[1].saturating_add(viewport[3]));
+        self.gl.matrix_mode(GL_PROJECTION);
+        self.gl.load_identity();
+        self.gl.ortho(left, right, bottom, top, -99999.0, 99999.0);
+        self.gl.matrix_mode(GL_MODELVIEW);
+        self.gl.load_identity();
+        self.gl.disable(GL_CLIP_PLANE0);
+    }
+
     /// Draw a single-texture shader stage on texture unit 0.
     #[expect(
         clippy::too_many_arguments,
@@ -1990,6 +2091,11 @@ impl<G: GlApi> GlStateTracker<G> {
     /// Read back an RGBA8 rectangle from the framebuffer.
     pub fn read_pixels_rgba(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
         self.gl.read_pixels_rgba(x, y, width, height)
+    }
+
+    /// Read a single depth-buffer sample at OpenGL window coordinates `(x, y)` in `[0.0, 1.0]`.
+    pub fn read_depth_pixel(&mut self, x: i32, y: i32) -> f32 {
+        self.gl.read_depth_pixel(x, y)
     }
 
     fn select_texture_unit(&mut self, unit: usize) {
