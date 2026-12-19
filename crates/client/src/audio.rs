@@ -18,7 +18,7 @@ use ioq3_sound::dma::{
 };
 #[cfg(test)]
 use ioq3_sound::music::DEFAULT_MUSIC_VOLUME;
-use ioq3_sound::music::{MusicPhase, MusicTrackPlayer};
+use ioq3_sound::music::{ChannelLayout, MusicPhase, MusicTrackPlayer, RawSampleStream};
 use ioq3_sound::vorbis::{AudioDecodeError, DecodedPcm, decode_audio_bytes};
 #[cfg(test)]
 use ioq3_sound::wav::SoundError;
@@ -650,6 +650,7 @@ pub(crate) enum WeaponLoopActivity {
 pub(crate) struct ClientAudio {
     sound: SoundSystem,
     music: MusicTrackPlayer,
+    cinematic_raw: RawSampleStream,
     active_music_spec: Option<(String, String)>,
     effects: SoundEffects,
     device: Option<SdlAudioDevice>,
@@ -676,9 +677,11 @@ impl ClientAudio {
         sound.set_double_start_window_ms(DOUBLE_START_WINDOW_MS);
         let effects = SoundEffects::load_from_paks(&mut sound, paks);
 
+        let sample_rate = sound.sample_rate();
         Self {
             sound,
             music: MusicTrackPlayer::new(),
+            cinematic_raw: RawSampleStream::new(sample_rate),
             active_music_spec: None,
             effects,
             device,
@@ -703,9 +706,11 @@ impl ClientAudio {
             None => SoundEffects::default(),
         };
 
+        let sample_rate = sound.sample_rate();
         Self {
             sound,
             music: MusicTrackPlayer::new(),
+            cinematic_raw: RawSampleStream::new(sample_rate),
             active_music_spec: None,
             effects,
             device: None,
@@ -747,6 +752,7 @@ impl ClientAudio {
 
         self.sound = sound;
         self.music = MusicTrackPlayer::new();
+        self.cinematic_raw.clear();
         self.music.set_volume(prev_music_vol);
         self.active_music_spec = None;
         self.effects = effects;
@@ -1328,11 +1334,35 @@ impl ClientAudio {
         self.active_music_spec = None;
     }
 
+    /// Queue decoded `RoQ` cinematic PCM audio (`S_RawSamples`), resampling from `sample_rate`
+    /// (typically 22050 Hz) to the mixer output rate and scaling by master `s_volume`.
+    pub(crate) fn push_cinematic_audio(
+        &mut self,
+        samples: &[i16],
+        channels: usize,
+        sample_rate: u32,
+    ) -> usize {
+        let layout = if channels >= 2 {
+            ChannelLayout::Stereo
+        } else {
+            ChannelLayout::Mono
+        };
+        let vol = self.sound.volume().clamp(0.0, 2.0);
+        self.cinematic_raw
+            .push_i16(samples, sample_rate, layout, vol)
+    }
+
+    /// Clear any buffered cinematic audio samples (`S_RawSamples` flush).
+    pub(crate) fn clear_cinematic_audio(&mut self) {
+        self.cinematic_raw.clear();
+    }
+
     /// Stop all playing sounds (including background music) and clear any audio queued in SDL2
     /// (`S_Base_StopAllSounds` in `code/client/snd_dma.c`).
     pub(crate) fn stop_all(&mut self) {
         self.lightning_firing = false;
         self.music.stop();
+        self.cinematic_raw.clear();
         self.active_music_spec = None;
         self.sound.stop_all_sounds();
         if let Some(dev) = self.device.as_ref() {
@@ -1375,6 +1405,7 @@ impl ClientAudio {
 
         let mut mixed = self.sound.update(frames);
         self.music.mix_into_stereo_i16(&mut mixed, sample_rate);
+        let _ = self.cinematic_raw.mix_into_stereo_i16(&mut mixed);
         if let Some(dev) = self.device.as_ref() {
             self.pcm_bytes.clear();
             self.pcm_bytes.reserve(mixed.len().saturating_mul(2));

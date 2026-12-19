@@ -232,6 +232,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "stats",
     "status",
     "stopdemo",
+    "stopcinematic",
     "stopmusic",
     "stoprecord",
     "stopvideo",
@@ -2030,10 +2031,11 @@ impl ConsoleState {
             "kicknum" | "banuser" | "banclient" | "dumpuser" | "give" | "exec" | "writeconfig"
             | "sayto" | "vsay" | "vsay_team" | "vtell" | "vtaunt" | "callvote" | "vote"
             | "callteamvote" | "teamvote" | "team" | "teamtask" | "follow" | "demo" | "record"
-            | "cinematic" | "video" | "bind" | "unbind" | "globalservers" | "ping"
-            | "serverstatus" | "rcon" | "play" | "screenshot" | "screenshotjpeg" | "dir"
-            | "fdir" | "which" | "touchfile" | "weapon" | "setviewpos" | "cmd" | "tcmd"
-            | "tell_target" | "tell_attacker" | "testgun" | "testmodel" | "setenv" => {
+            | "cinematic" | "stopcinematic" | "ui_cinematics" | "video" | "bind" | "unbind"
+            | "globalservers" | "ping" | "serverstatus" | "rcon" | "play" | "screenshot"
+            | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile" | "weapon"
+            | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker" | "testgun"
+            | "testmodel" | "setenv" => {
                 self.push_host_command(name, &tokens[1..].join(" "));
                 true
             }

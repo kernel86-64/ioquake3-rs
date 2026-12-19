@@ -76,6 +76,10 @@ use crate::audio::{
 use crate::bots::{
     AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
 };
+use crate::cinematic::{
+    CinematicPlayer, CinematicStatus, STARTUP_INTRO_CINEMATIC, STARTUP_LOGO_CINEMATIC,
+    letterbox_4_3_rect, parse_cinematic_args, roq_audio_channel_count,
+};
 use crate::collision::{Collider, PLAYER_MASK};
 use crate::console::{
     ChatPromptAction, ChatPromptMode, ChatPromptState, ConsoleState, HostCommand,
@@ -1585,6 +1589,7 @@ struct ClientSubsystems {
     listen_server_mode: ListenServerMode,
     pak_downloader: PakDownloadManager,
     demo_player: Option<ClientDemoPlayer>,
+    active_cinematic: Option<CinematicPlayer>,
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
     chat_prompt: ChatPromptState,
@@ -1611,6 +1616,7 @@ impl ClientSubsystems {
             listen_server_mode: ListenServerMode::InteractiveLoopback,
             pak_downloader: PakDownloadManager::default(),
             demo_player: None,
+            active_cinematic: None,
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
             chat_prompt: ChatPromptState::new(),
@@ -1632,6 +1638,7 @@ impl ClientSubsystems {
         self.mp_target_display = None;
         self.listen_server = None;
         self.demo_player = None;
+        self.active_cinematic = None;
         self.chat_prompt.cancel();
     }
 
@@ -4734,6 +4741,149 @@ fn configured_master_servers(console: &ConsoleState) -> Vec<String> {
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "starts fullscreen `RoQ` cinematic playback across audio, renderer, UI VM, and console"
+)]
+fn start_cinematic_playback(
+    movie_name: &str,
+    mode: ioq3_cgame::cin::LoopMode,
+    paks: &PakSet,
+    renderer: &mut Q3Renderer<SystemGl>,
+    conn_state: &mut ClientConnState,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    now_i32: i32,
+) {
+    match CinematicPlayer::open(paks, movie_name, mode, now_i32) {
+        Ok(player) => {
+            sub.disconnect_all_and_sync(console);
+            *conn_state = ClientConnState::Disconnected;
+            audio.stop_all();
+            renderer.reset_cinematic_texture();
+            console.close();
+            if let Some(runtime) = ui_runtime.as_mut() {
+                let _ = runtime.set_active_menu(UIMENU_NONE);
+                discard_ui_sounds(runtime);
+                *ui_fullscreen = false;
+            }
+            console.print(&format!("Playing cinematic {}\n", player.name()));
+            sub.active_cinematic = Some(player);
+        }
+        Err(err) => {
+            console.print(&format!("^3cinematic {movie_name}: {err}\n"));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stops active RoQ cinematic and advances nextmap or restores UIMENU_MAIN"
+)]
+fn stop_cinematic_and_advance(
+    paks: &PakSet,
+    renderer: &mut Q3Renderer<SystemGl>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    now_i32: i32,
+) {
+    sub.active_cinematic = None;
+    audio.clear_cinematic_audio();
+    renderer.reset_cinematic_texture();
+
+    let next = console.cvar_string("nextmap");
+    let next_trimmed = next.trim();
+    if !next_trimmed.is_empty() {
+        console.set_cvar_external("nextmap", "");
+        console.exec_ui_command(next_trimmed);
+        return;
+    }
+
+    if let Some(runtime) = ui_runtime.as_mut() {
+        sync_console_cvars_to_host(console, &mut runtime.host);
+        let _ = runtime.set_active_menu(UIMENU_MAIN);
+        let _ = runtime.refresh(now_i32);
+        *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
+        drain_ui_music_commands(runtime, paks, audio, console);
+        drain_ui_host_to_console(&mut runtime.host, console);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches cinematic playback and UI cinematics commands across renderer, paks, UI VM, and audio"
+)]
+fn apply_cinematic_command(
+    lowered: &str,
+    rest: &str,
+    conn_state: &mut ClientConnState,
+    paks: &Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    now_i32: i32,
+) -> bool {
+    match lowered {
+        "cinematic" => {
+            let Some((movie_name, mode)) = parse_cinematic_args(rest) else {
+                console.print("usage: cinematic <filename.roq> [0|1|2]\n");
+                return true;
+            };
+            start_cinematic_playback(
+                &movie_name,
+                mode,
+                paks,
+                renderer,
+                conn_state,
+                sub,
+                ui_runtime,
+                ui_fullscreen,
+                console,
+                audio,
+                now_i32,
+            );
+            true
+        }
+        "stopcinematic" => {
+            if sub.active_cinematic.is_some() {
+                stop_cinematic_and_advance(
+                    paks,
+                    renderer,
+                    sub,
+                    ui_runtime,
+                    ui_fullscreen,
+                    console,
+                    audio,
+                    now_i32,
+                );
+            }
+            true
+        }
+        "ui_cinematics" => {
+            if let Some(runtime) = ui_runtime.as_mut() {
+                let idx_str = rest.split_whitespace().next().unwrap_or("0");
+                sync_console_cvars_to_host(console, &mut runtime.host);
+                let _ = runtime.console_command(now_i32, &["ui_cinematics", idx_str]);
+                *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
+                drain_ui_music_commands(runtime, paks, audio, console);
+                drain_ui_host_to_console(&mut runtime.host, console);
+                console.close();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "dispatches demo playback and LAN/master browser commands across renderer, paks, UI VM, and subsystems"
 )]
 fn apply_demo_or_browser_command(
@@ -4802,6 +4952,19 @@ fn apply_demo_or_browser_command(
             }
             true
         }
+        "cinematic" | "stopcinematic" | "ui_cinematics" => apply_cinematic_command(
+            lowered,
+            rest,
+            conn_state,
+            paks,
+            renderer,
+            sub,
+            ui_runtime,
+            ui_fullscreen,
+            console,
+            audio,
+            now_i32,
+        ),
         "localservers" => {
             console.print("Scanning for servers on the local network (ports 27960..27963)...\n");
             let state = active_browser_state(ui_runtime, &mut sub.fallback_browser_state);
@@ -7205,6 +7368,31 @@ pub(crate) fn run_window(
     if config.console_open {
         console.open();
     }
+    if ui_runtime.is_some()
+        && config.initial_connect.is_none()
+        && config.map_name.is_none()
+        && config.frames.is_none()
+        && config.console_cmd.is_none()
+        && !config.console_open
+    {
+        if console.cvar_int("com_introplayed") == 0 {
+            console.set_cvar_external("com_introplayed", "1");
+            console.set_cvar_external("nextmap", &format!("cinematic {STARTUP_INTRO_CINEMATIC}"));
+        }
+        start_cinematic_playback(
+            STARTUP_LOGO_CINEMATIC,
+            ioq3_cgame::cin::LoopMode::Once,
+            &paks,
+            &mut renderer,
+            &mut conn_state,
+            &mut sub,
+            &mut ui_runtime,
+            &mut ui_fullscreen,
+            &mut console,
+            &mut audio,
+            initial_now_i32,
+        );
+    }
     if let Some(addr) = config.initial_connect {
         console.exec_ui_command(&format!("connect {addr}"));
     }
@@ -7331,6 +7519,30 @@ pub(crate) fn run_window(
                         if console.is_open() {
                             sub.chat_prompt.cancel();
                         }
+                        swallow_text_input = true;
+                        continue;
+                    }
+                    if down
+                        && event.data_u8(13) == 0
+                        && !console.is_open()
+                        && sub.active_cinematic.is_some()
+                        && !(224..=231).contains(&scancode)
+                    {
+                        let skip_ms = i32::try_from(
+                            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                            unsafe { SDL_GetTicks() } & 0x7fff_ffff,
+                        )
+                        .unwrap_or(0);
+                        stop_cinematic_and_advance(
+                            &paks,
+                            &mut renderer,
+                            &mut sub,
+                            &mut ui_runtime,
+                            &mut ui_fullscreen,
+                            &mut console,
+                            &mut audio,
+                            skip_ms,
+                        );
                         swallow_text_input = true;
                         continue;
                     }
@@ -7554,6 +7766,24 @@ pub(crate) fn run_window(
                         continue;
                     }
                     let down = event.kind == SDL_MOUSEBUTTONDOWN;
+                    if down && !console.is_open() && sub.active_cinematic.is_some() {
+                        let skip_ms = i32::try_from(
+                            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+                            unsafe { SDL_GetTicks() } & 0x7fff_ffff,
+                        )
+                        .unwrap_or(0);
+                        stop_cinematic_and_advance(
+                            &paks,
+                            &mut renderer,
+                            &mut sub,
+                            &mut ui_runtime,
+                            &mut ui_fullscreen,
+                            &mut console,
+                            &mut audio,
+                            skip_ms,
+                        );
+                        continue;
+                    }
                     let ui_captured = ui_runtime
                         .as_ref()
                         .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
@@ -8443,6 +8673,29 @@ pub(crate) fn run_window(
             audio.reset_weapon_trigger_state();
         }
 
+        if let Some(cin) = sub.active_cinematic.as_mut() {
+            let cin_step = cin.step(now_i32);
+            for chunk in &cin_step.audio_chunks {
+                let _ = audio.push_cinematic_audio(
+                    &chunk.samples,
+                    roq_audio_channel_count(chunk.channels),
+                    chunk.sample_rate,
+                );
+            }
+            if cin_step.status == CinematicStatus::Finished {
+                stop_cinematic_and_advance(
+                    &paks,
+                    &mut renderer,
+                    &mut sub,
+                    &mut ui_runtime,
+                    &mut ui_fullscreen,
+                    &mut console,
+                    &mut audio,
+                    now_i32,
+                );
+            }
+        }
+
         let (listener_eye, view_angles, view_axis) = if let Some(mp) = sub.mp_client.as_ref()
             && let Some(refdef) = mp.cgame().last_refdef.as_ref()
         {
@@ -8461,22 +8714,26 @@ pub(crate) fn run_window(
 
         if frame.is_multiple_of(15) {
             let stats = renderer.last_frame_stats();
-            let title_text = match conn_state {
-                ClientConnState::Active => format!(
-                    "ioquake3-rs - {} - {:.0} fps - HP {} AP {} - {} surfs / {} tris",
-                    map_world.map_name,
-                    fps,
-                    session.pm.ps.stats[STAT_HEALTH],
-                    session.pm.ps.stats[STAT_ARMOR],
-                    stats.draw_surfs_rendered,
-                    stats.triangles_drawn
-                ),
-                ClientConnState::Connecting => {
-                    let target = sub.mp_target_display.as_deref().unwrap_or("server");
-                    format!("ioquake3-rs - Connecting to {target} - {fps:.0} fps")
-                }
-                ClientConnState::Disconnected => {
-                    format!("ioquake3-rs - Main Menu - {fps:.0} fps")
+            let title_text = if sub.active_cinematic.is_some() {
+                format!("ioquake3-rs - Cinematic - {fps:.0} fps")
+            } else {
+                match conn_state {
+                    ClientConnState::Active => format!(
+                        "ioquake3-rs - {} - {:.0} fps - HP {} AP {} - {} surfs / {} tris",
+                        map_world.map_name,
+                        fps,
+                        session.pm.ps.stats[STAT_HEALTH],
+                        session.pm.ps.stats[STAT_ARMOR],
+                        stats.draw_surfs_rendered,
+                        stats.triangles_drawn
+                    ),
+                    ClientConnState::Connecting => {
+                        let target = sub.mp_target_display.as_deref().unwrap_or("server");
+                        format!("ioquake3-rs - Connecting to {target} - {fps:.0} fps")
+                    }
+                    ClientConnState::Disconnected => {
+                        format!("ioquake3-rs - Main Menu - {fps:.0} fps")
+                    }
                 }
             };
             let title = CString::new(title_text).unwrap_or_default();
@@ -8531,8 +8788,9 @@ pub(crate) fn run_window(
         }
         renderer.begin_frame(StereoFrame::Center);
 
-        let should_render_world = conn_state
-            .should_render_world(UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen)));
+        let should_render_world = sub.active_cinematic.is_none()
+            && conn_state
+                .should_render_world(UiFullscreenState::from_vm_flag(i32::from(ui_fullscreen)));
         let mut external_world_rendered = false;
         if should_render_world {
             if let Some(demo) = sub.demo_player.as_mut() {
@@ -8988,7 +9246,17 @@ pub(crate) fn run_window(
             );
         }
 
-        if let Some(runtime) = ui_runtime.as_ref() {
+        if let Some(cin) = sub.active_cinematic.as_ref() {
+            let vw = int_to_f32(video.width);
+            let vh = int_to_f32(video.height);
+            renderer.set_color(Some([0.0, 0.0, 0.0, 1.0]));
+            renderer.draw_stretch_pic(0.0, 0.0, vw, vh, 0.0, 0.0, 1.0, 1.0, white_shader);
+            renderer.set_color(None);
+            if let (Some((cw, ch)), Some(rgba)) = (cin.dimensions(), cin.current_frame_rgba()) {
+                let rect = letterbox_4_3_rect(vw, vh);
+                let _ = renderer.draw_cinematic_frame(rect, cin.frame_tick(), cw, ch, rgba);
+            }
+        } else if let Some(runtime) = ui_runtime.as_ref() {
             ensure_ui_shaders(runtime, &mut renderer, &mut ui_shaders);
             draw_ui_layer(
                 runtime,
@@ -9018,16 +9286,20 @@ pub(crate) fn run_window(
             }
         }
 
-        let console_layer_mode = match conn_state {
-            ClientConnState::Disconnected if !ui_fullscreen && !ui_captures_input => {
-                ConsoleLayerMode::DisconnectedFullscreen
+        let console_layer_mode = if sub.active_cinematic.is_some() {
+            ConsoleLayerMode::OverlayOnly
+        } else {
+            match conn_state {
+                ClientConnState::Disconnected if !ui_fullscreen && !ui_captures_input => {
+                    ConsoleLayerMode::DisconnectedFullscreen
+                }
+                ClientConnState::Active if !ui_fullscreen && !ui_captures_input => {
+                    ConsoleLayerMode::ActiveGameplay
+                }
+                ClientConnState::Disconnected
+                | ClientConnState::Connecting
+                | ClientConnState::Active => ConsoleLayerMode::OverlayOnly,
             }
-            ClientConnState::Active if !ui_fullscreen && !ui_captures_input => {
-                ConsoleLayerMode::ActiveGameplay
-            }
-            ClientConnState::Disconnected
-            | ClientConnState::Connecting
-            | ClientConnState::Active => ConsoleLayerMode::OverlayOnly,
         };
         draw_console_layer(
             &mut renderer,

@@ -162,6 +162,13 @@ pub enum Draw2dCmd {
         t2: f32,
         shader: QHandle,
     },
+    StretchRawTex {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tex_id: u32,
+    },
 }
 
 /// Discrete polygon submitted via `RE_AddPolyToScene` (`srfPoly_t`).

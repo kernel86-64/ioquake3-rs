@@ -11,6 +11,7 @@ use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::q_math::{dot_product, vector_length, vector_subtract};
 
 use crate::curve::{DEFAULT_LOD_CURVE_ERROR, lod_error_for_volume};
+use crate::effects::{VideoMapTexture, VideoMapUpdate};
 use crate::flares::{FlareManager, IqmModel};
 use crate::frustum::{
     CullResult, ViewParms, cull_local_box, rotate_for_entity, rotate_for_viewer, setup_projection,
@@ -311,6 +312,7 @@ pub struct Q3Renderer<G: GlApi> {
     default_tex_id: u32,
     dlight_tex_id: u32,
     fog_tex_id: u32,
+    cinematic_tex: VideoMapTexture,
     draw_color_2d: [f32; 4],
     map_overbright_bits: u8,
     overbright_bits: u8,
@@ -448,6 +450,7 @@ impl<G: GlApi> Q3Renderer<G> {
             default_tex_id,
             dlight_tex_id,
             fog_tex_id,
+            cinematic_tex: VideoMapTexture::new("*cinematic"),
             draw_color_2d: [1.0, 1.0, 1.0, 1.0],
             map_overbright_bits: DEFAULT_MAP_OVERBRIGHT_BITS,
             overbright_bits: DEFAULT_WINDOWED_OVERBRIGHT_BITS,
@@ -815,6 +818,37 @@ impl<G: GlApi> Q3Renderer<G> {
         self.fog_tex_id
     }
 
+    /// Upload (when `frame_tick` advances) and queue a fullscreen/letterboxed 2D draw of a
+    /// raw RGBA8888 cinematic video frame (`RE_StretchRaw` / `CIN_DrawCinematic`).
+    pub fn draw_cinematic_frame(
+        &mut self,
+        rect: [f32; 4],
+        frame_tick: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let tex_id = match self.cinematic_tex.update_rgba_for_tick(
+            &mut self.gl,
+            frame_tick,
+            width,
+            height,
+            rgba,
+        ) {
+            VideoMapUpdate::Uploaded(id) | VideoMapUpdate::Cached(id) => id,
+            VideoMapUpdate::InvalidFrame => return false,
+        };
+        let [x, y, w, h] = rect;
+        self.scene
+            .push_2d(Draw2dCmd::StretchRawTex { x, y, w, h, tex_id });
+        true
+    }
+
+    /// Release the cached cinematic texture slot and reset its frame tick counter.
+    pub fn reset_cinematic_texture(&mut self) {
+        self.cinematic_tex.release(&mut self.gl);
+    }
+
     /// Flush any queued 2D commands immediately in painter's order.
     pub fn flush_2d(&mut self) {
         let cmds = self.scene.take_2d_cmds();
@@ -843,6 +877,15 @@ impl<G: GlApi> Q3Renderer<G> {
                     shader,
                 } => {
                     self.draw_stretch_pic_cmd(shader, [x, y, w, h], [s1, t1, s2, t2], shader_time);
+                    self.stats.cmds_2d_drawn = self.stats.cmds_2d_drawn.saturating_add(1);
+                }
+                Draw2dCmd::StretchRawTex { x, y, w, h, tex_id } => {
+                    self.gl.draw_stretch_pic_2d(
+                        tex_id,
+                        [1.0, 1.0, 1.0, 1.0],
+                        [x, y, w, h],
+                        [0.0, 0.0, 1.0, 1.0],
+                    );
                     self.stats.cmds_2d_drawn = self.stats.cmds_2d_drawn.saturating_add(1);
                 }
             }
