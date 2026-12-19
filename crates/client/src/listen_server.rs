@@ -326,6 +326,7 @@ impl ListenServer {
             console.cvar_int("timelimit"),
             console.cvar_int("capturelimit"),
         );
+        server.set_force_respawn_secs(console.cvar_int("g_forcerespawn"));
 
         let password = normalize_optional_secret(&console.cvar_string("g_password"));
         server.set_password(password);

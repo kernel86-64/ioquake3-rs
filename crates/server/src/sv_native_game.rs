@@ -18,7 +18,9 @@ use ioq3_game::bg_misc::{
     BG_NUM_ITEMS, TR_INTERPOLATE, TR_SINE, TR_STATIONARY, bg_itemlist, bg_player_touches_item,
     delta, item_index,
 };
-use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
+use ioq3_game::bg_pmove::{
+    BUTTON_ATTACK, BUTTON_USE_HOLDABLE, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove,
+};
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
     EF_NODRAW, ET_EVENTS, ET_ITEM, ET_MOVER, ET_PLAYER, ET_PORTAL, ET_TELEPORT_TRIGGER,
@@ -161,7 +163,11 @@ const TEMP_EVENT_SLOT_END: usize = 960;
 const PACKET_BACKUP_I32: i32 = 32;
 const RELIABLE_COMMAND_MASK: i32 = 63;
 const DEFAULT_NATIVE_SEED: i32 = 0x51a7_3c19;
-const RESPAWN_DELAY_MS: i32 = 1_000;
+/// Minimum death delay before manual respawn (`client->respawnTime = level.time + 1700`
+/// in `player_die`, `code/game/g_combat.c`).
+const MIN_RESPAWN_DELAY_MS: i32 = 1_700;
+/// Default `g_forcerespawn` auto-respawn timeout in seconds (`g_main.c`, `"20"`).
+const DEFAULT_FORCE_RESPAWN_SECS: i32 = 20;
 const HAZARD_TICK_MS: i32 = 500;
 const MIN_KNOCKBACK_TIME_MS: i32 = 50;
 const MAX_KNOCKBACK_TIME_MS: i32 = 200;
@@ -783,6 +789,18 @@ fn sweep_box_against_aabb(
 // Native Client State & NativeGameBackend
 // ============================================================================
 
+/// Tracks manual respawn button edge-latching while a player is dead (`PM_DEAD`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RespawnInputState {
+    /// Attack/Use was still held when killed; wait for release before accepting a fresh press.
+    HeldAtDeath,
+    /// Attack/Use has been released; a fresh press after `ready_at_ms` triggers respawn.
+    #[default]
+    WaitingForPress,
+    /// Player pressed Attack/Use after `ready_at_ms`; respawn immediately.
+    Requested,
+}
+
 #[derive(Clone, Debug)]
 struct NativeClient {
     slot: usize,
@@ -800,6 +818,7 @@ struct NativeClient {
     cached_event_parm: i32,
     enter_time_ms: i32,
     respawn_at_ms: Option<i32>,
+    respawn_input: RespawnInputState,
     last_kill_time_ms: Option<i32>,
     switch_team_time_ms: i32,
     next_hazard_damage_ms: i32,
@@ -857,6 +876,7 @@ pub struct NativeGameBackend {
     next_temp_event_slot: usize,
     level_time_ms: i32,
     level_start_time_ms: i32,
+    force_respawn_secs: i32,
     ended: Option<ExitReason>,
     prng_seed: i32,
     total_frags: u32,
@@ -969,6 +989,7 @@ impl NativeGameBackend {
             next_temp_event_slot: TEMP_EVENT_SLOT_START,
             level_time_ms: 0,
             level_start_time_ms: 0,
+            force_respawn_secs: DEFAULT_FORCE_RESPAWN_SECS,
             ended: None,
             prng_seed,
             total_frags: 0,
@@ -1232,6 +1253,7 @@ impl NativeGameBackend {
                 client.cached_event_parm = 0;
                 client.enter_time_ms = new_level_time_ms;
                 client.respawn_at_ms = None;
+                client.respawn_input = RespawnInputState::WaitingForPress;
                 client.carrying_flag = None;
                 client.prev_origin = spot.origin;
                 client.last_cmd = UserCmd {
@@ -1668,8 +1690,32 @@ impl NativeGameBackend {
             pmove(&mut pm, &mut host);
             client.ps = pm.ps;
             client.last_cmd = cmd;
+            if client.ps.pm_type == PM_DEAD
+                && let Some(ready_at) = client.respawn_at_ms
+            {
+                let pressed = (cmd.buttons & (BUTTON_ATTACK | BUTTON_USE_HOLDABLE)) != 0;
+                if !pressed {
+                    if client.respawn_input == RespawnInputState::HeldAtDeath {
+                        client.respawn_input = RespawnInputState::WaitingForPress;
+                    }
+                } else if client.respawn_input == RespawnInputState::WaitingForPress
+                    && self.level_time_ms >= ready_at
+                {
+                    client.respawn_input = RespawnInputState::Requested;
+                }
+            }
             (old_seq, client.ps, pm.watertype, pm.waterlevel)
         };
+
+        if self
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.respawn_input == RespawnInputState::Requested)
+        {
+            self.respawn_ready_players(effects);
+            return;
+        }
 
         // Process newly generated pmove events (`ClientEvents`) and water hazards.
         let fired_weapons = self.process_pmove_events_and_hazards(
@@ -2651,7 +2697,14 @@ impl NativeGameBackend {
                 victim.ps.e_flags |= EF_DEAD;
                 victim.deaths = victim.deaths.saturating_add(1);
                 victim.ps.persistant[PERS_KILLED] = victim.deaths;
-                victim.respawn_at_ms = Some(self.level_time_ms.saturating_add(RESPAWN_DELAY_MS));
+                victim.respawn_at_ms =
+                    Some(self.level_time_ms.saturating_add(MIN_RESPAWN_DELAY_MS));
+                victim.respawn_input =
+                    if (victim.last_cmd.buttons & (BUTTON_ATTACK | BUTTON_USE_HOLDABLE)) != 0 {
+                        RespawnInputState::HeldAtDeath
+                    } else {
+                        RespawnInputState::WaitingForPress
+                    };
                 if let Some(carried) = victim.carrying_flag.take() {
                     if let Some(pw) = carried.flag_powerup() {
                         victim.ps.powerups[pw] = 0;
@@ -2972,14 +3025,31 @@ impl NativeGameBackend {
         );
     }
 
+    /// Update `g_forcerespawn` timeout in seconds (`0` disables automatic respawn for humans).
+    pub const fn set_force_respawn_secs(&mut self, secs: i32) {
+        self.force_respawn_secs = if secs < 0 { 0 } else { secs };
+    }
+
     fn respawn_ready_players(&mut self, effects: &mut NativeGameSideEffects) {
+        let force_respawn_ms = self.force_respawn_secs.saturating_mul(1_000);
         let ready: Vec<(usize, Team, [f32; 3])> = self
             .slots
             .iter()
             .filter_map(Option::as_ref)
             .filter_map(|c| {
                 let ready_at = c.respawn_at_ms?;
-                (self.level_time_ms >= ready_at).then_some((c.slot, c.team, c.ps.origin))
+                if self.level_time_ms < ready_at {
+                    return None;
+                }
+                let should_respawn = match c.client_type {
+                    ClientType::Bot => true,
+                    ClientType::Human => {
+                        c.respawn_input == RespawnInputState::Requested
+                            || (force_respawn_ms > 0
+                                && self.level_time_ms >= ready_at.saturating_add(force_respawn_ms))
+                    }
+                };
+                should_respawn.then_some((c.slot, c.team, c.ps.origin))
             })
             .collect();
 
@@ -2998,6 +3068,7 @@ impl NativeGameBackend {
             if let Some(Some(client)) = self.slots.get_mut(slot) {
                 client.ps = new_ps;
                 client.respawn_at_ms = None;
+                client.respawn_input = RespawnInputState::WaitingForPress;
                 client.carrying_flag = None;
                 client.prev_origin = spot.origin;
                 client.stuck_ticks = 0;
@@ -3714,7 +3785,14 @@ impl NativeGameBackend {
                 client.frags = client.frags.saturating_sub(1);
                 client.ps.persistant[PERS_KILLED] = client.deaths;
                 client.ps.persistant[PERS_SCORE] = client.frags;
-                client.respawn_at_ms = Some(self.level_time_ms.saturating_add(RESPAWN_DELAY_MS));
+                client.respawn_at_ms =
+                    Some(self.level_time_ms.saturating_add(MIN_RESPAWN_DELAY_MS));
+                client.respawn_input =
+                    if (client.last_cmd.buttons & (BUTTON_ATTACK | BUTTON_USE_HOLDABLE)) != 0 {
+                        RespawnInputState::HeldAtDeath
+                    } else {
+                        RespawnInputState::WaitingForPress
+                    };
                 if let Some(carried) = client.carrying_flag.take() {
                     if let Some(pw) = carried.flag_powerup() {
                         client.ps.powerups[pw] = 0;
@@ -3861,6 +3939,7 @@ impl ServerGameBackend for NativeGameBackend {
             cached_event_parm: 0,
             enter_time_ms: self.level_time_ms,
             respawn_at_ms: None,
+            respawn_input: RespawnInputState::WaitingForPress,
             last_kill_time_ms: None,
             switch_team_time_ms: 0,
             next_hazard_damage_ms: 0,
@@ -4567,6 +4646,11 @@ impl NativeLocalServer {
         };
         self.seed_cvar("g_needpass", need_pass, CVAR_SERVERINFO);
         self.refresh_serverinfo_configstring();
+    }
+
+    /// Update `g_forcerespawn` timeout in seconds on the native game backend.
+    pub fn set_force_respawn_secs(&mut self, secs: i32) {
+        self.game.set_force_respawn_secs(secs);
     }
 
     /// Update live match limit cvars (`fraglimit`, `timelimit`, `capturelimit`) in `CS_SERVERINFO`.

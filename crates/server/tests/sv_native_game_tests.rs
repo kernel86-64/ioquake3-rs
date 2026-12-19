@@ -1053,12 +1053,43 @@ fn weapon_fire_consumes_ammo_and_damages_and_frags_opponent() {
         "events must include NativeGameEvent::Frag for killer 0 -> victim 1"
     );
 
-    // Advance past RESPAWN_DELAY_MS (1000 ms) -> target automatically respawns.
+    // Before MIN_RESPAWN_DELAY_MS (1700 ms), human stays PM_DEAD even if clicking attack.
     let _ = game.run_frame(frag_time + 1_100);
+    let _ = game.client_think(
+        1,
+        UserCmd {
+            server_time: frag_time + 1_100,
+            buttons: BUTTON_ATTACK,
+            ..UserCmd::default()
+        },
+    );
+    assert_eq!(
+        must_some(game.player_state(1), "dead target ps before 1.7s").pm_type,
+        PM_DEAD,
+        "dead human must stay PM_DEAD during 1.7s minimum death delay"
+    );
+
+    // After 1700 ms without pressing attack (and before g_forcerespawn 20s), human still stays PM_DEAD.
+    let _ = game.run_frame(frag_time + 1_800);
+    assert_eq!(
+        must_some(game.player_state(1), "dead target ps at 1.8s").pm_type,
+        PM_DEAD,
+        "dead human must not auto-respawn before g_forcerespawn (20s)"
+    );
+
+    // Pressing BUTTON_ATTACK after 1.7s respawns the player immediately to PM_NORMAL with 100 HP.
+    let _ = game.client_think(
+        1,
+        UserCmd {
+            server_time: frag_time + 1_800,
+            buttons: BUTTON_ATTACK,
+            ..UserCmd::default()
+        },
+    );
     let respawned = must_some(game.player_state(1), "respawned target ps");
     assert_eq!(
         respawned.pm_type, PM_NORMAL,
-        "dead player must respawn to PM_NORMAL after respawn delay"
+        "dead player must respawn to PM_NORMAL when pressing attack after 1.7s"
     );
     assert_eq!(
         respawned.stats[STAT_HEALTH], 100,
