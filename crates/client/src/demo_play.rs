@@ -31,6 +31,7 @@ use ioq3_cgame::cl_demo_rec::{
 use ioq3_cgame::cl_parse::{ClientMessageParser, ParseError, ParseOutcome};
 use ioq3_cgame::demo::{DemoError, DemoPacket, DemoReader};
 use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::entity_state::EntityState;
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
@@ -556,9 +557,30 @@ impl ClientDemoRecorder {
         auto_dir: Option<&Path>,
         prefix: Option<&str>,
     ) -> Result<Self, DemoPlayError> {
+        Self::start_with_protocol(output_path, auto_dir, prefix, DEFAULT_DEMO_PROTOCOL)
+    }
+
+    /// Start recording a new `.dm_<protocol>` demo file (`.dm_68` for protocol 68, `.dm_71`
+    /// for ioquake3 protocol 71).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DemoPlayError::Parse`] if the target path/prefix is empty or invalid, or
+    /// [`DemoPlayError::Io`] if directory creation, directory scanning, or file creation fails.
+    pub(crate) fn start_with_protocol(
+        output_path: &Path,
+        auto_dir: Option<&Path>,
+        prefix: Option<&str>,
+        protocol: i32,
+    ) -> Result<Self, DemoPlayError> {
+        let effective_protocol = if protocol == IOQ3_DEMO_PROTOCOL {
+            IOQ3_DEMO_PROTOCOL
+        } else {
+            DEFAULT_DEMO_PROTOCOL
+        };
         let resolved_path = match auto_dir {
-            Some(dir) => resolve_auto_demo_path(dir, prefix)?,
-            None => resolve_explicit_demo_path(output_path)?,
+            Some(dir) => resolve_auto_demo_path(dir, prefix, effective_protocol)?,
+            None => resolve_explicit_demo_path(output_path, effective_protocol)?,
         };
 
         if let Some(parent) = resolved_path.parent()
@@ -585,6 +607,50 @@ impl ClientDemoRecorder {
             writer: BufWriter::new(file),
             recorder,
         })
+    }
+
+    /// Encode and write an initial synthetic `SVC_GAMESTATE` packet from live client state
+    /// (`CL_Record_f`), leaving the write gate in [`DemoWriteGate::WaitingForNonDelta`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DemoPlayError::Parse`] if encoding fails or the message exceeds `MAX_DEMO_MSGLEN`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors CL_Record_f synthetic gamestate fields"
+    )]
+    pub(crate) fn record_synthetic_gamestate(
+        &mut self,
+        server_message_sequence: i32,
+        reliable_sequence: i32,
+        server_command_sequence: i32,
+        configstrings: &[(usize, &str)],
+        baselines: &[EntityState],
+        client_num: i32,
+        checksum_feed: i32,
+    ) -> Result<(), DemoPlayError> {
+        self.recorder
+            .set_server_command_sequence(server_command_sequence)?;
+        self.recorder.write_gamestate(
+            server_message_sequence,
+            reliable_sequence,
+            configstrings,
+            baselines,
+            client_num,
+            checksum_feed,
+        )?;
+        Ok(())
+    }
+
+    /// Unlock [`DemoWriteGate::WaitingForNonDelta`] once a non-delta snapshot has been parsed
+    /// (`clc.demowaiting = qfalse`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DemoPlayError::Parse`] if recording is not active.
+    pub(crate) fn notify_non_delta_snapshot(&mut self) -> Result<(), DemoPlayError> {
+        self.recorder.notify_non_delta_snapshot()?;
+        Ok(())
     }
 
     /// Record a framed `SVC_GAMESTATE` packet (`seq`, `payload`) and arm the
@@ -655,6 +721,18 @@ impl ClientDemoRecorder {
     #[must_use]
     pub(crate) const fn write_gate(&self) -> Option<DemoWriteGate> {
         self.recorder.write_gate()
+    }
+
+    /// Active demo filename (`demo0000.dm_68`), or `""` when idle.
+    #[must_use]
+    pub(crate) fn demo_name(&self) -> &str {
+        self.recorder.demo_name().unwrap_or("")
+    }
+
+    /// Serialized demo bytes currently buffered (excluding EOF trailer), for HUD display.
+    #[must_use]
+    pub(crate) fn bytes_written(&self) -> usize {
+        self.recorder.bytes_written()
     }
 }
 
@@ -727,6 +805,13 @@ fn load_demo_bytes(name: &str, paks: &PakSet) -> Result<(String, Vec<u8>), DemoP
             let bytes = fs::read(disk_path)?;
             return Ok((candidate.clone(), bytes));
         }
+        if let Some(basedir) = paks.basedir() {
+            let base_path = basedir.join(candidate);
+            if base_path.is_file() {
+                let bytes = fs::read(&base_path)?;
+                return Ok((candidate.clone(), bytes));
+            }
+        }
     }
 
     for candidate in &candidates {
@@ -770,7 +855,7 @@ fn load_optional_clip_map(map_path: &str, paks: &PakSet) -> Result<Option<ClipMa
     }
 }
 
-fn resolve_explicit_demo_path(output_path: &Path) -> Result<PathBuf, DemoPlayError> {
+fn resolve_explicit_demo_path(output_path: &Path, protocol: i32) -> Result<PathBuf, DemoPlayError> {
     if output_path.as_os_str().is_empty() {
         return Err(DemoPlayError::Parse("empty output demo path".to_owned()));
     }
@@ -778,11 +863,15 @@ fn resolve_explicit_demo_path(output_path: &Path) -> Result<PathBuf, DemoPlayErr
         return Ok(output_path.to_path_buf());
     }
     let mut with_ext = output_path.as_os_str().to_os_string();
-    with_ext.push(format!(".{DEMO_EXTENSION}{DEFAULT_DEMO_PROTOCOL}"));
+    with_ext.push(format!(".{DEMO_EXTENSION}{protocol}"));
     Ok(PathBuf::from(with_ext))
 }
 
-fn resolve_auto_demo_path(dir: &Path, prefix: Option<&str>) -> Result<PathBuf, DemoPlayError> {
+fn resolve_auto_demo_path(
+    dir: &Path,
+    prefix: Option<&str>,
+    protocol: i32,
+) -> Result<PathBuf, DemoPlayError> {
     fs::create_dir_all(dir)?;
 
     let mut existing_names = Vec::new();
@@ -797,11 +886,11 @@ fn resolve_auto_demo_path(dir: &Path, prefix: Option<&str>) -> Result<PathBuf, D
     let filename = match trimmed_prefix {
         None | Some("demo") => {
             let refs: Vec<&str> = existing_names.iter().map(String::as_str).collect();
-            DemoRecorder::start_auto_name(&refs, DEFAULT_DEMO_PROTOCOL)
+            DemoRecorder::start_auto_name(&refs, protocol)
         }
         Some(custom_prefix) => {
             validate_custom_prefix(custom_prefix)?;
-            pick_prefixed_auto_name(&existing_names, custom_prefix, DEFAULT_DEMO_PROTOCOL)
+            pick_prefixed_auto_name(&existing_names, custom_prefix, protocol)
         }
     };
 

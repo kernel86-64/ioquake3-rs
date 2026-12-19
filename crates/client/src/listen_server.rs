@@ -2967,4 +2967,142 @@ mod tests {
             "1000 FPS bhop on pmove_fixed=0 internet server must accelerate > 650 u/s (jumps={jumps}, max_speed={max_speed:.1})"
         );
     }
+
+    fn assert_recorded_demo_plays_back(demo_path: &std::path::Path, expected_map: &str) {
+        use ioq3_cgame::cg_runtime::CgRuntimeConfig;
+        use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
+        use ioq3_renderer::Q3Renderer;
+        use ioq3_renderer::gl_state::MockGl;
+
+        use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
+
+        let paks = PakSet::open(std::path::Path::new(DEFAULT_BASEDIR)).expect("open PakSet");
+        let mut play_renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let path_str = demo_path.to_string_lossy().into_owned();
+        let mut player = ClientDemoPlayer::open_from_paks_or_disk(
+            &path_str,
+            DemoMode::RealTime,
+            &paks,
+            CgRuntimeConfig::default(),
+            &mut play_renderer,
+        )
+        .expect("open recorded demo via ClientDemoPlayer");
+        assert_eq!(player.map_name(), expected_map);
+
+        let mut rendered_frames = 0_usize;
+        let mut saw_eof = false;
+        for _ in 0..200 {
+            match player.step_and_render(16, &mut play_renderer) {
+                DemoStepOutcome::Playing { .. } => rendered_frames += 1,
+                DemoStepOutcome::Finished { .. } => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            rendered_frames >= 5 && saw_eof,
+            "recorded demo must play back smoothly to EOF (rendered={rendered_frames}, eof={saw_eof})"
+        );
+    }
+
+    #[test]
+    fn live_mp_demo_record_and_playback_round_trip() {
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ioq3_qcommon::cm_load::ClipMap::load(&bsp).expect("parse clipmap");
+        let (mut server, mut mp, mut renderer, mut sim_ms) =
+            connect_high_fps_test_pair(&bsp, "demo_rec_arena");
+
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ioq3_live_demo_rec_{}_{}",
+            std::process::id(),
+            unique_id
+        ));
+        let demos_dir = temp_dir.join("demos");
+
+        // 1. Start auto-named recording (`demo0000.dm_68`).
+        let recorded_path = mp
+            .start_demo_recording(&demos_dir, None)
+            .expect("start_demo_recording");
+        assert!(
+            recorded_path.ends_with("demo0000.dm_68"),
+            "auto-named protocol 68 demo must be demo0000.dm_68 (got {})",
+            recorded_path.display()
+        );
+        let initial_bytes = mp
+            .demo_recording_status()
+            .expect("recording status active")
+            .1;
+        assert!(
+            initial_bytes > 0,
+            "synthetic gamestate must be buffered immediately"
+        );
+
+        // 2. Drive ~800ms of live gameplay (run forward + jump) so server replies with
+        //    the requested non-delta keyframe + delta snapshots.
+        let start_ms = sim_ms;
+        while sim_ms - start_ms < 800 {
+            sim_ms += 8;
+            let elapsed = sim_ms - start_ms;
+            let _ = server.poll_and_step(sim_ms, 8).expect("sv step");
+            let _ = mp.poll_incoming(sim_ms);
+            let cmd = UserCmd {
+                forward_move: 127,
+                up_move: if (200..280).contains(&elapsed) {
+                    127
+                } else {
+                    0
+                },
+                ..UserCmd::default()
+            };
+            let _ = mp.push_local_usercmd(cmd, sim_ms);
+            mp.flush_outgoing_packet(sim_ms);
+            let _ = server.poll_and_step(sim_ms, 0).expect("sv0");
+            let (pf, pm) = mp.pmove_params();
+            let mut predictor =
+                |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                 c: &UserCmd,
+                 clip: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                    run_pmove_step(ps, c, clip, pf, pm);
+                };
+            let _ = mp.render_world_predicted(sim_ms, &clip_map, &mut predictor, &mut renderer);
+        }
+
+        let (active_name, active_bytes) = mp
+            .demo_recording_status()
+            .expect("recording status still active");
+        assert_eq!(active_name, "demo0000.dm_68");
+        assert!(
+            active_bytes > initial_bytes,
+            "live snapshots must stream into demo buffer ({active_bytes} > {initial_bytes})"
+        );
+
+        // 3. Finalize recording and verify on-disk file has valid (-1, -1) EOF trailer.
+        let (final_path, packets_written) = mp
+            .stop_demo_recording()
+            .expect("stop_demo_recording")
+            .expect("active recording stopped");
+        assert_eq!(final_path, recorded_path);
+        assert!(
+            packets_written >= 10,
+            "must record synthetic gamestate + >= 9 live server snapshots (got {packets_written})"
+        );
+        assert!(mp.demo_recording_status().is_none());
+        mp.disconnect();
+
+        let disk_bytes = std::fs::read(&final_path).expect("read recorded .dm_68");
+        assert!(disk_bytes.len() > 16);
+        assert_eq!(
+            &disk_bytes[disk_bytes.len() - 8..],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            "recorded .dm_68 must end with authentic Q3 (-1, -1) EOF trailer"
+        );
+
+        // 4. Play the recorded `.dm_68` file back through `ClientDemoPlayer`.
+        assert_recorded_demo_plays_back(&final_path, "demo_rec_arena");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

@@ -15,8 +15,10 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use ioq3_cgame::cg_draw::HudToggle;
+use ioq3_cgame::cg_public::MAX_CONFIGSTRINGS;
 use ioq3_cgame::cg_runtime::{
     BulletTracerConfig, CgFrameReport, CgRuntime, CgRuntimeConfig, ItemRenderMode, MarksMode,
     PredictionMode,
@@ -25,15 +27,18 @@ use ioq3_cgame::cg_snapshot::{
     CS_MUSIC, CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command,
 };
 use ioq3_cgame::cg_view::{CameraMode, DEFAULT_FOV, PmovePredictor};
+use ioq3_cgame::cl_demo_rec::DemoWriteGate;
 use ioq3_cgame::cl_input::{MAX_PACKET_USERCMDS, PITCH, YAW, angle_to_short};
-use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS};
+use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS, ParseOutcome};
 use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::entity_state::EntityState;
 use ioq3_qcommon::msg::{MAX_STRING_CHARS, UserCmd};
 use ioq3_qcommon::paks_download::DownloadBlock;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::RefExport;
 
+use crate::demo_play::{ClientDemoRecorder, DemoPlayError};
 use crate::net_client::{MoveDeltaMode, NetServerEvent, NetSessionState, UdpClientSession};
 
 /// `STAT_HEALTH` index inside `PlayerState::stats`.
@@ -424,6 +429,7 @@ pub(crate) struct MpWorldClient {
     reliable_dirty: bool,
     pending_gamestate: Option<MpGamestateReady>,
     pending_download_blocks: Vec<DownloadBlock>,
+    demo_recorder: Option<ClientDemoRecorder>,
 }
 
 impl MpWorldClient {
@@ -483,6 +489,7 @@ impl MpWorldClient {
             reliable_dirty: false,
             pending_gamestate: None,
             pending_download_blocks: Vec::new(),
+            demo_recorder: None,
         }
     }
 
@@ -1156,11 +1163,115 @@ impl MpWorldClient {
     }
 
     /// Disconnect from the server (transmitting a `"disconnect"` burst when connected),
-    /// shut down the cgame runtime, and clear pending multiplayer state.
+    /// finalize any active `.dm_68`/`.dm_71` demo recording, shut down the cgame runtime,
+    /// and clear pending multiplayer state.
     pub(crate) fn disconnect(&mut self) {
+        if let Some(recorder) = self.demo_recorder.take() {
+            let _ = recorder.stop();
+        }
         self.session.disconnect();
         self.clear_session_runtime_state();
         self.cgame.shutdown();
+    }
+
+    /// Start live `.dm_68`/`.dm_71` demo recording into `demos_dir` (`CL_Record_f`).
+    ///
+    /// Synthesizes an initial `SVC_GAMESTATE` packet from live configstrings and entity
+    /// baselines, arms `DemoWriteGate::WaitingForNonDelta`, and immediately requests an
+    /// uncompressed snapshot (`CLC_MOVENODELTA`) from the server so playback starts cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DemoPlayError::Parse`] if already recording, not in an active level, or
+    /// `requested_name` is invalid, or [`DemoPlayError::Io`] on filesystem failure.
+    pub(crate) fn start_demo_recording(
+        &mut self,
+        demos_dir: &Path,
+        requested_name: Option<&str>,
+    ) -> Result<PathBuf, DemoPlayError> {
+        if self.demo_recorder.is_some() {
+            return Err(DemoPlayError::Parse("Already recording a demo.".to_owned()));
+        }
+        if self.session.state() != NetSessionState::Active || !self.is_ready_to_render_world() {
+            return Err(DemoPlayError::Parse(
+                "You must be in a level to record.".to_owned(),
+            ));
+        }
+
+        let protocol = self.session.protocol();
+        let trimmed = requested_name.map(str::trim).filter(|s| !s.is_empty());
+        let mut recorder = match trimmed {
+            None => {
+                ClientDemoRecorder::start_with_protocol(demos_dir, Some(demos_dir), None, protocol)?
+            }
+            Some(raw_name) => {
+                if raw_name.contains("..")
+                    || raw_name.contains('/')
+                    || raw_name.contains('\\')
+                    || raw_name.contains('\0')
+                {
+                    return Err(DemoPlayError::Parse(format!(
+                        "invalid demo name: {raw_name:?}"
+                    )));
+                }
+                let target = demos_dir.join(raw_name);
+                ClientDemoRecorder::start_with_protocol(&target, None, None, protocol)?
+            }
+        };
+
+        let configstrings: Vec<(usize, &str)> = (0..MAX_CONFIGSTRINGS)
+            .filter_map(|index| {
+                let value = self.cgame.configstrings.get(index)?;
+                (!value.is_empty()).then_some((index, value))
+            })
+            .collect();
+        let baselines: Vec<EntityState> = self
+            .parser
+            .entity_baselines
+            .iter()
+            .copied()
+            .filter(|ent| ent.number != 0)
+            .collect();
+
+        recorder.record_synthetic_gamestate(
+            self.session.incoming_sequence(),
+            self.reliable_sequence,
+            self.parser.server_command_sequence,
+            &configstrings,
+            &baselines,
+            self.parser.client_num,
+            self.parser.checksum_feed,
+        )?;
+
+        let out_path = recorder.output_path().to_path_buf();
+        self.demo_recorder = Some(recorder);
+        // Request an immediate full non-delta snapshot (`CLC_MOVENODELTA`) to unlock
+        // `DemoWriteGate::WaitingForNonDelta` on the very next server snapshot.
+        self.snapshot_sync = SnapshotSyncMode::NeedsFullSnapshot;
+        Ok(out_path)
+    }
+
+    /// Finalize and flush the active demo recording with the `(-1, -1)` EOF trailer
+    /// (`CL_StopRecord_f`), returning `Ok(Some((path, packets_written)))` or `Ok(None)` if idle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DemoPlayError::Io`] if writing or flushing the file fails.
+    pub(crate) fn stop_demo_recording(
+        &mut self,
+    ) -> Result<Option<(PathBuf, usize)>, DemoPlayError> {
+        let Some(recorder) = self.demo_recorder.take() else {
+            return Ok(None);
+        };
+        let result = recorder.stop()?;
+        Ok(Some(result))
+    }
+
+    /// Return `(demo_filename, bytes_written)` while live recording is active (`SCR_DrawDemoRecording`).
+    #[must_use]
+    pub(crate) fn demo_recording_status(&self) -> Option<(&str, usize)> {
+        let rec = self.demo_recorder.as_ref()?;
+        Some((rec.demo_name(), rec.bytes_written()))
     }
 
     /// Current network lifecycle state of the underlying [`UdpClientSession`].
@@ -1252,6 +1363,7 @@ impl MpWorldClient {
         };
 
         self.prune_acknowledged_reliable_commands(outcome.reliable_acknowledge);
+        self.record_incoming_demo_packet(server_message_sequence, raw_payload, &outcome);
 
         if outcome.received_gamestate {
             self.cgame.ingest_gamestate(&self.parser.game_state);
@@ -1323,7 +1435,15 @@ impl MpWorldClient {
             let cg_snap = parsed_snap.to_cgame_snapshot(self.parser.server_command_sequence);
             self.cgame
                 .ingest_parsed_snapshot_with_commands(cg_snap, cmd_strings);
-            self.snapshot_sync = SnapshotSyncMode::Normal;
+            let still_waiting_for_demo_keyframe = self
+                .demo_recorder
+                .as_ref()
+                .is_some_and(|rec| rec.write_gate() == Some(DemoWriteGate::WaitingForNonDelta));
+            self.snapshot_sync = if still_waiting_for_demo_keyframe {
+                SnapshotSyncMode::NeedsFullSnapshot
+            } else {
+                SnapshotSyncMode::Normal
+            };
             self.total_snapshots_received = self.total_snapshots_received.saturating_add(1);
             1
         } else {
@@ -1335,6 +1455,29 @@ impl MpWorldClient {
             }
             0
         }
+    }
+
+    fn record_incoming_demo_packet(
+        &mut self,
+        server_message_sequence: i32,
+        raw_payload: &[u8],
+        outcome: &ParseOutcome,
+    ) {
+        let Some(recorder) = self.demo_recorder.as_mut() else {
+            return;
+        };
+        if outcome.received_gamestate {
+            let _ = recorder.record_gamestate(server_message_sequence, raw_payload);
+            return;
+        }
+        let is_non_delta = outcome
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.delta_num <= 0);
+        if recorder.write_gate() == Some(DemoWriteGate::WaitingForNonDelta) && is_non_delta {
+            let _ = recorder.notify_non_delta_snapshot();
+        }
+        let _ = recorder.record_snapshot(server_message_sequence, raw_payload);
     }
 
     fn inspect_server_command_for_events(&mut self, raw_cmd: &str, events: &mut Vec<MpFrameEvent>) {
@@ -1900,6 +2043,9 @@ impl MpWorldClient {
         self.last_connected_probe_ms = None;
         self.last_reliable_tx_ms = None;
         self.reliable_dirty = false;
+        if let Some(recorder) = self.demo_recorder.take() {
+            let _ = recorder.stop();
+        }
         self.pending_gamestate = None;
         self.pending_download_blocks.clear();
         self.parser.set_download_expected_block(None);

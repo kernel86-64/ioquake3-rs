@@ -344,6 +344,9 @@ pub(crate) struct HudSnapshot {
     pub(crate) scoreboard_state: HudScoreboardState,
     /// Active powerup expiration timestamps in milliseconds indexed by `PW_*` (`ps.powerups`).
     pub(crate) powerups: [i32; MAX_POWERUPS],
+    /// Live demo recording overlay label (`"RECORDING demo0000.dm_68: 12k"`), matching
+    /// `SCR_DrawDemoRecording` (`code/client/cl_scrn.c`).
+    pub(crate) recording_status: Option<String>,
 }
 
 impl Default for HudSnapshot {
@@ -377,6 +380,7 @@ impl Default for HudSnapshot {
             draw_timer: false,
             scoreboard_state: HudScoreboardState::Closed,
             powerups: [0; MAX_POWERUPS],
+            recording_status: None,
         }
     }
 }
@@ -527,6 +531,7 @@ pub(crate) fn draw_hud<R: RefExport>(
     if snap.scoreboard_state == HudScoreboardState::Closed {
         draw_center_print(renderer, assets, &layout, snap);
     }
+    draw_demo_recording_banner(renderer, assets, &layout, snap);
 
     renderer.set_color(None);
 }
@@ -1606,6 +1611,41 @@ fn draw_center_print<R: RefExport>(
     }
 }
 
+/// Authentic `SCR_DrawDemoRecording` (`code/client/cl_scrn.c`): draws
+/// `"RECORDING <name>: <N>k"` centered near the top (`x = 320 - len * 4`, `y = 20`, `8x8`).
+fn draw_demo_recording_banner<R: RefExport>(
+    renderer: &mut R,
+    assets: &HudAssets,
+    layout: &HudLayout,
+    snap: &HudSnapshot,
+) {
+    const CHAR_SIZE: f32 = 8.0;
+    const BANNER_Y: f32 = 20.0;
+
+    let Some(text) = snap.recording_status.as_deref() else {
+        return;
+    };
+    let len = visible_char_count(text);
+    if len == 0 {
+        return;
+    }
+    let vx = (VIRTUAL_WIDTH - usize_to_f32(len) * CHAR_SIZE) * 0.5;
+    let rect = layout.rect_center(vx, BANNER_Y, CHAR_SIZE, CHAR_SIZE);
+    draw_string(
+        renderer,
+        assets.bigchars,
+        text,
+        rect[0],
+        rect[1],
+        TextStyle {
+            char_w: rect[2],
+            char_h: rect[3],
+            color: COLOR_WHITE,
+            color_mode: TextColorMode::Fixed,
+        },
+    );
+}
+
 pub(crate) fn visible_char_count(text: &str) -> usize {
     parse_colored(text.as_bytes()).len()
 }
@@ -1987,6 +2027,7 @@ mod tests {
             draw_timer: true,
             scoreboard_state: HudScoreboardState::Closed,
             powerups: [0; super::MAX_POWERUPS],
+            recording_status: None,
         }
     }
 
@@ -3088,5 +3129,42 @@ mod tests {
                 "3D HUD ammo icon must animate smoothly on every 16ms frame at 1.5e9ms uptime (frame {idx} froze: diff={diff})"
             );
         }
+    }
+
+    #[test]
+    fn hud_draws_demo_recording_banner_when_recording_active() {
+        let mut spy_idle = RecordingRefExport::new();
+        let assets_idle = HudAssets::register(&mut spy_idle);
+        let idle_snap = HudSnapshot {
+            draw_status: false,
+            crosshair_mode: CrosshairMode::Hidden,
+            ..HudSnapshot::default()
+        };
+        draw_hud(&mut spy_idle, &assets_idle, &idle_snap, 640, 480, 1_000);
+        let idle_top_banner_pics = spy_idle
+            .pics
+            .iter()
+            .filter(|p| p.shader == assets_idle.bigchars && p.y >= 19.0 && p.y <= 22.0)
+            .count();
+        assert_eq!(idle_top_banner_pics, 0);
+
+        let mut spy_rec = RecordingRefExport::new();
+        let assets_rec = HudAssets::register(&mut spy_rec);
+        let rec_snap = HudSnapshot {
+            recording_status: Some("RECORDING demo0000.dm_68: 12k".to_owned()),
+            ..idle_snap
+        };
+        draw_hud(&mut spy_rec, &assets_rec, &rec_snap, 640, 480, 1_000);
+        // 29 chars - 2 spaces = 27 visible glyphs, drawn twice (shadow + foreground) = 54 pics.
+        assert_eq!(spy_rec.pics.len(), spy_idle.pics.len() + 54);
+        let banner_pics = spy_rec
+            .pics
+            .iter()
+            .filter(|p| p.shader == assets_rec.bigchars && p.y >= 19.0 && p.y <= 22.0)
+            .count();
+        assert_eq!(
+            banner_pics, 54,
+            "SCR_DrawDemoRecording banner must render centered near y=20"
+        );
     }
 }

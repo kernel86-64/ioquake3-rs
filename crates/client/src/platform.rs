@@ -4910,6 +4910,57 @@ fn apply_cinematic_command(
     }
 }
 
+fn apply_demo_record_command(
+    lowered: &str,
+    rest: &str,
+    paks: &PakSet,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+) -> bool {
+    if lowered == "record" {
+        if sub.demo_player.is_some() {
+            console.print("Cannot record while playing a demo.\n");
+        } else if let Some(mp) = sub.mp_client.as_mut() {
+            let demos_dir = paks
+                .basedir()
+                .map_or_else(|| PathBuf::from("demos"), |base| base.join("demos"));
+            let requested = (!rest.trim().is_empty()).then_some(rest.trim());
+            match mp.start_demo_recording(&demos_dir, requested) {
+                Ok(path) => {
+                    let display_name = path
+                        .file_name()
+                        .and_then(|os| os.to_str())
+                        .unwrap_or("demo.dm_68");
+                    console.print(&format!("recording to demos/{display_name}.\n"));
+                }
+                Err(err) => console.print(&format!("^3record failed: {err}\n")),
+            }
+        } else {
+            console.print("You must be in a level to record.\n");
+        }
+        return true;
+    }
+
+    if let Some(mp) = sub.mp_client.as_mut() {
+        match mp.stop_demo_recording() {
+            Ok(Some((path, packets))) => {
+                let display_name = path
+                    .file_name()
+                    .and_then(|os| os.to_str())
+                    .unwrap_or("demo.dm_68");
+                console.print(&format!(
+                    "Stopped demo. Saved demos/{display_name} ({packets} packets).\n"
+                ));
+            }
+            Ok(None) => console.print("Not currently recording a demo.\n"),
+            Err(err) => console.print(&format!("^1stoprecord failed: {err}\n")),
+        }
+    } else {
+        console.print("Not currently recording a demo.\n");
+    }
+    true
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "dispatches demo playback and LAN/master browser commands across renderer, paks, UI VM, and subsystems"
@@ -4980,6 +5031,7 @@ fn apply_demo_or_browser_command(
             }
             true
         }
+        "record" | "stoprecord" => apply_demo_record_command(lowered, rest, paks, sub, console),
         "cinematic" | "stopcinematic" | "ui_cinematics" => apply_cinematic_command(
             lowered,
             rest,
@@ -5569,15 +5621,6 @@ fn apply_gameplay_or_misc_command(
             } else {
                 console.print(&format!("Querying serverstatus for {rest}...\n"));
             }
-            true
-        }
-        "record" => {
-            let name = if rest.is_empty() { "demo0000" } else { rest };
-            console.print(&format!("Demo recording requested for \"{name}\".\n"));
-            true
-        }
-        "stoprecord" => {
-            console.print("Not currently recording a demo.\n");
             true
         }
         "+scores" | "-scores" | "scoresup" | "scoresdown" => true,
@@ -9182,6 +9225,7 @@ pub(crate) fn run_window(
                     draw_timer: console.cvar_int("cg_drawTimer") != 0,
                     scoreboard_state: hud_scoreboard_state,
                     powerups: session.pm.ps.powerups,
+                    recording_status: None,
                 };
                 draw_hud(
                     &mut renderer,
@@ -10006,6 +10050,9 @@ fn build_mp_hud_snapshot(
         draw_timer: console.cvar_int("cg_drawTimer") != 0,
         scoreboard_state,
         powerups: ps.powerups,
+        recording_status: mp
+            .demo_recording_status()
+            .map(|(name, bytes)| format!("RECORDING {name}: {}k", bytes / 1024)),
     };
 
     Some((hud_snap, effective_time, local_model))
