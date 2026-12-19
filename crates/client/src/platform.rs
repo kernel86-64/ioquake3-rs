@@ -90,6 +90,10 @@ use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
 };
 use crate::demo_play::{ClientDemoPlayer, DemoMode, DemoStepOutcome};
+use crate::gamepad::{
+    GamepadConfig, GamepadFrameOutput, GamepadInputMode, GamepadWeaponCycle,
+    SDL_CONTROLLERDEVICEADDED, SDL_CONTROLLERDEVICEREMOVED, SdlGamepadHost, merge_into_usercmd,
+};
 use crate::hud::{
     CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
     PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, PICKUP_ICON_POWERUP_BASE, POWERUP_ICON_COUNT,
@@ -1692,6 +1696,12 @@ enum ListenServerMode {
     InteractiveLoopback,
     OfflineOnly,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GamepadRescan {
+    Idle,
+    Requested,
+}
+
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     mp_target_display: Option<String>,
@@ -1703,6 +1713,8 @@ struct ClientSubsystems {
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
     chat_prompt: ChatPromptState,
+    gamepad_zoom: MpZoomState,
+    gamepad_rescan: GamepadRescan,
     last_usercmd: UserCmd,
     server_browser: ServerBrowserNet,
     oob_admin: OobAdminClient,
@@ -1731,6 +1743,8 @@ impl ClientSubsystems {
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
             chat_prompt: ChatPromptState::new(),
+            gamepad_zoom: MpZoomState::Normal,
+            gamepad_rescan: GamepadRescan::Idle,
             last_usercmd: UserCmd::default(),
             server_browser: ServerBrowserNet::new(),
             oob_admin: OobAdminClient::new(),
@@ -1752,6 +1766,7 @@ impl ClientSubsystems {
         self.demo_player = None;
         self.active_cinematic = None;
         self.chat_prompt.cancel();
+        self.gamepad_zoom = MpZoomState::Normal;
     }
 
     fn disconnect_all_and_sync(&mut self, console: &mut ConsoleState) {
@@ -1979,6 +1994,7 @@ struct LiveCvarState {
     m_yaw: f32,
     freelook: FreelookMode,
     in_mouse: bool,
+    gamepad: GamepadConfig,
     autoswitch: AutoswitchMode,
     gamma: f32,
     swap_interval: i32,
@@ -2134,6 +2150,152 @@ fn flare_config_from_console(console: &ConsoleState) -> FlareConfig {
     }
 }
 
+fn gamepad_config_from_console(console: &ConsoleState) -> GamepadConfig {
+    GamepadConfig::from_cvar_values(
+        console.cvar_int("in_joystick"),
+        console.cvar_float("joy_threshold"),
+        console.cvar_float("j_forward"),
+        console.cvar_float("j_side"),
+        console.cvar_float("j_yaw"),
+        console.cvar_float("j_pitch"),
+    )
+}
+
+fn apply_gamepad_look(
+    gp: &GamepadFrameOutput,
+    session: &mut GameplaySession,
+    sub: &mut ClientSubsystems,
+    freelook: FreelookMode,
+) {
+    if gp.yaw_delta_deg == 0.0 && gp.pitch_delta_deg == 0.0 {
+        return;
+    }
+    if let Some(mp) = sub.mp_client.as_mut() {
+        if !mp.is_local_player_dead() {
+            let mp_freelook = if freelook == FreelookMode::Enabled {
+                MpFreelook::Enabled
+            } else {
+                MpFreelook::Disabled
+            };
+            mp.apply_view_angle_delta(gp.yaw_delta_deg, gp.pitch_delta_deg, mp_freelook);
+        }
+    } else if !session.is_dead() {
+        session.yaw += gp.yaw_delta_deg;
+        if freelook == FreelookMode::Enabled {
+            session.pitch = (session.pitch + gp.pitch_delta_deg).clamp(-89.0_f32, 89.0_f32);
+        }
+    }
+}
+
+fn apply_gamepad_weapon_cycle(
+    cycle: GamepadWeaponCycle,
+    session: &mut GameplaySession,
+    sub: &mut ClientSubsystems,
+    now_i32: i32,
+) -> bool {
+    if cycle == GamepadWeaponCycle::None {
+        return false;
+    }
+    if let Some(mp) = sub.mp_client.as_mut() {
+        if mp.is_local_player_dead() {
+            return false;
+        }
+        let dir = match cycle {
+            GamepadWeaponCycle::Next => MpWeaponCycleDir::Next,
+            GamepadWeaponCycle::Prev => MpWeaponCycleDir::Prev,
+            GamepadWeaponCycle::None => return false,
+        };
+        let wp = mp.cycle_owned_wp_id(dir, now_i32);
+        if let Some(wslot) = WeaponSlot::from_wp_id(usize::from(wp)) {
+            session.selected_weapon = wslot.index();
+        }
+        true
+    } else if !session.is_dead() {
+        let dir = match cycle {
+            GamepadWeaponCycle::Next => WeaponScrollDir::Next,
+            GamepadWeaponCycle::Prev => WeaponScrollDir::Prev,
+            GamepadWeaponCycle::None => return false,
+        };
+        let next_slot = cycle_owned_weapon(&session.weapons, session.selected_weapon, dir);
+        session.select_owned_weapon(next_slot, now_i32)
+    } else {
+        false
+    }
+}
+
+fn sync_gamepad_cvar_name(gamepad: &SdlGamepadHost, console: &mut ConsoleState) {
+    let name = gamepad.controller_name().unwrap_or("");
+    console.set_cvar_external("in_availableJoysticks", name);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared ESC / gamepad Start menu dispatcher updates console, UI VM, cursor, audio, and connection state"
+)]
+fn dispatch_escape_menu_action(
+    conn_state: &mut ClientConnState,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
+    ui_fullscreen: &mut bool,
+    video: &mut VideoHostState,
+    audio: &mut ClientAudio,
+    paks: &Arc<PakSet>,
+    console: &mut ConsoleState,
+) {
+    let con_vis = if console.is_open() {
+        ConsoleVisibility::Open
+    } else {
+        ConsoleVisibility::Closed
+    };
+    let catcher = ui_runtime.as_ref().map_or(UiCatcherState::Inactive, |rt| {
+        UiCatcherState::from_bits(rt.host.catcher)
+    });
+    match conn_state.handle_escape(con_vis, catcher) {
+        EscMenuAction::CloseConsole => console.close(),
+        EscMenuAction::PassEscapeToUi => {
+            if let Some(runtime) = ui_runtime.as_mut() {
+                sync_host_cvars_to_console(&mut runtime.host, console);
+                sync_console_cvars_to_host(console, &mut runtime.host);
+                sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+                if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
+                    eprintln!("ioquake3-rs: UI ESC event: {error}");
+                }
+                drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
+                sync_host_cvars_to_console(&mut runtime.host, console);
+                drain_ui_sounds(runtime, audio, paks);
+            }
+        }
+        EscMenuAction::OpenInGameMenu => {
+            if let Some(runtime) = ui_runtime.as_mut() {
+                sync_host_cvars_to_console(&mut runtime.host, console);
+                sync_console_cvars_to_host(console, &mut runtime.host);
+                sync_system_clipboard_to_ui_host(&mut runtime.host);
+                if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
+                    eprintln!("ioquake3-rs: UI in-game menu: {error}");
+                } else {
+                    video
+                        .ui_cursor
+                        .snap_to_vm_coords(UI_INGAME_CURSOR_X, UI_INGAME_CURSOR_Y);
+                }
+                sync_host_cvars_to_console(&mut runtime.host, console);
+                drain_ui_sounds(runtime, audio, paks);
+            }
+        }
+        EscMenuAction::CancelConnect => {
+            sub.disconnect_all_and_sync(console);
+            clear_download_cvars(console);
+            console.print("Disconnected.\n");
+            return_to_main_menu(conn_state, ui_runtime, ui_fullscreen, audio, paks, console);
+        }
+        EscMenuAction::IgnoreStayInMainMenu => {
+            if let Some(runtime) = ui_runtime.as_mut() {
+                let _ = runtime.set_active_menu(UIMENU_MAIN);
+                drain_ui_sounds(runtime, audio, paks);
+            }
+        }
+    }
+}
+
 fn sync_live_cvars(
     console: &ConsoleState,
     renderer: &mut Q3Renderer<SystemGl>,
@@ -2214,6 +2376,7 @@ fn sync_live_cvars(
         m_yaw,
         freelook,
         in_mouse,
+        gamepad: gamepad_config_from_console(console),
         autoswitch,
         gamma,
         swap_interval,
@@ -5628,6 +5791,7 @@ fn apply_gameplay_or_misc_command(
     match lowered {
         "in_restart" => {
             sub.keybinds.release_all_actions();
+            sub.gamepad_rescan = GamepadRescan::Requested;
             console.print("Input restarted.\n");
             true
         }
@@ -6871,6 +7035,7 @@ fn step_multiplayer_network(
     } else {
         MpServerOrigin::RemoteServer
     };
+    let gamepad_zoom = sub.gamepad_zoom;
 
     if let Some(mp) = sub.mp_client.as_mut() {
         mp.set_net_cvars(MpNetCvars {
@@ -6898,7 +7063,7 @@ fn step_multiplayer_network(
         );
         let poll = mp.poll_incoming(now_i32);
         mp.set_zoom(
-            if session.zoomed {
+            if session.zoomed || gamepad_zoom == MpZoomState::Zoomed {
                 MpZoomState::Zoomed
             } else {
                 MpZoomState::Normal
@@ -7812,6 +7977,11 @@ pub(crate) fn run_window(
             eprintln!("ioquake3-rs: relative mouse mode unavailable; keyboard-only controls");
         }
     }
+    let mut gamepad = SdlGamepadHost::init(console.cvar_int("in_joystickNo"));
+    sync_gamepad_cvar_name(&gamepad, &mut console);
+    if let Some(name) = gamepad.controller_name() {
+        console.print(&format!("Gamepad detected: {name}\n"));
+    }
 
     let mut prev_ticks = 0_u32;
     let mut frame_pacer = FramePacer::default();
@@ -7914,66 +8084,16 @@ pub(crate) fn run_window(
                             swallow_chat_char = None;
                             continue;
                         }
-                        let con_vis = if console.is_open() {
-                            ConsoleVisibility::Open
-                        } else {
-                            ConsoleVisibility::Closed
-                        };
-                        let catcher = ui_runtime.as_ref().map_or(UiCatcherState::Inactive, |rt| {
-                            UiCatcherState::from_bits(rt.host.catcher)
-                        });
-                        match conn_state.handle_escape(con_vis, catcher) {
-                            EscMenuAction::CloseConsole => console.close(),
-                            EscMenuAction::PassEscapeToUi => {
-                                if let Some(runtime) = ui_runtime.as_mut() {
-                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                                    sync_console_cvars_to_host(&console, &mut runtime.host);
-                                    sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
-                                    if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
-                                        eprintln!("ioquake3-rs: UI ESC event: {error}");
-                                    }
-                                    drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
-                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                                    drain_ui_sounds(runtime, &mut audio, &paks);
-                                }
-                            }
-                            EscMenuAction::OpenInGameMenu => {
-                                if let Some(runtime) = ui_runtime.as_mut() {
-                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                                    sync_console_cvars_to_host(&console, &mut runtime.host);
-                                    sync_system_clipboard_to_ui_host(&mut runtime.host);
-                                    if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
-                                        eprintln!("ioquake3-rs: UI in-game menu: {error}");
-                                    } else {
-                                        video.ui_cursor.snap_to_vm_coords(
-                                            UI_INGAME_CURSOR_X,
-                                            UI_INGAME_CURSOR_Y,
-                                        );
-                                    }
-                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                                    drain_ui_sounds(runtime, &mut audio, &paks);
-                                }
-                            }
-                            EscMenuAction::CancelConnect => {
-                                sub.disconnect_all_and_sync(&mut console);
-                                clear_download_cvars(&mut console);
-                                console.print("Disconnected.\n");
-                                return_to_main_menu(
-                                    &mut conn_state,
-                                    &mut ui_runtime,
-                                    &mut ui_fullscreen,
-                                    &mut audio,
-                                    &paks,
-                                    &mut console,
-                                );
-                            }
-                            EscMenuAction::IgnoreStayInMainMenu => {
-                                if let Some(runtime) = ui_runtime.as_mut() {
-                                    let _ = runtime.set_active_menu(UIMENU_MAIN);
-                                    drain_ui_sounds(runtime, &mut audio, &paks);
-                                }
-                            }
-                        }
+                        dispatch_escape_menu_action(
+                            &mut conn_state,
+                            &mut sub,
+                            &mut ui_runtime,
+                            &mut ui_fullscreen,
+                            &mut video,
+                            &mut audio,
+                            &paks,
+                            &mut console,
+                        );
                         continue;
                     }
                     if console.is_open() {
@@ -8273,6 +8393,19 @@ pub(crate) fn run_window(
                         }
                     }
                 }
+                SDL_CONTROLLERDEVICEADDED => {
+                    let which = event.data_i32(8);
+                    if let Some(name) = gamepad.handle_device_added(which) {
+                        console.print(&format!("Gamepad connected: {name}\n"));
+                    }
+                    sync_gamepad_cvar_name(&gamepad, &mut console);
+                }
+                SDL_CONTROLLERDEVICEREMOVED => {
+                    if gamepad.handle_device_removed(console.cvar_int("in_joystickNo")) {
+                        console.print("Gamepad disconnected.\n");
+                    }
+                    sync_gamepad_cvar_name(&gamepad, &mut console);
+                }
                 _ => {}
             }
         }
@@ -8545,6 +8678,40 @@ pub(crate) fn run_window(
             // SAFETY: pointer is valid for numkeys bytes while SDL is initialized.
             unsafe { std::slice::from_raw_parts(keys_ptr, usize::try_from(numkeys).unwrap_or(512)) }
         };
+        if sub.gamepad_rescan == GamepadRescan::Requested {
+            sub.gamepad_rescan = GamepadRescan::Idle;
+            if let Some(name) = gamepad.rescan(console.cvar_int("in_joystickNo")) {
+                console.print(&format!("Gamepad active: {name}\n"));
+            }
+            sync_gamepad_cvar_name(&gamepad, &mut console);
+        }
+        let gp = gamepad.poll(&live_cvars.gamepad, dt);
+        if gp.menu_pressed() && !console.is_open() && !sub.chat_prompt.is_active() {
+            if sub.active_cinematic.is_some() {
+                stop_cinematic_and_advance(
+                    &paks,
+                    &mut renderer,
+                    &mut sub,
+                    &mut ui_runtime,
+                    &mut ui_fullscreen,
+                    &mut console,
+                    &mut audio,
+                    now_i32,
+                );
+            } else {
+                dispatch_escape_menu_action(
+                    &mut conn_state,
+                    &mut sub,
+                    &mut ui_runtime,
+                    &mut ui_fullscreen,
+                    &mut video,
+                    &mut audio,
+                    &paks,
+                    &mut console,
+                );
+            }
+        }
+
         let console_open = console.is_open();
         let ui_captures_input = ui_runtime
             .as_ref()
@@ -8555,6 +8722,17 @@ pub(crate) fn run_window(
             || conn_state != ClientConnState::Active;
         if input_captured {
             sub.keybinds.release_all_actions();
+            sub.gamepad_zoom = MpZoomState::Normal;
+        } else {
+            sub.gamepad_zoom = if gp.zoom_held() {
+                MpZoomState::Zoomed
+            } else {
+                MpZoomState::Normal
+            };
+            if apply_gamepad_weapon_cycle(gp.weapon_cycle, &mut session, &mut sub, now_i32) {
+                session.weapon_select_time_ms = now_i32.max(1);
+                session.pickup_time_ms = 0;
+            }
         }
         let game_key = |scancode: usize| !input_captured && key_down(keys, scancode);
         let input_capture = if input_captured {
@@ -8562,7 +8740,11 @@ pub(crate) fn run_window(
         } else {
             InputCapture::Gameplay
         };
-        let scores_trigger = scores_trigger_state(input_capture, keys, &sub.keybinds);
+        let scores_trigger = if !input_captured && gp.scoreboard_held() {
+            ScoreboardTrigger::Held
+        } else {
+            scores_trigger_state(input_capture, keys, &sub.keybinds)
+        };
         if session.scoreboard.update(scores_trigger, now_i32)
             && let Some(mp) = sub.mp_client.as_mut()
         {
@@ -8612,6 +8794,9 @@ pub(crate) fn run_window(
                 session.pitch = next_pitch;
             }
         }
+        if !input_captured {
+            apply_gamepad_look(&gp, &mut session, &mut sub, live_cvars.freelook);
+        }
         let mut mouse_x = 0_i32;
         let mut mouse_y = 0_i32;
         // SAFETY: pointers are valid writable ints while SDL is initialized.
@@ -8623,12 +8808,16 @@ pub(crate) fn run_window(
                 .keybinds
                 .held_actions()
                 .is_active(HeldAction::UseHoldable);
+        let gamepad_fire_held = !input_captured && gp.fire_held();
+        let gamepad_jump_held = !input_captured && gp.jump_held();
         let manual_fire_held = game_key(SDL_SCANCODE_F)
             || (!input_captured && (mouse_buttons & 1 != 0 || mouse1_pressed_this_frame))
-            || keybind_attack;
+            || keybind_attack
+            || gamepad_fire_held;
         let firing =
             (!input_captured && config.auto_fire == AutoFireMode::Enabled) || manual_fire_held;
-        let respawn_input = if manual_fire_held || game_key(SDL_SCANCODE_SPACE) {
+        let respawn_input = if manual_fire_held || game_key(SDL_SCANCODE_SPACE) || gamepad_jump_held
+        {
             RespawnInput::Pressed
         } else {
             RespawnInput::Released
@@ -8642,7 +8831,8 @@ pub(crate) fn run_window(
                 // Authentic Q3A `g_active.c`: while `PM_DEAD`, pressing fire (`BUTTON_ATTACK`)
                 // or holdable (`BUTTON_USE_HOLDABLE`) respawns the player. Also map Space while
                 // dead to `BUTTON_ATTACK` so both LMB and Space trigger respawn reliably.
-                let mp_firing = firing || (mp_is_dead && game_key(SDL_SCANCODE_SPACE));
+                let mp_firing =
+                    firing || (mp_is_dead && (game_key(SDL_SCANCODE_SPACE) || gamepad_jump_held));
                 let extra_buttons = if input_captured { BUTTON_TALK } else { 0 }
                     | if keybind_use_holdable {
                         BUTTON_USE_HOLDABLE
@@ -8662,6 +8852,15 @@ pub(crate) fn run_window(
                     },
                     mp_weapon,
                     extra_buttons,
+                );
+                merge_into_usercmd(
+                    &mut cmd,
+                    &gp,
+                    if input_captured {
+                        GamepadInputMode::Captured
+                    } else {
+                        GamepadInputMode::Gameplay
+                    },
                 );
                 cmd.angles = mp.viewangles_shorts();
                 sub.last_usercmd = mp.push_local_usercmd(cmd, now_i32);
@@ -8717,7 +8916,7 @@ pub(crate) fn run_window(
             session.step_timers(now_i32);
 
             let player_dead = session.is_dead();
-            let command = build_movement_usercmd(&MovementInput {
+            let mut command = build_movement_usercmd(&MovementInput {
                 server_time: now_i32,
                 pitch: session.pitch,
                 yaw: session.yaw,
@@ -8727,6 +8926,15 @@ pub(crate) fn run_window(
                 keys,
                 keybinds: &sub.keybinds,
             });
+            merge_into_usercmd(
+                &mut command,
+                &gp,
+                if input_captured || player_dead {
+                    GamepadInputMode::Captured
+                } else {
+                    GamepadInputMode::Gameplay
+                },
+            );
             session.pm.ps.pm_type = if player_dead {
                 PM_DEAD
             } else if session.noclip.is_enabled() {
@@ -9467,7 +9675,7 @@ pub(crate) fn run_window(
                 .bots
                 .submit_to_renderer(&mut renderer, &mut bot_assets, now_i32);
 
-            let effective_fov = if session.zoomed {
+            let effective_fov = if session.zoomed || sub.gamepad_zoom == MpZoomState::Zoomed {
                 let z = console.cvar_float("cg_zoomfov");
                 if z.is_finite() && z > 0.0 {
                     z.clamp(MIN_FOV, MAX_FOV)

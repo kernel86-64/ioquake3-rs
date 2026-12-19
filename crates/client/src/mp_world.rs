@@ -555,6 +555,25 @@ impl MpWorldClient {
             .set_live_view_angles(Some(self.viewangles_shorts()));
     }
 
+    /// Apply angular look deltas in degrees (e.g., from gamepad right stick), respecting zoom
+    /// sensitivity scaling and `cl_freelook`.
+    pub(crate) fn apply_view_angle_delta(
+        &mut self,
+        yaw_delta_deg: f32,
+        pitch_delta_deg: f32,
+        freelook: MpFreelook,
+    ) {
+        let zoom_scale = self.cgame.view.zoom_sensitivity;
+        self.viewangles[YAW] = wrap_angle_360(self.viewangles[YAW] + yaw_delta_deg * zoom_scale);
+        if freelook == MpFreelook::Enabled {
+            let delta_pitch =
+                (pitch_delta_deg * zoom_scale).clamp(-MAX_PITCH_STEP_DEG, MAX_PITCH_STEP_DEG);
+            self.viewangles[PITCH] = wrap_angle_signed_180(self.viewangles[PITCH] + delta_pitch);
+        }
+        self.cgame
+            .set_live_view_angles(Some(self.viewangles_shorts()));
+    }
+
     /// Current client-owned local view angles `[PITCH, YAW, ROLL]` in degrees (`cl.viewangles`).
     #[cfg(test)]
     #[must_use]
