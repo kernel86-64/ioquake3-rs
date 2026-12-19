@@ -104,6 +104,9 @@ pub const WAVE_FREQUENCY: f32 = 0.4;
 /// Capacity of the buffered announcer sound ring buffer (`MAX_SOUNDBUFFER`).
 pub const MAX_SOUNDBUFFER: usize = 20;
 
+/// Capacity of the remembered predictable event ring buffer (`MAX_PREDICTED_EVENTS`).
+pub const MAX_PREDICTED_EVENTS: usize = 16;
+
 /// Minimum interval in milliseconds between consecutive buffered announcer sounds.
 pub const BUFFERED_SOUND_INTERVAL_MS: i32 = 750;
 
@@ -1516,6 +1519,18 @@ impl Default for ViewConfig {
     }
 }
 
+/// Whether [`CgViewState::transition_player_state_with_mode`] should apply stair step-up
+/// smoothing for `EV_STEP_*` events (`CG_EntityEvent` in `code/cgame/cg_event.c`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum StepSmoothingMode {
+    /// Smooth predicted/local `EV_STEP_*` stair-ups over [`STEP_TIME`] ms (normal play).
+    #[default]
+    Enabled,
+    /// Suppress `EV_STEP_*` offsets because the player origin is interpolated between snapshots
+    /// (`demoPlayback`, `PMF_FOLLOW`, or `cg_nopredict`).
+    Disabled,
+}
+
 /// Persistent client-game view smoothing, bobbing, damage-kick, and sound-queue state
 /// (`cg_t` view fields from `code/cgame/cg_local.h`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1564,6 +1579,9 @@ pub struct CgViewState {
     pub last_predicted_ps: Option<PlayerState>,
     /// Final view Euler angles `[PITCH, YAW, ROLL]` converted into `refdef.viewaxis`.
     pub refdef_view_angles: Vec3,
+    event_sequence: i32,
+    min_event_sequence: i32,
+    predictable_events: [i32; MAX_PREDICTED_EVENTS],
     sound_buffer: [i32; MAX_SOUNDBUFFER],
     sound_buffer_in: usize,
     sound_buffer_out: usize,
@@ -1602,6 +1620,9 @@ impl CgViewState {
             frametime: 0,
             last_predicted_ps: None,
             refdef_view_angles: [0.0; 3],
+            event_sequence: 0,
+            min_event_sequence: 0,
+            predictable_events: [0; MAX_PREDICTED_EVENTS],
             sound_buffer: [0; MAX_SOUNDBUFFER],
             sound_buffer_in: 0,
             sound_buffer_out: 0,
@@ -1694,6 +1715,37 @@ impl CgViewState {
         self.damage_time = time_ms;
     }
 
+    /// Clear active view smoothing offsets and event-sequence history (used on `map_restart`).
+    pub const fn reset_transitions(&mut self) {
+        self.step_time = 0;
+        self.step_change = 0.0;
+        self.duck_time = 0;
+        self.duck_change = 0.0;
+        self.land_time = 0;
+        self.land_change = 0.0;
+        self.damage_time = 0;
+        self.damage_value = 0.0;
+        self.v_dmg_pitch = 0.0;
+        self.v_dmg_roll = 0.0;
+        self.last_predicted_ps = None;
+        self.event_sequence = 0;
+        self.min_event_sequence = 0;
+        self.predictable_events = [0; MAX_PREDICTED_EVENTS];
+    }
+
+    /// Clear transient vertical smoothing offsets (`step_change`, `land_change`, `duck_change`)
+    /// and seed `last_predicted_ps` / predictable-event tracking from `ps` (used on spawn,
+    /// respawn, or teleport so pre-transition steps never dip the camera at the new location).
+    pub const fn seed_player_state(&mut self, ps: &PlayerState) {
+        self.step_change = 0.0;
+        self.land_change = 0.0;
+        self.duck_change = 0.0;
+        self.event_sequence = ps.event_sequence;
+        self.min_event_sequence = ps.event_sequence;
+        self.predictable_events = [0; MAX_PREDICTED_EVENTS];
+        self.last_predicted_ps = Some(*ps);
+    }
+
     /// Detect step, fall, duck, and damage transitions between `last_predicted_ps` and `new_ps`,
     /// updating view-smoothing timers and storing `new_ps` as `last_predicted_ps`.
     pub fn transition_player_state(
@@ -1702,43 +1754,91 @@ impl CgViewState {
         new_ps: &PlayerState,
         viewaxis: &[Vec3; 3],
     ) {
-        if let Some(old_ps) = self.last_predicted_ps
-            && new_ps.client_num == old_ps.client_num
-        {
-            if new_ps.damage_event != old_ps.damage_event && new_ps.damage_count > 0 {
-                self.apply_damage_feedback(
-                    time_ms,
-                    new_ps.damage_yaw,
-                    new_ps.damage_pitch,
-                    new_ps.damage_count,
-                    new_ps.stats[STAT_HEALTH],
-                    viewaxis,
-                );
-            }
+        self.transition_player_state_with_mode(
+            time_ms,
+            new_ps,
+            viewaxis,
+            StepSmoothingMode::Enabled,
+        );
+    }
 
-            // Process new predictable step and fall events in PlayerState::events ring.
-            let start_seq = new_ps.event_sequence.wrapping_sub(2);
-            for seq in start_seq..new_ps.event_sequence {
-                let is_new = seq >= old_ps.event_sequence;
-                if !is_new {
-                    continue;
-                }
-                let slot = usize::try_from(seq & 1).unwrap_or(0);
-                let event = new_ps.events[slot] & !EV_EVENT_BITS;
-                match event {
-                    EV_STEP_4 => self.record_step(time_ms, 4.0),
-                    EV_STEP_8 => self.record_step(time_ms, 8.0),
-                    EV_STEP_12 => self.record_step(time_ms, 12.0),
-                    EV_STEP_16 => self.record_step(time_ms, 16.0),
-                    EV_FALL_SHORT => self.record_land(time_ms, -8.0),
-                    EV_FALL_MEDIUM => self.record_land(time_ms, -16.0),
-                    EV_FALL_FAR => self.record_land(time_ms, -24.0),
-                    _ => {}
-                }
-            }
+    /// Detect step, fall, duck, and damage transitions between `last_predicted_ps` and `new_ps`,
+    /// controlling whether `EV_STEP_*` stair smoothing is enabled (`CG_TransitionPlayerState` +
+    /// `CG_CheckPlayerstateEvents` + `CG_EntityEvent`).
+    pub fn transition_player_state_with_mode(
+        &mut self,
+        time_ms: i32,
+        new_ps: &PlayerState,
+        viewaxis: &[Vec3; 3],
+        step_smoothing: StepSmoothingMode,
+    ) {
+        let Some(old_ps) = self.last_predicted_ps else {
+            self.seed_player_state(new_ps);
+            return;
+        };
 
-            self.record_duck(time_ms, old_ps.viewheight, new_ps.viewheight);
+        let max_tracked = i32::try_from(MAX_PREDICTED_EVENTS).unwrap_or(16);
+        let client_changed = new_ps.client_num != old_ps.client_num;
+        let respawned = new_ps.persistant[PERS_SPAWN_COUNT] != old_ps.persistant[PERS_SPAWN_COUNT];
+        let teleported = ((new_ps.e_flags ^ old_ps.e_flags) & EF_TELEPORT_BIT) != 0;
+        let seq_reset = self.event_sequence.wrapping_sub(new_ps.event_sequence) > max_tracked;
+
+        if client_changed || respawned || teleported || seq_reset {
+            self.seed_player_state(new_ps);
+            return;
         }
+
+        if new_ps.damage_event != old_ps.damage_event && new_ps.damage_count > 0 {
+            self.apply_damage_feedback(
+                time_ms,
+                new_ps.damage_yaw,
+                new_ps.damage_pitch,
+                new_ps.damage_count,
+                new_ps.stats[STAT_HEALTH],
+                viewaxis,
+            );
+        }
+
+        let smooth_steps =
+            step_smoothing == StepSmoothingMode::Enabled && (new_ps.pm_flags & PMF_FOLLOW) == 0;
+
+        // Process new or server-replaced predictable step/fall events in PlayerState::events
+        // without double-applying events already observed during earlier prediction frames.
+        for offset in 0..2_i32 {
+            let seq = new_ps.event_sequence.wrapping_sub(2 - offset);
+            let slot = usize::try_from(seq & 1).unwrap_or(0);
+            let raw_event = new_ps.events[slot];
+            let pred_slot = usize::try_from(seq & (max_tracked - 1)).unwrap_or(0);
+
+            let is_new = seq.wrapping_sub(self.event_sequence) >= 0;
+            let is_replaced = !is_new
+                && seq.wrapping_sub(self.min_event_sequence) >= 0
+                && self.event_sequence.wrapping_sub(seq) <= max_tracked
+                && raw_event != self.predictable_events[pred_slot];
+
+            if !is_new && !is_replaced {
+                continue;
+            }
+
+            self.predictable_events[pred_slot] = raw_event;
+            if is_new {
+                self.event_sequence = seq.wrapping_add(1);
+            }
+
+            let event = raw_event & !EV_EVENT_BITS;
+            match event {
+                EV_STEP_4 if smooth_steps => self.record_step(time_ms, 4.0),
+                EV_STEP_8 if smooth_steps => self.record_step(time_ms, 8.0),
+                EV_STEP_12 if smooth_steps => self.record_step(time_ms, 12.0),
+                EV_STEP_16 if smooth_steps => self.record_step(time_ms, 16.0),
+                EV_FALL_SHORT => self.record_land(time_ms, -8.0),
+                EV_FALL_MEDIUM => self.record_land(time_ms, -16.0),
+                EV_FALL_FAR => self.record_land(time_ms, -24.0),
+                _ => {}
+            }
+        }
+
+        self.record_duck(time_ms, old_ps.viewheight, new_ps.viewheight);
         self.last_predicted_ps = Some(*new_ps);
     }
 

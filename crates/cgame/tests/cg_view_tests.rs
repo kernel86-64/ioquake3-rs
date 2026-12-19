@@ -6,10 +6,11 @@ use ioq3_cgame::cg_view::{
     CROUCH_VIEWHEIGHT, CameraCollisionMode, CameraMode, CgCollisionWorld, CgPredictState,
     CgViewState, DAMAGE_DEFLECT_TIME, DAMAGE_RETURN_TIME, DEFAULT_FOV, DEFAULT_VIEWHEIGHT,
     DEFAULT_ZOOM_FOV, DUCK_TIME, EF_TELEPORT_BIT, ENTITYNUM_NONE, ENTITYNUM_WORLD, EV_FALL_MEDIUM,
-    EV_STEP_8, FixedFovMode, FovScaling, HyperspaceMode, InterpolateAngleMode, LAND_DEFLECT_TIME,
-    LAND_RETURN_TIME, MASK_SOLID, MAX_PREDICT_CMDS, MAX_SOUNDBUFFER, MAX_STEP_CHANGE, PM_DEAD,
-    PM_INTERMISSION, PM_NORMAL, PMF_DUCKED, PmovePredictor, PredictionErrorDecay,
-    PredictionOverflow, SNAPFLAG_NOT_ACTIVE, STAT_DEAD_YAW, STAT_HEALTH, STEP_TIME, SolidEntity,
+    EV_STEP_8, EV_STEP_12, EV_STEP_16, FixedFovMode, FovScaling, HyperspaceMode,
+    InterpolateAngleMode, LAND_DEFLECT_TIME, LAND_RETURN_TIME, MASK_SOLID, MAX_PREDICT_CMDS,
+    MAX_SOUNDBUFFER, MAX_STEP_CHANGE, PERS_SPAWN_COUNT, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
+    PMF_DUCKED, PMF_FOLLOW, PmovePredictor, PredictionErrorDecay, PredictionOverflow,
+    SNAPFLAG_NOT_ACTIVE, STAT_DEAD_YAW, STAT_HEALTH, STEP_TIME, SolidEntity, StepSmoothingMode,
     TeleportStatus, ThirdPersonClip, ViewConfig, WaterStatus, ZOOM_TIME, ZoomState,
     add_buffered_sound, calc_fov, calc_view_values, calc_vrect, cg_point_contents, cg_trace,
     draw_active_frame, offset_first_person_view, offset_third_person_view,
@@ -1670,5 +1671,230 @@ fn prediction_applies_latest_local_mouse_angles_even_when_command_time_matches_s
         (res.ps.viewangles[PITCH] - (-10.0)).abs() < 0.05,
         "viewangles pitch must reflect local cmd (-10), got {}",
         res.ps.viewangles[PITCH]
+    );
+}
+
+#[test]
+fn single_step_camera_rises_smoothly_over_step_time() {
+    let cfg = ViewConfig {
+        bob_up: 0.0,
+        bob_pitch: 0.0,
+        bob_roll: 0.0,
+        run_pitch: 0.0,
+        run_roll: 0.0,
+        ..ViewConfig::default()
+    };
+    let world = CgCollisionWorld::empty();
+    let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    let mut single_view = CgViewState::new();
+    let mut ps = living_player([0.0, 0.0, 24.0]);
+    single_view.seed_player_state(&ps);
+
+    let mut time_ms = 1000;
+    let initial_z = calc_view_values(
+        &mut single_view,
+        &ps,
+        &cfg,
+        &world,
+        [0.0; 3],
+        time_ms,
+        StereoFrame::Center,
+    )
+    .refdef
+    .vieworg[2];
+    assert_approx(initial_z, 50.0, "starting eye z = 24 + 26");
+
+    // Step up 16 units at t = 1016.
+    time_ms += 16;
+    ps.origin[2] += 16.0;
+    ps.events[0] = EV_STEP_16;
+    ps.event_sequence = 1;
+    single_view.transition_player_state(time_ms, &ps, &axis);
+
+    let mut prev_z = initial_z;
+    let mut max_frame_jump = 0.0_f32;
+    for _ in 0..15 {
+        let z = calc_view_values(
+            &mut single_view,
+            &ps,
+            &cfg,
+            &world,
+            [0.0; 3],
+            time_ms,
+            StereoFrame::Center,
+        )
+        .refdef
+        .vieworg[2];
+        let dz = z - prev_z;
+        assert!(
+            dz >= -1e-4,
+            "single stair camera must rise monotonically without dipping (dz={dz:.4})"
+        );
+        max_frame_jump = max_frame_jump.max(dz);
+        prev_z = z;
+        time_ms += 16;
+    }
+    assert!(
+        max_frame_jump < 3.5,
+        "16ms frame camera rise must be smooth (< 3.5 units, got {max_frame_jump:.3})"
+    );
+    assert_approx(
+        prev_z,
+        66.0,
+        "camera converges cleanly to 40 + 26 after 200ms",
+    );
+}
+
+#[test]
+fn rapid_multi_step_staircase_accumulates_and_clamps_to_max_step_change() {
+    let cfg = ViewConfig {
+        bob_up: 0.0,
+        bob_pitch: 0.0,
+        bob_roll: 0.0,
+        run_pitch: 0.0,
+        run_roll: 0.0,
+        ..ViewConfig::default()
+    };
+    let world = CgCollisionWorld::empty();
+    let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    // Four rapid consecutive 16-unit steps (every 48ms = 3 frames) clamp to MAX_STEP_CHANGE.
+    let mut rapid_view = CgViewState::new();
+    let mut rapid_ps = living_player([0.0, 0.0, 24.0]);
+    rapid_view.seed_player_state(&rapid_ps);
+    let mut t = 2000;
+    let mut prev = 50.0_f32;
+    let mut observed_clamp = false;
+
+    for frame in 1..=35 {
+        t += 16;
+        if matches!(frame, 1 | 4 | 7 | 10) {
+            rapid_ps.origin[2] += 16.0;
+            let slot = usize::try_from(rapid_ps.event_sequence & 1).unwrap_or(0);
+            rapid_ps.events[slot] = EV_STEP_16;
+            rapid_ps.event_sequence += 1;
+        }
+        rapid_view.transition_player_state(t, &rapid_ps, &axis);
+        assert!(
+            rapid_view.step_change <= MAX_STEP_CHANGE + 1e-4,
+            "step_change must never exceed MAX_STEP_CHANGE (got {})",
+            rapid_view.step_change
+        );
+        if (rapid_view.step_change - MAX_STEP_CHANGE).abs() < 1e-3 {
+            observed_clamp = true;
+        }
+        let z = calc_view_values(
+            &mut rapid_view,
+            &rapid_ps,
+            &cfg,
+            &world,
+            [0.0; 3],
+            t,
+            StereoFrame::Center,
+        )
+        .refdef
+        .vieworg[2];
+        assert!(
+            z >= prev - 1e-4,
+            "rapid consecutive stairs must never dip downward (frame {frame}: prev={prev:.3}, z={z:.3})"
+        );
+        prev = z;
+    }
+    assert!(
+        observed_clamp,
+        "4 rapid 16-unit stairs should saturate MAX_STEP_CHANGE = 32.0"
+    );
+    assert_approx(
+        prev,
+        24.0 + 64.0 + 26.0,
+        "camera reaches top of 4-step staircase",
+    );
+}
+
+#[test]
+fn transition_player_state_deduplicates_rollback_detects_replaced_events_and_clears_on_teleport_or_follow()
+ {
+    let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut view = CgViewState::new();
+    let mut ps = living_player([0.0, 0.0, 24.0]);
+    ps.event_sequence = 5;
+    view.seed_player_state(&ps);
+
+    // 1. Predicted EV_STEP_16 at seq 5 -> 6.
+    ps.origin[2] = 40.0;
+    ps.events[5 & 1] = EV_STEP_16;
+    ps.event_sequence = 6;
+    view.transition_player_state(1000, &ps, &axis);
+    assert_approx(view.step_change, 16.0, "initial EV_STEP_16 recorded");
+
+    // 2. Snapshot briefly arrives with event_sequence = 5, then prediction re-emits seq 6.
+    let mut rolled_back = ps;
+    rolled_back.event_sequence = 5;
+    rolled_back.events[5 & 1] = 0;
+    view.transition_player_state(1016, &rolled_back, &axis);
+    view.transition_player_state(1032, &ps, &axis);
+    assert_approx(
+        view.step_change,
+        16.0,
+        "sequence rollback + replay must NOT double-apply the same EV_STEP_16",
+    );
+    assert_eq!(
+        view.step_time, 1000,
+        "step_time must stay anchored to the original step timestamp"
+    );
+
+    // 3. Server reconciliation replaces slot 5 with EV_STEP_12 at the same event_sequence = 6.
+    let mut corrected = ps;
+    corrected.events[5 & 1] = EV_STEP_12;
+    view.transition_player_state(1050, &corrected, &axis);
+    assert_eq!(
+        view.step_time, 1050,
+        "server-replaced predictable event at same sequence must trigger transition"
+    );
+    assert!(
+        view.step_change > 20.0 && view.step_change <= MAX_STEP_CHANGE,
+        "replaced EV_STEP_12 accumulated onto remaining step_change (got {})",
+        view.step_change
+    );
+
+    // 4. Teleport clears active step_change immediately so camera never dips at destination.
+    let mut teleported = corrected;
+    teleported.e_flags ^= EF_TELEPORT_BIT;
+    view.transition_player_state(1066, &teleported, &axis);
+    assert_approx(view.step_change, 0.0, "teleport clears active step_change");
+
+    // 5. Respawn clears active step_change as well.
+    let mut post_tp = teleported;
+    post_tp.events[6 & 1] = EV_STEP_16;
+    post_tp.event_sequence = 7;
+    view.transition_player_state(1082, &post_tp, &axis);
+    assert_approx(view.step_change, 16.0, "step after teleport works normally");
+
+    let mut respawned = post_tp;
+    respawned.persistant[PERS_SPAWN_COUNT] += 1;
+    view.transition_player_state(1098, &respawned, &axis);
+    assert_approx(view.step_change, 0.0, "respawn clears active step_change");
+
+    // 6. Interpolated modes (PMF_FOLLOW / StepSmoothingMode::Disabled) skip EV_STEP_*.
+    let mut followed = respawned;
+    followed.pm_flags |= PMF_FOLLOW;
+    followed.events[7 & 1] = EV_STEP_16;
+    followed.event_sequence = 8;
+    view.transition_player_state(1114, &followed, &axis);
+    assert_approx(
+        view.step_change,
+        0.0,
+        "PMF_FOLLOW must suppress EV_STEP_* smoothing",
+    );
+
+    let mut nopredict = respawned;
+    nopredict.events[8 & 1] = EV_STEP_16;
+    nopredict.event_sequence = 9;
+    view.transition_player_state_with_mode(1130, &nopredict, &axis, StepSmoothingMode::Disabled);
+    assert_approx(
+        view.step_change,
+        0.0,
+        "StepSmoothingMode::Disabled must suppress EV_STEP_* smoothing",
     );
 }

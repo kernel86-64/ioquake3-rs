@@ -14,7 +14,11 @@ use ioq3_cgame::cg_draw::HudToggle;
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::{CgRuntimeConfig, PredictionMode, ScoreboardVisibility};
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
-use ioq3_cgame::cg_view::{CameraMode, CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
+use ioq3_cgame::cg_view::{
+    CameraMode, CgViewState, DEFAULT_BOB_PITCH, DEFAULT_BOB_ROLL, DEFAULT_BOB_UP, DEFAULT_FOV,
+    DEFAULT_RUN_PITCH, DEFAULT_RUN_ROLL, MAX_FOV, MIN_FOV, STAT_DEAD_YAW, ViewConfig,
+    offset_first_person_view,
+};
 use ioq3_cgame::cg_weapons::CgameEffect;
 use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
@@ -46,7 +50,7 @@ use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::pak::{PakSet, default_q3_homepath, resolve_writable_gamedir};
 use ioq3_qcommon::player_state::PlayerState;
-use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
+use ioq3_qcommon::q_math::{angle_vectors, angles_to_axis, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
 use ioq3_renderer::gl_state::{
     GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl,
@@ -171,7 +175,6 @@ const SDL_SCANCODE_RCTRL: usize = 228;
 const SDL_SCANCODE_RSHIFT: usize = 229;
 const PLAYER_BASE_SPEED: i32 = 320;
 const PLAYER_EYE_HEIGHT: f32 = 50.0;
-const CROUCH_EYE_SPEED: f32 = 240.0;
 const Q3_KEY_ESCAPE: i32 = 27;
 const Q3_MOUSE1: i32 = 178;
 const PROJECTILE_LOOP_ENTITY_BASE: i32 = 256;
@@ -1370,6 +1373,7 @@ impl GameplaySession {
         self.damage_flash_alpha = 0.0_f32;
         self.center_print = None;
         self.center_print_until_ms = 0;
+        self.view_state.seed_player_state(&self.pm.ps);
     }
 
     /// Select weapon `slot` if owned, updating `pm.ps.weapon`, HUD weapon-select timer,
@@ -1693,6 +1697,60 @@ struct LiveCvarState {
     autoswitch: AutoswitchMode,
     gamma: f32,
     tracer_config: TracerConfig,
+    view_config: ViewConfig,
+}
+
+/// Authentic Quake III first-person camera pose (`vieworg`, `viewangles`, `viewaxis`)
+/// computed through [`CgViewState`] and [`offset_first_person_view`] (`CG_OffsetFirstPersonView`
+/// + `CG_StepOffset` in `code/cgame/cg_view.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OfflineViewPose {
+    origin: [f32; 3],
+    angles: [f32; 3],
+    axis: [[f32; 3]; 3],
+}
+
+fn offline_view_config_from_console(console: &ConsoleState) -> ViewConfig {
+    let finite_or = |name: &str, fallback: f32| {
+        let value = console.cvar_float(name);
+        if value.is_finite() { value } else { fallback }
+    };
+    ViewConfig {
+        bob_up: finite_or("cg_bobup", DEFAULT_BOB_UP),
+        bob_pitch: finite_or("cg_bobpitch", DEFAULT_BOB_PITCH),
+        bob_roll: finite_or("cg_bobroll", DEFAULT_BOB_ROLL),
+        run_pitch: finite_or("cg_runpitch", DEFAULT_RUN_PITCH),
+        run_roll: finite_or("cg_runroll", DEFAULT_RUN_ROLL),
+        ..ViewConfig::default()
+    }
+}
+
+/// Compute the smoothed offline first-person camera pose from `session.pm.ps` and
+/// `session.view_state` (including `STEP_TIME = 200ms` stair smoothing, `DUCK_TIME = 100ms`
+/// crouch smoothing, landing deflection/return, walk-bob, and velocity run tilt).
+fn compute_offline_first_person_view(
+    session: &mut GameplaySession,
+    view_config: &ViewConfig,
+    now_i32: i32,
+) -> OfflineViewPose {
+    session.view_state.update_bob_from_ps(&session.pm.ps);
+    let mut view_org = session.pm.ps.origin;
+    let mut view_angles = [session.pitch, session.yaw, session.roll];
+    offset_first_person_view(
+        &session.view_state,
+        &session.pm.ps,
+        view_config,
+        now_i32,
+        &mut view_org,
+        &mut view_angles,
+    );
+    let view_axis = angles_to_axis(&view_angles);
+    session.view_state.refdef_view_angles = view_angles;
+    OfflineViewPose {
+        origin: view_org,
+        angles: view_angles,
+        axis: view_axis,
+    }
 }
 
 /// Apply authentic Quake III mouse look (`CL_MouseMove` in `code/client/cl_input.c`).
@@ -1836,6 +1894,7 @@ fn sync_live_cvars(
             width: tracer_width,
             length: tracer_length,
         },
+        view_config: offline_view_config_from_console(console),
     }
 }
 
@@ -2429,6 +2488,9 @@ fn create_gameplay_session(
     pm.ps.stats[STAT_ARMOR] = 0;
     sync_weapons_to_player_state(&weapons, selected_weapon, &mut pm.ps);
 
+    let mut view_state = CgViewState::new();
+    view_state.seed_player_state(&pm.ps);
+
     GameplaySession {
         player,
         eye_height: PLAYER_EYE_HEIGHT,
@@ -2440,7 +2502,7 @@ fn create_gameplay_session(
         weapon_select_time_ms: 0,
         weapons,
         weapon_anim: ViewWeaponAnimState::new(),
-        view_state: CgViewState::new(),
+        view_state,
         bots,
         god_mode: false,
         notarget: false,
@@ -2485,6 +2547,7 @@ fn transition_session_to_dead(
     session.regen_residual_ms = 0;
     session.pm.ps.pm_type = PM_DEAD;
     session.pm.ps.viewheight = DEAD_VIEWHEIGHT_I32;
+    session.pm.ps.stats[STAT_DEAD_YAW] = f32_to_i32_round(session.yaw);
     session.roll = DEAD_CAMERA_ROLL_DEG;
     session.pitch = DEAD_CAMERA_PITCH_DEG;
     session.death_state = PlayerDeathState::enter_dead(now_i32, respawn_input, force_respawn_secs);
@@ -2601,6 +2664,7 @@ fn respawn_player_at_pose(
     session.damage_flash_alpha = 0.0_f32;
     session.weapon_anim = ViewWeaponAnimState::new();
     session.view_state = CgViewState::new();
+    session.view_state.seed_player_state(&session.pm.ps);
     session.center_print = Some("RESPAWNED".to_owned());
     session.center_print_until_ms = now_i32.saturating_add(1500);
     sync_weapons_to_player_state(
@@ -7711,6 +7775,7 @@ pub(crate) fn run_window(
             if let Some(dest_yaw) = trig.teleported {
                 session.yaw = dest_yaw;
                 session.pitch = 0.0_f32;
+                session.view_state.seed_player_state(&session.pm.ps);
                 audio.play_teleport(session.pm.ps.origin);
             }
             if trig.hurt_damage > 0 && !session.god_mode {
@@ -7761,20 +7826,15 @@ pub(crate) fn run_window(
                 session.pm.ps.origin[1],
                 session.pm.ps.origin[2] - 24.0_f32,
             ];
-            let target_eye = 24.0_f32 + int_to_f32(session.pm.ps.viewheight);
-            let eye_step = CROUCH_EYE_SPEED * dt;
-            session.eye_height += (target_eye - session.eye_height).clamp(-eye_step, eye_step);
-
-            let eye = [
-                session.player[0],
-                session.player[1],
-                session.player[2] + session.eye_height,
-            ];
             let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
             let step_view_axis = [forward, [-right[0], -right[1], -right[2]], up];
             session
                 .view_state
                 .transition_player_state(now_i32, &session.pm.ps, &step_view_axis);
+            let offline_view =
+                compute_offline_first_person_view(&mut session, &live_cvars.view_config, now_i32);
+            session.eye_height = offline_view.origin[2] - session.player[2];
+            let eye = offline_view.origin;
 
             // Authentic Q3A continuous weapon loops (`CG_AddPlayerWeapon`):
             // Gauntlet (`fstrun.wav` while firing), Lightning Gun (`lg_hum.wav` while firing /
@@ -8045,18 +8105,19 @@ pub(crate) fn run_window(
             audio.reset_weapon_trigger_state();
         }
 
-        let (listener_eye, view_axis) = if let Some(mp) = sub.mp_client.as_ref()
+        let (listener_eye, view_angles, view_axis) = if let Some(mp) = sub.mp_client.as_ref()
             && let Some(refdef) = mp.cgame().last_refdef.as_ref()
         {
-            (refdef.vieworg, refdef.viewaxis)
+            (
+                refdef.vieworg,
+                mp.cgame().view.refdef_view_angles,
+                refdef.viewaxis,
+            )
         } else {
-            let eye = [
-                session.player[0],
-                session.player[1],
-                session.player[2] + session.eye_height,
-            ];
-            let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
-            (eye, [forward, [-right[0], -right[1], -right[2]], up])
+            let pose =
+                compute_offline_first_person_view(&mut session, &live_cvars.view_config, now_i32);
+            session.eye_height = pose.origin[2] - session.player[2];
+            (pose.origin, pose.angles, pose.axis)
         };
         audio.update(listener_eye, view_axis, dt);
 
@@ -8349,7 +8410,7 @@ pub(crate) fn run_window(
                 let vm_params = ViewWeaponParams {
                     slot: session.selected_weapon,
                     view_origin: listener_eye,
-                    view_angles: [session.pitch, session.yaw, session.roll],
+                    view_angles,
                     view_axis,
                     bob: bob_metrics_from_ps(&session.pm.ps),
                     land_time_ms: session.view_state.land_time,
@@ -9855,6 +9916,9 @@ mod tests {
         let selected_weapon = WeaponSlot::RocketLauncher.index();
         sync_weapons_to_player_state(&weapons, selected_weapon, &mut pm.ps);
 
+        let mut view_state = CgViewState::new();
+        view_state.seed_player_state(&pm.ps);
+
         GameplaySession {
             player: [0.0, 0.0, 0.0],
             eye_height: PLAYER_EYE_HEIGHT,
@@ -9866,7 +9930,7 @@ mod tests {
             weapon_select_time_ms: 0,
             weapons,
             weapon_anim: ViewWeaponAnimState::new(),
-            view_state: CgViewState::new(),
+            view_state,
             bots,
             god_mode: false,
             notarget: false,
@@ -12477,5 +12541,403 @@ mod tests {
                 .any(|item| item.classname() == "holdable_teleporter"),
             "q3dm6 FFA must restore holdable_teleporter after switching back from TDM"
         );
+    }
+
+    struct OfflineStaircaseHost {
+        first_step_x: f32,
+        step_count: u16,
+        step_height: f32,
+        step_depth: f32,
+    }
+
+    impl OfflineStaircaseHost {
+        fn box_planes(
+            start: [f32; 3],
+            end: [f32; 3],
+            mins: [f32; 3],
+            maxs: [f32; 3],
+            bmins: [f32; 3],
+            bmaxs: [f32; 3],
+        ) -> [([f32; 3], f32, u8, f32, f32); 6] {
+            [
+                (
+                    [-1.0, 0.0, 0.0],
+                    -bmins[0],
+                    1,
+                    bmins[0] - (start[0] + maxs[0]),
+                    bmins[0] - (end[0] + maxs[0]),
+                ),
+                (
+                    [1.0, 0.0, 0.0],
+                    bmaxs[0],
+                    0,
+                    (start[0] + mins[0]) - bmaxs[0],
+                    (end[0] + mins[0]) - bmaxs[0],
+                ),
+                (
+                    [0.0, -1.0, 0.0],
+                    -bmins[1],
+                    2,
+                    bmins[1] - (start[1] + maxs[1]),
+                    bmins[1] - (end[1] + maxs[1]),
+                ),
+                (
+                    [0.0, 1.0, 0.0],
+                    bmaxs[1],
+                    0,
+                    (start[1] + mins[1]) - bmaxs[1],
+                    (end[1] + mins[1]) - bmaxs[1],
+                ),
+                (
+                    [0.0, 0.0, -1.0],
+                    -bmins[2],
+                    4,
+                    bmins[2] - (start[2] + maxs[2]),
+                    bmins[2] - (end[2] + maxs[2]),
+                ),
+                (
+                    [0.0, 0.0, 1.0],
+                    bmaxs[2],
+                    0,
+                    (start[2] + mins[2]) - bmaxs[2],
+                    (end[2] + mins[2]) - bmaxs[2],
+                ),
+            ]
+        }
+
+        fn trace_box_solid(
+            start: [f32; 3],
+            end: [f32; 3],
+            mins: [f32; 3],
+            maxs: [f32; 3],
+            bmins: [f32; 3],
+            bmaxs: [f32; 3],
+        ) -> TraceResult {
+            use ioq3_qcommon::cm_bounds::SURFACE_CLIP_EPSILON;
+            use ioq3_qcommon::cm_load::{CONTENTS_SOLID, CPlane};
+
+            let planes = Self::box_planes(start, end, mins, maxs, bmins, bmaxs);
+            let mut result = TraceResult {
+                endpos: end,
+                ..TraceResult::default()
+            };
+            let mut enter_frac = -1.0_f32;
+            let mut leave_frac = 1.0_f32;
+            let mut clip_plane = None;
+            let mut startout = false;
+            let mut getout = false;
+            for (normal, dist, signbits, d1, d2) in planes {
+                if d2 > 0.0 {
+                    getout = true;
+                }
+                if d1 > 0.0 {
+                    startout = true;
+                }
+                if d1 > 0.0 && (d2 >= SURFACE_CLIP_EPSILON || d2 >= d1) {
+                    return result;
+                }
+                if d1 <= 0.0 && d2 <= 0.0 {
+                    continue;
+                }
+                if d1 > d2 {
+                    let frac = ((d1 - SURFACE_CLIP_EPSILON) / (d1 - d2)).max(0.0);
+                    if frac > enter_frac {
+                        enter_frac = frac;
+                        clip_plane = Some(CPlane {
+                            normal,
+                            dist,
+                            signbits,
+                        });
+                    }
+                } else {
+                    let frac = ((d1 + SURFACE_CLIP_EPSILON) / (d1 - d2)).min(1.0);
+                    if frac < leave_frac {
+                        leave_frac = frac;
+                    }
+                }
+            }
+            if !startout {
+                result.startsolid = true;
+                if !getout {
+                    result.allsolid = true;
+                    result.fraction = 0.0;
+                    result.endpos = start;
+                    result.contents = CONTENTS_SOLID;
+                }
+                return result;
+            }
+            if enter_frac < leave_frac && enter_frac > -1.0 && enter_frac < result.fraction {
+                let enter = enter_frac.max(0.0);
+                result.fraction = enter;
+                result.endpos = [
+                    start[0] + enter * (end[0] - start[0]),
+                    start[1] + enter * (end[1] - start[1]),
+                    start[2] + enter * (end[2] - start[2]),
+                ];
+                if let Some(plane) = clip_plane {
+                    result.plane = plane;
+                }
+                result.contents = CONTENTS_SOLID;
+            }
+            result
+        }
+    }
+
+    impl PmoveHost for OfflineStaircaseHost {
+        fn trace(
+            &mut self,
+            start: [f32; 3],
+            end: [f32; 3],
+            mins: [f32; 3],
+            maxs: [f32; 3],
+            _pass: i32,
+            _mask: i32,
+        ) -> (TraceResult, i32) {
+            let mut best = Self::trace_box_solid(
+                start,
+                end,
+                mins,
+                maxs,
+                [-1024.0, -512.0, -64.0],
+                [4096.0, 512.0, 0.0],
+            );
+            let mut hit = best.fraction < 1.0 || best.startsolid;
+            for i in 0..self.step_count {
+                let x0 = self.first_step_x + f32::from(i) * self.step_depth;
+                let x1 = if i + 1 == self.step_count {
+                    4096.0
+                } else {
+                    x0 + self.step_depth
+                };
+                let z1 = f32::from(i + 1) * self.step_height;
+                let tr = Self::trace_box_solid(
+                    start,
+                    end,
+                    mins,
+                    maxs,
+                    [x0, -512.0, 0.0],
+                    [x1, 512.0, z1],
+                );
+                if tr.allsolid || tr.fraction < best.fraction {
+                    best = tr;
+                    hit = true;
+                } else if tr.startsolid {
+                    best.startsolid = true;
+                }
+                if best.allsolid {
+                    break;
+                }
+            }
+            (
+                best,
+                if hit || best.startsolid {
+                    ENTITYNUM_WORLD
+                } else {
+                    ENTITYNUM_NONE
+                },
+            )
+        }
+
+        fn point_contents(&mut self, _point: [f32; 3], _pass: i32) -> i32 {
+            0
+        }
+    }
+
+    #[test]
+    fn offline_staircase_camera_smooths_four_16_unit_steps_over_200ms_without_snapping() {
+        use ioq3_cgame::cg_view::MAX_STEP_CHANGE;
+
+        let mut session = make_test_session(1000);
+        session.yaw = 0.0;
+        session.pitch = 0.0;
+        session.roll = 0.0;
+        session.pm.ps.origin = [0.0, 0.0, 24.125];
+        session.pm.ps.velocity = [320.0, 0.0, 0.0];
+        session.pm.ps.ground_entity_num = ENTITYNUM_WORLD;
+        session.view_state.seed_player_state(&session.pm.ps);
+
+        let view_config = ViewConfig {
+            bob_up: 0.0,
+            bob_pitch: 0.0,
+            bob_roll: 0.0,
+            run_pitch: 0.0,
+            run_roll: 0.0,
+            ..ViewConfig::default()
+        };
+        let mut host = OfflineStaircaseHost {
+            first_step_x: 96.0,
+            step_count: 4,
+            step_height: 16.0,
+            step_depth: 24.0,
+        };
+
+        let mut time_ms = 1000;
+        let mut prev_cam_z =
+            compute_offline_first_person_view(&mut session, &view_config, time_ms).origin[2];
+        let mut max_raw_origin_jump = 0.0_f32;
+        let mut max_unsaturated_cam_jump = 0.0_f32;
+        let mut max_cam_jump = 0.0_f32;
+        let mut max_step_change = 0.0_f32;
+        let mut observed_clamp = false;
+
+        for _ in 0..80 {
+            time_ms += 16;
+            let prev_origin_z = session.pm.ps.origin[2];
+            session.pm.cmd = UserCmd {
+                server_time: time_ms,
+                forward_move: 127,
+                ..UserCmd::default()
+            };
+            pmove(&mut session.pm, &mut host);
+            max_raw_origin_jump = max_raw_origin_jump.max(session.pm.ps.origin[2] - prev_origin_z);
+
+            let (forward, right, up) = angle_vectors(&[session.pitch, session.yaw, session.roll]);
+            let step_view_axis = [forward, [-right[0], -right[1], -right[2]], up];
+            session
+                .view_state
+                .transition_player_state(time_ms, &session.pm.ps, &step_view_axis);
+            max_step_change = max_step_change.max(session.view_state.step_change);
+            let clamped_this_frame =
+                (session.view_state.step_change - MAX_STEP_CHANGE).abs() < 1e-3;
+            if clamped_this_frame {
+                observed_clamp = true;
+            }
+
+            let pose = compute_offline_first_person_view(&mut session, &view_config, time_ms);
+            let cam_dz = pose.origin[2] - prev_cam_z;
+            assert!(
+                cam_dz >= -1e-4,
+                "offline stair camera must not dip downward (dz={cam_dz:.4} at t={time_ms})"
+            );
+            assert!(
+                (session.pm.ps.origin[2] + 26.0) - pose.origin[2] <= MAX_STEP_CHANGE + 1e-3,
+                "offline camera lag must never exceed MAX_STEP_CHANGE=32"
+            );
+            if !clamped_this_frame {
+                max_unsaturated_cam_jump = max_unsaturated_cam_jump.max(cam_dz);
+            }
+            max_cam_jump = max_cam_jump.max(cam_dz);
+            prev_cam_z = pose.origin[2];
+        }
+
+        assert!(
+            max_raw_origin_jump >= 15.5,
+            "pmove must climb 16-unit stairs (max raw origin jump = {max_raw_origin_jump:.2})"
+        );
+        assert!(
+            observed_clamp && max_step_change <= MAX_STEP_CHANGE + 1e-4,
+            "rapid 16-unit steps must accumulate and clamp to MAX_STEP_CHANGE=32 (max={max_step_change:.2})"
+        );
+        assert!(
+            max_unsaturated_cam_jump < 3.5,
+            "offline camera vieworg[2] must rise smoothly (< 3.5 u/frame instead of 16 u snap; got {max_unsaturated_cam_jump:.3})"
+        );
+        assert!(
+            max_cam_jump < 8.5,
+            "even when MAX_STEP_CHANGE clamps on step 4, rise must stay well below 16u snap (got {max_cam_jump:.3})"
+        );
+        assert!(
+            (prev_cam_z - (session.pm.ps.origin[2] + 26.0)).abs() < 0.05,
+            "offline camera must converge to origin[2] + 26 after STEP_TIME (cam={prev_cam_z:.3}, target={:.3})",
+            session.pm.ps.origin[2] + 26.0
+        );
+    }
+
+    #[test]
+    fn asset_offline_real_q3dm6_and_q3dm1_staircases_smooth_camera_rise() {
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real BSP offline stair smoothing test: assets missing");
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open pak set");
+        let view_config = ViewConfig {
+            bob_up: 0.0,
+            bob_pitch: 0.0,
+            bob_roll: 0.0,
+            run_pitch: 0.0,
+            run_roll: 0.0,
+            ..ViewConfig::default()
+        };
+
+        // Authentic staircases in q3dm6 (16 steps, +128u) and q3dm1 (5 steps, +40u).
+        for (map_name, start_origin, yaw_deg, expected_min_rise) in [
+            ("q3dm6", [888.0_f32, -768.0, 408.0], 135.0_f32, 64.0_f32),
+            ("q3dm1", [416.0_f32, 824.0, -16.0], 180.0_f32, 24.0_f32),
+        ] {
+            let bytes = paks.load_bsp(map_name).expect("load map bsp");
+            let clip = ClipMap::load(&bytes).expect("load clipmap");
+            let mut session = make_test_session(1000);
+            session.yaw = yaw_deg;
+            session.pitch = 0.0;
+            session.roll = 0.0;
+            session.pm.ps.origin = start_origin;
+            session.pm.ps.velocity = [0.0; 3];
+            session.pm.ps.ground_entity_num = ENTITYNUM_NONE;
+            session.view_state.seed_player_state(&session.pm.ps);
+
+            let yaw_short = angle_to_short(yaw_deg);
+            let mut time_ms = 1000;
+            // Settle onto spawn floor.
+            for _ in 0..10 {
+                time_ms += 16;
+                session.pm.cmd = UserCmd {
+                    server_time: time_ms,
+                    angles: [0, yaw_short, 0],
+                    ..UserCmd::default()
+                };
+                pmove(&mut session.pm, &mut ClientPmoveHost { map: &clip });
+                let (forward, right, up) =
+                    angle_vectors(&[session.pitch, session.yaw, session.roll]);
+                let axis = [forward, [-right[0], -right[1], -right[2]], up];
+                session
+                    .view_state
+                    .transition_player_state(time_ms, &session.pm.ps, &axis);
+            }
+
+            let start_z = session.pm.ps.origin[2];
+            let mut prev_cam_z =
+                compute_offline_first_person_view(&mut session, &view_config, time_ms).origin[2];
+            let mut max_raw_step_jump = 0.0_f32;
+            let mut max_cam_jump = 0.0_f32;
+
+            for _ in 0..95 {
+                time_ms += 16;
+                let prev_origin_z = session.pm.ps.origin[2];
+                session.pm.cmd = UserCmd {
+                    server_time: time_ms,
+                    angles: [0, yaw_short, 0],
+                    forward_move: 127,
+                    ..UserCmd::default()
+                };
+                pmove(&mut session.pm, &mut ClientPmoveHost { map: &clip });
+                max_raw_step_jump = max_raw_step_jump.max(session.pm.ps.origin[2] - prev_origin_z);
+
+                let (forward, right, up) =
+                    angle_vectors(&[session.pitch, session.yaw, session.roll]);
+                let axis = [forward, [-right[0], -right[1], -right[2]], up];
+                session
+                    .view_state
+                    .transition_player_state(time_ms, &session.pm.ps, &axis);
+
+                let pose = compute_offline_first_person_view(&mut session, &view_config, time_ms);
+                max_cam_jump = max_cam_jump.max(pose.origin[2] - prev_cam_z);
+                prev_cam_z = pose.origin[2];
+            }
+
+            let total_rise = session.pm.ps.origin[2] - start_z;
+            assert!(
+                total_rise >= expected_min_rise,
+                "{map_name} must climb real BSP stairs (rise={total_rise:.1}, expected >= {expected_min_rise:.1})"
+            );
+            assert!(
+                max_raw_step_jump >= 7.5,
+                "{map_name} raw pmove must step discrete 8u BSP risers (max raw jump={max_raw_step_jump:.2})"
+            );
+            assert!(
+                max_cam_jump < 3.5,
+                "{map_name} offline camera must smooth BSP stair steps (< 3.5 u/frame instead of {max_raw_step_jump:.1} u snap; got {max_cam_jump:.3})"
+            );
+        }
     }
 }

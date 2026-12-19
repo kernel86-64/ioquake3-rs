@@ -50,8 +50,8 @@ use crate::cg_snapshot::{
 use crate::cg_view::{
     CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV, DF_FIXED_FOV,
     FixedFovMode, InterpolateAngleMode, PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW,
-    PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity, ViewConfig, ZoomState,
-    build_damage_blend_entity, calc_view_values, effective_camera_mode,
+    PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity, StepSmoothingMode, ViewConfig,
+    ZoomState, build_damage_blend_entity, calc_view_values, effective_camera_mode,
 };
 use crate::cg_weapons::{
     CgameEffect, EV_FIRE_WEAPON, WEAPON_VISUAL_TABLE, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN,
@@ -686,17 +686,7 @@ impl CgRuntime {
             predictor,
         );
 
-        let prev_damage_event = self.view.last_predicted_ps.map(|ps| ps.damage_event);
-        let pre_axis = angles_to_axis(&predicted_ps.viewangles);
-        self.view
-            .transition_player_state(effective_time, &predicted_ps, &pre_axis);
-        self.view.client_frame = self.view.client_frame.wrapping_add(1);
-
-        if prev_damage_event.is_some_and(|prev| prev != predicted_ps.damage_event)
-            && predicted_ps.damage_count > 0
-        {
-            self.record_attacker_from_ps(&predicted_ps, effective_time);
-        }
+        self.apply_view_transition(&cur_snap, &predicted_ps, effective_time);
 
         let mut effective_view_config = self.view_config;
         effective_view_config.third_person =
@@ -743,6 +733,40 @@ impl CgRuntime {
             marks_drawn,
             hud_stats,
             server_commands_processed,
+        }
+    }
+
+    fn apply_view_transition(
+        &mut self,
+        cur_snap: &CgSnapshot,
+        predicted_ps: &PlayerState,
+        effective_time: i32,
+    ) {
+        let prev_damage_event = self.view.last_predicted_ps.map(|ps| ps.damage_event);
+        let pre_axis = angles_to_axis(&predicted_ps.viewangles);
+        let step_smoothing = self.step_smoothing_mode(cur_snap);
+        self.view.transition_player_state_with_mode(
+            effective_time,
+            predicted_ps,
+            &pre_axis,
+            step_smoothing,
+        );
+        self.view.client_frame = self.view.client_frame.wrapping_add(1);
+
+        if prev_damage_event.is_some_and(|prev| prev != predicted_ps.damage_event)
+            && predicted_ps.damage_count > 0
+        {
+            self.record_attacker_from_ps(predicted_ps, effective_time);
+        }
+    }
+
+    const fn step_smoothing_mode(&self, cur_snap: &CgSnapshot) -> StepSmoothingMode {
+        if (cur_snap.ps.pm_flags & PMF_FOLLOW) != 0
+            || matches!(self.prediction_mode, PredictionMode::Disabled)
+        {
+            StepSmoothingMode::Disabled
+        } else {
+            StepSmoothingMode::Enabled
         }
     }
 
@@ -1128,10 +1152,7 @@ impl CgRuntime {
                 self.active_center_print = None;
                 self.pickup_banner = None;
                 self.intermission = 0;
-                self.view.damage_time = 0;
-                self.view.damage_value = 0.0;
-                self.view.step_change = 0.0;
-                self.view.land_change = 0.0;
+                self.view.reset_transitions();
                 self.predict.mark_teleport();
                 self.snapshots.next_frame_teleport = true;
             }
