@@ -1862,3 +1862,657 @@ fn add_view_weapon_respects_drawgun_modes_and_marks_toggle() {
     );
     assert_eq!(report.marks_drawn, 0, "cg_marks 0 must draw 0 impact marks");
 }
+
+mod world_entities_fx_tests {
+    use std::collections::HashMap;
+
+    use ioq3_cgame::cg_ents::{EF_FIRING, ET_ITEM, ET_MISSILE, PW_BATTLESUIT, PW_INVIS, PW_QUAD};
+    use ioq3_cgame::cg_runtime::{BulletTracerConfig, ItemRenderMode, MarksMode};
+    use ioq3_cgame::cg_weapons::{
+        EV_MISSILE_MISS, WP_BFG, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_PLASMAGUN,
+    };
+    use ioq3_renderer::types::{
+        MarkFragment, Orientation, PolyVert, QHandle, RF_MINLIGHT, RF_THIRD_PERSON, RefEntity,
+        RefEntityType, RefExport,
+    };
+
+    use super::*;
+
+    // ---------------------------------------------------------------------------
+    // Recording RefExport mock for authentic world entity & weapon FX verification
+    // ---------------------------------------------------------------------------
+
+    struct RecordingRefExport {
+        next_handle: i32,
+        path_to_handle: HashMap<String, QHandle>,
+        handle_to_path: HashMap<QHandle, String>,
+        reject_substrings: Vec<String>,
+        entities: Vec<RefEntity>,
+        lights: Vec<([f32; 3], f32, [f32; 3])>,
+        polys: Vec<(QHandle, Vec<PolyVert>)>,
+    }
+
+    impl RecordingRefExport {
+        fn new() -> Self {
+            Self {
+                next_handle: 1,
+                path_to_handle: HashMap::new(),
+                handle_to_path: HashMap::new(),
+                reject_substrings: Vec::new(),
+                entities: Vec::new(),
+                lights: Vec::new(),
+                polys: Vec::new(),
+            }
+        }
+
+        fn reject_containing(mut self, needle: &str) -> Self {
+            self.reject_substrings.push(needle.to_owned());
+            self
+        }
+
+        fn alloc_asset(&mut self, prefix: &str, name: &str) -> QHandle {
+            if name.is_empty() || self.reject_substrings.iter().any(|s| name.contains(s)) {
+                return QHandle::INVALID;
+            }
+            let key = format!("{prefix}:{name}");
+            if let Some(&h) = self.path_to_handle.get(&key) {
+                return h;
+            }
+            let handle = QHandle::new(self.next_handle);
+            self.next_handle += 1;
+            self.path_to_handle.insert(key, handle);
+            self.handle_to_path.insert(handle, name.to_owned());
+            handle
+        }
+
+        fn asset_name(&self, handle: QHandle) -> Option<&str> {
+            self.handle_to_path.get(&handle).map(String::as_str)
+        }
+
+        fn has_model(&self, path: &str) -> bool {
+            self.entities
+                .iter()
+                .any(|e| self.asset_name(e.h_model) == Some(path))
+        }
+
+        fn has_model_with_shader(&self, model_path: &str, shader_path: &str) -> bool {
+            self.entities.iter().any(|e| {
+                self.asset_name(e.h_model) == Some(model_path)
+                    && self.asset_name(e.custom_shader) == Some(shader_path)
+            })
+        }
+    }
+
+    impl RefExport for RecordingRefExport {
+        fn begin_registration(&mut self) -> ioq3_renderer::types::GlConfig {
+            ioq3_renderer::types::GlConfig::default()
+        }
+
+        fn register_model(&mut self, name: &str) -> QHandle {
+            self.alloc_asset("model", name)
+        }
+
+        fn register_skin(&mut self, name: &str) -> QHandle {
+            self.alloc_asset("skin", name)
+        }
+
+        fn register_shader(&mut self, name: &str) -> QHandle {
+            self.alloc_asset("shader", name)
+        }
+
+        fn register_shader_no_mip(&mut self, name: &str) -> QHandle {
+            self.alloc_asset("shader", name)
+        }
+
+        fn load_world(&mut self, _name: &str) {}
+
+        fn end_registration(&mut self) {}
+
+        fn clear_scene(&mut self) {
+            self.entities.clear();
+            self.lights.clear();
+            self.polys.clear();
+        }
+
+        fn add_ref_entity_to_scene(&mut self, entity: &RefEntity) {
+            self.entities.push(*entity);
+        }
+
+        fn add_poly_to_scene(&mut self, shader: QHandle, verts: &[PolyVert]) {
+            self.polys.push((shader, verts.to_vec()));
+        }
+
+        fn light_for_point(&self, _point: [f32; 3]) -> Option<ioq3_renderer::types::EntityLight> {
+            None
+        }
+
+        fn add_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.lights.push((org, intensity, rgb));
+        }
+
+        fn add_additive_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.lights.push((org, intensity, rgb));
+        }
+
+        fn render_scene(&mut self, _refdef: &ioq3_renderer::types::RefDef) {}
+
+        fn set_color(&mut self, _rgba: Option<[f32; 4]>) {}
+
+        fn draw_stretch_pic(
+            &mut self,
+            _x: f32,
+            _y: f32,
+            _w: f32,
+            _h: f32,
+            _s1: f32,
+            _t1: f32,
+            _s2: f32,
+            _t2: f32,
+            _shader: QHandle,
+        ) {
+        }
+
+        fn begin_frame(&mut self, _stereo_frame: StereoFrame) {}
+
+        fn end_frame(&mut self) -> (i32, i32) {
+            (0, 0)
+        }
+
+        fn mark_fragments(
+            &self,
+            points: &[[f32; 3]],
+            _projection: [f32; 3],
+            _max_points: usize,
+            _max_fragments: usize,
+        ) -> (Vec<[f32; 3]>, Vec<MarkFragment>) {
+            if points.len() < 3 {
+                return (Vec::new(), Vec::new());
+            }
+            (
+                points.to_vec(),
+                vec![MarkFragment {
+                    first_point: 0,
+                    num_points: points.len(),
+                }],
+            )
+        }
+
+        fn lerp_tag(
+            &self,
+            _model: QHandle,
+            _start_frame: i32,
+            _end_frame: i32,
+            _frac: f32,
+            tag_name: &str,
+        ) -> Option<Orientation> {
+            let origin = match tag_name {
+                "tag_torso" => [0.0, 0.0, 12.0],
+                "tag_head" => [0.0, 0.0, 16.0],
+                "tag_weapon" => [8.0, -4.0, 6.0],
+                "tag_barrel" => [10.0, 0.0, 0.0],
+                "tag_flash" => [18.0, 0.0, 2.0],
+                _ => return None,
+            };
+            Some(Orientation {
+                origin,
+                ..Orientation::default()
+            })
+        }
+
+        fn model_bounds(&self, _model: QHandle) -> Option<([f32; 3], [f32; 3])> {
+            Some(([-4.0, -4.0, -4.0], [12.0, 4.0, 4.0]))
+        }
+
+        fn remap_shader(&mut self, _old_shader: &str, _new_shader: &str, _time_offset: &str) {}
+
+        fn in_pvs(&self, _p1: [f32; 3], _p2: [f32; 3]) -> bool {
+            true
+        }
+    }
+
+    fn make_item_entity(number: i32, bg_item_index: i32, origin: [f32; 3]) -> EntityState {
+        EntityState {
+            number,
+            e_type: ET_ITEM,
+            modelindex: bg_item_index,
+            pos: Trajectory {
+                tr_type: 0,
+                tr_base: origin,
+                ..Trajectory::default()
+            },
+            origin,
+            ..EntityState::default()
+        }
+    }
+
+    #[test]
+    fn et_item_renders_spinning_3d_models_with_attachments_and_switches_to_simple_sprites() {
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        runtime.ingest_gamestate(&build_synthetic_gamestate());
+
+        // Item indices in `bg_itemlist()`:
+        // 10 = weapon_machinegun (has barrel), 28 = item_quad (has ring), 34 = team_CTF_redflag.
+        let snap = CgameSnapshot {
+            server_time: 1000,
+            ps: make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0),
+            entities: vec![
+                make_item_entity(50, 10, [100.0, 0.0, 16.0]),
+                make_item_entity(51, 28, [200.0, 0.0, 16.0]),
+                make_item_entity(52, 34, [300.0, 0.0, 16.0]),
+            ],
+            ..CgameSnapshot::default()
+        };
+        runtime.ingest_parsed_snapshot(snap);
+
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+        let item_models_t0: Vec<(&str, &RefEntity)> = renderer
+            .entities
+            .iter()
+            .filter(|e| e.re_type == RefEntityType::Model && (e.renderfx & RF_THIRD_PERSON) == 0)
+            .filter_map(|e| renderer.asset_name(e.h_model).map(|name| (name, e)))
+            .filter(|(name, _)| !name.contains("rocketl"))
+            .collect();
+
+        assert!(
+            item_models_t0
+                .iter()
+                .any(|(n, e)| *n == "models/weapons2/machinegun/machinegun.md3"
+                    && (e.renderfx & RF_MINLIGHT) != 0
+                    && e.non_normalized_axes),
+            "weapon_machinegun item must submit scaled RF_MINLIGHT 3D weapon model, got {item_models_t0:?}"
+        );
+        assert!(
+            item_models_t0
+                .iter()
+                .any(|(n, _)| *n == "models/weapons2/machinegun/machinegun_barrel.md3"),
+            "weapon_machinegun item must attach barrel model via tag_barrel, got {item_models_t0:?}"
+        );
+        assert!(
+            item_models_t0
+                .iter()
+                .any(|(n, _)| *n == "models/powerups/instant/quad.md3")
+                && item_models_t0
+                    .iter()
+                    .any(|(n, _)| *n == "models/powerups/instant/quad_ring.md3"),
+            "item_quad must render both quad.md3 and companion quad_ring.md3, got {item_models_t0:?}"
+        );
+
+        let quad_t0 = item_models_t0
+            .iter()
+            .find(|(n, _)| *n == "models/powerups/instant/quad.md3")
+            .map(|(_, e)| **e)
+            .expect("quad entity at t=1000");
+
+        // Advance time to t=1400ms and verify 3D item spins (axis changes) and bobs (Z changes).
+        let _ = runtime.draw_active_frame(1400, &[], None, &mut predictor, &mut renderer);
+        let quad_t1 = renderer
+            .entities
+            .iter()
+            .find(|e| renderer.asset_name(e.h_model) == Some("models/powerups/instant/quad.md3"))
+            .copied()
+            .expect("quad entity at t=1400");
+        assert!(
+            (quad_t1.axis[0][0] - quad_t0.axis[0][0]).abs() > 1e-3
+                || (quad_t1.axis[0][1] - quad_t0.axis[0][1]).abs() > 1e-3,
+            "3D item must rotate over time (t0={:?}, t1={:?})",
+            quad_t0.axis[0],
+            quad_t1.axis[0]
+        );
+        assert!(
+            (quad_t1.origin[2] - quad_t0.origin[2]).abs() > 1e-3,
+            "3D item must bob vertically over time (z0={}, z1={})",
+            quad_t0.origin[2],
+            quad_t1.origin[2]
+        );
+
+        // Enable `cg_simpleItems` (`ItemRenderMode::SimpleSprites`): non-team items become 2D sprites
+        // with radius 14.0 and their `bg_itemlist` icon shader, while team flag stays 3D.
+        runtime.set_item_render_mode(ItemRenderMode::SimpleSprites);
+        let _ = runtime.draw_active_frame(1450, &[], None, &mut predictor, &mut renderer);
+
+        let sprites: Vec<(&str, f32)> = renderer
+            .entities
+            .iter()
+            .filter(|e| e.re_type == RefEntityType::Sprite)
+            .filter_map(|e| renderer.asset_name(e.custom_shader).map(|s| (s, e.radius)))
+            .collect();
+        assert!(
+            sprites
+                .iter()
+                .any(|(s, r)| *s == "icons/iconw_machinegun" && (*r - 14.0).abs() < 1e-4),
+            "simpleItems must render machinegun as radius-14 iconw_machinegun sprite, got {sprites:?}"
+        );
+        assert!(
+            sprites
+                .iter()
+                .any(|(s, r)| *s == "icons/quad" && (*r - 14.0).abs() < 1e-4),
+            "simpleItems must render quad as radius-14 icons/quad sprite, got {sprites:?}"
+        );
+        assert!(
+            renderer
+                .entities
+                .iter()
+                .any(|e| e.re_type == RefEntityType::Model
+                    && renderer.asset_name(e.h_model) == Some("models/flags/r_flag.md3")),
+            "IT_TEAM red flag must remain a 3D model even under ItemRenderMode::SimpleSprites"
+        );
+    }
+
+    #[test]
+    fn et_player_renders_three_part_md3_weapon_skins_powerups_and_third_person_flag() {
+        let mut renderer = RecordingRefExport::new().reject_containing("ghostbot");
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+        let mut gs = build_synthetic_gamestate();
+        assert!(gs.set_configstring(CS_PLAYERS, r"n\Local\t\0\model\sarge"));
+        assert!(gs.set_configstring(CS_PLAYERS + 1, r"n\Visor\t\0\model\visor/blue"));
+        assert!(gs.set_configstring(CS_PLAYERS + 2, r"n\Unknown\t\0\model\ghostbot/red"));
+        runtime.ingest_gamestate(&gs);
+
+        let local_ent = make_interpolated_player_entity(0, [0.0, 0.0, 24.0]);
+        let mut remote_visor = make_interpolated_player_entity(1, [200.0, 0.0, 24.0]);
+        remote_visor.weapon = WP_MACHINEGUN;
+        remote_visor.powerups = (1 << PW_QUAD) | (1 << PW_BATTLESUIT);
+        let mut remote_fallback = make_interpolated_player_entity(2, [300.0, 0.0, 24.0]);
+        remote_fallback.weapon = WP_RAILGUN;
+        remote_fallback.powerups = 1 << PW_INVIS;
+
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1000,
+            ps: make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0),
+            entities: vec![local_ent, remote_visor, remote_fallback],
+            ..CgameSnapshot::default()
+        });
+
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+        // Local player in FirstPerson must set RF_THIRD_PERSON on lower/upper/head/weapon.
+        let local_parts: Vec<&str> = renderer
+            .entities
+            .iter()
+            .filter(|e| (e.renderfx & RF_THIRD_PERSON) != 0)
+            .filter_map(|e| renderer.asset_name(e.h_model))
+            .collect();
+        for expected in [
+            "models/players/sarge/lower.md3",
+            "models/players/sarge/upper.md3",
+            "models/players/sarge/head.md3",
+            "models/weapons2/rocketl/rocketl.md3",
+        ] {
+            assert!(
+                local_parts.contains(&expected),
+                "local first-person player must submit {expected} with RF_THIRD_PERSON, got {local_parts:?}"
+            );
+        }
+
+        // Remote player 1 ("visor/blue") must submit 3-part MD3 + blue skins + MG + barrel + Quad/Battlesuit shells.
+        let visor_lower = renderer
+            .entities
+            .iter()
+            .find(|e| {
+                renderer.asset_name(e.h_model) == Some("models/players/visor/lower.md3")
+                    && !e.custom_shader.is_valid()
+            })
+            .expect("visor lower.md3 base entity");
+        assert_eq!(
+            renderer.asset_name(visor_lower.custom_skin),
+            Some("models/players/visor/lower_blue.skin"),
+            "visor lower.md3 must apply lower_blue.skin"
+        );
+        assert!(
+            renderer
+                .entities
+                .iter()
+                .any(
+                    |e| renderer.asset_name(e.h_model) == Some("models/players/visor/upper.md3")
+                        && e.origin[2] > visor_lower.origin[2]
+                ),
+            "visor upper.md3 must attach above lower.md3 via tag_torso"
+        );
+        assert!(
+            renderer.has_model("models/players/visor/head.md3"),
+            "visor head.md3 must attach via tag_head"
+        );
+        assert!(
+            renderer.entities.iter().any(|e| {
+                renderer.asset_name(e.h_model) == Some("models/weapons2/machinegun/machinegun.md3")
+                    && (e.renderfx & RF_THIRD_PERSON) == 0
+            }) && renderer.has_model("models/weapons2/machinegun/machinegun_barrel.md3"),
+            "visor must attach held machinegun and spinning barrel"
+        );
+        assert!(
+            renderer.has_model_with_shader("models/players/visor/lower.md3", "powerups/quad"),
+            "PW_QUAD must submit powerups/quad shell overlay on player parts"
+        );
+        assert!(
+            renderer.has_model_with_shader("models/players/visor/lower.md3", "powerups/battleSuit"),
+            "PW_BATTLESUIT must submit powerups/battleSuit shell overlay on player parts"
+        );
+
+        // Remote player 2 ("ghostbot/red") fails registration -> falls back to "sarge" with PW_INVIS shader.
+        assert!(
+            renderer.has_model_with_shader("models/players/sarge/lower.md3", "powerups/invisibility"),
+            "unknown model must fall back to sarge and PW_INVIS must replace shader with powerups/invisibility"
+        );
+    }
+
+    #[test]
+    fn et_missile_submits_projectile_models_sprites_velocity_axis_and_dlights() {
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        runtime.ingest_gamestate(&build_synthetic_gamestate());
+
+        let make_missile = |num: i32, weapon: i32, origin: [f32; 3], vel: [f32; 3]| EntityState {
+            number: num,
+            e_type: ET_MISSILE,
+            weapon,
+            pos: Trajectory {
+                tr_type: 2, // TR_LINEAR
+                tr_time: 1000,
+                tr_base: origin,
+                tr_delta: vel,
+                ..Trajectory::default()
+            },
+            origin,
+            ..EntityState::default()
+        };
+
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1000,
+            ps: make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0),
+            entities: vec![
+                make_missile(
+                    70,
+                    WP_ROCKET_LAUNCHER,
+                    [100.0, 0.0, 32.0],
+                    [900.0, 0.0, 0.0],
+                ),
+                make_missile(
+                    71,
+                    WP_GRENADE_LAUNCHER,
+                    [120.0, 20.0, 32.0],
+                    [0.0, 700.0, 0.0],
+                ),
+                make_missile(72, WP_PLASMAGUN, [140.0, -20.0, 32.0], [2000.0, 0.0, 0.0]),
+                make_missile(73, WP_BFG, [160.0, 0.0, 48.0], [2000.0, 0.0, 0.0]),
+            ],
+            ..CgameSnapshot::default()
+        });
+
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+        let rocket = renderer
+            .entities
+            .iter()
+            .find(|e| renderer.asset_name(e.h_model) == Some("models/ammo/rocket/rocket.md3"))
+            .expect("rocket ET_MISSILE must render rocket.md3");
+        assert!(
+            (rocket.axis[0][0] - 1.0).abs() < 1e-4,
+            "rocket forward axis must align with +X tr_delta, got {:?}",
+            rocket.axis[0]
+        );
+        assert!(
+            renderer
+                .entities
+                .iter()
+                .any(|e| renderer.asset_name(e.h_model) == Some("models/ammo/grenade1.md3")),
+            "grenade ET_MISSILE must render grenade1.md3"
+        );
+        assert!(
+            renderer.entities.iter().any(|e| {
+                e.re_type == RefEntityType::Sprite
+                    && (e.radius - 16.0).abs() < 1e-4
+                    && renderer.asset_name(e.custom_shader) == Some("sprites/plasma1")
+            }),
+            "plasma ET_MISSILE must render radius-16 sprites/plasma1 billboard"
+        );
+        assert!(
+            renderer
+                .entities
+                .iter()
+                .any(|e| renderer.asset_name(e.h_model) == Some("models/weaphits/bfg.md3")),
+            "BFG ET_MISSILE must render models/weaphits/bfg.md3"
+        );
+
+        // Verify dynamic lights for rocket (orange), plasma (blue), and BFG (green).
+        assert!(
+            renderer
+                .lights
+                .iter()
+                .any(|(_, intensity, rgb)| (*intensity - 200.0).abs() < 1.0
+                    && rgb[0] > 0.9
+                    && rgb[1] > 0.7),
+            "rocket missile must emit orange dynamic light, got {:?}",
+            renderer.lights
+        );
+        assert!(
+            renderer
+                .lights
+                .iter()
+                .any(|(_, intensity, rgb)| (*intensity - 150.0).abs() < 1.0 && rgb[2] > 0.9),
+            "plasma missile must emit blue dynamic light, got {:?}",
+            renderer.lights
+        );
+        assert!(
+            renderer
+                .lights
+                .iter()
+                .any(|(_, intensity, rgb)| (*intensity - 200.0).abs() < 1.0
+                    && rgb[1] > 0.9
+                    && rgb[0] < 0.3),
+            "BFG missile must emit green dynamic light, got {:?}",
+            renderer.lights
+        );
+    }
+
+    #[test]
+    fn weapon_impacts_spawn_wall_marks_bullet_tracers_and_lightning_beams() {
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        runtime.ingest_gamestate(&build_synthetic_gamestate());
+        runtime.set_tracer_config(BulletTracerConfig {
+            chance: 1.0,
+            width: 1.5,
+            length: 100.0,
+        });
+
+        // Local player actively firing Lightning Gun (`EF_FIRING` + `WP_LIGHTNING`),
+        // plus remote player firing Lightning Gun, plus bullet/rocket/railgun wall hits.
+        let mut ps = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 50);
+        ps.weapon = WP_LIGHTNING;
+        ps.e_flags = EF_FIRING;
+
+        let mut remote_lg = make_interpolated_player_entity(1, [200.0, 100.0, 24.0]);
+        remote_lg.weapon = WP_LIGHTNING;
+        remote_lg.e_flags = EF_FIRING;
+
+        let mut bullet_hit = make_event_entity(
+            80,
+            EV_BULLET_HIT_WALL,
+            0,
+            [300.0, 0.0, 48.0],
+            [0.0; 3],
+            WP_MACHINEGUN,
+        );
+        bullet_hit.other_entity_num = 0;
+
+        let rocket_miss = make_event_entity(
+            81,
+            EV_MISSILE_MISS,
+            0,
+            [240.0, 40.0, 48.0],
+            [0.0; 3],
+            WP_ROCKET_LAUNCHER,
+        );
+        let rail_hit = make_event_entity(
+            82,
+            EV_RAILTRAIL,
+            0,
+            [260.0, -40.0, 48.0],
+            [20.0, 0.0, 48.0],
+            WP_RAILGUN,
+        );
+
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1000,
+            ps,
+            entities: vec![remote_lg, bullet_hit, rocket_miss, rail_hit],
+            ..CgameSnapshot::default()
+        });
+
+        let mut predictor = NoOpPredictor;
+        let report = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+        // 1. Persistent wall marks spawned for bullet, rocket, and railgun impacts.
+        assert_eq!(
+            report.marks_drawn, 3,
+            "bullet, rocket, and railgun impacts must spawn and draw 3 wall marks"
+        );
+        let poly_shaders: Vec<&str> = renderer
+            .polys
+            .iter()
+            .filter_map(|(shader, _)| renderer.asset_name(*shader))
+            .collect();
+        for expected_shader in [
+            "gfx/damage/bullet_mrk",
+            "gfx/damage/burn_med_mrk",
+            "gfx/damage/plasma_mrk",
+            "gfx/misc/tracer",
+        ] {
+            assert!(
+                poly_shaders.contains(&expected_shader),
+                "expected poly shader {expected_shader} in submitted polys, got {poly_shaders:?}"
+            );
+        }
+
+        // 2. Lightning Gun firing submits RefEntityType::Lightning with lightningBoltNew for both
+        //    the local first-person player and the remote player.
+        let lightning_beams: Vec<&RefEntity> = renderer
+            .entities
+            .iter()
+            .filter(|e| {
+                e.re_type == RefEntityType::Lightning
+                    && renderer.asset_name(e.custom_shader) == Some("lightningBoltNew")
+            })
+            .collect();
+        assert_eq!(
+            lightning_beams.len(),
+            2,
+            "local and remote firing Lightning Gun must submit 2 RefEntityType::Lightning beams, got {}",
+            lightning_beams.len()
+        );
+
+        // 3. Toggling `cg_marks 0` (`MarksMode::Disabled`) suppresses rendering and spawning wall marks.
+        runtime.set_marks_mode(MarksMode::Disabled);
+        let report_disabled = runtime.draw_active_frame(1050, &[], None, &mut predictor, &mut renderer);
+        assert_eq!(
+            report_disabled.marks_drawn, 0,
+            "MarksMode::Disabled (cg_marks 0) must suppress wall mark rendering"
+        );
+    }
+}

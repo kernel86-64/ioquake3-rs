@@ -93,6 +93,7 @@ dependencies = [
 name = "ioq3-cgame"
 version = "0.1.0"
 dependencies = [
+ "ioq3-game",
  "ioq3-qcommon",
  "ioq3-renderer",
 ]

@@ -17,7 +17,10 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use ioq3_cgame::cg_draw::HudToggle;
-use ioq3_cgame::cg_runtime::{CgFrameReport, CgRuntime, CgRuntimeConfig, PredictionMode};
+use ioq3_cgame::cg_runtime::{
+    BulletTracerConfig, CgFrameReport, CgRuntime, CgRuntimeConfig, ItemRenderMode, MarksMode,
+    PredictionMode,
+};
 use ioq3_cgame::cg_snapshot::{
     CS_MUSIC, CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command,
 };
@@ -465,6 +468,26 @@ impl MpWorldClient {
             .clamp(-MAX_TIME_NUDGE_MS, MAX_TIME_NUDGE_MS);
         self.cgame.set_error_decay_ms(cvars.error_decay_ms);
         self.cgame.set_prediction_mode(cvars.prediction_mode);
+    }
+
+    /// Toggle 2D simple-item sprites (`cg_simpleItems`) on the embedded `CgRuntime`.
+    pub(crate) const fn set_simple_items(&mut self, mode: ItemRenderMode) {
+        self.cgame.set_simple_items(mode);
+    }
+
+    /// Toggle persistent world impact decals (`cg_marks`) on the embedded `CgRuntime`.
+    pub(crate) const fn set_marks_mode(&mut self, mode: MarksMode) {
+        self.cgame.set_marks_mode(mode);
+    }
+
+    /// Update live Machinegun bullet tracer cvars (`cg_tracerChance`, `cg_tracerWidth`,
+    /// `cg_tracerLength`) on the embedded `CgRuntime`.
+    pub(crate) fn set_tracer_config(&mut self, chance: f32, width: f32, length: f32) {
+        self.cgame.set_tracer_config(BulletTracerConfig {
+            chance,
+            width,
+            length,
+        });
     }
 
     /// Update client-owned local view angles (`cl.viewangles`) immediately from relative mouse

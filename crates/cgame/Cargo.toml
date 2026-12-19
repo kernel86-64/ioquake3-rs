@@ -8,5 +8,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+ioq3-game = { path = "../game" }
 ioq3-qcommon = { path = "../qcommon" }
 ioq3-renderer = { path = "../renderer" }

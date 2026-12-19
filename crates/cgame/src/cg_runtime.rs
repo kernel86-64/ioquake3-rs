@@ -17,18 +17,30 @@
 //! - [`CgameGameState`], [`CgameSnapshot`], and [`ClientMessageParser`] / [`ParseOutcome`]
 //!   (`cg_public`, `cl_parse`) for direct ingestion from live servers or `.dm_68` demos.
 
+use std::collections::HashMap;
+
+use ioq3_game::bg_misc::{BG_NUM_ITEMS, bg_itemlist};
+use ioq3_game::bg_public::{
+    DEFAULT_SHOTGUN_COUNT, DEFAULT_SHOTGUN_SPREAD, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM,
+    IT_WEAPON, LIGHTNING_RANGE, MASK_SHOT,
+};
+use ioq3_game::g_weapon::SURF_NOIMPACT;
 use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::cm_trace::box_trace;
 use ioq3_qcommon::entity_state::{EntityState, Trajectory as WireTrajectory};
 use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{
-    AXIS_DEFAULT, angle_mod, angles_to_axis, lerp_angle, matrix_multiply, vector_length_squared,
-    vector_ma,
+    AXIS_DEFAULT, angle_mod, angle_vectors, angles_to_axis, cross_product, dot_product, lerp_angle,
+    matrix_multiply, perpendicular_vector, q_crandom, q_random, rotate_around_direction,
+    vector_length_squared, vector_ma, vector_normalize, vector_normalize2, vector_scale,
+    vector_subtract,
 };
 use ioq3_qcommon::q_shared::info_value_for_key;
+use ioq3_renderer::skin_tags::PlayerRigAssets;
 use ioq3_renderer::types::{
-    QHandle, RF_DEPTHHACK, RF_FIRST_PERSON, RF_MINLIGHT, RF_THIRD_PERSON, RefDef, RefEntity,
-    RefEntityType, RefExport, StereoFrame,
+    PolyVert, QHandle, RF_DEPTHHACK, RF_FIRST_PERSON, RF_LIGHTING_ORIGIN, RF_MINLIGHT, RF_NOSHADOW,
+    RF_THIRD_PERSON, RefDef, RefEntity, RefEntityType, RefExport, StereoFrame,
 };
 
 use crate::cg_draw::{
@@ -36,13 +48,16 @@ use crate::cg_draw::{
     SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
 };
 use crate::cg_effects::{FeedbackSound, PlayerFeedbackState};
+pub use crate::cg_ents::ItemRenderMode;
 use crate::cg_ents::{
-    EF_FIRING, PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN, position_rotated_entity_on_tag,
+    EF_DEAD, EF_FIRING, EF_NODRAW, ET_GRAPPLE, ET_ITEM, ET_MISSILE, ET_PLAYER, ItemCategory,
+    PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN, WP_GRAPPLING_HOOK, item_auto_angles,
+    item_auto_angles_fast, position_entity_on_tag, position_rotated_entity_on_tag,
 };
 use crate::cg_localents::{
-    ExplosionKind, ExplosionParams, LocalEntityEvent, LocalEntityFlags, LocalEntityPool,
-    MarkPolyPool, SmokePuffParams, Trajectory as LocalTrajectory, TrajectoryType,
-    evaluate_trajectory,
+    ExplosionKind, ExplosionParams, ImpactMarkParams, LocalEntityEvent, LocalEntityFlags,
+    LocalEntityPool, MarkFadeMode, MarkPolyPool, SmokePuffParams, Trajectory as LocalTrajectory,
+    TrajectoryType, evaluate_trajectory,
 };
 use crate::cg_public::{CgameGameState, CgameSnapshot};
 use crate::cg_snapshot::{
@@ -52,15 +67,17 @@ use crate::cg_snapshot::{
     TR_INTERPOLATE, TrackedEntity, parse_server_command,
 };
 use crate::cg_view::{
-    CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV, DF_FIXED_FOV,
-    FixedFovMode, InterpolateAngleMode, MAX_FOV, MIN_FOV, PM_DEAD, PM_INTERMISSION,
+    CROUCH_VIEWHEIGHT, CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV,
+    DEFAULT_VIEWHEIGHT, DF_FIXED_FOV, FixedFovMode, InterpolateAngleMode, MAX_FOV, MIN_FOV,
+    PM_DEAD, PM_INTERMISSION,
     PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL, STAT_HEALTH, SolidEntity,
     StepSmoothingMode, ViewConfig, ZoomState, build_damage_blend_entity, calc_view_values,
     effective_camera_mode,
 };
 use crate::cg_weapons::{
-    CgameEffect, EV_EVENT_BITS, EV_FIRE_WEAPON, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL,
-    EV_FOOTWADE, EV_SWIM, ViewWeaponTransform, WEAPON_VISUAL_TABLE, WP_BFG, WP_GAUNTLET,
+    ANIM_TOGGLEBIT, CgameEffect, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_EVENT_BITS,
+    EV_FIRE_WEAPON, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL, EV_FOOTWADE, EV_SHOTGUN,
+    EV_SWIM, PlayerAnim, ViewWeaponTransform, WEAPON_VISUAL_TABLE, WP_BFG, WP_GAUNTLET,
     WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER,
     WP_SHOTGUN, apply_view_weapon_offset, calculate_weapon_position, dispatch_entity_event,
 };
@@ -165,6 +182,33 @@ const RAIL_GLOW_RGB: [f32; 3] = [0.25, 0.80, 1.0];
 /// Fallback hand tag-carrier MD3 when a weapon has no dedicated `*_hand.md3`.
 const FALLBACK_HAND_MODEL: &str = "models/weapons2/shotgun/shotgun_hand.md3";
 
+/// Authentic Q3A billboard sprite radius for `cg_simpleItems 1` (`CG_Item`, `ent.radius = 14`).
+const SIMPLE_ITEM_RADIUS: f32 = 14.0;
+/// Scale multiplier applied to 3D weapon pickup models (`CG_Item`, `1.5x`).
+const WEAPON_ITEM_SCALE: f32 = 1.5;
+/// Vertical height lift applied to 3D weapon pickups (`CG_Item`, `+8`).
+const WEAPON_ITEM_Z_BOOST: f32 = 8.0;
+/// Vertical lift applied to spinning powerup ring models (`CG_Item`, `+12`).
+const POWERUP_RING_Z_OFFSET: f32 = 12.0;
+/// Sprite radius for plasma gun projectiles (`CG_Missile`, `ent.radius = 16`).
+const PLASMA_BALL_RADIUS: f32 = 16.0;
+/// Minimum shot distance in world units before a bullet tracer spawns (`CG_Tracer`).
+const TRACER_MIN_DISTANCE: f32 = 68.0;
+/// Muzzle clearance distance before the bullet tracer streak starts (`CG_Tracer`).
+const TRACER_MUZZLE_CLEARANCE: f32 = 48.0;
+/// Bullet tracer travel speed in world units per second.
+const TRACER_SPEED: f32 = 4_500.0;
+/// Maximum bullet tracer lifetime in milliseconds.
+const TRACER_MAX_LIFETIME_MS: i32 = 250;
+/// Maximum concurrent bullet tracers retained in `CgRuntime`.
+const MAX_ACTIVE_TRACERS: usize = 64;
+/// Default probability that a bullet spawns a tracer (`cg_tracerChance`).
+const DEFAULT_TRACER_CHANCE: f32 = 0.4;
+/// Default half-width of a bullet tracer quad in world units (`cg_tracerWidth`).
+const DEFAULT_TRACER_WIDTH: f32 = 1.0;
+/// Default length of a bullet tracer streak in world units (`cg_tracerLength`).
+const DEFAULT_TRACER_LENGTH: f32 = 100.0;
+
 // ---------------------------------------------------------------------------
 // Public configuration, telemetry, and state types
 // ---------------------------------------------------------------------------
@@ -226,6 +270,55 @@ pub enum PredictionMode {
     Enabled,
     /// Skip `pmove` prediction and interpolate snapshots while preserving instant local mouse look (`cg_nopredict 1`).
     Disabled,
+}
+
+/// Live bullet tracer parameters mirrored from `cg_tracerChance`, `cg_tracerWidth`,
+/// and `cg_tracerLength` (`code/cgame/cg_main.c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BulletTracerConfig {
+    /// Probability in `0.0..=1.0` that a bullet spawns a visible tracer (`cg_tracerChance`).
+    pub chance: f32,
+    /// Half-width of the tracer ribbon in world units (`cg_tracerWidth`).
+    pub width: f32,
+    /// Streak length of the tracer ribbon in world units (`cg_tracerLength`).
+    pub length: f32,
+}
+
+impl Default for BulletTracerConfig {
+    fn default() -> Self {
+        Self {
+            chance: DEFAULT_TRACER_CHANCE,
+            width: DEFAULT_TRACER_WIDTH,
+            length: DEFAULT_TRACER_LENGTH,
+        }
+    }
+}
+
+impl BulletTracerConfig {
+    /// Clamp finite bounds and reject NaN/negative values safely.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let chance = if self.chance.is_finite() {
+            self.chance.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_TRACER_CHANCE
+        };
+        let width = if self.width.is_finite() {
+            self.width.clamp(0.0, 16.0)
+        } else {
+            DEFAULT_TRACER_WIDTH
+        };
+        let length = if self.length.is_finite() {
+            self.length.clamp(0.0, 2048.0)
+        } else {
+            DEFAULT_TRACER_LENGTH
+        };
+        Self {
+            chance,
+            width,
+            length,
+        }
+    }
 }
 
 /// Controls whether the full scoreboard overlay is drawn during [`CgRuntime::draw_active_frame`].
@@ -331,7 +424,7 @@ pub struct ClientPlayerInfo {
     pub model: String,
 }
 
-/// Registered first-person viewmodel handles for a single weapon (`weaponInfo_t`).
+/// Registered first-person and third-person weapon handles (`weaponInfo_t`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ViewWeaponHandles {
     hand: QHandle,
@@ -339,6 +432,7 @@ struct ViewWeaponHandles {
     barrel: QHandle,
     flash: QHandle,
     flash_dlight_color: [f32; 3],
+    missile: QHandle,
 }
 
 /// Whether the view weapon's spinning barrel trigger is currently active.
@@ -525,6 +619,50 @@ impl ViewWeaponAnimState {
     }
 }
 
+/// Cached renderer handles and metadata for a registered `bg_itemlist()` entry (`itemInfo_t`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RegisteredItemHandles {
+    models: [QHandle; 2],
+    icon: QHandle,
+    category: ItemCategory,
+    barrel: QHandle,
+    weapon_midpoint: [f32; 3],
+}
+
+/// Active Machinegun bullet tracer streak rendered via `RefExport::add_poly_to_scene`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActiveBulletTracer {
+    source: [f32; 3],
+    dir: [f32; 3],
+    total_len: f32,
+    initial_begin: f32,
+    width: f32,
+    length: f32,
+    start_time_ms: i32,
+    expires_at_ms: i32,
+}
+
+impl ActiveBulletTracer {
+    fn segment_at(self, now_ms: i32) -> Option<([f32; 3], [f32; 3])> {
+        if now_ms < self.start_time_ms || now_ms >= self.expires_at_ms {
+            return None;
+        }
+        let elapsed_s = i32_to_f32(now_ms.saturating_sub(self.start_time_ms)) * 0.001;
+        let begin = self.initial_begin + elapsed_s * TRACER_SPEED;
+        if begin >= self.total_len {
+            return None;
+        }
+        let end = (begin + self.length).min(self.total_len);
+        if end <= begin {
+            return None;
+        }
+        Some((
+            vector_ma(&self.source, begin, &self.dir),
+            vector_ma(&self.source, end, &self.dir),
+        ))
+    }
+}
+
 /// Number of indexed weapon slots (`0` = `WP_NONE`, `1..=9` = base Q3A weapons).
 const NUM_VIEW_WEAPONS: usize = 10;
 
@@ -558,6 +696,22 @@ pub struct CgEffectMedia {
     pub teleport_effect: QHandle,
     /// Energy impact decal shader (`gfx/damage/plasma_mrk`).
     pub energy_mark: QHandle,
+    /// Bullet hole wall decal shader (`gfx/damage/bullet_mrk`).
+    pub bullet_mark: QHandle,
+    /// Scorched rocket/grenade/BFG wall decal shader (`gfx/damage/burn_med_mrk`).
+    pub burn_mark: QHandle,
+    /// Lightning wall decal shader (`gfx/damage/hole_lg_mrk`).
+    pub hole_mark: QHandle,
+    /// Plasma projectile billboard sprite shader (`sprites/plasma1`).
+    pub plasma_ball: QHandle,
+    /// Lightning Gun continuous beam shader (`lightningBoltNew` / `lightningBolt`).
+    pub lightning_bolt: QHandle,
+    /// Lightning Gun wall-impact crackle model (`models/weaphits/crackle.md3`).
+    pub lightning_impact_model: QHandle,
+    /// Machinegun bullet tracer ribbon shader (`gfx/misc/tracer`).
+    pub tracer_shader: QHandle,
+    /// Shotgun muzzle smoke puff shader (`shotgunSmokePuff`).
+    pub shotgun_smoke: QHandle,
     /// Third-person Quad Damage shell overlay shader (`powerups/quad`).
     pub quad_shader: QHandle,
     /// First-person / weapon Quad Damage overlay shader (`powerups/quadWeapon`).
@@ -575,6 +729,14 @@ pub struct CgEffectMedia {
 impl CgEffectMedia {
     /// Register all core visual effect shaders through `renderer`.
     pub fn register(renderer: &mut impl RefExport) -> Self {
+        let lightning_bolt = {
+            let preferred = renderer.register_shader("lightningBoltNew");
+            if preferred.is_valid() {
+                preferred
+            } else {
+                renderer.register_shader("lightningBolt")
+            }
+        };
         Self {
             rocket_explosion: renderer.register_shader("rocketExplosion"),
             grenade_explosion: renderer.register_shader("grenadeExplosion"),
@@ -588,6 +750,14 @@ impl CgEffectMedia {
             view_blood: renderer.register_shader("viewBloodBlend"),
             teleport_effect: renderer.register_shader("teleportEffect"),
             energy_mark: renderer.register_shader("gfx/damage/plasma_mrk"),
+            bullet_mark: renderer.register_shader("gfx/damage/bullet_mrk"),
+            burn_mark: renderer.register_shader("gfx/damage/burn_med_mrk"),
+            hole_mark: renderer.register_shader("gfx/damage/hole_lg_mrk"),
+            plasma_ball: renderer.register_shader("sprites/plasma1"),
+            lightning_bolt,
+            lightning_impact_model: renderer.register_model("models/weaphits/crackle.md3"),
+            tracer_shader: renderer.register_shader_no_mip("gfx/misc/tracer"),
+            shotgun_smoke: renderer.register_shader("shotgunSmokePuff"),
             quad_shader: renderer.register_shader("powerups/quad"),
             quad_weapon_shader: renderer.register_shader("powerups/quadWeapon"),
             battle_suit_shader: renderer.register_shader("powerups/battleSuit"),
@@ -638,6 +808,12 @@ pub struct CgRuntime {
     pub error_decay_ms: i32,
     /// Client-side `pmove` prediction toggle (`cg_nopredict`).
     pub prediction_mode: PredictionMode,
+    /// Pickup item presentation mode (`cg_simpleItems`: 3D models vs 2D sprites).
+    pub item_render_mode: ItemRenderMode,
+    /// Persistent world impact decal toggle (`cg_marks`).
+    pub marks_mode: MarksMode,
+    /// Machinegun bullet tracer parameters (`cg_tracerChance`, `cg_tracerWidth`, `cg_tracerLength`).
+    pub tracer_config: BulletTracerConfig,
     /// Virtual 640x480 HUD projection mode (`Stretch` vs `PreserveAspect`).
     pub aspect_mode: AspectMode,
     /// Registered shaders for explosions, rail trails, bullet impacts, and blood blends.
@@ -646,8 +822,6 @@ pub struct CgRuntime {
     pub draw_gun: DrawGunMode,
     /// First-person view-weapon manual offset `[cg_gunX, cg_gunY, cg_gunZ]`.
     pub gun_offset: [f32; 3],
-    /// Whether persistent world impact mark polygons are rendered (`cg_marks`).
-    pub marks_mode: MarksMode,
     view_weapons: [ViewWeaponHandles; NUM_VIEW_WEAPONS],
     view_weapon_anim: ViewWeaponAnimState,
     /// Registered model handles corresponding to `CS_MODELS + i` (`0..MAX_MODELS`).
@@ -689,8 +863,12 @@ pub struct CgRuntime {
     /// Timestamp when damage from the most recent attacker was observed.
     pub attacker_time_ms: i32,
     client_infos: Vec<ClientPlayerInfo>,
+    registered_items: Vec<Option<RegisteredItemHandles>>,
+    player_rig_cache: HashMap<(String, String), PlayerRigAssets>,
+    active_tracers: Vec<ActiveBulletTracer>,
     ps_transitions: PlayerFeedbackState,
     footstep_seed: i32,
+    fx_rng_seed: i32,
     world_loaded_path: Option<String>,
     pending_model_registrations: Vec<usize>,
     pending_shader_remaps: Option<String>,
@@ -722,6 +900,9 @@ impl CgRuntime {
                     .map_or(QHandle::INVALID, |path| renderer.register_model(path));
                 slot.flash = renderer.register_model(spec.flash_model);
                 slot.flash_dlight_color = spec.flash_dlight_color;
+                slot.missile = spec
+                    .missile_model
+                    .map_or(QHandle::INVALID, |path| renderer.register_model(path));
             }
         }
 
@@ -764,11 +945,13 @@ impl CgRuntime {
             initialized: true,
             error_decay_ms: config.error_decay_ms.max(0),
             prediction_mode: PredictionMode::Enabled,
+            item_render_mode: ItemRenderMode::Models,
+            marks_mode: MarksMode::Enabled,
+            tracer_config: BulletTracerConfig::default(),
             aspect_mode: AspectMode::Stretch,
             effect_media,
             draw_gun: DrawGunMode::Normal,
             gun_offset: [0.0; 3],
-            marks_mode: MarksMode::Enabled,
             view_weapons,
             view_weapon_anim: ViewWeaponAnimState::default(),
             game_models: vec![QHandle::INVALID; MAX_MODELS],
@@ -791,8 +974,12 @@ impl CgRuntime {
             attacker_name: String::new(),
             attacker_time_ms: 0,
             client_infos: vec![ClientPlayerInfo::default(); MAX_CLIENTS],
+            registered_items: vec![None; BG_NUM_ITEMS],
+            player_rig_cache: HashMap::new(),
+            active_tracers: Vec::new(),
             ps_transitions: PlayerFeedbackState::new(),
             footstep_seed: 0,
+            fx_rng_seed: 0x51a7_3c1d,
             world_loaded_path: None,
             pending_model_registrations: Vec::new(),
             pending_shader_remaps: None,
@@ -867,6 +1054,21 @@ impl CgRuntime {
     /// Enable or disable client-side `pmove` prediction (`cg_nopredict`).
     pub const fn set_prediction_mode(&mut self, mode: PredictionMode) {
         self.prediction_mode = mode;
+    }
+
+    /// Select whether pickup items render as spinning 3D models or 2D sprites (`cg_simpleItems`).
+    pub const fn set_item_render_mode(&mut self, mode: ItemRenderMode) {
+        self.item_render_mode = mode;
+    }
+
+    /// Alias for [`Self::set_item_render_mode`] matching the `cg_simpleItems` cvar name.
+    pub const fn set_simple_items(&mut self, mode: ItemRenderMode) {
+        self.item_render_mode = mode;
+    }
+
+    /// Update live bullet tracer settings (`cg_tracerChance`, `cg_tracerWidth`, `cg_tracerLength`).
+    pub fn set_tracer_config(&mut self, config: BulletTracerConfig) {
+        self.tracer_config = config.sanitized();
     }
 
     /// Highlight a weapon slot in the weapon selection HUD bar at `now_ms`.
@@ -986,6 +1188,7 @@ impl CgRuntime {
                 step.server_commands,
                 &step.new_events,
                 effective_time,
+                clip,
                 renderer,
             );
 
@@ -1026,6 +1229,7 @@ impl CgRuntime {
             &predicted_ps,
             &step.new_events,
             effective_time,
+            renderer,
         );
 
         let mut effective_view_config = self.view_config;
@@ -1188,6 +1392,7 @@ impl CgRuntime {
         step_commands: Vec<String>,
         new_events: &[(i32, i32, i32)],
         effective_time: i32,
+        clip: Option<&ClipMap>,
         renderer: &mut R,
     ) -> (usize, usize) {
         let mut queued_cmds = std::mem::take(&mut self.pending_server_commands);
@@ -1208,6 +1413,8 @@ impl CgRuntime {
                 event_parm,
                 effective_time,
                 local_client_num,
+                clip,
+                renderer,
             );
         }
 
@@ -1236,6 +1443,7 @@ impl CgRuntime {
             predicted_ps,
             camera_mode,
             effective_time,
+            clip,
             &mut counting,
         );
 
@@ -1252,6 +1460,13 @@ impl CgRuntime {
 
         if camera_mode == CameraMode::FirstPerson {
             self.add_view_weapon(predicted_ps, refdef, effective_time, &mut counting);
+            self.add_local_lightning_bolt(
+                predicted_ps,
+                refdef,
+                effective_time,
+                clip,
+                &mut counting,
+            );
             if let Some(blend_entity) = build_damage_blend_entity(
                 &self.view,
                 refdef,
@@ -1261,6 +1476,8 @@ impl CgRuntime {
                 counting.add_ref_entity_to_scene(&blend_entity);
             }
         }
+
+        self.submit_bullet_tracers(refdef, effective_time, &mut counting);
 
         let local_ent_events =
             self.local_entities
@@ -1313,6 +1530,7 @@ impl CgRuntime {
     pub fn shutdown(&mut self) {
         self.local_entities.clear();
         self.marks.clear();
+        self.active_tracers.clear();
         self.active_center_print = None;
         self.pickup_banner = None;
         self.score_visible = ScoreboardVisibility::Hidden;
@@ -1498,6 +1716,7 @@ impl CgRuntime {
                 self.map_restart_count = self.map_restart_count.saturating_add(1);
                 self.local_entities.clear();
                 self.marks.clear();
+                self.active_tracers.clear();
                 self.active_center_print = None;
                 self.pickup_banner = None;
                 self.intermission = 0;
@@ -1567,13 +1786,19 @@ impl CgRuntime {
         }
     }
 
-    fn handle_entity_event(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal entity event handler threads event metadata, clock, clipmap, and renderer"
+    )]
+    fn handle_entity_event<R: RefExport>(
         &mut self,
         entity_num: i32,
         event: i32,
         event_parm: i32,
         effective_time: i32,
         local_client_num: Option<i32>,
+        clip: Option<&ClipMap>,
+        renderer: &mut R,
     ) {
         let entity_idx = usize::try_from(entity_num).ok();
         let snap_time = self
@@ -1582,9 +1807,9 @@ impl CgRuntime {
             .as_ref()
             .map_or(effective_time, |s| s.server_time);
         let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
-        let (origin, old_origin, weapon, ent_powerups) = entity_idx
+        let (origin, old_origin, weapon, ent_powerups, other_entity_num) = entity_idx
             .and_then(|idx| self.snapshots.entity(idx))
-            .map_or(([0.0; 3], [0.0; 3], 0, 0), |cent| {
+            .map_or(([0.0; 3], [0.0; 3], 0, 0, -1), |cent| {
                 let pos = evaluate_entity_origin(
                     cent,
                     snap_time,
@@ -1597,9 +1822,11 @@ impl CgRuntime {
                     cent.current_state.origin2,
                     cent.current_state.weapon,
                     cent.current_state.powerups,
+                    cent.current_state.other_entity_num,
                 )
             });
 
+        let base_event = event & !EV_EVENT_BITS;
         let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
         let effective_parm = self.footstep_variant_parm(event, event_parm);
         let effects = dispatch_entity_event(
@@ -1612,7 +1839,7 @@ impl CgRuntime {
             entity_num,
         );
 
-        if event == EV_FIRE_WEAPON {
+        if base_event == EV_FIRE_WEAPON {
             if local_client_num == Some(entity_num) {
                 self.view_weapon_anim.record_fire(weapon, effective_time);
             }
@@ -1631,18 +1858,43 @@ impl CgRuntime {
             }
         }
 
+        if matches!(base_event, EV_BULLET_HIT_WALL | EV_BULLET_HIT_FLESH)
+            && let Some(muzzle) =
+                self.calc_muzzle_point(other_entity_num, old_origin, effective_time)
+        {
+            self.maybe_spawn_bullet_tracer(muzzle, origin, effective_time);
+        }
+
+        if base_event == EV_SHOTGUN {
+            self.handle_shotgun_fire(
+                origin,
+                old_origin,
+                event_parm,
+                effective_time,
+                clip,
+                renderer,
+            );
+        }
+
         for effect in effects {
-            self.apply_cgame_effect(&effect, entity_num, effective_time, local_client_num);
+            self.apply_cgame_effect(
+                &effect,
+                entity_num,
+                effective_time,
+                local_client_num,
+                renderer,
+            );
             self.last_effects.push(effect);
         }
     }
 
-    fn transition_predicted_player_state(
+    fn transition_predicted_player_state<R: RefExport>(
         &mut self,
         cur_snap: &CgSnapshot,
         predicted_ps: &PlayerState,
         step_events: &[(i32, i32, i32)],
         effective_time: i32,
+        renderer: &mut R,
     ) -> usize {
         let old_ps = self.last_predicted_ps.unwrap_or(cur_snap.ps);
         let ps_transition =
@@ -1659,6 +1911,7 @@ impl CgRuntime {
                     ps_ev.event,
                     ps_ev.parm,
                     effective_time,
+                    renderer,
                 );
                 dispatched += 1;
             }
@@ -1680,12 +1933,13 @@ impl CgRuntime {
         dispatched
     }
 
-    fn handle_predicted_player_event(
+    fn handle_predicted_player_event<R: RefExport>(
         &mut self,
         predicted_ps: &PlayerState,
         event: i32,
         event_parm: i32,
         effective_time: i32,
+        renderer: &mut R,
     ) {
         let entity_num = predicted_ps.client_num;
         let origin = predicted_ps.origin;
@@ -1716,7 +1970,13 @@ impl CgRuntime {
         }
 
         for effect in effects {
-            self.apply_cgame_effect(&effect, entity_num, effective_time, Some(entity_num));
+            self.apply_cgame_effect(
+                &effect,
+                entity_num,
+                effective_time,
+                Some(entity_num),
+                renderer,
+            );
             self.last_effects.push(effect);
         }
     }
@@ -1737,12 +1997,13 @@ impl CgRuntime {
         }
     }
 
-    fn apply_cgame_effect(
+    fn apply_cgame_effect<R: RefExport>(
         &mut self,
         effect: &CgameEffect,
         entity_num: i32,
         effective_time: i32,
         local_client_num: Option<i32>,
+        renderer: &mut R,
     ) {
         match effect {
             CgameEffect::SpawnExplosion {
@@ -1763,6 +2024,13 @@ impl CgRuntime {
                     light,
                     light_color,
                 });
+                self.spawn_impact_mark_for_weapon(
+                    *weapon,
+                    *origin,
+                    *normal,
+                    effective_time,
+                    renderer,
+                );
             }
             CgameEffect::SpawnRailTrail { start, end } => {
                 let _ = self.local_entities.spawn_rail_trail_fade(
@@ -1780,29 +2048,9 @@ impl CgRuntime {
                 flesh,
             } => {
                 if *flesh {
-                    let _ = self.local_entities.spawn_smoke_puff(&SmokePuffParams {
-                        start_time: effective_time,
-                        origin: *origin,
-                        velocity: [normal[0] * 30.0, normal[1] * 30.0, normal[2] * 30.0],
-                        radius: 12.0,
-                        color: [1.0, 0.1, 0.1, 1.0],
-                        duration_ms: 400,
-                        fade_in_time: 0,
-                        flags: LocalEntityFlags::NONE,
-                        shader: self.effect_media.blood_explosion,
-                    });
+                    self.spawn_bullet_flesh_impact(*origin, *normal, effective_time);
                 } else {
-                    let _ = self.local_entities.spawn_explosion(&ExplosionParams {
-                        now_ms: effective_time,
-                        origin: *origin,
-                        dir: *normal,
-                        model: QHandle::INVALID,
-                        shader: self.effect_media.bullet_explosion,
-                        duration_ms: 300,
-                        kind: ExplosionKind::Sprite,
-                        light: 80.0,
-                        light_color: [1.0, 0.9, 0.6],
-                    });
+                    self.spawn_bullet_wall_impact(*origin, *normal, effective_time, renderer);
                 }
             }
             CgameEffect::SpawnTeleportEffect { origin } => {
@@ -1831,6 +2079,321 @@ impl CgRuntime {
             CgameEffect::PlaySound { .. }
             | CgameEffect::TriggerPain { .. }
             | CgameEffect::TriggerDeath { .. } => {}
+        }
+    }
+
+    fn spawn_bullet_flesh_impact(&mut self, origin: [f32; 3], normal: [f32; 3], now_ms: i32) {
+        let _ = self.local_entities.spawn_smoke_puff(&SmokePuffParams {
+            start_time: now_ms,
+            origin,
+            velocity: [normal[0] * 30.0, normal[1] * 30.0, normal[2] * 30.0],
+            radius: 12.0,
+            color: [1.0, 0.1, 0.1, 1.0],
+            duration_ms: 400,
+            fade_in_time: 0,
+            flags: LocalEntityFlags::NONE,
+            shader: self.effect_media.blood_explosion,
+        });
+    }
+
+    fn spawn_bullet_wall_impact(
+        &mut self,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        now_ms: i32,
+        renderer: &impl RefExport,
+    ) {
+        let _ = self.local_entities.spawn_explosion(&ExplosionParams {
+            now_ms,
+            origin,
+            dir: normal,
+            model: QHandle::INVALID,
+            shader: self.effect_media.bullet_explosion,
+            duration_ms: 300,
+            kind: ExplosionKind::Sprite,
+            light: 80.0,
+            light_color: [1.0, 0.9, 0.6],
+        });
+        self.spawn_impact_mark_for_weapon(WP_MACHINEGUN, origin, normal, now_ms, renderer);
+    }
+
+    fn spawn_impact_mark_for_weapon(
+        &mut self,
+        weapon: i32,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        now_ms: i32,
+        renderer: &impl RefExport,
+    ) {
+        if self.marks_mode == MarksMode::Disabled {
+            return;
+        }
+        let (shader, radius, fade_mode, color) = match weapon {
+            WP_ROCKET_LAUNCHER | WP_GRENADE_LAUNCHER => (
+                self.effect_media.burn_mark,
+                64.0_f32,
+                MarkFadeMode::ColorFade,
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            WP_BFG => (
+                self.effect_media.burn_mark,
+                32.0_f32,
+                MarkFadeMode::ColorFade,
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            WP_PLASMAGUN => (
+                self.effect_media.energy_mark,
+                16.0_f32,
+                MarkFadeMode::AlphaFade,
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            WP_RAILGUN => (
+                self.effect_media.energy_mark,
+                24.0_f32,
+                MarkFadeMode::AlphaFade,
+                [0.4, 0.7, 1.0, 1.0],
+            ),
+            WP_LIGHTNING => (
+                self.effect_media.hole_mark,
+                12.0_f32,
+                MarkFadeMode::ColorFade,
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            WP_SHOTGUN => (
+                self.effect_media.bullet_mark,
+                4.0_f32,
+                MarkFadeMode::ColorFade,
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            _ => (
+                self.effect_media.bullet_mark,
+                8.0_f32,
+                MarkFadeMode::ColorFade,
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+        };
+        if !shader.is_valid() {
+            return;
+        }
+        let orientation_deg = q_random(&mut self.fx_rng_seed) * 360.0;
+        let _ = self.marks.impact_mark_renderer(
+            renderer,
+            &ImpactMarkParams {
+                shader,
+                origin,
+                normal,
+                orientation_deg,
+                color,
+                fade_mode,
+                radius,
+                now_ms,
+            },
+        );
+    }
+
+    fn calc_muzzle_point(
+        &self,
+        source_entity_num: i32,
+        fallback_origin: [f32; 3],
+        effective_time: i32,
+    ) -> Option<[f32; 3]> {
+        if let Some(ps) = self
+            .last_predicted_ps
+            .as_ref()
+            .or_else(|| self.snapshots.snap.as_ref().map(|s| &s.ps))
+            && ps.client_num == source_entity_num
+        {
+            let (forward, _, _) = angle_vectors(&ps.viewangles);
+            let mut muzzle = ps.origin;
+            muzzle[2] += i32_to_f32(ps.viewheight);
+            return Some(vector_ma(&muzzle, 14.0, &forward));
+        }
+        if let Ok(idx) = usize::try_from(source_entity_num)
+            && let Some(cent) = self.snapshots.entity(idx)
+        {
+            let snap_time = self
+                .snapshots
+                .snap
+                .as_ref()
+                .map_or(effective_time, |s| s.server_time);
+            let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
+            let mut muzzle = evaluate_entity_origin(
+                cent,
+                snap_time,
+                next_snap_time,
+                self.snapshots.frame_interpolation,
+                effective_time,
+            );
+            let angles = evaluate_entity_angles(
+                cent,
+                snap_time,
+                next_snap_time,
+                self.snapshots.frame_interpolation,
+                effective_time,
+            );
+            let (forward, _, _) = angle_vectors(&angles);
+            let anim = cent.current_state.legs_anim & !ANIM_TOGGLEBIT;
+            let view_h = if anim == PlayerAnim::LegsWalkCr.as_i32()
+                || anim == PlayerAnim::LegsIdleCr.as_i32()
+            {
+                CROUCH_VIEWHEIGHT
+            } else {
+                DEFAULT_VIEWHEIGHT
+            };
+            muzzle[2] += i32_to_f32(view_h);
+            return Some(vector_ma(&muzzle, 14.0, &forward));
+        }
+        if vector_length_squared(&fallback_origin) > 0.0 {
+            Some(fallback_origin)
+        } else {
+            None
+        }
+    }
+
+    fn maybe_spawn_bullet_tracer(&mut self, source: [f32; 3], dest: [f32; 3], now_ms: i32) {
+        let cfg = self.tracer_config;
+        if cfg.chance <= 0.0 || cfg.width <= 0.0 || cfg.length <= 0.0 {
+            return;
+        }
+        let delta = vector_subtract(&dest, &source);
+        let (total_len, dir) = vector_normalize2(&delta);
+        if !total_len.is_finite() || total_len < TRACER_MIN_DISTANCE {
+            return;
+        }
+        if cfg.chance < 1.0 && q_random(&mut self.fx_rng_seed) >= cfg.chance {
+            return;
+        }
+        let travel_dist = (total_len - TRACER_MUZZLE_CLEARANCE).max(0.0);
+        let travel_ms = f32_to_i32_clamped((travel_dist / TRACER_SPEED * 1000.0).ceil())
+            .clamp(1, TRACER_MAX_LIFETIME_MS);
+        self.active_tracers.push(ActiveBulletTracer {
+            source,
+            dir,
+            total_len,
+            initial_begin: TRACER_MUZZLE_CLEARANCE,
+            width: cfg.width,
+            length: cfg.length,
+            start_time_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(travel_ms),
+        });
+        if self.active_tracers.len() > MAX_ACTIVE_TRACERS {
+            let excess = self.active_tracers.len() - MAX_ACTIVE_TRACERS;
+            self.active_tracers.drain(..excess);
+        }
+    }
+
+    fn handle_shotgun_fire(
+        &mut self,
+        origin: [f32; 3],
+        aim_dir: [f32; 3],
+        event_parm: i32,
+        effective_time: i32,
+        clip: Option<&ClipMap>,
+        renderer: &impl RefExport,
+    ) {
+        let (dir_len, forward) = vector_normalize2(&aim_dir);
+        if dir_len <= 0.0 {
+            return;
+        }
+        if self.effect_media.shotgun_smoke.is_valid() {
+            let puff_org = vector_ma(&origin, 32.0, &forward);
+            let _ = self.local_entities.spawn_smoke_puff(&SmokePuffParams {
+                start_time: effective_time,
+                origin: puff_org,
+                velocity: [0.0, 0.0, 8.0],
+                radius: 32.0,
+                color: [1.0, 1.0, 1.0, 0.33],
+                duration_ms: 900,
+                fade_in_time: 0,
+                flags: LocalEntityFlags::PUFF_DONT_SCALE,
+                shader: self.effect_media.shotgun_smoke,
+            });
+        }
+        let Some(clip_map) = clip else {
+            return;
+        };
+        let right = perpendicular_vector(&forward);
+        let up = cross_product(&forward, &right);
+        let spread = i32_to_f32(DEFAULT_SHOTGUN_SPREAD) * 16.0;
+        let mut seed = event_parm;
+        for _ in 0..DEFAULT_SHOTGUN_COUNT {
+            let r = q_crandom(&mut seed) * spread;
+            let u = q_crandom(&mut seed) * spread;
+            let mut end = vector_ma(&origin, 8192.0 * 16.0, &forward);
+            end = vector_ma(&end, r, &right);
+            end = vector_ma(&end, u, &up);
+            let trace = box_trace(
+                clip_map, origin, end, [0.0; 3], [0.0; 3], 0, MASK_SHOT, false,
+            );
+            if trace.fraction < 1.0 && (trace.surface_flags & SURF_NOIMPACT) == 0 {
+                let _ = self.local_entities.spawn_explosion(&ExplosionParams {
+                    now_ms: effective_time,
+                    origin: trace.endpos,
+                    dir: trace.plane.normal,
+                    model: QHandle::INVALID,
+                    shader: self.effect_media.bullet_explosion,
+                    duration_ms: 250,
+                    kind: ExplosionKind::Sprite,
+                    light: 0.0,
+                    light_color: [1.0, 0.9, 0.6],
+                });
+                self.spawn_impact_mark_for_weapon(
+                    WP_SHOTGUN,
+                    trace.endpos,
+                    trace.plane.normal,
+                    effective_time,
+                    renderer,
+                );
+            }
+        }
+    }
+
+    fn submit_bullet_tracers(
+        &mut self,
+        refdef: &RefDef,
+        now_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        self.active_tracers
+            .retain(|tracer| now_ms < tracer.expires_at_ms);
+        if !self.effect_media.tracer_shader.is_valid() {
+            return;
+        }
+        for tracer in &self.active_tracers {
+            let Some((start, finish)) = tracer.segment_at(now_ms) else {
+                continue;
+            };
+            let line0 = dot_product(&tracer.dir, &refdef.viewaxis[1]);
+            let line1 = dot_product(&tracer.dir, &refdef.viewaxis[2]);
+            let mut right = vector_scale(&refdef.viewaxis[1], line1);
+            right = vector_ma(&right, -line0, &refdef.viewaxis[2]);
+            if vector_normalize(&mut right) == 0.0 {
+                right = refdef.viewaxis[1];
+            }
+            let w = tracer.width;
+            let verts = [
+                PolyVert {
+                    xyz: vector_ma(&finish, w, &right),
+                    st: [0.0, 1.0],
+                    modulate: [255, 255, 255, 255],
+                },
+                PolyVert {
+                    xyz: vector_ma(&finish, -w, &right),
+                    st: [1.0, 0.0],
+                    modulate: [255, 255, 255, 255],
+                },
+                PolyVert {
+                    xyz: vector_ma(&start, -w, &right),
+                    st: [1.0, 1.0],
+                    modulate: [255, 255, 255, 255],
+                },
+                PolyVert {
+                    xyz: vector_ma(&start, w, &right),
+                    st: [0.0, 0.0],
+                    modulate: [255, 255, 255, 255],
+                },
+            ];
+            renderer.add_poly_to_scene(self.effect_media.tracer_shader, &verts);
         }
     }
 
@@ -1897,107 +2460,792 @@ impl CgRuntime {
         predicted_ps: &PlayerState,
         camera_mode: CameraMode,
         time_ms: i32,
+        clip: Option<&ClipMap>,
         renderer: &mut impl RefExport,
     ) {
         let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
         let frac = self.snapshots.frame_interpolation;
+        let mut local_player_rendered = false;
 
         for es in &snap.entities {
-            if !is_renderable_entity_type(es.e_type) {
+            if !is_renderable_entity_type(es.e_type) || (es.e_flags & EF_NODRAW) != 0 {
                 continue;
             }
 
-            let (origin, angles) = usize::try_from(es.number)
-                .ok()
-                .and_then(|idx| self.snapshots.entity(idx))
-                .map_or(
-                    (fallback_entity_origin(es), fallback_entity_angles(es)),
-                    |cent| {
-                        (
-                            evaluate_entity_origin(
-                                cent,
-                                snap.server_time,
-                                next_snap_time,
-                                frac,
-                                time_ms,
-                            ),
-                            evaluate_entity_angles(
-                                cent,
-                                snap.server_time,
-                                next_snap_time,
-                                frac,
-                                time_ms,
-                            ),
-                        )
-                    },
-                );
+            let (origin, angles) = self.evaluate_snapshot_entity_pose(
+                es,
+                snap.server_time,
+                next_snap_time,
+                frac,
+                time_ms,
+            );
 
-            if es.constant_light != 0 {
-                let (intensity, rgb) = decode_constant_light(es.constant_light);
-                if intensity > 0.0 {
-                    renderer.add_light_to_scene(origin, intensity, rgb);
-                }
-            }
+            emit_entity_dlights(es, origin, predicted_ps.client_num, time_ms, renderer);
 
-            if (es.powerups & (1_i32 << PW_QUAD)) != 0 && es.number != predicted_ps.client_num {
-                renderer.add_light_to_scene(
-                    origin,
-                    quad_dlight_intensity(time_ms),
-                    [0.2, 0.2, 1.0],
-                );
-            }
-
-            let mut renderfx = 0_i32;
-            if es.number == predicted_ps.client_num && camera_mode == CameraMode::FirstPerson {
-                renderfx |= RF_THIRD_PERSON;
-            }
-
-            let ref_entity = match es.e_type {
-                ET_BEAM => RefEntity {
-                    re_type: RefEntityType::Beam,
-                    renderfx,
-                    origin,
-                    oldorigin: es.origin2,
-                    custom_shader: self.effect_media.rail_core,
-                    ..RefEntity::default()
-                },
-                ET_PORTAL => RefEntity {
-                    re_type: RefEntityType::PortalSurface,
-                    renderfx,
-                    origin,
-                    oldorigin: es.origin2,
-                    axis: angles_to_axis(&angles),
-                    skin_num: es.event_parm,
-                    ..RefEntity::default()
-                },
-                _ => {
-                    let h_model = self.resolve_entity_model(es, renderer);
-                    let axis = if vector_length_squared(&angles) > 0.0 {
-                        angles_to_axis(&angles)
-                    } else {
-                        AXIS_DEFAULT
-                    };
-                    RefEntity {
-                        re_type: RefEntityType::Model,
-                        renderfx,
-                        h_model,
-                        origin,
-                        oldorigin: origin,
-                        axis,
-                        frame: es.frame,
-                        oldframe: es.frame,
-                        skin_num: es.client_num,
-                        ..RefEntity::default()
+            match es.e_type {
+                ET_ITEM => self.add_item_entity(es, origin, time_ms, renderer),
+                ET_PLAYER => {
+                    if es.number == predicted_ps.client_num {
+                        local_player_rendered = true;
                     }
+                    self.add_player_entity(
+                        es,
+                        origin,
+                        angles,
+                        predicted_ps,
+                        camera_mode,
+                        time_ms,
+                        clip,
+                        renderer,
+                    );
                 }
-            };
-
-            if ref_entity.re_type == RefEntityType::Model && es.powerups != 0 {
-                self.submit_model_with_powerups(&ref_entity, es.powerups, time_ms, renderer);
-            } else {
-                renderer.add_ref_entity_to_scene(&ref_entity);
+                ET_MISSILE => self.add_missile_entity(es, origin, time_ms, renderer),
+                ET_GRAPPLE => self.add_grapple_entity(es, origin, time_ms, renderer),
+                ET_BEAM | ET_PORTAL => self.add_beam_or_portal(es, origin, angles, renderer),
+                _ => self.add_generic_model_entity(
+                    es,
+                    origin,
+                    angles,
+                    predicted_ps.client_num,
+                    camera_mode,
+                    time_ms,
+                    renderer,
+                ),
             }
         }
+
+        // In third-person view, render the local predicted player rig when not already
+        // present in `snap.entities`.
+        if camera_mode == CameraMode::ThirdPerson
+            && !local_player_rendered
+            && predicted_ps.persistant[PERS_TEAM] != TEAM_SPECTATOR
+        {
+            let local_es = player_state_to_render_entity_state(predicted_ps, time_ms);
+            self.add_player_entity(
+                &local_es,
+                predicted_ps.origin,
+                predicted_ps.viewangles,
+                predicted_ps,
+                camera_mode,
+                time_ms,
+                clip,
+                renderer,
+            );
+        }
+    }
+
+    fn evaluate_snapshot_entity_pose(
+        &self,
+        es: &EntityState,
+        snap_time: i32,
+        next_snap_time: Option<i32>,
+        frac: f32,
+        time_ms: i32,
+    ) -> ([f32; 3], [f32; 3]) {
+        usize::try_from(es.number)
+            .ok()
+            .and_then(|idx| self.snapshots.entity(idx))
+            .map_or(
+                (fallback_entity_origin(es), fallback_entity_angles(es)),
+                |cent| {
+                    (
+                        evaluate_entity_origin(cent, snap_time, next_snap_time, frac, time_ms),
+                        evaluate_entity_angles(cent, snap_time, next_snap_time, frac, time_ms),
+                    )
+                },
+            )
+    }
+
+    fn add_beam_or_portal(
+        &self,
+        es: &EntityState,
+        origin: [f32; 3],
+        angles: [f32; 3],
+        renderer: &mut impl RefExport,
+    ) {
+        if es.e_type == ET_BEAM {
+            let beam_shader = if self.effect_media.lightning_bolt.is_valid() {
+                self.effect_media.lightning_bolt
+            } else {
+                self.effect_media.rail_core
+            };
+            renderer.add_ref_entity_to_scene(&RefEntity {
+                re_type: RefEntityType::Beam,
+                renderfx: RF_NOSHADOW,
+                origin: es.pos.tr_base,
+                oldorigin: es.origin2,
+                axis: AXIS_DEFAULT,
+                custom_shader: beam_shader,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            });
+        } else {
+            renderer.add_ref_entity_to_scene(&RefEntity {
+                re_type: RefEntityType::PortalSurface,
+                origin,
+                oldorigin: es.origin2,
+                axis: angles_to_axis(&angles),
+                skin_num: es.event_parm,
+                ..RefEntity::default()
+            });
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal generic model submission threads entity state, pose, local client, camera, time, and renderer"
+    )]
+    fn add_generic_model_entity(
+        &mut self,
+        es: &EntityState,
+        origin: [f32; 3],
+        angles: [f32; 3],
+        local_client_num: i32,
+        camera_mode: CameraMode,
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        let mut renderfx = 0_i32;
+        if es.number == local_client_num && camera_mode == CameraMode::FirstPerson {
+            renderfx |= RF_THIRD_PERSON;
+        }
+        let h_model = self.resolve_entity_model(es, renderer);
+        let axis = if vector_length_squared(&angles) > 0.0 {
+            angles_to_axis(&angles)
+        } else {
+            AXIS_DEFAULT
+        };
+        let ref_entity = RefEntity {
+            re_type: RefEntityType::Model,
+            renderfx,
+            h_model,
+            origin,
+            oldorigin: origin,
+            axis,
+            frame: es.frame,
+            oldframe: es.frame,
+            skin_num: es.client_num,
+            ..RefEntity::default()
+        };
+        if es.powerups != 0 {
+            self.submit_model_with_powerups(&ref_entity, es.powerups, time_ms, renderer);
+        } else {
+            renderer.add_ref_entity_to_scene(&ref_entity);
+        }
+    }
+
+    fn ensure_item_registered(
+        &mut self,
+        item_idx: usize,
+        renderer: &mut impl RefExport,
+    ) -> Option<RegisteredItemHandles> {
+        if item_idx == 0 || item_idx >= BG_NUM_ITEMS {
+            return None;
+        }
+        if let Some(Some(cached)) = self.registered_items.get(item_idx) {
+            return Some(*cached);
+        }
+        let item = bg_itemlist().get(item_idx)?;
+        let model0 = item
+            .world_model
+            .first()
+            .filter(|path| !path.is_empty())
+            .map_or(QHandle::INVALID, |path| renderer.register_model(path));
+        let model1 = item
+            .world_model
+            .get(1)
+            .filter(|path| !path.is_empty())
+            .map_or(QHandle::INVALID, |path| renderer.register_model(path));
+        let icon = if item.icon.is_empty() {
+            QHandle::INVALID
+        } else {
+            renderer.register_shader(&item.icon)
+        };
+        let category = match item.gi_type {
+            IT_WEAPON => ItemCategory::Weapon,
+            IT_ARMOR => ItemCategory::Armor,
+            IT_HEALTH => ItemCategory::Health,
+            IT_POWERUP => ItemCategory::Powerup,
+            IT_TEAM => ItemCategory::Team,
+            _ => ItemCategory::Generic,
+        };
+        let (barrel, weapon_midpoint) = if category == ItemCategory::Weapon {
+            let barrel = usize::try_from(item.gi_tag)
+                .ok()
+                .and_then(|wp_idx| self.view_weapons.get(wp_idx))
+                .map_or(QHandle::INVALID, |w| w.barrel);
+            let midpoint = if model0.is_valid() {
+                renderer
+                    .model_bounds(model0)
+                    .map_or([0.0; 3], |(mins, maxs)| {
+                        [
+                            mins[0] + 0.5 * (maxs[0] - mins[0]),
+                            mins[1] + 0.5 * (maxs[1] - mins[1]),
+                            mins[2] + 0.5 * (maxs[2] - mins[2]),
+                        ]
+                    })
+            } else {
+                [0.0; 3]
+            };
+            (barrel, midpoint)
+        } else {
+            (QHandle::INVALID, [0.0; 3])
+        };
+        let handles = RegisteredItemHandles {
+            models: [model0, model1],
+            icon,
+            category,
+            barrel,
+            weapon_midpoint,
+        };
+        if let Some(slot) = self.registered_items.get_mut(item_idx) {
+            *slot = Some(handles);
+        }
+        Some(handles)
+    }
+
+    fn add_item_entity(
+        &mut self,
+        es: &EntityState,
+        origin: [f32; 3],
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        let Ok(item_idx) = usize::try_from(es.modelindex) else {
+            return;
+        };
+        let Some(handles) = self.ensure_item_registered(item_idx, renderer) else {
+            return;
+        };
+
+        if self.item_render_mode == ItemRenderMode::SimpleSprites
+            && handles.category != ItemCategory::Team
+        {
+            renderer.add_ref_entity_to_scene(&RefEntity {
+                re_type: RefEntityType::Sprite,
+                origin,
+                oldorigin: origin,
+                radius: SIMPLE_ITEM_RADIUS,
+                custom_shader: handles.icon,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            });
+            return;
+        }
+
+        if !handles.models[0].is_valid() {
+            return;
+        }
+
+        let mut item_origin = origin;
+        let bob_scale = 0.005_f64 + f64::from(es.number) * 0.00001_f64;
+        let bob_z =
+            f64_to_f32(4.0 + (f64::from(time_ms.wrapping_add(1000)) * bob_scale).cos() * 4.0);
+        item_origin[2] += bob_z;
+
+        let angles = if handles.category == ItemCategory::Health {
+            item_auto_angles_fast(time_ms)
+        } else {
+            item_auto_angles(time_ms)
+        };
+        let mut axis = angles_to_axis(&angles);
+
+        let mut non_normalized_axes = false;
+        let mut renderfx = 0_i32;
+        if matches!(handles.category, ItemCategory::Weapon | ItemCategory::Armor) {
+            renderfx |= RF_MINLIGHT;
+        }
+
+        if handles.category == ItemCategory::Weapon {
+            let mp = handles.weapon_midpoint;
+            item_origin[0] -= mp[0] * axis[0][0] + mp[1] * axis[1][0] + mp[2] * axis[2][0];
+            item_origin[1] -= mp[0] * axis[0][1] + mp[1] * axis[1][1] + mp[2] * axis[2][1];
+            item_origin[2] -= mp[0] * axis[0][2] + mp[1] * axis[1][2] + mp[2] * axis[2][2];
+            item_origin[2] += WEAPON_ITEM_Z_BOOST;
+            for row in &mut axis {
+                *row = vector_scale(row, WEAPON_ITEM_SCALE);
+            }
+            non_normalized_axes = true;
+        }
+
+        let ent = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: handles.models[0],
+            origin: item_origin,
+            oldorigin: item_origin,
+            axis,
+            non_normalized_axes,
+            renderfx,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        renderer.add_ref_entity_to_scene(&ent);
+        add_item_secondary_attachments(&ent, handles, time_ms, renderer);
+    }
+
+    fn resolve_player_rig(
+        &mut self,
+        model_name: &str,
+        skin_name: &str,
+        renderer: &mut impl RefExport,
+    ) -> PlayerRigAssets {
+        let key = (
+            model_name.to_ascii_lowercase(),
+            skin_name.to_ascii_lowercase(),
+        );
+        if let Some(&cached) = self.player_rig_cache.get(&key) {
+            return cached;
+        }
+        let mut effective_model = key.0.as_str();
+        let mut rig = PlayerRigAssets::register(renderer, effective_model, &key.1, None);
+        if !rig.legs_model.is_valid() && effective_model != "sarge" {
+            effective_model = "sarge";
+            rig = PlayerRigAssets::register(renderer, effective_model, &key.1, None);
+        }
+        if rig.legs_model.is_valid() && !rig.legs_skin.is_valid() && key.1 != "default" {
+            let default_rig = PlayerRigAssets::register(renderer, effective_model, "default", None);
+            if default_rig.legs_skin.is_valid() {
+                rig.legs_skin = default_rig.legs_skin;
+            }
+            if default_rig.torso_skin.is_valid() {
+                rig.torso_skin = default_rig.torso_skin;
+            }
+            if default_rig.head_skin.is_valid() {
+                rig.head_skin = default_rig.head_skin;
+            }
+        }
+        self.player_rig_cache.insert(key, rig);
+        rig
+    }
+
+    fn resolve_player_model_and_skin(&self, client_num: i32) -> (String, String) {
+        let info = usize::try_from(client_num)
+            .ok()
+            .and_then(|idx| self.client_infos.get(idx));
+        let (base_model, base_skin) =
+            parse_player_model_and_skin(info.map_or("", |ci| ci.model.as_str()));
+        let effective_skin = if self.scoreboard.gametype.is_team_game() {
+            match info.map(|ci| ci.team) {
+                Some(Team::Red) => "red",
+                Some(Team::Blue) => "blue",
+                _ => base_skin,
+            }
+        } else {
+            base_skin
+        };
+        (base_model.to_owned(), effective_skin.to_owned())
+    }
+
+    fn submit_body_part(
+        &self,
+        part: &RefEntity,
+        powerups: i32,
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if powerups != 0 {
+            self.submit_model_with_powerups(part, powerups, time_ms, renderer);
+        } else {
+            renderer.add_ref_entity_to_scene(part);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "3-part player rig submission threads entity state, pose, camera, time, clipmap, and renderer"
+    )]
+    fn add_player_entity(
+        &mut self,
+        es: &EntityState,
+        origin: [f32; 3],
+        angles: [f32; 3],
+        predicted_ps: &PlayerState,
+        camera_mode: CameraMode,
+        time_ms: i32,
+        clip: Option<&ClipMap>,
+        renderer: &mut impl RefExport,
+    ) {
+        let (model_name, skin_name) = self.resolve_player_model_and_skin(es.client_num);
+        let rig = self.resolve_player_rig(&model_name, &skin_name, renderer);
+
+        let is_local_first_person =
+            es.number == predicted_ps.client_num && camera_mode == CameraMode::FirstPerson;
+        let renderfx = RF_LIGHTING_ORIGIN
+            | if is_local_first_person {
+                RF_THIRD_PERSON
+            } else {
+                0
+            };
+        let (legs_frame, torso_frame) = select_player_frames(&model_name, es, time_ms);
+
+        let legs = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: rig.legs_model,
+            custom_skin: rig.legs_skin,
+            origin,
+            oldorigin: origin,
+            lighting_origin: origin,
+            axis: angles_to_axis(&[0.0, angles[1], 0.0]),
+            frame: legs_frame,
+            oldframe: legs_frame,
+            renderfx,
+            skin_num: es.client_num,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        self.submit_body_part(&legs, es.powerups, time_ms, renderer);
+
+        // Match `CG_Player`: if `legs.hModel` failed to load, stop after submitting the
+        // legs entity so the renderer's default nullmodel is shown without dangling parts.
+        if !rig.legs_model.is_valid() || !rig.torso_model.is_valid() {
+            return;
+        }
+
+        let half_pitch_axis = angles_to_axis(&[angles[0].clamp(-45.0, 45.0) * 0.5, 0.0, 0.0]);
+        let mut torso = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: rig.torso_model,
+            custom_skin: rig.torso_skin,
+            lighting_origin: origin,
+            axis: half_pitch_axis,
+            frame: torso_frame,
+            oldframe: torso_frame,
+            renderfx,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        let _ = position_rotated_entity_on_tag(
+            &mut torso,
+            &legs,
+            rig.legs_model,
+            "tag_torso",
+            &*renderer,
+        );
+        torso.oldorigin = torso.origin;
+        self.submit_body_part(&torso, es.powerups, time_ms, renderer);
+
+        if rig.head_model.is_valid() {
+            let mut head = RefEntity {
+                re_type: RefEntityType::Model,
+                h_model: rig.head_model,
+                custom_skin: rig.head_skin,
+                lighting_origin: origin,
+                axis: half_pitch_axis,
+                renderfx,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            };
+            let _ = position_rotated_entity_on_tag(
+                &mut head,
+                &torso,
+                rig.torso_model,
+                "tag_head",
+                &*renderer,
+            );
+            head.oldorigin = head.origin;
+            self.submit_body_part(&head, es.powerups, time_ms, renderer);
+        }
+
+        if (es.e_flags & EF_DEAD) != 0 {
+            return;
+        }
+
+        let weapon_flash_origin = self.add_player_held_weapon(
+            es,
+            &torso,
+            rig.torso_model,
+            origin,
+            renderfx,
+            time_ms,
+            renderer,
+        );
+
+        if (es.e_flags & EF_FIRING) != 0 && es.weapon == WP_LIGHTNING && !is_local_first_person {
+            let (forward, _, _) = angle_vectors(&angles);
+            let muzzle = player_eye_muzzle(origin, forward, es.legs_anim);
+            let beam_start = weapon_flash_origin.unwrap_or(muzzle);
+            self.emit_lightning_bolt(beam_start, muzzle, forward, time_ms, clip, renderer);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "third-person weapon attachment threads entity state, torso pose, lighting origin, renderfx, time, and renderer"
+    )]
+    fn add_player_held_weapon(
+        &self,
+        es: &EntityState,
+        torso: &RefEntity,
+        torso_model: QHandle,
+        lighting_origin: [f32; 3],
+        renderfx: i32,
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) -> Option<[f32; 3]> {
+        let wp_idx = usize::try_from(es.weapon).ok()?;
+        let wp = self.view_weapons.get(wp_idx).copied()?;
+        if !wp.weapon.is_valid() {
+            return None;
+        }
+
+        let mut gun = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: wp.weapon,
+            lighting_origin,
+            renderfx,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        let _ = position_entity_on_tag(&mut gun, torso, torso_model, "tag_weapon", &*renderer);
+        gun.oldorigin = gun.origin;
+        self.submit_weapon_with_powerups(&gun, es.powerups, renderer);
+
+        if wp.barrel.is_valid() {
+            let barrel_roll = if (es.e_flags & EF_FIRING) != 0 {
+                i32_to_f32((time_ms.wrapping_mul(9) / 10) % 360)
+            } else {
+                0.0
+            };
+            let mut barrel = RefEntity {
+                re_type: RefEntityType::Model,
+                h_model: wp.barrel,
+                lighting_origin,
+                renderfx,
+                axis: angles_to_axis(&[0.0, 0.0, barrel_roll]),
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            };
+            let _ = position_rotated_entity_on_tag(
+                &mut barrel,
+                &gun,
+                wp.weapon,
+                "tag_barrel",
+                &*renderer,
+            );
+            barrel.oldorigin = barrel.origin;
+            self.submit_weapon_with_powerups(&barrel, es.powerups, renderer);
+        }
+
+        if (es.e_flags & EF_FIRING) != 0 && es.weapon == WP_LIGHTNING {
+            let mut flash = RefEntity {
+                re_type: RefEntityType::Model,
+                h_model: wp.flash,
+                lighting_origin,
+                renderfx,
+                axis: AXIS_DEFAULT,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            };
+            let _ = position_rotated_entity_on_tag(
+                &mut flash,
+                &gun,
+                wp.weapon,
+                "tag_flash",
+                &*renderer,
+            );
+            flash.oldorigin = flash.origin;
+            if wp.flash.is_valid() {
+                renderer.add_ref_entity_to_scene(&flash);
+            }
+            return Some(flash.origin);
+        }
+        None
+    }
+
+    fn add_local_lightning_bolt(
+        &self,
+        ps: &PlayerState,
+        refdef: &RefDef,
+        effective_time: i32,
+        clip: Option<&ClipMap>,
+        renderer: &mut impl RefExport,
+    ) {
+        if ps.pm_type == PM_DEAD
+            || ps.pm_type == PM_INTERMISSION
+            || ps.pm_type == PM_SPINTERMISSION
+            || ps.persistant[PERS_TEAM] == TEAM_SPECTATOR
+            || ps.stats[STAT_HEALTH] <= 0
+            || ps.weapon != WP_LIGHTNING
+            || (ps.e_flags & EF_FIRING) == 0
+        {
+            return;
+        }
+        let forward = refdef.viewaxis[0];
+        let left = refdef.viewaxis[1];
+        let up = refdef.viewaxis[2];
+        let muzzle = vector_ma(&refdef.vieworg, 14.0, &forward);
+        let beam_start = vector_ma(
+            &vector_ma(&vector_ma(&refdef.vieworg, 18.0, &forward), -4.0, &left),
+            -6.0,
+            &up,
+        );
+        self.emit_lightning_bolt(beam_start, muzzle, forward, effective_time, clip, renderer);
+    }
+
+    fn emit_lightning_bolt(
+        &self,
+        beam_origin: [f32; 3],
+        trace_start: [f32; 3],
+        forward: [f32; 3],
+        now_ms: i32,
+        clip: Option<&ClipMap>,
+        renderer: &mut impl RefExport,
+    ) {
+        let end_point = vector_ma(&trace_start, LIGHTNING_RANGE, &forward);
+        let (trace_end, hit_surface) = match clip {
+            Some(clip_map) => {
+                let tr = box_trace(
+                    clip_map,
+                    trace_start,
+                    end_point,
+                    [0.0; 3],
+                    [0.0; 3],
+                    0,
+                    MASK_SHOT,
+                    false,
+                );
+                (tr.endpos, tr.fraction < 1.0)
+            }
+            None => (end_point, false),
+        };
+
+        renderer.add_ref_entity_to_scene(&RefEntity {
+            re_type: RefEntityType::Lightning,
+            origin: beam_origin,
+            oldorigin: trace_end,
+            axis: AXIS_DEFAULT,
+            custom_shader: self.effect_media.lightning_bolt,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        });
+
+        renderer.add_light_to_scene(beam_origin, 300.0, [0.6, 0.6, 1.0]);
+
+        if hit_surface {
+            renderer.add_light_to_scene(trace_end, 160.0, [0.55, 0.70, 1.0]);
+            if self.effect_media.lightning_impact_model.is_valid() {
+                let (_, dir) = vector_normalize2(&vector_subtract(&trace_end, &beam_origin));
+                let crackle_origin = vector_ma(&trace_end, -16.0, &dir);
+                let spin = i32_to_f32((now_ms.wrapping_mul(3)) % 360);
+                renderer.add_ref_entity_to_scene(&RefEntity {
+                    re_type: RefEntityType::Model,
+                    h_model: self.effect_media.lightning_impact_model,
+                    origin: crackle_origin,
+                    oldorigin: crackle_origin,
+                    axis: angles_to_axis(&[spin, spin * 0.5, 0.0]),
+                    renderfx: RF_NOSHADOW,
+                    shader_rgba: [255, 255, 255, 255],
+                    ..RefEntity::default()
+                });
+            }
+        }
+    }
+
+    fn add_missile_entity(
+        &self,
+        es: &EntityState,
+        origin: [f32; 3],
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        if let Some((intensity, rgb)) = missile_dlight_for_weapon(es.weapon) {
+            renderer.add_light_to_scene(origin, intensity, rgb);
+        }
+
+        if es.weapon == WP_PLASMAGUN {
+            renderer.add_ref_entity_to_scene(&RefEntity {
+                re_type: RefEntityType::Sprite,
+                origin,
+                oldorigin: origin,
+                radius: PLASMA_BALL_RADIUS,
+                rotation: 0.0,
+                custom_shader: self.effect_media.plasma_ball,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            });
+            return;
+        }
+
+        let h_model = usize::try_from(es.weapon)
+            .ok()
+            .and_then(|wp_idx| self.view_weapons.get(wp_idx))
+            .map_or(QHandle::INVALID, |w| w.missile);
+
+        if es.weapon == WP_BFG && !h_model.is_valid() {
+            renderer.add_ref_entity_to_scene(&RefEntity {
+                re_type: RefEntityType::Sprite,
+                origin,
+                oldorigin: origin,
+                radius: 20.0,
+                custom_shader: self.effect_media.bfg_explosion,
+                shader_rgba: [255, 255, 255, 255],
+                ..RefEntity::default()
+            });
+            return;
+        }
+
+        let mut axis = AXIS_DEFAULT;
+        let (speed, forward) = vector_normalize2(&es.pos.tr_delta);
+        if speed == 0.0 {
+            axis[0] = [0.0, 0.0, 1.0];
+        } else {
+            axis[0] = forward;
+        }
+        let spin_deg = if es.pos.tr_type == 0 {
+            i32_to_f32(es.time)
+        } else {
+            i32_to_f32(time_ms / 4)
+        };
+        rotate_around_direction(&mut axis, spin_deg);
+
+        let ent = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model,
+            origin,
+            oldorigin: origin,
+            skin_num: time_ms & 1,
+            renderfx: RF_NOSHADOW,
+            axis,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        if es.powerups != 0 {
+            self.submit_model_with_powerups(&ent, es.powerups, time_ms, renderer);
+        } else {
+            renderer.add_ref_entity_to_scene(&ent);
+        }
+    }
+
+    fn add_grapple_entity(
+        &self,
+        es: &EntityState,
+        origin: [f32; 3],
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        let h_model = usize::try_from(es.weapon)
+            .ok()
+            .and_then(|wp_idx| self.view_weapons.get(wp_idx))
+            .map_or(QHandle::INVALID, |w| w.missile);
+        let mut axis = AXIS_DEFAULT;
+        let (speed, forward) = vector_normalize2(&es.pos.tr_delta);
+        axis[0] = if speed == 0.0 {
+            [0.0, 0.0, 1.0]
+        } else {
+            forward
+        };
+        rotate_around_direction(&mut axis, 0.0);
+        renderer.add_ref_entity_to_scene(&RefEntity {
+            re_type: RefEntityType::Model,
+            h_model,
+            origin,
+            oldorigin: origin,
+            skin_num: time_ms & 1,
+            renderfx: RF_NOSHADOW,
+            axis,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        });
     }
 
     fn submit_model_with_powerups(
@@ -2973,4 +4221,252 @@ fn f32_to_i32_trunc(value: f32) -> i32 {
         return 0;
     }
     value.clamp(0.0, 1000.0) as i32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "clamped positive millisecond duration narrows safely to i32"
+)]
+fn f32_to_i32_clamped(value: f32) -> i32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    value.clamp(0.0, 1_000_000.0) as i32
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "C evaluates libm trig in double then narrows back to float"
+)]
+const fn f64_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+const fn missile_dlight_for_weapon(weapon: i32) -> Option<(f32, [f32; 3])> {
+    match weapon {
+        WP_ROCKET_LAUNCHER | WP_GRAPPLING_HOOK => Some((200.0, [1.0, 0.75, 0.0])),
+        WP_PLASMAGUN => Some((150.0, [0.6, 0.6, 1.0])),
+        WP_BFG => Some((200.0, [0.2, 1.0, 0.2])),
+        _ => None,
+    }
+}
+
+fn emit_entity_dlights(
+    es: &EntityState,
+    origin: [f32; 3],
+    local_client_num: i32,
+    time_ms: i32,
+    renderer: &mut impl RefExport,
+) {
+    if es.constant_light != 0 {
+        let (intensity, rgb) = decode_constant_light(es.constant_light);
+        if intensity > 0.0 {
+            renderer.add_light_to_scene(origin, intensity, rgb);
+        }
+    }
+    if (es.powerups & (1_i32 << PW_QUAD)) != 0 && es.number != local_client_num {
+        renderer.add_light_to_scene(origin, quad_dlight_intensity(time_ms), [0.2, 0.2, 1.0]);
+    }
+}
+
+fn player_eye_muzzle(origin: [f32; 3], forward: [f32; 3], legs_anim: i32) -> [f32; 3] {
+    let anim = legs_anim & !ANIM_TOGGLEBIT;
+    let view_h =
+        if anim == PlayerAnim::LegsWalkCr.as_i32() || anim == PlayerAnim::LegsIdleCr.as_i32() {
+            CROUCH_VIEWHEIGHT
+        } else {
+            DEFAULT_VIEWHEIGHT
+        };
+    let mut muzzle = origin;
+    muzzle[2] += i32_to_f32(view_h);
+    vector_ma(&muzzle, 14.0, &forward)
+}
+
+fn add_item_secondary_attachments(
+    ent: &RefEntity,
+    handles: RegisteredItemHandles,
+    time_ms: i32,
+    renderer: &mut impl RefExport,
+) {
+    if handles.category == ItemCategory::Weapon && handles.barrel.is_valid() {
+        let mut barrel = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: handles.barrel,
+            lighting_origin: ent.lighting_origin,
+            shadow_plane: ent.shadow_plane,
+            renderfx: ent.renderfx,
+            axis: AXIS_DEFAULT,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        let _ =
+            position_rotated_entity_on_tag(&mut barrel, ent, ent.h_model, "tag_barrel", &*renderer);
+        barrel.oldorigin = barrel.origin;
+        barrel.non_normalized_axes = ent.non_normalized_axes;
+        renderer.add_ref_entity_to_scene(&barrel);
+    }
+
+    if matches!(
+        handles.category,
+        ItemCategory::Health | ItemCategory::Powerup
+    ) && handles.models[1].is_valid()
+    {
+        let mut ring = *ent;
+        ring.h_model = handles.models[1];
+        let mut spin_angles = [0.0_f32; 3];
+        if handles.category == ItemCategory::Powerup {
+            ring.origin[2] += POWERUP_RING_Z_OFFSET;
+            spin_angles[1] = f64_to_f32(f64::from(time_ms & 1023) * 360.0 / -1024.0);
+        }
+        ring.oldorigin = ring.origin;
+        ring.axis = angles_to_axis(&spin_angles);
+        ring.non_normalized_axes = false;
+        renderer.add_ref_entity_to_scene(&ring);
+    }
+}
+
+fn parse_player_model_and_skin(raw: &str) -> (&str, &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("sarge", "default");
+    }
+    if let Some((model, skin)) = trimmed.split_once('/') {
+        let m = if model.is_empty() { "sarge" } else { model };
+        let s = if skin.is_empty() { "default" } else { skin };
+        (m, s)
+    } else {
+        (trimmed, "default")
+    }
+}
+
+struct PlayerAnimFrames {
+    torso_stand: i32,
+    torso_attack_start: i32,
+    torso_attack_len: i32,
+    legs_idle_start: i32,
+    legs_idle_len: i32,
+    legs_run_start: i32,
+    legs_run_len: i32,
+    legs_jump_start: i32,
+}
+
+fn player_anim_frames_for_model(model_name: &str) -> PlayerAnimFrames {
+    match model_name.to_ascii_lowercase().as_str() {
+        "visor" => PlayerAnimFrames {
+            torso_stand: 151,
+            torso_attack_start: 130,
+            torso_attack_len: 6,
+            legs_idle_start: 157,
+            legs_idle_len: 10,
+            legs_run_start: 110,
+            legs_run_len: 9,
+            legs_jump_start: 139,
+        },
+        "anarki" => PlayerAnimFrames {
+            torso_stand: 144,
+            torso_attack_start: 123,
+            torso_attack_len: 6,
+            legs_idle_start: 202,
+            legs_idle_len: 14,
+            legs_run_start: 112,
+            legs_run_len: 26,
+            legs_jump_start: 161,
+        },
+        "major" => PlayerAnimFrames {
+            torso_stand: 153,
+            torso_attack_start: 132,
+            torso_attack_len: 6,
+            legs_idle_start: 185,
+            legs_idle_len: 10,
+            legs_run_start: 128,
+            legs_run_len: 10,
+            legs_jump_start: 158,
+        },
+        "crash" => PlayerAnimFrames {
+            torso_stand: 131,
+            torso_attack_start: 110,
+            torso_attack_len: 6,
+            legs_idle_start: 168,
+            legs_idle_len: 13,
+            legs_run_start: 103,
+            legs_run_len: 10,
+            legs_jump_start: 133,
+        },
+        _ => PlayerAnimFrames {
+            torso_stand: 151,
+            torso_attack_start: 130,
+            torso_attack_len: 6,
+            legs_idle_start: 166,
+            legs_idle_len: 10,
+            legs_run_start: 110,
+            legs_run_len: 11,
+            legs_jump_start: 141,
+        },
+    }
+}
+
+fn select_player_frames(model_name: &str, es: &EntityState, time_ms: i32) -> (i32, i32) {
+    let legs_anim = PlayerAnim::from_raw(es.legs_anim);
+    let torso_anim = PlayerAnim::from_raw(es.torso_anim);
+    let is_dead = (es.e_flags & EF_DEAD) != 0
+        || matches!(
+            legs_anim,
+            Some(
+                PlayerAnim::BothDeath1
+                    | PlayerAnim::BothDead1
+                    | PlayerAnim::BothDeath2
+                    | PlayerAnim::BothDead2
+                    | PlayerAnim::BothDeath3
+                    | PlayerAnim::BothDead3
+            )
+        );
+    if is_dead {
+        return (29, 29);
+    }
+    let frames = player_anim_frames_for_model(model_name);
+    let legs_frame = match legs_anim {
+        Some(PlayerAnim::LegsJump | PlayerAnim::LegsJumpB) => frames.legs_jump_start,
+        Some(
+            PlayerAnim::LegsRun
+            | PlayerAnim::LegsBack
+            | PlayerAnim::LegsWalk
+            | PlayerAnim::LegsWalkCr
+            | PlayerAnim::LegsSwim,
+        ) => frames.legs_run_start + ((time_ms.max(0) / 50) % frames.legs_run_len.max(1)),
+        _ => frames.legs_idle_start + ((time_ms.max(0) / 70) % frames.legs_idle_len.max(1)),
+    };
+    let torso_frame = if (es.e_flags & EF_FIRING) != 0
+        || matches!(
+            torso_anim,
+            Some(PlayerAnim::TorsoAttack | PlayerAnim::TorsoAttack2)
+        ) {
+        frames.torso_attack_start + ((time_ms.max(0) / 40) % frames.torso_attack_len.max(1))
+    } else {
+        frames.torso_stand
+    };
+    (legs_frame, torso_frame)
+}
+
+fn player_state_to_render_entity_state(ps: &PlayerState, now_ms: i32) -> EntityState {
+    let mut powerups = 0_i32;
+    for (idx, &until) in ps.powerups.iter().enumerate() {
+        if until > now_ms && idx < 31 {
+            powerups |= 1_i32 << idx;
+        }
+    }
+    EntityState {
+        number: ps.client_num,
+        e_type: ET_PLAYER,
+        e_flags: ps.e_flags,
+        origin: ps.origin,
+        angles: ps.viewangles,
+        client_num: ps.client_num,
+        weapon: ps.weapon,
+        legs_anim: ps.legs_anim,
+        torso_anim: ps.torso_anim,
+        powerups,
+        ..EntityState::default()
+    }
 }

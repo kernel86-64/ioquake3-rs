@@ -13,8 +13,8 @@ use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_draw::{DEFAULT_CENTER_PRINT_TIME, HudToggle};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::{
-    CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, MarksMode, PredictionMode,
-    ScoreboardVisibility,
+    CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, ItemRenderMode, MarksMode,
+    PredictionMode, ScoreboardVisibility,
 };
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
 use ioq3_cgame::cg_view::{
@@ -6294,6 +6294,17 @@ fn step_multiplayer_network(
             },
         });
         sync_mp_cgame_cvars(mp, console);
+        mp.set_simple_items(if console.cvar_int("cg_simpleItems") != 0 {
+            ItemRenderMode::SimpleSprites
+        } else {
+            ItemRenderMode::Models
+        });
+        mp.set_marks_mode(MarksMode::from_cvar_int(console.cvar_int("cg_marks")));
+        mp.set_tracer_config(
+            console.cvar_float("cg_tracerChance"),
+            console.cvar_float("cg_tracerWidth"),
+            console.cvar_float("cg_tracerLength"),
+        );
         let poll = mp.poll_incoming(now_i32);
         sync_mp_player_state_to_session(mp, session);
         download_blocks = poll.download_blocks;

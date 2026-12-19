@@ -1466,6 +1466,28 @@ impl MarkPolyPool {
         self.project_and_store(&basis, &mark_surfaces, params)
     }
 
+    /// Project a decal mark onto world geometry via [`RefExport::mark_fragments`],
+    /// computing planar UVs rotated by `params.orientation_deg` at `params.radius`,
+    /// and storing all resulting fragments in the pool (`CG_ImpactMark`).
+    ///
+    /// Returns the number of mark fragments stored.
+    pub fn impact_mark_renderer(
+        &mut self,
+        renderer: &impl RefExport,
+        params: &ImpactMarkParams,
+    ) -> usize {
+        let Some(basis) = MarkProjectionBasis::from_params(params) else {
+            return 0;
+        };
+        let (points, fragments) = renderer.mark_fragments(
+            &basis.original_points,
+            basis.projection,
+            MAX_MARK_POINTS,
+            MAX_MARK_FRAGMENTS,
+        );
+        self.store_mark_fragments(&basis, &points, &fragments, params)
+    }
+
     /// Project a decal mark onto explicit [`MarkSurface`] slices and store the
     /// resulting fragments in the pool.
     ///
@@ -1590,8 +1612,25 @@ impl MarkPolyPool {
         surfaces: &[MarkSurface<'_>],
         params: &ImpactMarkParams,
     ) -> usize {
+        let (points, fragments) = mark_fragments(
+            &basis.original_points,
+            basis.projection,
+            surfaces,
+            MAX_MARK_POINTS,
+            MAX_MARK_FRAGMENTS,
+        );
+        self.store_mark_fragments(basis, &points, &fragments, params)
+    }
+
+    fn store_mark_fragments(
+        &mut self,
+        basis: &MarkProjectionBasis,
+        points: &[[f32; 3]],
+        fragments: &[ioq3_renderer::types::MarkFragment],
+        params: &ImpactMarkParams,
+    ) -> usize {
         let base_color = color_f32_to_rgba8(params.color);
-        let polys = build_projected_mark_polys(basis, surfaces, params);
+        let polys = build_mark_polys_from_fragments(basis, points, fragments, params);
         let count = polys.len();
         for verts in polys {
             let _ = self.add_mark_poly(
@@ -1677,6 +1716,15 @@ fn build_projected_mark_polys(
         MAX_MARK_POINTS,
         MAX_MARK_FRAGMENTS,
     );
+    build_mark_polys_from_fragments(basis, &points, &fragments, params)
+}
+
+fn build_mark_polys_from_fragments(
+    basis: &MarkProjectionBasis,
+    points: &[[f32; 3]],
+    fragments: &[ioq3_renderer::types::MarkFragment],
+    params: &ImpactMarkParams,
+) -> Vec<Vec<PolyVert>> {
     let base_color = color_f32_to_rgba8(params.color);
     let mut out = Vec::with_capacity(fragments.len());
 
