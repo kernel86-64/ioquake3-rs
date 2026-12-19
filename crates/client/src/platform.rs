@@ -1121,6 +1121,7 @@ struct VideoHostState {
     render_size_policy: RenderSizePolicy,
     scaled_fbo: ScaledFramebuffer,
     last_applied_gamma: f32,
+    last_applied_swap_interval: Option<i32>,
     ui_cursor: UiCursorState,
 }
 
@@ -1159,6 +1160,32 @@ impl VideoHostState {
             let _ = unsafe { SDL_SetWindowBrightness(self.window_ptr, clamped) };
             self.last_applied_gamma = clamped;
         }
+    }
+
+    fn apply_swap_interval(&mut self, interval: i32) {
+        let clamped = normalize_swap_interval(interval);
+        if self.last_applied_swap_interval != Some(clamped) {
+            // SAFETY: an OpenGL context is current on this thread; SDL_GL_SetSwapInterval
+            // accepts 0 (immediate / VSync OFF), 1 (VSync ON), 2 (half-rate), or -1 (adaptive).
+            let res = unsafe { SDL_GL_SetSwapInterval(clamped) };
+            if clamped == -1 && res < 0 {
+                // SAFETY: context is current; fall back to standard VSync if adaptive is unsupported.
+                let _ = unsafe { SDL_GL_SetSwapInterval(1) };
+            }
+            self.last_applied_swap_interval = Some(clamped);
+        }
+    }
+}
+
+/// Normalize `r_swapInterval` to SDL2's supported swap-interval range (`-1..=2`),
+/// matching ioquake3's `r_swapInterval` cvar (default `"0"` = VSync OFF).
+const fn normalize_swap_interval(raw: i32) -> i32 {
+    if raw < -1 {
+        -1
+    } else if raw > 2 {
+        2
+    } else {
+        raw
     }
 }
 
@@ -1798,6 +1825,7 @@ struct LiveCvarState {
     in_mouse: bool,
     autoswitch: AutoswitchMode,
     gamma: f32,
+    swap_interval: i32,
     tracer_config: TracerConfig,
     view_config: ViewConfig,
 }
@@ -1940,6 +1968,7 @@ fn sync_live_cvars(
     } else {
         1.0
     };
+    let swap_interval = normalize_swap_interval(console.cvar_int("r_swapInterval"));
     let picmip = u32::try_from(console.cvar_int("r_picmip").clamp(0, 16)).unwrap_or(0);
     renderer.set_picmip(picmip);
     renderer.set_vertex_light(VertexLightMode::from_cvar_int(
@@ -1991,6 +2020,7 @@ fn sync_live_cvars(
         in_mouse,
         autoswitch,
         gamma,
+        swap_interval,
         tracer_config: TracerConfig {
             chance: tracer_chance,
             width: tracer_width,
@@ -5543,6 +5573,8 @@ fn apply_vid_restart(
     );
     video.last_applied_gamma = f32::NAN;
     video.apply_gamma(live.gamma);
+    video.last_applied_swap_interval = None;
+    video.apply_swap_interval(live.swap_interval);
 
     let mode_label = video.presentation.label();
     match renderer.load_world_bytes(&map_world.bsp_bytes) {
@@ -6866,8 +6898,6 @@ pub(crate) fn run_window(
     // SAFETY: An OpenGL context is current on this thread and `sdl_gl_proc_loader`
     // forwards to `SDL_GL_GetProcAddress`, returning valid `extern "system"` GL entry points.
     let _gl_ext = unsafe { register_gl_proc_loader(sdl_gl_proc_loader) };
-    // SAFETY: context is current; best-effort vsync request.
-    let _ = unsafe { SDL_GL_SetSwapInterval(1) };
     // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing.
     unsafe { SDL_StartTextInput() };
 
@@ -6883,6 +6913,7 @@ pub(crate) fn run_window(
         render_size_policy: RenderSizePolicy::FollowDrawable,
         scaled_fbo: ScaledFramebuffer::probe(),
         last_applied_gamma: f32::NAN,
+        last_applied_swap_interval: None,
         ui_cursor: UiCursorState::centered(initial_w, initial_h),
     };
     let resolved_startup = resolve_video_sizes(
@@ -6912,6 +6943,7 @@ pub(crate) fn run_window(
     let mut audio = ClientAudio::open(&paks);
     let initial_live = sync_live_cvars(&console, &mut renderer, &mut audio);
     video.apply_gamma(initial_live.gamma);
+    video.apply_swap_interval(initial_live.swap_interval);
 
     let initial_gametype = console.cvar_int("g_gametype");
     let _gl_cfg = renderer.begin_registration();
@@ -7085,6 +7117,7 @@ pub(crate) fn run_window(
 
     let startup_live = sync_live_cvars(&console, &mut renderer, &mut audio);
     video.apply_gamma(startup_live.gamma);
+    video.apply_swap_interval(startup_live.swap_interval);
     if let Some(runtime) = ui_runtime.as_mut() {
         if conn_state == ClientConnState::Active {
             discard_ui_sounds(runtime);
@@ -7642,6 +7675,7 @@ pub(crate) fn run_window(
         }
         let live_cvars = sync_live_cvars(&console, &mut renderer, &mut audio);
         video.apply_gamma(live_cvars.gamma);
+        video.apply_swap_interval(live_cvars.swap_interval);
         session
             .weapons
             .set_marks_mode(WallMarksMode::from_cvar(console.cvar_int("cg_marks")));
@@ -13702,5 +13736,21 @@ mod tests {
             "remote multiplayer *jump1.wav must resolve anarki/jump1.wav and play audibly"
         );
         assert_audio_mixes_nonzero(&mut audio, "remote multiplayer *jump1.wav");
+    }
+
+    #[test]
+    fn swap_interval_defaults_to_vsync_off_and_clamps_to_sdl_range() {
+        let console = ConsoleState::new();
+        assert_eq!(
+            normalize_swap_interval(console.cvar_int("r_swapInterval")),
+            0,
+            "r_swapInterval must default to 0 (VSync OFF) like authentic ioquake3"
+        );
+        assert_eq!(normalize_swap_interval(-5), -1);
+        assert_eq!(normalize_swap_interval(-1), -1);
+        assert_eq!(normalize_swap_interval(0), 0);
+        assert_eq!(normalize_swap_interval(1), 1);
+        assert_eq!(normalize_swap_interval(2), 2);
+        assert_eq!(normalize_swap_interval(9), 2);
     }
 }
