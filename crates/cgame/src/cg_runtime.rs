@@ -47,7 +47,7 @@ use crate::cg_draw::{
     AspectMode, CgHudMedia, GameType, HudDrawConfig, HudDrawStats, HudToggle, PlayerHudData,
     SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
 };
-use crate::cg_effects::{FeedbackSound, PlayerFeedbackState};
+use crate::cg_effects::{FeedbackSound, GIB_MODEL_PATHS, PlayerFeedbackState, gib_player};
 pub use crate::cg_ents::ItemRenderMode;
 use crate::cg_ents::{
     EF_DEAD, EF_FIRING, EF_NODRAW, ET_GRAPPLE, ET_ITEM, ET_MISSILE, ET_PLAYER, ItemCategory,
@@ -55,9 +55,9 @@ use crate::cg_ents::{
     item_auto_angles_fast, position_entity_on_tag, position_rotated_entity_on_tag,
 };
 use crate::cg_localents::{
-    ExplosionKind, ExplosionParams, ImpactMarkParams, LocalEntityEvent, LocalEntityFlags,
-    LocalEntityPool, MarkFadeMode, MarkPolyPool, SmokePuffParams, Trajectory as LocalTrajectory,
-    TrajectoryType, evaluate_trajectory,
+    ExplosionKind, ExplosionParams, FragmentParams, ImpactMarkParams, LeBounceSound, LeMarkType,
+    LocalEntityEvent, LocalEntityFlags, LocalEntityPool, MarkFadeMode, MarkPolyPool,
+    SmokePuffParams, Trajectory as LocalTrajectory, TrajectoryType, evaluate_trajectory,
 };
 use crate::cg_public::{CgameGameState, CgameSnapshot};
 use crate::cg_snapshot::{
@@ -370,6 +370,28 @@ pub enum MarksMode {
 
 impl MarksMode {
     /// Parse a `cg_marks` integer cvar value.
+    #[must_use]
+    pub const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// Controls whether gibbed players explode into bouncing MD3 body parts (`cg_gibs`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum GibsMode {
+    /// Spawn 10 bouncing MD3 gib fragments on `EV_GIB_PLAYER` (`cg_gibs != 0`, default).
+    #[default]
+    Enabled,
+    /// Suppress gib fragment spawning (`cg_gibs 0`).
+    Disabled,
+}
+
+impl GibsMode {
+    /// Parse a `cg_gibs` integer cvar value.
     #[must_use]
     pub const fn from_cvar_int(value: i32) -> Self {
         if value != 0 {
@@ -724,6 +746,10 @@ pub struct CgEffectMedia {
     pub invis_shader: QHandle,
     /// Regeneration pulse overlay shader (`powerups/regen`).
     pub regen_shader: QHandle,
+    /// Blood splatter impact mark shader (`bloodMark`).
+    pub blood_mark: QHandle,
+    /// Authentic 10 player gib MD3 models (`models/gibs/*.md3`).
+    pub gib_models: [QHandle; 10],
 }
 
 impl CgEffectMedia {
@@ -737,6 +763,7 @@ impl CgEffectMedia {
                 renderer.register_shader("lightningBolt")
             }
         };
+        let gib_models = GIB_MODEL_PATHS.map(|path| renderer.register_model(path));
         Self {
             rocket_explosion: renderer.register_shader("rocketExplosion"),
             grenade_explosion: renderer.register_shader("grenadeExplosion"),
@@ -764,6 +791,8 @@ impl CgEffectMedia {
             battle_weapon_shader: renderer.register_shader("powerups/battleWeapon"),
             invis_shader: renderer.register_shader("powerups/invisibility"),
             regen_shader: renderer.register_shader("powerups/regen"),
+            blood_mark: renderer.register_shader("bloodMark"),
+            gib_models,
         }
     }
 }
@@ -812,6 +841,8 @@ pub struct CgRuntime {
     pub item_render_mode: ItemRenderMode,
     /// Persistent world impact decal toggle (`cg_marks`).
     pub marks_mode: MarksMode,
+    /// Player gib fragment toggle (`cg_gibs`).
+    pub gibs_mode: GibsMode,
     /// Machinegun bullet tracer parameters (`cg_tracerChance`, `cg_tracerWidth`, `cg_tracerLength`).
     pub tracer_config: BulletTracerConfig,
     /// Virtual 640x480 HUD projection mode (`Stretch` vs `PreserveAspect`).
@@ -947,6 +978,7 @@ impl CgRuntime {
             prediction_mode: PredictionMode::Enabled,
             item_render_mode: ItemRenderMode::Models,
             marks_mode: MarksMode::Enabled,
+            gibs_mode: GibsMode::Enabled,
             tracer_config: BulletTracerConfig::default(),
             aspect_mode: AspectMode::Stretch,
             effect_media,
@@ -1030,6 +1062,11 @@ impl CgRuntime {
     /// Enable or disable persistent world impact mark rendering (`cg_marks`).
     pub const fn set_marks_mode(&mut self, mode: MarksMode) {
         self.marks_mode = mode;
+    }
+
+    /// Enable or disable bouncing player gib fragments (`cg_gibs`).
+    pub const fn set_gibs_mode(&mut self, mode: GibsMode) {
+        self.gibs_mode = mode;
     }
 
     /// Select the virtual 640x480 HUD projection mode (`Stretch` vs `PreserveAspect`).
@@ -1482,6 +1519,7 @@ impl CgRuntime {
         let local_ent_events =
             self.local_entities
                 .add_local_entities(effective_time, clip, &mut counting);
+        self.apply_local_entity_events(&local_ent_events, effective_time, &counting);
         let marks_drawn = if self.marks_mode == MarksMode::Enabled {
             self.marks.add_marks(effective_time, &mut counting)
         } else {
@@ -2066,6 +2104,9 @@ impl CgRuntime {
                     light_color: [0.6, 0.8, 1.0],
                 });
             }
+            CgameEffect::SpawnGibs { origin } => {
+                self.spawn_player_gibs(*origin, effective_time);
+            }
             CgameEffect::TriggerPickup { item_index } => {
                 if local_client_num.is_none_or(|local| local == entity_num) {
                     self.pickup_banner = Some(PickupBanner {
@@ -2079,6 +2120,114 @@ impl CgRuntime {
             CgameEffect::PlaySound { .. }
             | CgameEffect::TriggerPain { .. }
             | CgameEffect::TriggerDeath { .. } => {}
+        }
+    }
+
+    fn spawn_player_gibs(&mut self, origin: [f32; 3], now_ms: i32) {
+        if self.gibs_mode != GibsMode::Enabled {
+            return;
+        }
+        let _ = self.local_entities.spawn_explosion(&ExplosionParams {
+            now_ms,
+            origin,
+            dir: [0.0, 0.0, 1.0],
+            model: QHandle::INVALID,
+            shader: self.effect_media.blood_explosion,
+            duration_ms: 450,
+            kind: ExplosionKind::Sprite,
+            light: 0.0,
+            light_color: [0.0; 3],
+        });
+        let gibs = gib_player(origin, now_ms, &mut self.fx_rng_seed);
+        for (idx, gib) in gibs.into_iter().enumerate() {
+            let model = self
+                .effect_media
+                .gib_models
+                .get(idx)
+                .copied()
+                .unwrap_or(QHandle::INVALID);
+            if !model.is_valid() {
+                continue;
+            }
+            let angles = [
+                q_random(&mut self.fx_rng_seed) * 360.0,
+                q_random(&mut self.fx_rng_seed) * 360.0,
+                q_random(&mut self.fx_rng_seed) * 360.0,
+            ];
+            let angular_velocity = [
+                q_crandom(&mut self.fx_rng_seed) * 360.0,
+                q_crandom(&mut self.fx_rng_seed) * 360.0,
+                q_crandom(&mut self.fx_rng_seed) * 360.0,
+            ];
+            let _ = self.local_entities.spawn_fragment(&FragmentParams {
+                now_ms: gib.start_time_ms,
+                origin: gib.origin,
+                velocity: gib.velocity,
+                duration_ms: gib.duration_ms,
+                bounce_factor: 0.6,
+                model,
+                bounce_sound: LeBounceSound::Gib,
+                mark_type: LeMarkType::Blood,
+                flags: LocalEntityFlags::TUMBLE,
+                angles,
+                angular_velocity,
+            });
+        }
+    }
+
+    fn apply_local_entity_events(
+        &mut self,
+        events: &[LocalEntityEvent],
+        now_ms: i32,
+        renderer: &impl RefExport,
+    ) {
+        for event in events {
+            match *event {
+                LocalEntityEvent::Sound {
+                    origin,
+                    kind: LeBounceSound::Gib,
+                } => {
+                    let r = q_random(&mut self.fx_rng_seed);
+                    let path = if r < (1.0 / 3.0) {
+                        "sound/player/gibimp1.wav"
+                    } else if r < (2.0 / 3.0) {
+                        "sound/player/gibimp2.wav"
+                    } else {
+                        "sound/player/gibimp3.wav"
+                    };
+                    self.last_effects.push(CgameEffect::PlaySound {
+                        path,
+                        origin,
+                        entity_num: -1,
+                    });
+                }
+                LocalEntityEvent::SpawnMark {
+                    origin,
+                    normal,
+                    kind: LeMarkType::Blood,
+                } => {
+                    if self.marks_mode == MarksMode::Enabled
+                        && self.effect_media.blood_mark.is_valid()
+                    {
+                        let orientation_deg = q_random(&mut self.fx_rng_seed) * 360.0;
+                        let radius = 16.0 + q_random(&mut self.fx_rng_seed) * 16.0;
+                        let _ = self.marks.impact_mark_renderer(
+                            renderer,
+                            &ImpactMarkParams {
+                                shader: self.effect_media.blood_mark,
+                                origin,
+                                normal,
+                                orientation_deg,
+                                color: [1.0, 1.0, 1.0, 1.0],
+                                fade_mode: MarkFadeMode::AlphaFade,
+                                radius,
+                                now_ms,
+                            },
+                        );
+                    }
+                }
+                LocalEntityEvent::Sound { .. } | LocalEntityEvent::SpawnMark { .. } => {}
+            }
         }
     }
 

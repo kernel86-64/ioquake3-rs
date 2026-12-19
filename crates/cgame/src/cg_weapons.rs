@@ -1777,6 +1777,11 @@ pub enum CgameEffect {
         /// World-space teleport origin.
         origin: [f32; 3],
     },
+    /// Explode a gibbed player/bot into 10 bouncing MD3 body parts (`CG_GibPlayer`).
+    SpawnGibs {
+        /// World-space explosion origin.
+        origin: [f32; 3],
+    },
     /// Notify the HUD and auto-switch logic of an item pickup (`CG_ItemPickup`).
     TriggerPickup {
         /// 1-based index into `bg_itemlist`.
@@ -2158,6 +2163,7 @@ pub fn dispatch_entity_event(
                 origin,
                 entity_num,
             });
+            effects.push(CgameEffect::SpawnGibs { origin });
         }
         EntityEventKind::PlayerTeleportIn => {
             effects.push(CgameEffect::PlaySound {

@@ -23,10 +23,11 @@ use ioq3_game::bg_pmove::{
 };
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
-    EF_NODRAW, ET_EVENTS, ET_ITEM, ET_MOVER, ET_PLAYER, ET_PORTAL, ET_TELEPORT_TRIGGER,
-    EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON,
-    EV_GRENADE_BOUNCE, EV_MISSILE_HIT, EV_MISSILE_MISS, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0,
-    EVENT_VALID_MSEC, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON,
+    EF_NODRAW, ET_EVENTS, ET_INVISIBLE, ET_ITEM, ET_MOVER, ET_PLAYER, ET_PORTAL,
+    ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_FALL_FAR, EV_FALL_MEDIUM,
+    EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE, EV_MISSILE_HIT, EV_MISSILE_MISS,
+    EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC, GIB_HEALTH, HI_MEDKIT, IT_AMMO,
+    IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON,
     MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
     PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
     PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
@@ -801,6 +802,20 @@ enum RespawnInputState {
     Requested,
 }
 
+/// Whether a player's body is still intact or has already exploded into gibs (`GibEntity`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CorpseState {
+    #[default]
+    Intact,
+    Gibbed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KillTransition {
+    Alive,
+    Killed,
+}
+
 #[derive(Clone, Debug)]
 struct NativeClient {
     slot: usize,
@@ -819,6 +834,7 @@ struct NativeClient {
     enter_time_ms: i32,
     respawn_at_ms: Option<i32>,
     respawn_input: RespawnInputState,
+    corpse: CorpseState,
     last_kill_time_ms: Option<i32>,
     switch_team_time_ms: i32,
     next_hazard_damage_ms: i32,
@@ -1254,6 +1270,7 @@ impl NativeGameBackend {
                 client.enter_time_ms = new_level_time_ms;
                 client.respawn_at_ms = None;
                 client.respawn_input = RespawnInputState::WaitingForPress;
+                client.corpse = CorpseState::Intact;
                 client.carrying_flag = None;
                 client.prev_origin = spot.origin;
                 client.last_cmd = UserCmd {
@@ -2606,7 +2623,14 @@ impl NativeGameBackend {
     }
 
     fn apply_damage(&mut self, req: DamageRequest, effects: &mut NativeGameSideEffects) {
-        let Some((victim_health, victim_armor, victim_team, victim_god, victim_battlesuit)) = self
+        let Some((
+            victim_health,
+            victim_armor,
+            victim_team,
+            victim_god,
+            victim_battlesuit,
+            victim_corpse,
+        )) = self
             .slots
             .get(req.victim)
             .and_then(Option::as_ref)
@@ -2617,13 +2641,16 @@ impl NativeGameBackend {
                     c.team,
                     c.cheat_flags.is_godmode(),
                     c.ps.powerups[PW_BATTLESUIT] > self.level_time_ms,
+                    c.corpse,
                 )
             })
         else {
             return;
         };
 
-        if victim_health <= 0 || victim_team == Team::Spectator {
+        if victim_team == Team::Spectator
+            || (victim_health <= 0 && victim_corpse == CorpseState::Gibbed)
+        {
             return;
         }
 
@@ -2631,8 +2658,6 @@ impl NativeGameBackend {
         if victim_god && !no_protection {
             return;
         }
-
-        // Prevent friendly fire in team gametypes.
         if let Some(att_idx) = req.attacker
             && att_idx != req.victim
             && let Some(att) = self.slots.get(att_idx).and_then(Option::as_ref)
@@ -2659,10 +2684,40 @@ impl NativeGameBackend {
             req.dflags,
             DEFAULT_PLAYER_MASS,
         );
+        let was_alive = victim_health > 0;
+        let kill_transition = if was_alive && outcome.killed {
+            KillTransition::Killed
+        } else {
+            KillTransition::Alive
+        };
 
-        if let Some(att_idx) = req.attacker
-            && att_idx != req.victim
-            && outcome.health_delta < 0
+        if was_alive && outcome.health_delta < 0 {
+            self.record_attacker_hit(req.attacker, req.victim, victim_team);
+        }
+
+        let (victim_origin, dropped_flag_info, should_gib) =
+            self.apply_victim_damage_outcome(req, outcome, kill_transition);
+        if should_gib {
+            let slot_i32 = i32::try_from(req.victim).unwrap_or(0);
+            self.emit_temp_event(victim_origin, EV_GIB_PLAYER, |state| {
+                state.client_num = slot_i32;
+            });
+        }
+
+        self.record_ctf_carrier_hurt_and_drop(req, victim_team, dropped_flag_info, effects);
+        if kill_transition == KillTransition::Killed {
+            let victim_carry = if dropped_flag_info.is_some() {
+                FlagCarryState::CarryingEnemyFlag
+            } else {
+                FlagCarryState::NotCarrying
+            };
+            self.record_kill_or_suicide(req, victim_team, victim_origin, victim_carry);
+        }
+    }
+
+    fn record_attacker_hit(&mut self, attacker: Option<usize>, victim: usize, victim_team: Team) {
+        if let Some(att_idx) = attacker
+            && att_idx != victim
             && let Some(Some(att)) = self.slots.get_mut(att_idx)
         {
             att.accuracy_hits = att.accuracy_hits.saturating_add(1);
@@ -2672,9 +2727,17 @@ impl NativeGameBackend {
                 att.ps.persistant[PERS_HITS] = att.ps.persistant[PERS_HITS].wrapping_add(1);
             }
         }
+    }
 
+    fn apply_victim_damage_outcome(
+        &mut self,
+        req: DamageRequest,
+        outcome: ioq3_game::g_combat::DamageOutcome,
+        kill_transition: KillTransition,
+    ) -> ([f32; 3], Option<(Team, [f32; 3])>, bool) {
         let mut dropped_flag_info = None;
         let mut victim_origin = [0.0_f32; 3];
+        let mut should_gib = false;
         if let Some(Some(victim)) = self.slots.get_mut(req.victim) {
             victim_origin = victim.ps.origin;
             victim.ps.stats[STAT_HEALTH] =
@@ -2691,8 +2754,7 @@ impl NativeGameBackend {
                     victim.ps.pm_flags |= PMF_TIME_KNOCKBACK;
                 }
             }
-
-            if outcome.killed {
+            if kill_transition == KillTransition::Killed {
                 victim.ps.pm_type = PM_DEAD;
                 victim.ps.e_flags |= EF_DEAD;
                 victim.deaths = victim.deaths.saturating_add(1);
@@ -2712,18 +2774,12 @@ impl NativeGameBackend {
                     dropped_flag_info = Some((carried, victim.ps.origin));
                 }
             }
+            if victim.ps.stats[STAT_HEALTH] <= GIB_HEALTH && victim.corpse == CorpseState::Intact {
+                victim.corpse = CorpseState::Gibbed;
+                should_gib = true;
+            }
         }
-
-        self.record_ctf_carrier_hurt_and_drop(req, victim_team, dropped_flag_info, effects);
-
-        if outcome.killed {
-            let victim_carry = if dropped_flag_info.is_some() {
-                FlagCarryState::CarryingEnemyFlag
-            } else {
-                FlagCarryState::NotCarrying
-            };
-            self.record_kill_or_suicide(req, victim_team, victim_origin, victim_carry);
-        }
+        (victim_origin, dropped_flag_info, should_gib)
     }
 
     fn record_ctf_carrier_hurt_and_drop(
@@ -2863,7 +2919,7 @@ impl NativeGameBackend {
         for client in self.slots.iter().flatten() {
             if !client.in_world
                 || client.team == Team::Spectator
-                || client.ps.stats[STAT_HEALTH] <= 0
+                || (client.ps.stats[STAT_HEALTH] <= 0 && client.corpse == CorpseState::Gibbed)
                 || direct_victim == Some(client.slot)
             {
                 continue;
@@ -3069,6 +3125,7 @@ impl NativeGameBackend {
                 client.ps = new_ps;
                 client.respawn_at_ms = None;
                 client.respawn_input = RespawnInputState::WaitingForPress;
+                client.corpse = CorpseState::Intact;
                 client.carrying_flag = None;
                 client.prev_origin = spot.origin;
                 client.stuck_ticks = 0;
@@ -3747,6 +3804,7 @@ impl NativeGameBackend {
                     client.ps = new_ps;
                     client.switch_team_time_ms = self.level_time_ms.saturating_add(5_000);
                     client.respawn_at_ms = None;
+                    client.corpse = CorpseState::Intact;
                     client.cheat_flags.clear_godmode();
                     if let Some(carried) = client.carrying_flag.take() {
                         let _ =
@@ -3940,6 +3998,7 @@ impl ServerGameBackend for NativeGameBackend {
             enter_time_ms: self.level_time_ms,
             respawn_at_ms: None,
             respawn_input: RespawnInputState::WaitingForPress,
+            corpse: CorpseState::Intact,
             last_kill_time_ms: None,
             switch_team_time_ms: 0,
             next_hazard_damage_ms: 0,
@@ -3983,6 +4042,7 @@ impl ServerGameBackend for NativeGameBackend {
             client.enter_time_ms = self.level_time_ms;
             client.prev_origin = spot.origin;
             client.respawn_at_ms = None;
+            client.corpse = CorpseState::Intact;
         }
 
         if let Some(cs) = self.build_player_cs(client_num) {
@@ -4220,9 +4280,19 @@ impl ServerGameBackend for NativeGameBackend {
                     powerups |= 1_i32 << idx;
                 }
             }
+            let e_type = if client.corpse == CorpseState::Gibbed {
+                ET_INVISIBLE
+            } else {
+                ET_PLAYER
+            };
+            let contents = if client.corpse == CorpseState::Gibbed {
+                0
+            } else {
+                CONTENTS_BODY
+            };
             let mut state = EntityState {
                 number: slot_i32,
-                e_type: ET_PLAYER,
+                e_type,
                 e_flags,
                 client_num: slot_i32,
                 origin: client.ps.origin,
@@ -4250,7 +4320,7 @@ impl ServerGameBackend for NativeGameBackend {
                 state,
                 mins: PLAYER_MINS,
                 maxs: PLAYER_MAXS,
-                contents: CONTENTS_BODY,
+                contents,
                 sv_flags: 0,
             });
         }

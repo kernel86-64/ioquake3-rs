@@ -1207,7 +1207,6 @@ fn dispatch_entity_event_movement_and_water_sounds() {
         (EV_NOAMMO, "sound/weapons/noammo.wav"),
         (EV_CHANGE_WEAPON, "sound/weapons/change.wav"),
         (EV_SHOTGUN, "sound/weapons/shotgun/sshotf1b.wav"),
-        (EV_GIB_PLAYER, "sound/player/gibsplt1.wav"),
     ];
     for (ev, expected_path) in sound_cases {
         let fx = dispatch_entity_event(ev, 0, origin, old_origin, 0, WP_NONE, 9);
@@ -1221,6 +1220,20 @@ fn dispatch_entity_event_movement_and_water_sounds() {
             "event {ev} must emit expected sound {expected_path}"
         );
     }
+
+    let gib_fx = dispatch_entity_event(EV_GIB_PLAYER, 0, origin, old_origin, 0, WP_NONE, 9);
+    assert_eq!(
+        gib_fx,
+        vec![
+            CgameEffect::PlaySound {
+                path: "sound/player/gibsplt1.wav",
+                origin,
+                entity_num: 9,
+            },
+            CgameEffect::SpawnGibs { origin },
+        ],
+        "EV_GIB_PLAYER must emit gibsplt1.wav and SpawnGibs"
+    );
 }
 
 #[test]

@@ -2515,4 +2515,94 @@ mod world_entities_fx_tests {
             "MarksMode::Disabled (cg_marks 0) must suppress wall mark rendering"
         );
     }
+
+    #[test]
+    fn ev_gib_player_spawns_ten_bouncing_gib_models_and_respects_cg_gibs() {
+        use ioq3_cgame::cg_effects::GIB_MODEL_PATHS;
+        use ioq3_cgame::cg_runtime::GibsMode;
+        use ioq3_cgame::cg_weapons::EV_GIB_PLAYER;
+
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+        let ps = PlayerState {
+            client_num: 0,
+            origin: [0.0, 0.0, 48.0],
+            stats: {
+                let mut s = [0_i32; 16];
+                s[0] = 100;
+                s
+            },
+            ..PlayerState::default()
+        };
+
+        let gib_ev = make_event_entity(90, EV_GIB_PLAYER, 0, [160.0, 0.0, 48.0], [0.0; 3], 0);
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1000,
+            ps,
+            entities: vec![gib_ev],
+            ..CgameSnapshot::default()
+        });
+
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+        assert!(
+            runtime.last_effects.iter().any(|fx| matches!(
+                fx,
+                CgameEffect::PlaySound {
+                    path: "sound/player/gibsplt1.wav",
+                    ..
+                }
+            )),
+            "EV_GIB_PLAYER must emit sound/player/gibsplt1.wav"
+        );
+
+        let submitted_models: Vec<&str> = renderer
+            .entities
+            .iter()
+            .filter(|e| e.re_type == RefEntityType::Model)
+            .filter_map(|e| renderer.asset_name(e.h_model))
+            .collect();
+        for expected_gib in GIB_MODEL_PATHS {
+            assert!(
+                submitted_models.contains(&expected_gib),
+                "expected gib MD3 model {expected_gib} in submitted models, got {submitted_models:?}"
+            );
+        }
+
+        // With `cg_gibs 0` (`GibsMode::Disabled`), a subsequent gib event spawns zero gib fragments.
+        let mut runtime_disabled = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        runtime_disabled.set_gibs_mode(GibsMode::Disabled);
+        runtime_disabled.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 2000,
+            ps,
+            entities: vec![make_event_entity(
+                91,
+                EV_GIB_PLAYER,
+                0,
+                [200.0, 0.0, 48.0],
+                [0.0; 3],
+                0,
+            )],
+            ..CgameSnapshot::default()
+        });
+        renderer.entities.clear();
+        let _ =
+            runtime_disabled.draw_active_frame(2000, &[], None, &mut predictor, &mut renderer);
+        let gib_count_disabled = renderer
+            .entities
+            .iter()
+            .filter(|e| {
+                e.re_type == RefEntityType::Model
+                    && renderer
+                        .asset_name(e.h_model)
+                        .is_some_and(|name| GIB_MODEL_PATHS.contains(&name))
+            })
+            .count();
+        assert_eq!(
+            gib_count_disabled, 0,
+            "GibsMode::Disabled (cg_gibs 0) must suppress spawning gib fragments"
+        );
+    }
 }

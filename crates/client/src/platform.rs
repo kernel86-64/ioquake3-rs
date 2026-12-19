@@ -13,7 +13,7 @@ use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_draw::{DEFAULT_CENTER_PRINT_TIME, HudToggle};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::{
-    CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, ItemRenderMode, MarksMode,
+    CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, GibsMode, ItemRenderMode, MarksMode,
     PredictionMode, ScoreboardVisibility,
 };
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
@@ -9212,6 +9212,7 @@ fn sync_mp_cgame_cvars(mp: &mut MpWorldClient, console: &ConsoleState) {
         read_gun_axis_cvar(console, "cg_gunZ", "cg_gun_z"),
     ]);
     cgame.set_marks_mode(MarksMode::from_cvar_int(console.cvar_int("cg_marks")));
+    cgame.set_gibs_mode(GibsMode::from_cvar_int(console.cvar_int("cg_gibs")));
 }
 
 #[derive(Clone, Copy)]

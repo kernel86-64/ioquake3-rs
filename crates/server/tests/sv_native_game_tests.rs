@@ -3936,3 +3936,101 @@ fn real_bsp_q3dm7_and_q3dm6_mover_and_portal_export() {
         );
     }
 }
+
+#[test]
+fn overkill_damage_below_gib_health_emits_ev_gib_player_and_hides_corpse() {
+    use ioq3_game::bg_public::{ET_INVISIBLE, EV_GIB_PLAYER, GIB_HEALTH, PW_QUAD};
+
+    let mut game = NativeGameBackend::from_clip_map(
+        ioq3_qcommon::cm_load::ClipMap::default(),
+        NativeGameConfig::default(),
+    );
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Shooter\\team\\free",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect shooter",
+    );
+    let _ = game.client_begin(0);
+    let _ = must_ok(
+        game.client_connect(
+            1,
+            "\\name\\Target\\team\\free",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect target",
+    );
+    let _ = game.client_begin(1);
+    let _ = game.client_command(0, "give all", CheatPolicy::Enabled);
+
+    // Place Shooter at origin looking +X directly at Target (Quad railgun = 300 dmg -> <= -40 HP).
+    let _ = game.client_command(0, "setviewpos 0 0 24 0", CheatPolicy::Enabled);
+    let _ = game.client_command(1, "setviewpos 160 0 24 180", CheatPolicy::Enabled);
+    if let Some(ps0) = game.player_state_mut(0) {
+        ps0.weapon = usize_to_i32(WP_RAILGUN);
+        ps0.powerups[PW_QUAD] = 30_000;
+    }
+    let _ = game.run_frame(100);
+
+    let fire_cmd = UserCmd {
+        server_time: 150,
+        buttons: BUTTON_ATTACK,
+        weapon: u8::try_from(WP_RAILGUN).unwrap_or(0),
+        ..UserCmd::default()
+    };
+    let _ = game.client_think(0, fire_cmd);
+    let _ = game.run_frame(150);
+
+    let victim_ps = must_some(game.player_state(1), "victim ps");
+    assert!(
+        victim_ps.stats[STAT_HEALTH] <= GIB_HEALTH,
+        "Quad railgun hit must reduce victim health <= GIB_HEALTH ({GIB_HEALTH}), got {}",
+        victim_ps.stats[STAT_HEALTH]
+    );
+
+    let snap = game.snapshot_entities();
+    let gib_events: Vec<_> = snap
+        .iter()
+        .filter(|e| e.state.e_type == ET_EVENTS + EV_GIB_PLAYER)
+        .collect();
+    assert_eq!(
+        gib_events.len(),
+        1,
+        "overkill <= GIB_HEALTH must emit exactly one ET_EVENTS + EV_GIB_PLAYER temp event"
+    );
+    assert_eq!(gib_events[0].state.client_num, 1);
+
+    let victim_ent = must_some(
+        snap.iter().find(|e| e.number == 1),
+        "victim entity in snapshot",
+    );
+    assert_eq!(
+        victim_ent.state.e_type, ET_INVISIBLE,
+        "gibbed player entity must become ET_INVISIBLE until respawn"
+    );
+    assert_eq!(victim_ent.contents, 0, "gibbed player has 0 contents");
+
+    // After authentic respawn delay + attack press, victim respawns intact as ET_PLAYER.
+    let _ = game.run_frame(2_000);
+    let _ = game.client_think(
+        1,
+        UserCmd {
+            server_time: 2_050,
+            buttons: BUTTON_ATTACK,
+            ..UserCmd::default()
+        },
+    );
+    let _ = game.run_frame(2_050);
+    let respawned = must_some(
+        game.snapshot_entities().into_iter().find(|e| e.number == 1),
+        "respawned victim",
+    );
+    assert_eq!(
+        respawned.state.e_type, ET_PLAYER,
+        "respawned player must return to ET_PLAYER"
+    );
+}
