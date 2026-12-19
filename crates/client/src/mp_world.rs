@@ -3645,8 +3645,9 @@ mod tests {
             "outgoing usercmd must carry synced server time, not local uptime"
         );
 
-        // Fast adjust (>100ms, <=500ms) halves the delta error.
+        // Fast adjust (>100ms, <=500ms) halves the delta error when CL_SetCGameTime runs.
         client.update_server_time_anchor(server_time_10h + 300, client_uptime + 100);
+        let _ = client.next_cmd_server_time_ms(client_uptime + 100);
         let fast_adjusted = client.server_time_ms(client_uptime + 100);
         assert_eq!(
             fast_adjusted,

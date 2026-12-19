@@ -688,6 +688,21 @@ impl PakSet {
         Ok(archive.checksum())
     }
 
+    /// Read a single entry directly from a specific on-disk `.pk3` archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be opened as a valid ZIP/`.pk3` archive or if
+    /// decompressing `entry_name` fails.
+    pub fn read_file_from_pk3(
+        path: &Path,
+        entry_name: &str,
+    ) -> Result<Option<Vec<u8>>, AssetError> {
+        let archive = PakArchive::open(path)?;
+        let normalized = normalize_name(entry_name);
+        archive.read(&normalized)
+    }
+
     /// Whether any loaded archive matches the signed 32-bit ioquake3 pak checksum.
     #[must_use]
     pub fn has_pak_checksum(&self, checksum: i32) -> bool {

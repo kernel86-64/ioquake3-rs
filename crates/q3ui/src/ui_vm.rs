@@ -1624,10 +1624,16 @@ mod tests {
             return;
         }
         let paks = PakSet::open(basedir).expect("open baseq3 pak set");
-        let qvm = paks
-            .read_file("vm/ui.qvm")
-            .expect("read vm/ui.qvm")
-            .expect("vm/ui.qvm missing");
+        let pak8_path = basedir.join("pak8.pk3");
+        let qvm = if pak8_path.is_file() {
+            PakSet::read_file_from_pk3(&pak8_path, "vm/ui.qvm")
+                .expect("read stock vm/ui.qvm")
+                .expect("stock vm/ui.qvm missing in pak8.pk3")
+        } else {
+            paks.read_file("vm/ui.qvm")
+                .expect("read vm/ui.qvm")
+                .expect("vm/ui.qvm missing")
+        };
 
         let mut runtime = UiVmRuntime::new(&qvm, &paks).expect("load vm/ui.qvm");
         runtime.set_vid_size(1280, 720);
@@ -2223,10 +2229,16 @@ mod tests {
             return;
         }
         let paks = PakSet::open(basedir).expect("open baseq3 pak set");
-        let qvm = paks
-            .read_file("vm/ui.qvm")
-            .expect("read vm/ui.qvm")
-            .expect("vm/ui.qvm missing");
+        let pak8_path = basedir.join("pak8.pk3");
+        let qvm = if pak8_path.is_file() {
+            PakSet::read_file_from_pk3(&pak8_path, "vm/ui.qvm")
+                .expect("read stock vm/ui.qvm")
+                .expect("stock vm/ui.qvm missing in pak8.pk3")
+        } else {
+            paks.read_file("vm/ui.qvm")
+                .expect("read vm/ui.qvm")
+                .expect("vm/ui.qvm missing")
+        };
 
         let mut runtime = UiVmRuntime::new(&qvm, &paks).expect("load vm/ui.qvm");
         runtime.set_gl_config(UiGlConfig {

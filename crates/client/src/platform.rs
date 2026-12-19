@@ -8689,6 +8689,19 @@ mod tests {
         assert_eq!(cursor.desired_vm_coords(), (639, 479));
     }
 
+    fn load_stock_ui_qvm(basedir: &Path, paks: &PakSet) -> Vec<u8> {
+        let pak8_path = basedir.join("pak8.pk3");
+        if pak8_path.is_file() {
+            PakSet::read_file_from_pk3(&pak8_path, "vm/ui.qvm")
+                .expect("read stock vm/ui.qvm")
+                .expect("stock vm/ui.qvm missing in pak8.pk3")
+        } else {
+            paks.read_file("vm/ui.qvm")
+                .expect("read vm/ui.qvm")
+                .expect("vm/ui.qvm missing")
+        }
+    }
+
     #[test]
     fn ui_cursor_real_ui_qvm_widescreen_zero_drift_and_draw_replacement() {
         let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
@@ -8703,7 +8716,10 @@ mod tests {
             window_aspect: 1920.0 / 1080.0,
             ..UiGlConfig::default()
         };
-        let mut runtime = open_ui_runtime(&paks, gl_config).expect("open vm/ui.qvm runtime");
+        let stock_qvm = load_stock_ui_qvm(basedir, &paks);
+        let raw_runtime = UiVmRuntime::new(&stock_qvm, &paks).expect("open stock vm/ui.qvm");
+        let mut runtime = initialize_ui_runtime(raw_runtime, gl_config, None, UIMENU_MAIN)
+            .expect("initialize stock vm/ui.qvm");
         let mut cursor = UiCursorState::centered(1920, 1080);
         let mut ui_shaders = Vec::new();
         let mut renderer = RecordingUiRenderer::default();

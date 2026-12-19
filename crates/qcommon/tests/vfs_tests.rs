@@ -912,9 +912,20 @@ fn real_q3a_assets_startup_precedence_pure_and_map_listing() {
     }
 
     // Verify pak8.pk3 overrides pak0.pk3 for vm/ui.qvm and marks pak8.pk3 as referenced
-    // in pure mode (bypassing any loose baseq3/vm/ui.qvm on disk).
-    let pak_checksums: Vec<i32> = paks.iter().map(|p| p.checksum).collect();
-    let pak_names: Vec<String> = paks
+    // in pure mode (bypassing any loose baseq3/vm/ui.qvm or custom server paks on disk).
+    let official_paks: Vec<_> = paks
+        .iter()
+        .filter(|p| {
+            p.pak_basename.len() == 4
+                && p.pak_basename.starts_with("pak")
+                && p.pak_basename
+                    .as_bytes()
+                    .get(3)
+                    .is_some_and(u8::is_ascii_digit)
+        })
+        .collect();
+    let pak_checksums: Vec<i32> = official_paks.iter().map(|p| p.checksum).collect();
+    let pak_names: Vec<String> = official_paks
         .iter()
         .map(|p| format!("{}/{}", p.pak_gamedir, p.pak_basename))
         .collect();
