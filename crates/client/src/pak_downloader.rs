@@ -44,8 +44,18 @@ use ioq3_qcommon::paks_download::{DownloadBlock, is_protected_id_pak};
 
 use crate::mp_world::{MpGamestateReady, MpWorldClient, ServerDownloadMeta};
 
-/// Default fallback directory for downloaded `.pk3` files when `<basedir>` is not writable.
+/// Last-resort relative fallback directory for downloaded `.pk3` files when both `<basedir>`
+/// and `$HOME/.q3a` are unavailable.
 pub(crate) const DEFAULT_DOWNLOAD_FALLBACK_DIR: &str = "downloads";
+
+/// Default fallback root for downloaded `.pk3` files when `<basedir>` is not writable:
+/// matches authentic ioquake3 `fs_homepath` (`~/.q3a`), falling back to `./downloads`
+/// only when `$HOME` is unset.
+#[must_use]
+pub(crate) fn default_download_fallback_root() -> PathBuf {
+    ioq3_qcommon::pak::default_q3_homepath()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DOWNLOAD_FALLBACK_DIR))
+}
 
 /// Maximum permitted size of a single downloaded `.pk3` archive (512 MiB).
 const MAX_DOWNLOAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -581,7 +591,7 @@ pub(crate) struct PakDownloadManager {
 
 impl Default for PakDownloadManager {
     fn default() -> Self {
-        Self::new(PathBuf::from(DEFAULT_DOWNLOAD_FALLBACK_DIR))
+        Self::new(default_download_fallback_root())
     }
 }
 

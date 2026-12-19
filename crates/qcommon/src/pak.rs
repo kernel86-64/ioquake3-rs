@@ -75,6 +75,80 @@ fn probe_game_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Return the authentic Quake III Arena / ioquake3 per-user home directory (`fs_homepath`),
+/// e.g. `$HOME/.q3a` on Linux/macOS (overridable via `IOQ3_HOMEPATH` for testing/custom setups).
+#[must_use]
+pub fn default_q3_homepath() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("IOQ3_HOMEPATH").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(override_dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".q3a"))
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".ioq3_write_probe_{}", std::process::id()));
+    if fs::File::create(&probe).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&probe);
+    true
+}
+
+/// Resolve the writable game directory for `q3config.cfg`, `screenshots/`, `condump`, and
+/// downloaded `.pk3` archives, matching authentic Quake III Arena / ioquake3 layout:
+///
+/// 1. `<basedir>` (i.e. `<game_root>/baseq3`, or `<game_root>/<gamedir>` for mods) when writable
+/// 2. `~/.q3a/<gamedir>` (`fs_homepath`) when `<basedir>` is read-only or unavailable
+/// 3. `./<gamedir>` as a last-resort fallback if `$HOME` is unset
+#[must_use]
+pub fn resolve_writable_gamedir(basedir: Option<&Path>, gamedir: &str) -> PathBuf {
+    resolve_writable_gamedir_with_home(basedir, default_q3_homepath().as_deref(), gamedir)
+}
+
+/// Deterministic, testable implementation of [`resolve_writable_gamedir`].
+#[must_use]
+pub fn resolve_writable_gamedir_with_home(
+    basedir: Option<&Path>,
+    homepath: Option<&Path>,
+    gamedir: &str,
+) -> PathBuf {
+    if let Some(bd) = basedir {
+        let candidate = if bd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(gamedir))
+        {
+            bd.to_path_buf()
+        } else if bd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("baseq3"))
+        {
+            bd.parent()
+                .map_or_else(|| bd.join(gamedir), |parent| parent.join(gamedir))
+        } else {
+            bd.join(gamedir)
+        };
+        if dir_is_writable(&candidate) {
+            return candidate;
+        }
+    }
+
+    if let Some(home) = homepath {
+        let candidate = home.join(gamedir);
+        if dir_is_writable(&candidate) {
+            return candidate;
+        }
+    }
+
+    PathBuf::from(gamedir)
+}
+
 /// Discover the Quake III Arena `baseq3` asset directory without any hardcoded machine paths,
 /// matching authentic ioquake3 (`FS_Startup` / `Sys_DefaultInstallPath` / `Sys_DefaultHomePath`):
 ///
@@ -2111,6 +2185,39 @@ textures/test/culled
         assert!(
             err.to_string().contains("baseq3/pak0.pk3"),
             "error should explain how to supply game files: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_writable_gamedir_prefers_basedir_and_falls_back_to_homepath() {
+        let root = std::env::temp_dir().join(format!(
+            "ioq3_writable_gamedir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let install_baseq3 = root.join("q3").join("baseq3");
+        let home_q3a = root.join("home_q3a");
+        fs::create_dir_all(&install_baseq3).expect("create install baseq3");
+
+        // Writable install baseq3 is chosen directly (portable Q3A layout).
+        assert_eq!(
+            resolve_writable_gamedir_with_home(Some(&install_baseq3), Some(&home_q3a), "baseq3"),
+            install_baseq3
+        );
+        // Sibling mod directory resolves next to baseq3 under install root.
+        assert_eq!(
+            resolve_writable_gamedir_with_home(Some(&install_baseq3), Some(&home_q3a), "osp"),
+            root.join("q3").join("osp")
+        );
+        // When basedir is absent (or unwritable), falls back to ~/.q3a/baseq3.
+        assert_eq!(
+            resolve_writable_gamedir_with_home(None, Some(&home_q3a), "baseq3"),
+            home_q3a.join("baseq3")
         );
 
         let _ = fs::remove_dir_all(&root);

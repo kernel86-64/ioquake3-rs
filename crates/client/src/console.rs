@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ioq3_qcommon::cmd::CmdSystem;
 use ioq3_qcommon::cvar::{
@@ -1058,6 +1058,7 @@ pub struct ConsoleState {
     quit_requested: bool,
     host_commands: Vec<String>,
     vstr_depth: usize,
+    write_dir: Option<PathBuf>,
 }
 
 impl Default for ConsoleState {
@@ -1096,7 +1097,14 @@ impl ConsoleState {
             quit_requested: false,
             host_commands: Vec::new(),
             vstr_depth: 0,
+            write_dir: None,
         }
+    }
+
+    /// Configure the writable game directory (`baseq3/` or `~/.q3a/baseq3/`) used for
+    /// relative `condump` output paths.
+    pub fn set_write_dir(&mut self, dir: PathBuf) {
+        self.write_dir = Some(dir);
     }
 
     /// Flip the console open or closed.
@@ -2283,15 +2291,27 @@ impl ConsoleState {
             self.print("usage: condump <filename>\n");
             return;
         }
-        let path = Path::new(path_str);
+        let raw_path = Path::new(path_str);
+        let path = if raw_path.is_absolute() || path_str.contains('/') || path_str.contains('\\') {
+            raw_path.to_path_buf()
+        } else if let Some(dir) = self.write_dir.as_deref() {
+            dir.join(path_str)
+        } else {
+            raw_path.to_path_buf()
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
         let mut out = String::new();
         for line in &self.lines {
             out.push_str(&String::from_utf8_lossy(&line.text));
             out.push('\n');
         }
-        match fs::write(path, out) {
-            Ok(()) => self.print(&format!("Dumped console text to {path_str}.\n")),
-            Err(err) => self.print(&format!("^1condump {path_str} failed: {err}\n")),
+        match fs::write(&path, out) {
+            Ok(()) => self.print(&format!("Dumped console text to {}.\n", path.display())),
+            Err(err) => self.print(&format!("^1condump {} failed: {err}\n", path.display())),
         }
     }
 

@@ -39,7 +39,7 @@ use ioq3_q3ui::ui_vm::{
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
 use ioq3_qcommon::msg::UserCmd;
-use ioq3_qcommon::pak::PakSet;
+use ioq3_qcommon::pak::{PakSet, default_q3_homepath, resolve_writable_gamedir};
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
@@ -1415,10 +1415,16 @@ struct ClientSubsystems {
     gl_config: UiGlConfig,
     last_connect_addr: Option<String>,
     screenshot_counter: u32,
+    write_gamedir: PathBuf,
 }
 
 impl ClientSubsystems {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_write_gamedir(PathBuf::from("baseq3"))
+    }
+
+    fn with_write_gamedir(write_gamedir: PathBuf) -> Self {
         Self {
             mp_client: None,
             mp_target_display: None,
@@ -1434,6 +1440,7 @@ impl ClientSubsystems {
             gl_config: UiGlConfig::default(),
             last_connect_addr: None,
             screenshot_counter: 0,
+            write_gamedir,
         }
     }
 
@@ -3579,7 +3586,23 @@ fn frame_delay_ms_for_maxfps(maxfps: i32, elapsed_ms: u32) -> u32 {
     target_ms.saturating_sub(elapsed_ms)
 }
 
-/// Resolve the destination path for `screenshot [name]` / `screenshotJPEG [name]`.
+/// Resolve the destination path for `screenshot [name]` / `screenshotJPEG [name]` inside
+/// `<write_gamedir>/screenshots/` (authentic Q3A `baseq3/screenshots/` or `~/.q3a/baseq3/screenshots/`).
+fn next_screenshot_path_in_dir(
+    write_gamedir: &Path,
+    name_arg: &str,
+    ext: &str,
+    counter: &mut u32,
+) -> PathBuf {
+    let rel = next_screenshot_path(name_arg, ext, counter);
+    if rel.is_absolute() {
+        rel
+    } else {
+        write_gamedir.join(rel)
+    }
+}
+
+/// Resolve the relative destination path for `screenshot [name]` / `screenshotJPEG [name]`.
 fn next_screenshot_path(name_arg: &str, ext: &str, counter: &mut u32) -> PathBuf {
     let trimmed = name_arg.trim().trim_matches('"');
     if !trimmed.is_empty() {
@@ -4703,7 +4726,12 @@ fn apply_fs_or_renderer_command(
             } else {
                 (rest, "png", ImageFormat::Png)
             };
-            let path = next_screenshot_path(arg, ext, &mut sub.screenshot_counter);
+            let path = next_screenshot_path_in_dir(
+                &sub.write_gamedir,
+                arg,
+                ext,
+                &mut sub.screenshot_counter,
+            );
             let w_u32 = u32::try_from(video.width.max(1)).unwrap_or(1280);
             let h_u32 = u32::try_from(video.height.max(1)).unwrap_or(720);
             let read_from_fbo = video
@@ -5163,15 +5191,48 @@ fn apply_vid_restart(
     }
 }
 
+fn resolve_q3config_save_path(write_gamedir: &Path, rest: &str) -> PathBuf {
+    let trimmed = rest.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return write_gamedir.join(Q3CONFIG_PATH);
+    }
+    let raw = Path::new(trimmed);
+    if raw.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        raw.to_path_buf()
+    } else {
+        write_gamedir.join(trimmed)
+    }
+}
+
+fn find_startup_q3config_path(write_gamedir: &Path) -> Option<PathBuf> {
+    let primary = write_gamedir.join(Q3CONFIG_PATH);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    if let Some(home) = default_q3_homepath() {
+        let home_cfg = home.join("baseq3").join(Q3CONFIG_PATH);
+        if home_cfg.is_file() {
+            return Some(home_cfg);
+        }
+    }
+    let legacy = PathBuf::from(Q3CONFIG_PATH);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
 fn save_q3config_on_exit(
     config: &WindowConfig<'_>,
     sub: &ClientSubsystems,
     console: &ConsoleState,
 ) {
     if config.frames.is_none() {
-        let _ = sub
-            .keybinds
-            .save_q3config(console.cvars(), Path::new(Q3CONFIG_PATH));
+        let cfg_path = sub.write_gamedir.join(Q3CONFIG_PATH);
+        if let Some(parent) = cfg_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = sub.keybinds.save_q3config(console.cvars(), &cfg_path);
     }
 }
 
@@ -5523,10 +5584,17 @@ fn apply_extended_host_command(
             }
         }
         "writeconfig" => {
-            let path = if rest.is_empty() { Q3CONFIG_PATH } else { rest };
-            match sub.keybinds.save_q3config(console.cvars(), Path::new(path)) {
-                Ok(bytes) => console.print(&format!("Wrote {path} ({bytes} bytes)\n")),
-                Err(err) => console.print(&format!("^1writeconfig {path} failed: {err}\n")),
+            let path = resolve_q3config_save_path(&sub.write_gamedir, rest);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match sub.keybinds.save_q3config(console.cvars(), &path) {
+                Ok(bytes) => console.print(&format!("Wrote {} ({bytes} bytes)\n", path.display())),
+                Err(err) => {
+                    console.print(&format!("^1writeconfig {} failed: {err}\n", path.display()));
+                }
             }
         }
         "+scores" => {
@@ -6193,12 +6261,13 @@ pub(crate) fn run_window(
     initial_paks: &Arc<PakSet>,
 ) -> Result<(), PlatformError> {
     let mut paks = Arc::clone(initial_paks);
+    let write_gamedir = resolve_writable_gamedir(paks.basedir(), "baseq3");
     let mut console = ConsoleState::new();
-    let mut sub = ClientSubsystems::new();
+    console.set_write_dir(write_gamedir.clone());
+    let mut sub = ClientSubsystems::with_write_gamedir(write_gamedir.clone());
     let mut loaded_q3config = false;
-    let q3config_path = Path::new(Q3CONFIG_PATH);
-    if q3config_path.exists() {
-        match sub.keybinds.load_q3config(q3config_path) {
+    if let Some(q3config_path) = find_startup_q3config_path(&write_gamedir) {
+        match sub.keybinds.load_q3config(&q3config_path) {
             Ok(snapshot) => {
                 for (name, value) in &snapshot.archived_cvars {
                     console.set_cvar_external(name, value);
@@ -6206,7 +6275,10 @@ pub(crate) fn run_window(
                 loaded_q3config = true;
             }
             Err(err) => {
-                eprintln!("ioquake3: failed to load {Q3CONFIG_PATH}: {err}");
+                eprintln!(
+                    "ioquake3: failed to load {}: {err}",
+                    q3config_path.display()
+                );
             }
         }
     }
@@ -6348,7 +6420,6 @@ pub(crate) fn run_window(
     let mut bot_assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(&paks));
     renderer.end_registration();
 
-    let mut sub = ClientSubsystems::new();
     let mut gl_config = query_gl_config(window_ptr, video.width, video.height);
     gl_config.is_fullscreen = video.fullscreen.is_fullscreen();
     sub.gl_config = gl_config.clone();
@@ -9627,6 +9698,24 @@ mod tests {
         assert_eq!(
             next_screenshot_path("custom/view.jpg", "jpg", &mut counter),
             PathBuf::from("custom/view.jpg")
+        );
+        let baseq3 = Path::new("/games/q3a/baseq3");
+        let mut dir_counter = 0_u32;
+        assert_eq!(
+            next_screenshot_path_in_dir(baseq3, "", "png", &mut dir_counter),
+            PathBuf::from("/games/q3a/baseq3/screenshots/shot0000.png")
+        );
+        assert_eq!(
+            next_screenshot_path_in_dir(baseq3, "frag", "jpg", &mut dir_counter),
+            PathBuf::from("/games/q3a/baseq3/screenshots/frag.jpg")
+        );
+        assert_eq!(
+            resolve_q3config_save_path(baseq3, ""),
+            PathBuf::from("/games/q3a/baseq3/q3config.cfg")
+        );
+        assert_eq!(
+            resolve_q3config_save_path(baseq3, "autoexec.cfg"),
+            PathBuf::from("/games/q3a/baseq3/autoexec.cfg")
         );
     }
 

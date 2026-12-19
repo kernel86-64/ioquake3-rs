@@ -273,11 +273,10 @@ where
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let resolved_basedir = discover_game_basedir(options.basedir.as_deref())?;
     eprintln!("ioquake3: using basedir {}", resolved_basedir.display());
+    let download_fallback_root = pak_downloader::default_download_fallback_root();
     let paks = Arc::new(ioq3_qcommon::pak::PakSet::open_with_extra_dirs(
         &resolved_basedir,
-        &[std::path::Path::new(
-            pak_downloader::DEFAULT_DOWNLOAD_FALLBACK_DIR,
-        )],
+        &[download_fallback_root.as_path()],
     )?);
     let bsp_bytes = paks.load_bsp(&options.map)?;
     let collision = ioq3_qcommon::cm_load::ClipMap::load(&bsp_bytes)?;
