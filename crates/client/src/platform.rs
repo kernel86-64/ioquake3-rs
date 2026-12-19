@@ -41,6 +41,7 @@ use ioq3_renderer::{
     FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity,
     RefEntityType, RefExport, SkyRenderMode, StereoFrame, VertexLightMode,
 };
+use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
 
 use crate::audio::{ClientAudio, MapSpeakerAudio, WeaponLoopActivity};
@@ -64,6 +65,9 @@ use crate::item_models::{
 };
 use crate::keybinds::{
     BindDispatchOutcome, ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier,
+};
+use crate::listen_server::{
+    ListenServer, ListenServerConfig, is_devmap_command, should_start_listen_server,
 };
 use crate::mp_world::{MpFrameEvent, MpGamestateReady, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
@@ -1383,6 +1387,7 @@ const TALK_SOUND_PATH: &str = "sound/misc/talk.wav";
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     mp_target_display: Option<String>,
+    listen_server: Option<ListenServer>,
     pak_downloader: PakDownloadManager,
     demo_player: Option<ClientDemoPlayer>,
     map_speakers: MapSpeakerAudio,
@@ -1401,6 +1406,7 @@ impl ClientSubsystems {
         Self {
             mp_client: None,
             mp_target_display: None,
+            listen_server: None,
             pak_downloader: PakDownloadManager::default(),
             demo_player: None,
             map_speakers: MapSpeakerAudio::default(),
@@ -1421,8 +1427,42 @@ impl ClientSubsystems {
             mp.disconnect();
         }
         self.mp_target_display = None;
+        self.listen_server = None;
         self.demo_player = None;
         self.chat_prompt.cancel();
+    }
+
+    fn disconnect_all_and_sync(&mut self, console: &mut ConsoleState) {
+        self.disconnect_all();
+        console.set_cvar_external("sv_running", "0");
+    }
+
+    fn start_listen_server_for_map(
+        &mut self,
+        map_world: &ActiveMapWorld,
+        console: &mut ConsoleState,
+        allow_cheats: CheatPolicy,
+    ) {
+        // Release any previous listen socket before probing so port 27960 is reused.
+        self.listen_server = None;
+        let cfg = ListenServerConfig::from_console(console, allow_cheats);
+        match ListenServer::start(&map_world.map_name, &map_world.bsp_bytes, &cfg) {
+            Ok(listen) => {
+                let bound = listen.bound_addr();
+                console.set_cvar_external("net_port", &listen.bound_port().to_string());
+                console.set_cvar_external("sv_running", "1");
+                console.print(&format!(
+                    "Listen server listening on {bound} (protocol 68/71 cross-play)\n"
+                ));
+                self.listen_server = Some(listen);
+            }
+            Err(err) => {
+                console.set_cvar_external("sv_running", "0");
+                console.print(&format!(
+                    "^3Listen server failed to bind UDP socket: {err}\n"
+                ));
+            }
+        }
     }
 }
 
@@ -3799,6 +3839,13 @@ fn print_status_report(
         || {
             if let Some(demo) = sub.demo_player.as_ref() {
                 format!("demo:{}", demo.map_name())
+            } else if let Some(listen) = sub.listen_server.as_ref() {
+                format!(
+                    "listen:{} ({} active/{} slots)",
+                    listen.bound_addr(),
+                    listen.active_remote_clients(),
+                    listen.connected_slots()
+                )
             } else {
                 "offline/local".to_owned()
             }
@@ -4011,7 +4058,7 @@ fn apply_demo_or_browser_command(
                 console.print("usage: demo <demoname>\n");
                 return true;
             }
-            sub.disconnect_all();
+            sub.disconnect_all_and_sync(console);
             let mode = if console.cvar_int("timedemo") != 0 {
                 DemoMode::TimeDemo
             } else {
@@ -4611,7 +4658,7 @@ fn apply_connect_command(
         console.print("usage: connect [-4|-6] server\n");
         return;
     };
-    sub.disconnect_all();
+    sub.disconnect_all_and_sync(console);
     sub.last_connect_addr = Some(target.to_owned());
     let rate = console.cvar_int("rate");
     let snaps = console.cvar_int("snaps");
@@ -5063,6 +5110,18 @@ fn apply_extended_host_command(
         return;
     }
     if apply_bot_or_cheat_command(&lowered, rest, renderer, bot_ctx, session, console, now_i32) {
+        if let Some(listen) = sub.listen_server.as_mut() {
+            if lowered == "addbot" {
+                if let Some(parsed) = parse_addbot_args(rest) {
+                    let bot_name = parsed.altname.as_deref().unwrap_or(&parsed.name);
+                    let _ = listen.add_bot(bot_name);
+                }
+            } else if lowered == "kick"
+                && let Some(target) = parse_kick_arg(rest)
+            {
+                let _ = listen.execute_command(&format!("kick {target}"), now_i32);
+            }
+        }
         return;
     }
     if apply_audio_command(
@@ -5173,6 +5232,9 @@ fn apply_extended_host_command(
                 console,
                 now_i32,
             );
+            if let Some(listen) = sub.listen_server.as_mut() {
+                let _ = listen.execute_command("map_restart 0", now_i32);
+            }
             console.print(&format!("Map restarted: {}\n", map_world.map_name));
         }
         "vid_restart" => {
@@ -5571,7 +5633,7 @@ fn step_multiplayer_network(
     }
 
     if should_disconnect {
-        sub.disconnect_all();
+        sub.disconnect_all_and_sync(console);
         console.set_cvar_external("cl_downloadName", "");
         return_to_main_menu(conn_state, ui_runtime, ui_fullscreen, audio, paks, console);
         console.open();
@@ -5605,7 +5667,7 @@ fn apply_start_map_command(
     audio: &mut ClientAudio,
     now_i32: i32,
 ) {
-    sub.disconnect_all();
+    sub.disconnect_all_and_sync(console);
     let noclip = session.noclip;
     let sp_campaign = is_single_player_map_command(raw_cmd);
     let load_result = paks
@@ -5661,6 +5723,20 @@ fn apply_start_map_command(
                 console,
                 now_i32,
             );
+            if should_start_listen_server(raw_cmd, console) {
+                let allow_cheats = if is_devmap_command(raw_cmd) {
+                    CheatPolicy::Enabled
+                } else {
+                    CheatPolicy::Disabled
+                };
+                sub.start_listen_server_for_map(map_world, console, allow_cheats);
+                if let Some(listen) = sub.listen_server.as_mut() {
+                    for bot in session.bots.bots() {
+                        let _ = listen.add_bot(&bot.name);
+                    }
+                    listen.sync_from_client(console, session.score);
+                }
+            }
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
@@ -5728,11 +5804,11 @@ fn apply_host_command(
             false
         }
         ConnTransition::QuitClient => {
-            sub.disconnect_all();
+            sub.disconnect_all_and_sync(console);
             true
         }
         ConnTransition::DisconnectedToMainMenu => {
-            sub.disconnect_all();
+            sub.disconnect_all_and_sync(console);
             session.scoreboard.reset();
             session.reset_alive_state();
             audio.stop_all();
@@ -6023,6 +6099,18 @@ pub(crate) fn run_window(
     }
     if conn_state == ClientConnState::Active {
         start_map_music(&map_world.entity_string, &paks, &mut audio, &mut console);
+        if config.initial_connect.is_none()
+            && config.frames.is_none()
+            && should_start_listen_server("map", &console)
+        {
+            sub.start_listen_server_for_map(&map_world, &mut console, CheatPolicy::Disabled);
+            if let Some(listen) = sub.listen_server.as_mut() {
+                for bot in session.bots.bots() {
+                    let _ = listen.add_bot(&bot.name);
+                }
+                listen.sync_from_client(&console, session.score);
+            }
+        }
     }
     if config.console_open {
         console.open();
@@ -6197,7 +6285,7 @@ pub(crate) fn run_window(
                                 }
                             }
                             EscMenuAction::CancelConnect => {
-                                sub.disconnect_all();
+                                sub.disconnect_all_and_sync(&mut console);
                                 console.set_cvar_external("cl_downloadName", "");
                                 console.print("Disconnected.\n");
                                 return_to_main_menu(
@@ -7023,6 +7111,14 @@ pub(crate) fn run_window(
                 video.height,
                 now_i32,
             );
+        }
+
+        if let Some(listen) = sub.listen_server.as_mut() {
+            listen.sync_from_client(&console, session.score);
+            let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
+            if let Err(err) = listen.poll_and_step(now_i32, listen_dt_ms) {
+                console.print(&format!("^3Listen server error: {err}\n"));
+            }
         }
 
         let listener_eye = [

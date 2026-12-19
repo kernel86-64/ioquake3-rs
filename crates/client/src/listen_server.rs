@@ -1,0 +1,982 @@
+//! Embedded non-blocking UDP listen server (`SV_SpawnServer` / `NET_OpenIP`)
+//! for locally hosted Quake III Arena matches (`MULTIPLAYER -> CREATE`,
+//! `SKIRMISH`, and console `map` / `devmap`).
+//!
+//! Wraps [`NativeDedicatedRunner`] from `ioq3-server` on `0.0.0.0:27960` (with
+//! authentic `NET_OpenIP` sequential port fallback `27960..27970` so our client
+//! and vanilla Quake III 1.32c can coexist on the same host without colliding),
+//! advertising **protocol 68** in `infoResponse` / `statusResponse` while
+//! accepting both vanilla Q3A 1.32c (protocol 68, Legacy XOR netchan) and
+//! ioquake3 (protocol 71, Modern checksum netchan) clients simultaneously.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use ioq3_server::dedicated::{
+    DEFAULT_SERVER_PORT, DedicatedError, DedicatedTickStats, PORT_FALLBACK_ATTEMPTS,
+};
+use ioq3_server::sv_ccmds::{GT_FFA, GT_SINGLE_PLAYER, MAX_CLIENTS};
+use ioq3_server::sv_client::ProtocolCompat;
+use ioq3_server::sv_loopback::{CheatPolicy, DEFAULT_HOSTNAME, LocalServerConfig, PureMode};
+use ioq3_server::sv_main::{DEFAULT_SV_FPS, StatusPlayer};
+use ioq3_server::sv_native_game::{
+    NativeDedicatedRunner, NativeGameConfig, PROTOCOL_LEGACY_68, ProtocolPolicy,
+};
+
+use crate::console::ConsoleState;
+
+/// Default maximum client slots when `sv_maxclients` is unset or invalid.
+const DEFAULT_LISTEN_MAX_CLIENTS: usize = 8;
+
+/// Configuration for spawning an embedded client [`ListenServer`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ListenServerConfig {
+    /// Local interface address to bind (`net_ip`, default `0.0.0.0`).
+    pub(crate) bind_ip: IpAddr,
+    /// Preferred UDP listening port (`net_port`, default `27960`).
+    pub(crate) base_port: u16,
+    /// Sequential port probe count on `AddrInUse` (`NET_OpenIP` probes 10 ports).
+    pub(crate) port_fallback_attempts: u16,
+    /// Advertised server hostname (`sv_hostname`).
+    pub(crate) hostname: String,
+    /// Maximum client slots (`sv_maxclients`, clamped `1..=64`).
+    pub(crate) max_clients: usize,
+    /// Active Quake III gametype (`g_gametype`, default `0` = FFA).
+    pub(crate) gametype: i32,
+    /// Match frag limit (`fraglimit`).
+    pub(crate) frag_limit: i32,
+    /// Match time limit in minutes (`timelimit`).
+    pub(crate) time_limit_minutes: i32,
+    /// CTF capture limit (`capturelimit`).
+    pub(crate) capture_limit: i32,
+    /// Server tick rate in Hz (`sv_fps`, default `20`).
+    pub(crate) sv_fps: i32,
+    /// Whether cheats (`sv_cheats`) are permitted.
+    pub(crate) allow_cheats: CheatPolicy,
+    /// Whether `sv_pure` is enforced (defaults to disabled for cross-play).
+    pub(crate) pure_mode: PureMode,
+    /// Optional server join password (`g_password`).
+    pub(crate) password: Option<String>,
+    /// Active mod directory (`fs_game`; empty for `baseq3`).
+    pub(crate) fs_game: String,
+    /// Local host player name (`name` when `dedicated == 0`).
+    pub(crate) host_player_name: Option<String>,
+    /// Optional remote admin password (`rconPassword`).
+    pub(crate) rcon_password: Option<String>,
+}
+
+impl Default for ListenServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            base_port: DEFAULT_SERVER_PORT,
+            port_fallback_attempts: PORT_FALLBACK_ATTEMPTS,
+            hostname: DEFAULT_HOSTNAME.to_owned(),
+            max_clients: DEFAULT_LISTEN_MAX_CLIENTS,
+            gametype: GT_FFA,
+            frag_limit: 20,
+            time_limit_minutes: 0,
+            capture_limit: 8,
+            sv_fps: DEFAULT_SV_FPS,
+            allow_cheats: CheatPolicy::Disabled,
+            pure_mode: PureMode::Disabled,
+            password: None,
+            fs_game: String::new(),
+            host_player_name: Some("UnnamedPlayer".to_owned()),
+            rcon_password: None,
+        }
+    }
+}
+
+impl ListenServerConfig {
+    /// Snapshot live hosting cvars from the client [`ConsoleState`].
+    #[must_use]
+    pub(crate) fn from_console(console: &ConsoleState, allow_cheats: CheatPolicy) -> Self {
+        let bind_ip = parse_net_ip(&console.cvar_string("net_ip"));
+        let raw_port = console.cvar_int("net_port");
+        let base_port = u16::try_from(raw_port)
+            .ok()
+            .filter(|&port| port > 0)
+            .unwrap_or(DEFAULT_SERVER_PORT);
+
+        let raw_hostname = console.cvar_string("sv_hostname");
+        let hostname = if raw_hostname.trim().is_empty() {
+            DEFAULT_HOSTNAME.to_owned()
+        } else {
+            raw_hostname
+        };
+
+        let raw_max = console.cvar_int("sv_maxclients");
+        let max_clients = usize::try_from(raw_max)
+            .ok()
+            .filter(|&n| n > 0)
+            .map_or(DEFAULT_LISTEN_MAX_CLIENTS, |n| n.clamp(1, MAX_CLIENTS));
+
+        let gametype = console.cvar_int("g_gametype");
+        let frag_limit = console.cvar_int("fraglimit").max(0);
+        let time_limit_minutes = console.cvar_int("timelimit").max(0);
+        let capture_limit = console.cvar_int("capturelimit").max(0);
+
+        let raw_fps = console.cvar_int("sv_fps");
+        let sv_fps = if raw_fps > 0 {
+            raw_fps.clamp(1, 1000)
+        } else {
+            DEFAULT_SV_FPS
+        };
+
+        let effective_cheats =
+            if allow_cheats == CheatPolicy::Enabled || console.cvar_int("sv_cheats") != 0 {
+                CheatPolicy::Enabled
+            } else {
+                CheatPolicy::Disabled
+            };
+
+        let password = normalize_optional_secret(&console.cvar_string("g_password"));
+        let rcon_password = normalize_optional_secret(&console.cvar_string("rconPassword"));
+        let fs_game = console.cvar_string("fs_game").trim().to_owned();
+
+        let host_player_name = if console.cvar_int("dedicated") == 0 {
+            let raw_name = console.cvar_string("name");
+            let trimmed = raw_name.trim();
+            Some(if trimmed.is_empty() {
+                "UnnamedPlayer".to_owned()
+            } else {
+                trimmed.to_owned()
+            })
+        } else {
+            None
+        };
+
+        Self {
+            bind_ip,
+            base_port,
+            port_fallback_attempts: PORT_FALLBACK_ATTEMPTS,
+            hostname,
+            max_clients,
+            gametype,
+            frag_limit,
+            time_limit_minutes,
+            capture_limit,
+            sv_fps,
+            allow_cheats: effective_cheats,
+            // Native listen server does not ship a pure pak checksum manifest; keep
+            // `sv_pure 0` so vanilla Quake III 1.32c LAN clients are never kicked
+            // for unpure paks when joining.
+            pure_mode: PureMode::Disabled,
+            password,
+            fs_game,
+            host_player_name,
+            rcon_password,
+        }
+    }
+}
+
+/// Embedded non-blocking UDP listen server hosted inside the `ioquake3` client.
+#[derive(Debug)]
+pub(crate) struct ListenServer {
+    runner: NativeDedicatedRunner,
+    bound_addr: SocketAddr,
+    host_player_name: Option<String>,
+    last_host_score: i32,
+}
+
+impl ListenServer {
+    /// Spawn a live non-blocking UDP listen server for `map_name` from `bsp_bytes`.
+    ///
+    /// Binds `config.bind_ip:config.base_port` (default `0.0.0.0:27960`), falling
+    /// back across `config.port_fallback_attempts` sequential ports on `AddrInUse`
+    /// so vanilla Q3A and our client can run side by side on the same PC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError`] if the BSP cannot be loaded or no UDP port in the
+    /// fallback range can be bound.
+    pub(crate) fn start(
+        map_name: &str,
+        bsp_bytes: &[u8],
+        config: &ListenServerConfig,
+    ) -> Result<Self, DedicatedError> {
+        let local_cfg = LocalServerConfig {
+            max_clients: config.max_clients.clamp(1, MAX_CLIENTS),
+            sv_fps: config.sv_fps.max(1),
+            hostname: config.hostname.clone(),
+            map_name: map_name.to_owned(),
+            password: config.password.clone(),
+            allow_cheats: config.allow_cheats,
+            gametype: config.gametype,
+            protocol: PROTOCOL_LEGACY_68,
+            protocol_compat: ProtocolCompat::Legacy,
+            pure_mode: config.pure_mode,
+            ..LocalServerConfig::default()
+        };
+
+        let game_cfg = NativeGameConfig {
+            map_name: map_name.to_owned(),
+            gametype: config.gametype,
+            frag_limit: config.frag_limit,
+            time_limit_minutes: config.time_limit_minutes,
+            max_clients: config.max_clients.clamp(1, MAX_CLIENTS),
+            bot_count: 0,
+            ..NativeGameConfig::default()
+        };
+
+        let mut runner = NativeDedicatedRunner::bind_native_with_port_fallback(
+            config.bind_ip,
+            config.base_port,
+            config.port_fallback_attempts,
+            map_name,
+            bsp_bytes,
+            local_cfg,
+            game_cfg,
+        )?;
+        runner
+            .server_mut()
+            .set_protocol_policy(ProtocolPolicy::CrossPlay68And71);
+        runner.server_mut().set_game_limits(
+            config.frag_limit,
+            config.time_limit_minutes,
+            config.capture_limit,
+        );
+        if !config.fs_game.is_empty() {
+            runner.server_mut().set_fs_game(&config.fs_game);
+        }
+        if let Some(ref host_name) = config.host_player_name {
+            runner
+                .server_mut()
+                .set_local_host_player(Some(StatusPlayer {
+                    score: 0,
+                    ping: 0,
+                    name: host_name.clone(),
+                }));
+        }
+        if let Some(ref rcon_pw) = config.rcon_password {
+            runner.set_rcon_password(Some(rcon_pw.clone()));
+        }
+
+        let bound_addr = runner.local_addr()?;
+        Ok(Self {
+            runner,
+            bound_addr,
+            host_player_name: config.host_player_name.clone(),
+            last_host_score: 0,
+        })
+    }
+
+    /// Actual bound local UDP socket address (`0.0.0.0:<port>`).
+    #[must_use]
+    pub(crate) const fn bound_addr(&self) -> SocketAddr {
+        self.bound_addr
+    }
+
+    /// Actual bound UDP port (`net_port`).
+    #[must_use]
+    pub(crate) const fn bound_port(&self) -> u16 {
+        self.bound_addr.port()
+    }
+
+    /// Number of remote UDP clients currently in `CS_ACTIVE`.
+    #[must_use]
+    pub(crate) fn active_remote_clients(&self) -> usize {
+        self.runner.server().active_client_count()
+    }
+
+    /// Number of connected slots inside the underlying server (remote humans + bots).
+    #[must_use]
+    pub(crate) fn connected_slots(&self) -> usize {
+        self.runner.server().connected_client_count()
+    }
+
+    /// Mirror a bot added in the client (`addbot`) onto the listen server so LAN
+    /// queries and joining players see the bot in the match.
+    pub(crate) fn add_bot(&mut self, name: &str) -> Option<usize> {
+        self.runner.server_mut().add_bot(name)
+    }
+
+    /// Execute an operator command (e.g. `kick`, `map_restart 0`) on the listen server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError`] if command dispatch fails.
+    pub(crate) fn execute_command(
+        &mut self,
+        cmd: &str,
+        now_ms: i32,
+    ) -> Result<Vec<String>, DedicatedError> {
+        self.runner.execute_command(cmd, now_ms)
+    }
+
+    /// Synchronize live host metadata (`sv_hostname`, `g_gametype`, limits,
+    /// `g_password`, `fs_game`, local host name & score) from the client console.
+    pub(crate) fn sync_from_client(&mut self, console: &ConsoleState, host_score: i32) {
+        let server = self.runner.server_mut();
+
+        let hostname = console.cvar_string("sv_hostname");
+        if !hostname.trim().is_empty() {
+            server.set_hostname(&hostname);
+        }
+
+        let gametype = console.cvar_int("g_gametype");
+        if gametype != GT_SINGLE_PLAYER {
+            server.set_gametype(gametype);
+        }
+
+        server.set_game_limits(
+            console.cvar_int("fraglimit"),
+            console.cvar_int("timelimit"),
+            console.cvar_int("capturelimit"),
+        );
+
+        let password = normalize_optional_secret(&console.cvar_string("g_password"));
+        server.set_password(password);
+
+        let fs_game = console.cvar_string("fs_game");
+        server.set_fs_game(&fs_game);
+
+        if self.host_player_name.is_some() {
+            let raw_name = console.cvar_string("name");
+            let trimmed = raw_name.trim();
+            let effective_name = if trimmed.is_empty() {
+                "UnnamedPlayer"
+            } else {
+                trimmed
+            };
+            let name_changed = self.host_player_name.as_deref() != Some(effective_name);
+            if name_changed || self.last_host_score != host_score {
+                let updated = effective_name.to_owned();
+                self.host_player_name = Some(updated.clone());
+                self.last_host_score = host_score;
+                server.set_local_host_player(Some(StatusPlayer {
+                    score: host_score,
+                    ping: 0,
+                    name: updated,
+                }));
+            }
+        }
+    }
+
+    /// Drain incoming UDP packets (`getinfo`, `getstatus`, `getchallenge`, `connect`,
+    /// client `NetChan` moves) and step server simulation without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError`] on fatal UDP socket I/O errors.
+    pub(crate) fn poll_and_step(
+        &mut self,
+        now_ms: i32,
+        dt_ms: i32,
+    ) -> Result<DedicatedTickStats, DedicatedError> {
+        self.runner.poll_and_step(now_ms, dt_ms)
+    }
+}
+
+/// Return `true` if a `map`/`devmap`/`spmap`/`spdevmap` command should open a
+/// LAN-discoverable UDP listen server (`MULTIPLAYER -> CREATE`, `SKIRMISH`,
+/// console `map`/`devmap`). Single-player campaign commands (`spmap`/`spdevmap`
+/// or `g_gametype == GT_SINGLE_PLAYER`) return `false`, matching authentic
+/// `SVC_Info` in `code/server/sv_main.c`.
+#[must_use]
+pub(crate) fn should_start_listen_server(raw_cmd: &str, console: &ConsoleState) -> bool {
+    let verb = raw_cmd.split_whitespace().next().unwrap_or("");
+    if verb.eq_ignore_ascii_case("spmap") || verb.eq_ignore_ascii_case("spdevmap") {
+        return false;
+    }
+    console.cvar_int("g_gametype") != GT_SINGLE_PLAYER
+}
+
+/// Return `true` when `raw_cmd` invokes `devmap` or `spdevmap`.
+#[must_use]
+pub(crate) fn is_devmap_command(raw_cmd: &str) -> bool {
+    let verb = raw_cmd.split_whitespace().next().unwrap_or("");
+    verb.eq_ignore_ascii_case("devmap") || verb.eq_ignore_ascii_case("spdevmap")
+}
+
+fn parse_net_ip(raw: &str) -> IpAddr {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "0.0.0.0" {
+        return IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return IpAddr::V4(Ipv4Addr::LOCALHOST);
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+fn normalize_optional_secret(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use ioq3_qcommon::msg::UserCmd;
+    use ioq3_qcommon::net::MAX_MSGLEN;
+    use ioq3_qcommon::q_shared::info_value_for_key;
+    use ioq3_server::sv_ccmds::GT_SINGLE_PLAYER;
+    use ioq3_server::sv_loopback::CheatPolicy;
+    use ioq3_server::sv_main::{format_oob_connect_packet, format_oob_packet};
+
+    use crate::console::ConsoleState;
+    use crate::crossplay::{
+        CrossPlayProtocol, parse_info_response_packet, parse_status_response_packet,
+        scan_lan_servers,
+    };
+    use crate::net_client::{
+        BindScope, ClientUserInfo, NetServerEvent, NetSessionState, ProtocolMode, UdpClientSession,
+    };
+
+    use super::{ListenServer, ListenServerConfig, is_devmap_command, should_start_listen_server};
+
+    fn test_arena_bsp() -> Vec<u8> {
+        const HEADER_LUMPS: usize = 17;
+        const HEADER_SIZE: usize = 8 + HEADER_LUMPS * 8;
+        const LUMP_ENTITIES: usize = 0;
+        const LUMP_SHADERS: usize = 1;
+        const LUMP_PLANES: usize = 2;
+        const LUMP_NODES: usize = 3;
+        const LUMP_LEAFS: usize = 4;
+        const LUMP_LEAFBRUSHES: usize = 6;
+        const LUMP_MODELS: usize = 7;
+        const LUMP_BRUSHES: usize = 8;
+        const LUMP_BRUSHSIDES: usize = 9;
+        const LUMP_VISIBILITY: usize = 16;
+
+        let mut lumps: [Vec<u8>; HEADER_LUMPS] = std::array::from_fn(|_| Vec::new());
+
+        let entities = concat!(
+            "{\n",
+            "\"classname\" \"worldspawn\"\n",
+            "\"message\" \"LAN Test Arena\"\n",
+            "}\n",
+            "{\n",
+            "\"classname\" \"info_player_deathmatch\"\n",
+            "\"origin\" \"0 0 64\"\n",
+            "\"angle\" \"90\"\n",
+            "}\n",
+            "{\n",
+            "\"classname\" \"info_player_deathmatch\"\n",
+            "\"origin\" \"128 0 64\"\n",
+            "\"angle\" \"180\"\n",
+            "}\n\0",
+        );
+        lumps[LUMP_ENTITIES].extend_from_slice(entities.as_bytes());
+
+        // Shader 0: solid world floor.
+        let mut shader = [0_u8; 72];
+        let name = b"textures/base_floor/metal";
+        shader[..name.len()].copy_from_slice(name);
+        shader[68..72].copy_from_slice(&1_i32.to_le_bytes()); // CONTENTS_SOLID
+        lumps[LUMP_SHADERS].extend_from_slice(&shader);
+
+        // Floor brush: [-1024..1024, -1024..1024, -64..0]
+        let planes: [([f32; 3], f32); 6] = [
+            ([-1.0, 0.0, 0.0], 1024.0),
+            ([1.0, 0.0, 0.0], 1024.0),
+            ([0.0, -1.0, 0.0], 1024.0),
+            ([0.0, 1.0, 0.0], 1024.0),
+            ([0.0, 0.0, -1.0], 64.0),
+            ([0.0, 0.0, 1.0], 0.0),
+        ];
+        for (idx, (normal, dist)) in planes.iter().enumerate() {
+            for c in normal {
+                lumps[LUMP_PLANES].extend_from_slice(&c.to_le_bytes());
+            }
+            lumps[LUMP_PLANES].extend_from_slice(&dist.to_le_bytes());
+            let plane_idx = i32::try_from(idx).expect("plane idx");
+            lumps[LUMP_BRUSHSIDES].extend_from_slice(&plane_idx.to_le_bytes());
+            lumps[LUMP_BRUSHSIDES].extend_from_slice(&0_i32.to_le_bytes());
+        }
+        // Brush 0: firstSide=0, numSides=6, shaderNum=0.
+        lumps[LUMP_BRUSHES].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_BRUSHES].extend_from_slice(&6_i32.to_le_bytes());
+        lumps[LUMP_BRUSHES].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_LEAFBRUSHES].extend_from_slice(&0_i32.to_le_bytes());
+
+        // Single leaf (cluster=0, area=0, mins/maxs, leafbrushes=0..1).
+        lumps[LUMP_LEAFS].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_LEAFS].extend_from_slice(&0_i32.to_le_bytes());
+        for c in [-1024_i32, -1024, -64, 1024, 1024, 512] {
+            lumps[LUMP_LEAFS].extend_from_slice(&c.to_le_bytes());
+        }
+        for v in [0_i32, 0, 0, 1] {
+            lumps[LUMP_LEAFS].extend_from_slice(&v.to_le_bytes());
+        }
+
+        // Single node splitting to leaf 0 on both sides.
+        lumps[LUMP_NODES].extend_from_slice(&0_i32.to_le_bytes());
+        lumps[LUMP_NODES].extend_from_slice(&(-1_i32).to_le_bytes());
+        lumps[LUMP_NODES].extend_from_slice(&(-1_i32).to_le_bytes());
+        for c in [-1024_i32, -1024, -64, 1024, 1024, 512] {
+            lumps[LUMP_NODES].extend_from_slice(&c.to_le_bytes());
+        }
+
+        // World model 0.
+        for c in [-1024.0_f32, -1024.0, -64.0, 1024.0, 1024.0, 512.0] {
+            lumps[LUMP_MODELS].extend_from_slice(&c.to_le_bytes());
+        }
+        for v in [0_i32, 0, 0, 1] {
+            lumps[LUMP_MODELS].extend_from_slice(&v.to_le_bytes());
+        }
+
+        // Visibility: 1 cluster, 1 byte per cluster, bit 0 visible.
+        lumps[LUMP_VISIBILITY].extend_from_slice(&1_i32.to_le_bytes());
+        lumps[LUMP_VISIBILITY].extend_from_slice(&1_i32.to_le_bytes());
+        lumps[LUMP_VISIBILITY].push(0xff);
+
+        let mut bsp = Vec::with_capacity(HEADER_SIZE + 512);
+        bsp.extend_from_slice(b"IBSP");
+        bsp.extend_from_slice(&46_i32.to_le_bytes());
+
+        let mut offset = HEADER_SIZE;
+        let mut dir = Vec::with_capacity(HEADER_LUMPS * 8);
+        for lump in &lumps {
+            let off_i32 = i32::try_from(offset).expect("offset fits i32");
+            let len_i32 = i32::try_from(lump.len()).expect("len fits i32");
+            dir.extend_from_slice(&off_i32.to_le_bytes());
+            dir.extend_from_slice(&len_i32.to_le_bytes());
+            offset += lump.len();
+        }
+        bsp.extend_from_slice(&dir);
+        for lump in &lumps {
+            bsp.extend_from_slice(lump);
+        }
+        bsp
+    }
+
+    fn query_oob_sync(
+        server: &mut ListenServer,
+        target: SocketAddr,
+        request: &str,
+    ) -> Option<Vec<u8>> {
+        let client = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind test querier socket");
+        client
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .expect("set read timeout");
+        let pkt = format_oob_packet(request);
+        client.send_to(&pkt, target).expect("send OOB query");
+
+        let mut buf = vec![0_u8; MAX_MSGLEN];
+        for step in 0..10 {
+            let now_ms = 100 + step * 20;
+            let _ = server.poll_and_step(now_ms, 20).expect("step server");
+            match client.recv_from(&mut buf) {
+                Ok((len, _)) => {
+                    buf.truncate(len);
+                    return Some(buf);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(err) => panic!("unexpected recv error: {err}"),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn listen_server_binds_wildcard_and_falls_back_when_base_port_is_occupied() {
+        let bsp = test_arena_bsp();
+        // Occupy a free port on 0.0.0.0 to simulate vanilla Quake III already holding net_port.
+        let blocker = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+            .expect("bind blocker socket");
+        let occupied_port = blocker.local_addr().expect("blocker addr").port();
+
+        let cfg = ListenServerConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            base_port: occupied_port,
+            port_fallback_attempts: 10,
+            hostname: "Rust LAN Host".to_owned(),
+            max_clients: 12,
+            gametype: 0,
+            ..ListenServerConfig::default()
+        };
+
+        let server = ListenServer::start("q3dm17", &bsp, &cfg)
+            .expect("listen server should fall back past occupied port");
+        let bound = server.bound_addr();
+        assert_eq!(
+            bound.ip(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            "listen server must bind 0.0.0.0 so LAN broadcasts reach it"
+        );
+        assert!(
+            bound.port() > occupied_port && bound.port() < occupied_port.saturating_add(10),
+            "listen server must probe past occupied port {occupied_port}, got {}",
+            bound.port()
+        );
+
+        let freed_port = bound.port();
+        drop(server);
+
+        // Dropping ListenServer must immediately release the UDP port so rebinding succeeds.
+        let rebound = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            freed_port,
+        )))
+        .expect("port must be freed immediately after listen server disconnect");
+        assert_eq!(
+            rebound.local_addr().expect("rebound addr").port(),
+            freed_port
+        );
+        drop(blocker);
+    }
+
+    #[test]
+    fn listen_server_answers_vanilla_q3_getinfo_and_getstatus_with_protocol_68() {
+        let bsp = test_arena_bsp();
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("sv_hostname", "Vanilla Discovery Test");
+        console.set_cvar_external("sv_maxclients", "12");
+        console.set_cvar_external("g_gametype", "3");
+        console.set_cvar_external("fraglimit", "30");
+        console.set_cvar_external("timelimit", "15");
+        console.set_cvar_external("name", "RangerHost");
+
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0; // ephemeral port for deterministic parallel test runs
+        let mut server =
+            ListenServer::start("q3dm17", &bsp, &cfg).expect("start listen server on q3dm17");
+        server.sync_from_client(&console, 7);
+        let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        // 1. Vanilla Q3A `CL_LocalServers_f` sends `\xff\xff\xff\xffgetinfo xxx`.
+        let info_pkt =
+            query_oob_sync(&mut server, target, "getinfo xxx").expect("must answer getinfo");
+        let body = std::str::from_utf8(&info_pkt[4..]).expect("UTF-8 infoResponse");
+        let (header, info_str) = body.split_once('\n').expect("infoResponse header newline");
+        assert_eq!(header, "infoResponse");
+
+        let kv = |key: &[u8]| {
+            String::from_utf8(
+                info_value_for_key(info_str.as_bytes(), key).expect("valid infostring"),
+            )
+            .expect("utf8 value")
+        };
+        assert_eq!(kv(b"challenge"), "xxx");
+        assert_eq!(kv(b"gamename"), "Quake3Arena");
+        assert_eq!(
+            kv(b"protocol"),
+            "68",
+            "vanilla Q3A 1.32c requires protocol 68"
+        );
+        assert_eq!(kv(b"hostname"), "Vanilla Discovery Test");
+        assert_eq!(kv(b"mapname"), "q3dm17");
+        assert_eq!(kv(b"clients"), "1", "local host player counts as 1 client");
+        assert_eq!(kv(b"g_humanplayers"), "1");
+        assert_eq!(kv(b"sv_maxclients"), "12");
+        assert_eq!(kv(b"gametype"), "3");
+        assert_eq!(kv(b"pure"), "0");
+
+        let parsed_entry =
+            parse_info_response_packet(&info_pkt, target, 1).expect("parse infoResponse");
+        assert_eq!(parsed_entry.protocol, 68);
+        assert_eq!(parsed_entry.hostname, "Vanilla Discovery Test");
+        assert_eq!(parsed_entry.mapname, "q3dm17");
+        assert_eq!(parsed_entry.clients, 1);
+        assert_eq!(parsed_entry.max_clients, 12);
+        assert_eq!(parsed_entry.gametype, 3);
+
+        // 2. Vanilla Q3A `getstatus <challenge>` query.
+        let status_pkt = query_oob_sync(&mut server, target, "getstatus lan_st_9")
+            .expect("must answer getstatus");
+        let parsed_status =
+            parse_status_response_packet(&status_pkt, target, 1).expect("parse statusResponse");
+        assert_eq!(parsed_status.challenge.as_deref(), Some("lan_st_9"));
+        assert_eq!(parsed_status.server.protocol, 68);
+        assert_eq!(parsed_status.server.hostname, "Vanilla Discovery Test");
+        assert_eq!(parsed_status.server.mapname, "q3dm17");
+        assert_eq!(parsed_status.players.len(), 1);
+        assert_eq!(parsed_status.players[0].score, 7);
+        assert_eq!(parsed_status.players[0].ping, 0);
+        assert_eq!(parsed_status.players[0].name, "RangerHost");
+
+        // 3. Adding a bot increases client count while keeping human_players at 1.
+        assert!(
+            server.add_bot("Sarge").is_some(),
+            "add bot to listen server"
+        );
+        let info_pkt2 = query_oob_sync(&mut server, target, "getinfo after_bot")
+            .expect("must answer getinfo after add_bot");
+        let body2 = std::str::from_utf8(&info_pkt2[4..]).expect("UTF-8 infoResponse");
+        let (_, info_str2) = body2.split_once('\n').expect("newline");
+        assert_eq!(
+            info_value_for_key(info_str2.as_bytes(), b"clients").expect("clients"),
+            b"2"
+        );
+        assert_eq!(
+            info_value_for_key(info_str2.as_bytes(), b"g_humanplayers").expect("humanplayers"),
+            b"1"
+        );
+    }
+
+    fn drive_udp_client_to_active(
+        server: &mut ListenServer,
+        client: &mut UdpClientSession,
+        expected_map: &str,
+        sim_ms: &mut i32,
+    ) -> (bool, bool) {
+        let mut got_gamestate = false;
+        let mut got_snapshot = false;
+        for _ in 0..40 {
+            *sim_ms = sim_ms.saturating_add(50);
+            let _ = server
+                .poll_and_step(*sim_ms, 50)
+                .expect("step listen server");
+            for ev in client.poll(*sim_ms) {
+                match ev {
+                    NetServerEvent::GamestateReceived { .. } => {
+                        assert_eq!(client.server_map_name(), Some(expected_map));
+                        got_gamestate = true;
+                    }
+                    NetServerEvent::SnapshotPacket { .. } => {
+                        got_snapshot = true;
+                    }
+                    NetServerEvent::Disconnected(reason) => {
+                        panic!("unexpected disconnect: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            if client.state() == NetSessionState::Active {
+                let cmd = UserCmd {
+                    server_time: *sim_ms,
+                    ..UserCmd::default()
+                };
+                let _ = client.send_usercmds(
+                    client.server_id(),
+                    client.incoming_sequence(),
+                    client.server_command_sequence(),
+                    &[cmd],
+                    &[],
+                );
+            }
+            if client.state() == NetSessionState::Active && got_gamestate && got_snapshot {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        (got_gamestate, got_snapshot)
+    }
+
+    #[test]
+    fn lan_scanner_discovers_listen_server_and_vanilla_protocol_68_client_joins() {
+        let bsp = test_arena_bsp();
+        let cfg = ListenServerConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            base_port: 0,
+            hostname: "Q3A 1.32c Joinable LAN".to_owned(),
+            max_clients: 8,
+            gametype: 0,
+            host_player_name: Some("HostPlayer".to_owned()),
+            ..ListenServerConfig::default()
+        };
+        let mut server =
+            ListenServer::start("q3dm1", &bsp, &cfg).expect("start joinable listen server");
+        let server_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        let scan_target = server_addr;
+        let scanner_handle = thread::spawn(move || scan_lan_servers(&[scan_target], 350));
+        let scan_start = Instant::now();
+        let mut sim_ms = 100_i32;
+        while !scanner_handle.is_finished() && scan_start.elapsed() < Duration::from_secs(2) {
+            let _ = server.poll_and_step(sim_ms, 20).expect("step server");
+            sim_ms = sim_ms.saturating_add(20);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let discovered = scanner_handle
+            .join()
+            .expect("scanner thread")
+            .expect("scan_lan_servers succeeds");
+        assert_eq!(
+            discovered.len(),
+            1,
+            "LAN scanner must discover our hosted game"
+        );
+        assert_eq!(
+            discovered[0].protocol,
+            CrossPlayProtocol::Quake3Legacy68.version()
+        );
+        assert_eq!(discovered[0].hostname, "Q3A 1.32c Joinable LAN");
+        assert_eq!(discovered[0].mapname, "q3dm1");
+        assert_eq!(discovered[0].clients, 1);
+
+        let userinfo = ClientUserInfo {
+            name: "VanillaQ3Player".to_owned(),
+            model: "visor".to_owned(),
+            rate: 25_000,
+            snaps: 20,
+            handicap: 100,
+        };
+        let mut client =
+            UdpClientSession::connect_addr(server_addr, userinfo, BindScope::LoopbackOnly, sim_ms)
+                .expect("start protocol 68 UDP client");
+
+        let (got_gamestate, got_snapshot) =
+            drive_udp_client_to_active(&mut server, &mut client, "q3dm1", &mut sim_ms);
+
+        assert_eq!(
+            client.protocol_mode(),
+            ProtocolMode::Legacy68,
+            "client must negotiate legacy Protocol 68 with listen server"
+        );
+        assert!(
+            got_gamestate,
+            "vanilla protocol-68 client must receive SVC_GAMESTATE from listen server"
+        );
+        assert!(
+            got_snapshot,
+            "vanilla protocol-68 client must receive live SVC_SNAPSHOTs from listen server"
+        );
+        assert_eq!(client.state(), NetSessionState::Active);
+        assert_eq!(server.active_remote_clients(), 1);
+
+        client.disconnect();
+        let _ = server
+            .poll_and_step(sim_ms + 50, 50)
+            .expect("drain disconnect");
+    }
+
+    #[test]
+    fn server_browser_localservers_discovers_listen_server_and_vanilla_132c_raw_handshake_succeeds()
+    {
+        use ioq3_q3ui::server_browser::ServerBrowserState;
+
+        use crate::server_browser::ServerBrowserNet;
+
+        let bsp = test_arena_bsp();
+        let mut console = ConsoleState::new();
+        // Simulate `MULTIPLAYER -> CREATE` cvar writes before `wait ; wait ; map q3dm17`.
+        console.set_cvar_external("sv_hostname", "LAN Match Room");
+        console.set_cvar_external("sv_maxclients", "8");
+        console.set_cvar_external("g_gametype", "0");
+        console.set_cvar_external("name", "ArenaHost");
+
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0;
+        let mut server = ListenServer::start("q3dm17", &bsp, &cfg).expect("start listen server");
+        let server_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        // 1. Discover through our real `ServerBrowserNet` (`CL_LocalServers_f`).
+        let mut browser_net = ServerBrowserNet::new();
+        let mut browser_state = ServerBrowserState::new();
+        browser_net.start_local_servers_on_targets(&mut browser_state, &[server_addr]);
+
+        let mut sim_ms = 200_i32;
+        for _ in 0..20 {
+            sim_ms = sim_ms.saturating_add(20);
+            let _ = server.poll_and_step(sim_ms, 20).expect("step server");
+            let summary = browser_net.poll(&mut browser_state, sim_ms);
+            if summary.info_responses > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            browser_state.local_servers.len(),
+            1,
+            "ServerBrowserNet localservers must discover our hosted listen server"
+        );
+        let entry = &browser_state.local_servers[0];
+        assert_eq!(entry.host_name, "LAN Match Room");
+        assert_eq!(entry.map_name, "q3dm17");
+        assert_eq!(entry.protocol, 68);
+        assert_eq!(entry.clients, 1);
+        assert_eq!(entry.max_clients, 8);
+
+        // 2. Simulate exact vanilla Quake III 1.32c raw wire handshake:
+        //    - `\xff\xff\xff\xffgetchallenge` (zero arguments, exact 1.32c format!)
+        //    - Huffman-compressed `connect` with `\protocol\68\challenge\<c>\qport\...\name\...`
+        //    - Verify `connectResponse` + initial `SVC_GAMESTATE` packet!
+        let vanilla = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind raw vanilla 1.32c client socket");
+        vanilla
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set read timeout");
+
+        let getchal = format_oob_packet("getchallenge");
+        vanilla
+            .send_to(&getchal, server_addr)
+            .expect("send getchallenge");
+
+        let mut buf = vec![0_u8; MAX_MSGLEN];
+        let mut challenge_token: Option<i32> = None;
+        for _ in 0..10 {
+            sim_ms = sim_ms.saturating_add(20);
+            let _ = server.poll_and_step(sim_ms, 20).expect("step server");
+            if let Ok((len, _)) = vanilla.recv_from(&mut buf) {
+                let text = std::str::from_utf8(&buf[4..len]).expect("UTF-8 challengeResponse");
+                if let Some(rest) = text.strip_prefix("challengeResponse ") {
+                    challenge_token = rest.split_whitespace().next().and_then(|t| t.parse().ok());
+                    break;
+                }
+            }
+        }
+        let chal =
+            challenge_token.expect("vanilla 1.32c getchallenge must receive challengeResponse");
+
+        let userinfo = format!(
+            "\\protocol\\68\\qport\\27965\\challenge\\{chal}\\rate\\25000\\snaps\\20\\name\\Vanilla132c\\model\\sarge"
+        );
+        let connect_pkt = format_oob_connect_packet(&userinfo);
+        vanilla
+            .send_to(&connect_pkt, server_addr)
+            .expect("send Huffman connect");
+
+        let mut got_connect_response = false;
+        let mut got_netchan_gamestate = false;
+        for _ in 0..20 {
+            sim_ms = sim_ms.saturating_add(20);
+            let _ = server.poll_and_step(sim_ms, 20).expect("step server");
+            while let Ok((len, _)) = vanilla.recv_from(&mut buf) {
+                if buf[..len].starts_with(b"\xff\xff\xff\xffconnectResponse") {
+                    got_connect_response = true;
+                } else if len >= 4 && !buf[..len].starts_with(&[0xff, 0xff, 0xff, 0xff]) {
+                    got_netchan_gamestate = true;
+                }
+            }
+            if got_connect_response && got_netchan_gamestate {
+                break;
+            }
+        }
+        assert!(
+            got_connect_response,
+            "vanilla 1.32c Huffman connect must receive connectResponse"
+        );
+        assert!(
+            got_netchan_gamestate,
+            "vanilla 1.32c client must receive NetChan SVC_GAMESTATE packet"
+        );
+    }
+
+    #[test]
+    fn single_player_campaign_commands_suppress_lan_listen_server() {
+        let mut console = ConsoleState::new();
+        assert!(should_start_listen_server("map q3dm17", &console));
+        assert!(should_start_listen_server("devmap q3dm1", &console));
+        assert!(!should_start_listen_server("spmap q3dm1", &console));
+        assert!(!should_start_listen_server("spdevmap q3dm1", &console));
+        assert!(is_devmap_command("devmap q3dm1"));
+        assert!(!is_devmap_command("map q3dm1"));
+
+        console.set_cvar_external("g_gametype", &GT_SINGLE_PLAYER.to_string());
+        assert!(
+            !should_start_listen_server("map q3dm1", &console),
+            "GT_SINGLE_PLAYER must not advertise on LAN"
+        );
+    }
+}

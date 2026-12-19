@@ -30,6 +30,10 @@ use crate::sv_main::{
 /// Default Quake III dedicated server UDP port (`PORT_SERVER` in `qcommon.h`).
 pub const DEFAULT_SERVER_PORT: u16 = 27960;
 
+/// Default number of sequential UDP ports probed when the preferred port is
+/// already occupied (`for (i = 0; i < 10; i++)` in `code/qcommon/net_ip.c:NET_OpenIP`).
+pub const PORT_FALLBACK_ATTEMPTS: u16 = 10;
+
 /// Default Quake III master server UDP port (`PORT_MASTER` in `qcommon.h`).
 pub const DEFAULT_MASTER_PORT: u16 = 27950;
 
@@ -766,6 +770,64 @@ pub struct DedicatedServerRunner {
     recv_buf: RecvBuffer,
 }
 
+/// Bind a non-blocking UDP socket on `bind_ip:base_port`, probing up to
+/// `max_attempts` sequential ports (`base_port..base_port + max_attempts`) on
+/// `AddrInUse` (matching `NET_OpenIP` in `code/qcommon/net_ip.c`).
+///
+/// When `base_port == 0`, binds an OS-assigned ephemeral port once without probing.
+///
+/// # Errors
+///
+/// Returns [`DedicatedError::BindFailed`] if every candidate port fails to bind
+/// or cannot be switched into non-blocking mode.
+pub fn bind_udp_with_port_fallback(
+    bind_ip: IpAddr,
+    base_port: u16,
+    max_attempts: u16,
+) -> Result<UdpSocket, DedicatedError> {
+    let attempts = if base_port == 0 {
+        1
+    } else {
+        max_attempts.max(1)
+    };
+    let mut last_err: Option<(SocketAddr, io::Error)> = None;
+
+    for offset in 0..attempts {
+        let Some(port) = base_port.checked_add(offset) else {
+            break;
+        };
+        let candidate = SocketAddr::new(bind_ip, port);
+        match UdpSocket::bind(candidate) {
+            Ok(socket) => {
+                socket
+                    .set_nonblocking(true)
+                    .map_err(|source| DedicatedError::BindFailed {
+                        addr: candidate,
+                        source,
+                    })?;
+                return Ok(socket);
+            }
+            Err(source) if source.kind() == io::ErrorKind::AddrInUse => {
+                last_err = Some((candidate, source));
+            }
+            Err(source) => {
+                return Err(DedicatedError::BindFailed {
+                    addr: candidate,
+                    source,
+                });
+            }
+        }
+    }
+
+    let (addr, source) = last_err.unwrap_or_else(|| {
+        (
+            SocketAddr::new(bind_ip, base_port),
+            io::Error::new(io::ErrorKind::AddrInUse, "no available UDP port in range"),
+        )
+    });
+    Err(DedicatedError::BindFailed { addr, source })
+}
+
 impl DedicatedServerRunner {
     /// Bind a non-blocking UDP socket at `bind_addr` (including `127.0.0.1:0`
     /// for ephemeral test ports) and attach `server`.
@@ -778,18 +840,29 @@ impl DedicatedServerRunner {
         bind_addr: SocketAddr,
         server: LocalServer,
     ) -> Result<Self, DedicatedError> {
-        let socket = UdpSocket::bind(bind_addr).map_err(|source| DedicatedError::BindFailed {
-            addr: bind_addr,
-            source,
-        })?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|source| DedicatedError::BindFailed {
-                addr: bind_addr,
-                source,
-            })?;
+        let socket = bind_udp_with_port_fallback(bind_addr.ip(), bind_addr.port(), 1)?;
+        Ok(Self::from_bound_socket(socket, server))
+    }
 
-        Ok(Self {
+    /// Bind a non-blocking UDP socket on `bind_ip:base_port` with sequential port
+    /// fallback (`base_port..base_port + max_attempts`) on `AddrInUse`, matching
+    /// `NET_OpenIP` so multiple Quake III instances on the same host never collide.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError::BindFailed`] if no candidate port can be bound.
+    pub fn bind_with_port_fallback(
+        bind_ip: IpAddr,
+        base_port: u16,
+        max_attempts: u16,
+        server: LocalServer,
+    ) -> Result<Self, DedicatedError> {
+        let socket = bind_udp_with_port_fallback(bind_ip, base_port, max_attempts)?;
+        Ok(Self::from_bound_socket(socket, server))
+    }
+
+    fn from_bound_socket(socket: UdpSocket, server: LocalServer) -> Self {
+        Self {
             socket,
             server,
             master_servers: Vec::new(),
@@ -807,7 +880,7 @@ impl DedicatedServerRunner {
             ),
             rcon_bad_bucket: RateBucket::new(OOB_ADDR_RATE_BURST, OOB_ADDR_RATE_PERIOD_MS),
             recv_buf: RecvBuffer(vec![0_u8; MAX_UDP_PACKET_SIZE]),
-        })
+        }
     }
 
     /// Spawn a [`LocalServer`] from in-memory BSP bytes using parsed CLI

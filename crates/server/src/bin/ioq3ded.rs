@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
-use ioq3_server::dedicated::{DedicatedLaunchArgs, DedicatedServerRunner};
+use ioq3_server::dedicated::{DedicatedLaunchArgs, DedicatedServerRunner, PORT_FALLBACK_ATTEMPTS};
 use ioq3_server::sv_client::ProtocolCompat;
 use ioq3_server::sv_loopback::LocalServer;
 use ioq3_server::sv_native_game::{NativeDedicatedRunner, NativeGameConfig};
@@ -112,8 +112,10 @@ fn run_native_server(
         bot_count: options.bots,
         ..NativeGameConfig::default()
     };
-    let mut runner = NativeDedicatedRunner::bind_native(
-        options.launch.bind_addr(),
+    let mut runner = NativeDedicatedRunner::bind_native_with_port_fallback(
+        options.launch.bind_ip,
+        options.launch.port,
+        PORT_FALLBACK_ATTEMPTS,
         map_name,
         &bsp_bytes,
         config,
@@ -181,8 +183,12 @@ fn run_server(options: &BinOptions) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let local = LocalServer::spawn_from_pak_set(map_name, &paks, config)?;
-    let mut runner =
-        DedicatedServerRunner::bind_with_local_server(options.launch.bind_addr(), local)?;
+    let mut runner = DedicatedServerRunner::bind_with_port_fallback(
+        options.launch.bind_ip,
+        options.launch.port,
+        PORT_FALLBACK_ATTEMPTS,
+        local,
+    )?;
     if let Some(ref password) = options.launch.rcon_password {
         runner.set_rcon_password(Some(password.clone()));
     }

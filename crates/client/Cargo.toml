@@ -16,10 +16,8 @@ ioq3-game = { path = "../game" }
 ioq3-cgame = { path = "../cgame" }
 ioq3-renderer = { path = "../renderer" }
 ioq3-sound = { path = "../sound" }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tga"] }
-
-[dev-dependencies]
 ioq3-server = { path = "../server" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tga"] }
 
 [lints]
 workspace = true

@@ -2064,3 +2064,113 @@ fn live_udp_protocol_68_and_71_on_real_q3dm1() {
         "rcon status must list q3dm1 and both cross-play clients, got {rcon_reply:?}"
     );
 }
+
+#[test]
+fn native_runner_port_fallback_local_host_info_and_single_player_suppression() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+
+    use ioq3_server::dedicated::socket_addr_to_net_adr;
+    use ioq3_server::sv_ccmds::GT_SINGLE_PLAYER;
+    use ioq3_server::sv_main::StatusPlayer;
+
+    let bsp = synthetic_ffa_bsp();
+    let blocker = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind occupied port");
+    let occupied_port = blocker.local_addr().expect("blocker addr").port();
+
+    let cfg = LocalServerConfig {
+        hostname: "Listen Host".to_owned(),
+        max_clients: 8,
+        gametype: 0,
+        ..LocalServerConfig::default()
+    };
+    let game_cfg = NativeGameConfig {
+        map_name: "q3dm17".to_owned(),
+        max_clients: 8,
+        bot_count: 0,
+        ..NativeGameConfig::default()
+    };
+    let mut runner = NativeDedicatedRunner::bind_native_with_port_fallback(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        occupied_port,
+        10,
+        "q3dm17",
+        &bsp,
+        cfg,
+        game_cfg,
+    )
+    .expect("port fallback must skip occupied port");
+    let server_addr = runner.local_addr().expect("bound addr");
+    let bound_port = server_addr.port();
+    assert!(
+        bound_port > occupied_port && bound_port < occupied_port.saturating_add(10),
+        "expected fallback port near {occupied_port}, got {bound_port}"
+    );
+
+    runner
+        .server_mut()
+        .set_local_host_player(Some(StatusPlayer {
+            score: 12,
+            ping: 0,
+            name: "LocalHost".to_owned(),
+        }));
+    runner.server_mut().set_fs_game("baseq3");
+
+    let querier = UdpTestClient::new(server_addr, 7777, "Querier", PROTOCOL_LEGACY_68);
+    let info_reply = querier.query_oob(&mut runner, "getinfo lanChal", 100);
+    let info_line = must_some(info_reply.lines().nth(1), "infoResponse body");
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"protocol").as_deref(),
+        Some("68"),
+        "infoResponse must advertise protocol 68"
+    );
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"clients").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"g_humanplayers").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        info_key(info_line.as_bytes(), b"game").as_deref(),
+        Some("baseq3")
+    );
+
+    let status_reply = querier.query_oob(&mut runner, "getstatus stChal", 140);
+    let status_line = must_some(status_reply.lines().nth(1), "statusResponse info");
+    assert_eq!(
+        info_key(status_line.as_bytes(), b"protocol").as_deref(),
+        Some("68"),
+        "statusResponse must include CVAR_SERVERINFO protocol 68"
+    );
+    assert!(
+        status_reply.contains("12 0 \"LocalHost\""),
+        "statusResponse must include local host player row, got {status_reply:?}"
+    );
+
+    // Switching to GT_SINGLE_PLAYER must suppress OOB getinfo/getstatus/getchallenge
+    // (authentic `SVC_Info` / `SVC_Status` / `SV_GetChallenge` in sv_main.c/sv_client.c).
+    let peer = socket_addr_to_net_adr(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        45001,
+    )));
+    runner.server_mut().set_gametype(GT_SINGLE_PLAYER);
+    let sp_info =
+        runner
+            .server_mut()
+            .handle_packet(peer, &format_oob_packet("getinfo spCheck"), 200);
+    assert!(
+        sp_info.is_empty(),
+        "GT_SINGLE_PLAYER must not reply to getinfo"
+    );
+    let sp_status =
+        runner
+            .server_mut()
+            .handle_packet(peer, &format_oob_packet("getstatus spCheck"), 220);
+    assert!(
+        sp_status.is_empty(),
+        "GT_SINGLE_PLAYER must not reply to getstatus"
+    );
+    drop(blocker);
+}

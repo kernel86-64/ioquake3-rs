@@ -26,9 +26,9 @@ use ioq3_qcommon::q_shared::Parser;
 use ioq3_qcommon::vm::VmError;
 
 use crate::sv_ccmds::{
-    BanKind, ClientSlotState, ClientSlotSummary, GT_FFA, MAX_CLIENTS, MapCommandPlan,
-    SERVER_MAXBANS, ServerAdminAction, ServerCmdError, dispatch_server_command, format_console_say,
-    format_console_tell, format_dump_user, format_status_table,
+    BanKind, ClientSlotState, ClientSlotSummary, GT_FFA, GT_SINGLE_PLAYER, MAX_CLIENTS,
+    MapCommandPlan, SERVER_MAXBANS, ServerAdminAction, ServerCmdError, dispatch_server_command,
+    format_console_say, format_console_tell, format_dump_user, format_status_table,
 };
 use crate::sv_client::{
     ChallengeConfig, ChallengeError, ChallengeTable, ClientParseError, ClientState, ConnectParams,
@@ -1597,6 +1597,9 @@ impl LocalServer {
         args: &str,
         now_ms: i32,
     ) -> Vec<OutboundDatagram> {
+        if self.config.gametype == GT_SINGLE_PLAYER {
+            return Vec::new();
+        }
         let client_challenge = args.split_whitespace().next().map_or(0, parse_cvar_int);
 
         let Ok(entry) = self
@@ -1614,6 +1617,9 @@ impl LocalServer {
     }
 
     fn handle_get_status(&self, from: NetAdr, challenge: &str) -> Vec<OutboundDatagram> {
+        if self.config.gametype == GT_SINGLE_PLAYER {
+            return Vec::new();
+        }
         let server_info = self.backend.build_serverinfo();
         let players: Vec<StatusPlayer> = self
             .clients
@@ -1639,6 +1645,9 @@ impl LocalServer {
     }
 
     fn handle_get_info(&self, from: NetAdr, challenge: &str) -> Vec<OutboundDatagram> {
+        if self.config.gametype == GT_SINGLE_PLAYER {
+            return Vec::new();
+        }
         let connected = self.connected_client_count();
         let humans = self
             .clients
@@ -1655,6 +1664,9 @@ impl LocalServer {
             .filter(|val| !val.is_empty())
             .unwrap_or("Quake3Arena")
             .to_owned();
+        let game = find_cvar_value(self.backend.cvars(), "fs_game")
+            .filter(|val| !val.is_empty())
+            .map(ToOwned::to_owned);
 
         let info = ServerInfo {
             gamename,
@@ -1670,7 +1682,7 @@ impl LocalServer {
             voip: None,
             min_ping: 0,
             max_ping: 0,
-            game: None,
+            game,
         };
 
         let Some(payload) = format_info_response(&info, challenge) else {
@@ -3042,6 +3054,7 @@ fn apply_config_to_spawned(spawned: &mut SpawnedServer, config: &LocalServerConf
 fn seed_direct_cvars(direct: &mut DirectServerState, config: &LocalServerConfig, checksum: i32) {
     let max_clients_str = config.max_clients.to_string();
     let gametype_str = config.gametype.to_string();
+    let protocol_str = config.protocol.to_string();
     let fps_str = config.sv_fps.to_string();
     let server_id_str = config.server_id.to_string();
     let checksum_str = checksum.to_string();
@@ -3051,9 +3064,13 @@ fn seed_direct_cvars(direct: &mut DirectServerState, config: &LocalServerConfig,
         "0"
     };
 
+    direct.seed_cvar("capturelimit", "8", CVAR_SERVERINFO);
     direct.seed_cvar("dmflags", "0", CVAR_SERVERINFO);
     direct.seed_cvar("fraglimit", "20", CVAR_SERVERINFO);
+    direct.seed_cvar("gamename", "Quake3Arena", CVAR_SERVERINFO | CVAR_ROM);
+    direct.seed_cvar("protocol", &protocol_str, CVAR_SERVERINFO | CVAR_ROM);
     direct.seed_cvar("timelimit", "0", CVAR_SERVERINFO);
+    direct.seed_cvar("version", "ioq3 1.36 rust", CVAR_SERVERINFO | CVAR_ROM);
     direct.seed_cvar("g_gametype", &gametype_str, CVAR_SERVERINFO | CVAR_LATCH);
     direct.seed_cvar("sv_keywords", "", CVAR_SERVERINFO);
     direct.seed_cvar("mapname", &config.map_name, CVAR_SERVERINFO | CVAR_ROM);

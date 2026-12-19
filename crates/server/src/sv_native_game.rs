@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
@@ -93,11 +93,12 @@ use ioq3_qcommon::q_math::{
 
 use crate::dedicated::{
     DedicatedError, DedicatedTickStats, FLATLINE_TOKEN, HEARTBEAT_TOKEN, MASTER_HEARTBEAT_MSEC,
-    MAX_UDP_PACKET_SIZE, net_adr_to_socket_addr, socket_addr_to_net_adr,
+    MAX_UDP_PACKET_SIZE, bind_udp_with_port_fallback, net_adr_to_socket_addr,
+    socket_addr_to_net_adr,
 };
 use crate::sv_ccmds::{
-    BanKind, ClientSlotState, ClientSlotSummary, GT_FFA, MAX_CLIENTS, MapCommandPlan,
-    SERVER_MAXBANS, ServerAdminAction, dispatch_server_command, format_console_say,
+    BanKind, ClientSlotState, ClientSlotSummary, GT_FFA, GT_SINGLE_PLAYER, MAX_CLIENTS,
+    MapCommandPlan, SERVER_MAXBANS, ServerAdminAction, dispatch_server_command, format_console_say,
     format_console_tell, format_dump_user, format_status_table,
 };
 use crate::sv_client::{
@@ -113,8 +114,8 @@ use crate::sv_init::{
 };
 use crate::sv_loopback::{
     CheatPolicy, ClientSnapshotHistory, DEFAULT_HOSTNAME, DEFAULT_SERVER_ID, LocalServerConfig,
-    LocalServerError, MAX_PENDING_USERCMDS, OutboundDatagram, ServerBan, SnapshotEntityPool,
-    SnapshotHistoryEntry,
+    LocalServerError, MAX_PENDING_USERCMDS, OutboundDatagram, PureMode, ServerBan,
+    SnapshotEntityPool, SnapshotHistoryEntry,
 };
 use crate::sv_main::{
     AddressRateLimiter, OOB_ADDR_RATE_BURST, OOB_ADDR_RATE_PERIOD_MS, OobRequest, RateBucket,
@@ -3523,6 +3524,7 @@ pub struct NativeLocalServer {
     pending_map_load: Option<MapCommandPlan>,
     config: LocalServerConfig,
     protocol_policy: ProtocolPolicy,
+    local_host: Option<StatusPlayer>,
 }
 
 /// Spawn a 100%-native Rust Quake III Arena server ([`NativeLocalServer`])
@@ -3635,6 +3637,7 @@ impl NativeLocalServer {
             pending_map_load: None,
             config,
             protocol_policy: ProtocolPolicy::CrossPlay68And71,
+            local_host: None,
         };
 
         server.seed_initial_cvars();
@@ -3694,6 +3697,103 @@ impl NativeLocalServer {
     #[must_use]
     pub const fn protocol_policy(&self) -> ProtocolPolicy {
         self.protocol_policy
+    }
+
+    /// Register or clear the local listen-server host player for `infoResponse`
+    /// client counts and `statusResponse` player lists (`dedicated == 0`).
+    pub fn set_local_host_player(&mut self, host: Option<StatusPlayer>) {
+        self.local_host = host;
+    }
+
+    /// Borrow the registered local listen-server host player, if any.
+    #[must_use]
+    pub const fn local_host_player(&self) -> Option<&StatusPlayer> {
+        self.local_host.as_ref()
+    }
+
+    /// Update the live advertised server hostname (`sv_hostname`) and refresh `CS_SERVERINFO`.
+    pub fn set_hostname(&mut self, hostname: &str) {
+        let trimmed = hostname.trim();
+        let next = if trimmed.is_empty() {
+            DEFAULT_HOSTNAME
+        } else {
+            trimmed
+        };
+        if self.config.hostname == next {
+            return;
+        }
+        next.clone_into(&mut self.config.hostname);
+        self.seed_cvar("sv_hostname", next, CVAR_SERVERINFO | CVAR_ARCHIVE);
+        self.refresh_serverinfo_configstring();
+    }
+
+    /// Update the live gametype (`g_gametype`) and refresh `CS_SERVERINFO`.
+    pub fn set_gametype(&mut self, gametype: i32) {
+        if self.config.gametype == gametype {
+            return;
+        }
+        self.config.gametype = gametype;
+        let gt = gametype.to_string();
+        self.seed_cvar("g_gametype", &gt, CVAR_SERVERINFO | CVAR_LATCH);
+        self.refresh_serverinfo_configstring();
+    }
+
+    /// Update the live `sv_pure` mode and refresh `CS_SYSTEMINFO`.
+    pub fn set_pure_mode(&mut self, pure_mode: PureMode) {
+        if self.config.pure_mode == pure_mode {
+            return;
+        }
+        self.config.pure_mode = pure_mode;
+        self.seed_cvar("sv_pure", pure_mode.as_cvar_str(), CVAR_SYSTEMINFO);
+        let systeminfo = self.build_info_for_flag(CVAR_SYSTEMINFO, InfoStringKind::Big);
+        let _ = self.configstrings.set(CS_SYSTEMINFO, &systeminfo);
+    }
+
+    /// Update the optional join password (`g_password` / `g_needpass`) and refresh `CS_SERVERINFO`.
+    pub fn set_password(&mut self, password: Option<String>) {
+        let normalized = password.filter(|pw| !pw.is_empty() && !pw.eq_ignore_ascii_case("none"));
+        if self.config.password == normalized {
+            return;
+        }
+        self.config.password = normalized;
+        let need_pass = if self.effective_password().is_some() {
+            "1"
+        } else {
+            "0"
+        };
+        self.seed_cvar("g_needpass", need_pass, CVAR_SERVERINFO);
+        self.refresh_serverinfo_configstring();
+    }
+
+    /// Update live match limit cvars (`fraglimit`, `timelimit`, `capturelimit`) in `CS_SERVERINFO`.
+    pub fn set_game_limits(&mut self, fraglimit: i32, timelimit: i32, capturelimit: i32) {
+        let frag_str = fraglimit.max(0).to_string();
+        let time_str = timelimit.max(0).to_string();
+        let cap_str = capturelimit.max(0).to_string();
+        let unchanged = self.cvars.get("fraglimit").map(String::as_str) == Some(frag_str.as_str())
+            && self.cvars.get("timelimit").map(String::as_str) == Some(time_str.as_str())
+            && self.cvars.get("capturelimit").map(String::as_str) == Some(cap_str.as_str());
+        if unchanged {
+            return;
+        }
+        self.seed_cvar("fraglimit", &frag_str, CVAR_SERVERINFO);
+        self.seed_cvar("timelimit", &time_str, CVAR_SERVERINFO);
+        self.seed_cvar("capturelimit", &cap_str, CVAR_SERVERINFO);
+        self.refresh_serverinfo_configstring();
+    }
+
+    /// Update the active mod directory (`fs_game`) advertised as `\game\<dir>` in `infoResponse`.
+    pub fn set_fs_game(&mut self, fs_game: &str) {
+        let trimmed = fs_game.trim();
+        if self.cvars.get("fs_game").map(String::as_str) == Some(trimmed) {
+            return;
+        }
+        self.seed_cvar("fs_game", trimmed, CVAR_SYSTEMINFO);
+    }
+
+    fn refresh_serverinfo_configstring(&mut self) {
+        let serverinfo = self.build_info_for_flag(CVAR_SERVERINFO, InfoStringKind::Standard);
+        let _ = self.configstrings.set(CS_SERVERINFO, &serverinfo);
     }
 
     /// Spawn an AI-controlled bot into the next free client slot (`SV_BotAllocateClient`).
@@ -3969,6 +4069,9 @@ impl NativeLocalServer {
         args: &str,
         now_ms: i32,
     ) -> Vec<OutboundDatagram> {
+        if self.config.gametype == GT_SINGLE_PLAYER {
+            return Vec::new();
+        }
         let client_challenge = args.split_whitespace().next().map_or(0, parse_cvar_int);
         let Ok(entry) = self
             .challenges
@@ -3988,23 +4091,31 @@ impl NativeLocalServer {
     }
 
     fn handle_get_status(&self, from: NetAdr, challenge: &str) -> Vec<OutboundDatagram> {
+        if self.config.gametype == GT_SINGLE_PLAYER {
+            return Vec::new();
+        }
         let server_info = self.build_info_for_flag(CVAR_SERVERINFO, InfoStringKind::Standard);
-        let players: Vec<StatusPlayer> = self
-            .clients
-            .iter()
-            .enumerate()
-            .filter(|(_, cl)| {
-                matches!(
-                    cl.state,
-                    ClientState::Connected | ClientState::Primed | ClientState::Active
-                )
-            })
-            .map(|(slot, cl)| StatusPlayer {
-                score: self.game.client_score(slot),
-                ping: cl.ping,
-                name: cl.name.clone(),
-            })
-            .collect();
+        let mut players: Vec<StatusPlayer> =
+            Vec::with_capacity(self.clients.len() + usize::from(self.local_host.is_some()));
+        if let Some(host) = self.local_host.as_ref() {
+            players.push(host.clone());
+        }
+        players.extend(
+            self.clients
+                .iter()
+                .enumerate()
+                .filter(|(_, cl)| {
+                    matches!(
+                        cl.state,
+                        ClientState::Connected | ClientState::Primed | ClientState::Active
+                    )
+                })
+                .map(|(slot, cl)| StatusPlayer {
+                    score: self.game.client_score(slot),
+                    ping: cl.ping,
+                    name: cl.name.clone(),
+                }),
+        );
         let Some(payload) = format_status_response(&server_info, challenge, &players) else {
             return Vec::new();
         };
@@ -4012,7 +4123,15 @@ impl NativeLocalServer {
     }
 
     fn handle_get_info(&self, from: NetAdr, challenge: &str) -> Vec<OutboundDatagram> {
-        let connected = self.connected_client_count();
+        if self.config.gametype == GT_SINGLE_PLAYER {
+            return Vec::new();
+        }
+        let host_bonus = usize::from(self.local_host.is_some());
+        let max_slots = self.clients.len();
+        let connected = self
+            .connected_client_count()
+            .saturating_add(host_bonus)
+            .min(max_slots);
         let humans = self
             .clients
             .iter()
@@ -4022,7 +4141,16 @@ impl NativeLocalServer {
                     ClientState::Connected | ClientState::Primed | ClientState::Active
                 ) && cl.addr.kind != NetAdrType::Bot
             })
-            .count();
+            .count()
+            .saturating_add(host_bonus)
+            .min(max_slots);
+
+        let game = self
+            .cvars
+            .get("fs_game")
+            .map(|val| val.trim())
+            .filter(|val| !val.is_empty())
+            .map(ToOwned::to_owned);
 
         let info = ServerInfo {
             gamename: "Quake3Arena".to_owned(),
@@ -4031,14 +4159,14 @@ impl NativeLocalServer {
             mapname: self.map_name.clone(),
             clients: i32::try_from(connected).unwrap_or(i32::MAX),
             human_players: i32::try_from(humans).unwrap_or(i32::MAX),
-            max_clients: i32::try_from(self.clients.len()).unwrap_or(i32::MAX),
+            max_clients: i32::try_from(max_slots).unwrap_or(i32::MAX),
             gametype: self.config.gametype,
             pure: self.config.pure_mode.as_i32(),
             need_pass: i32::from(self.effective_password().is_some()),
             voip: None,
             min_ping: 0,
             max_ping: 0,
-            game: None,
+            game,
         };
         let Some(payload) = format_info_response(&info, challenge) else {
             return Vec::new();
@@ -4972,6 +5100,7 @@ impl NativeLocalServer {
     fn seed_initial_cvars(&mut self) {
         let max_clients_str = self.config.max_clients.to_string();
         let gametype_str = self.config.gametype.to_string();
+        let protocol_str = self.config.protocol.to_string();
         let frag_str = self.game.config().frag_limit.to_string();
         let time_str = self.game.config().time_limit_minutes.to_string();
         let fps_str = self.config.sv_fps.to_string();
@@ -4987,9 +5116,13 @@ impl NativeLocalServer {
         let cheats_str = self.config.allow_cheats.as_cvar_str();
         let pure_str = self.config.pure_mode.as_cvar_str();
 
+        self.seed_cvar("capturelimit", "8", CVAR_SERVERINFO);
         self.seed_cvar("dmflags", "0", CVAR_SERVERINFO);
         self.seed_cvar("fraglimit", &frag_str, CVAR_SERVERINFO);
+        self.seed_cvar("gamename", "Quake3Arena", CVAR_SERVERINFO | CVAR_ROM);
+        self.seed_cvar("protocol", &protocol_str, CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("timelimit", &time_str, CVAR_SERVERINFO);
+        self.seed_cvar("version", "ioq3 1.36 rust", CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("g_gametype", &gametype_str, CVAR_SERVERINFO | CVAR_LATCH);
         self.seed_cvar("mapname", &map_name, CVAR_SERVERINFO | CVAR_ROM);
         self.seed_cvar("sv_hostname", &hostname, CVAR_SERVERINFO | CVAR_ARCHIVE);
@@ -4998,6 +5131,9 @@ impl NativeLocalServer {
             &max_clients_str,
             CVAR_SERVERINFO | CVAR_LATCH,
         );
+        self.seed_cvar("sv_privateClients", "0", CVAR_SERVERINFO);
+        self.seed_cvar("sv_allowDownload", "0", CVAR_SERVERINFO);
+        self.seed_cvar("sv_floodProtect", "1", CVAR_SERVERINFO | CVAR_ARCHIVE);
         self.seed_cvar("g_needpass", need_pass, CVAR_SERVERINFO);
         self.seed_cvar("sv_cheats", cheats_str, CVAR_SYSTEMINFO | CVAR_ROM);
         self.seed_cvar("sv_serverid", &server_id_str, CVAR_SYSTEMINFO | CVAR_ROM);
@@ -5136,18 +5272,29 @@ impl NativeDedicatedRunner {
     /// Returns [`DedicatedError::BindFailed`] if the socket cannot be bound or
     /// switched to non-blocking mode.
     pub fn bind(bind_addr: SocketAddr, server: NativeLocalServer) -> Result<Self, DedicatedError> {
-        let socket = UdpSocket::bind(bind_addr).map_err(|source| DedicatedError::BindFailed {
-            addr: bind_addr,
-            source,
-        })?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|source| DedicatedError::BindFailed {
-                addr: bind_addr,
-                source,
-            })?;
+        let socket = bind_udp_with_port_fallback(bind_addr.ip(), bind_addr.port(), 1)?;
+        Ok(Self::from_bound_socket(socket, server))
+    }
 
-        Ok(Self {
+    /// Bind a non-blocking UDP socket on `bind_ip:base_port`, probing sequential
+    /// ports `base_port..base_port + max_attempts` on `AddrInUse` (matching
+    /// `NET_OpenIP` in `code/qcommon/net_ip.c`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError::BindFailed`] if no candidate port can be bound.
+    pub fn bind_with_port_fallback(
+        bind_ip: IpAddr,
+        base_port: u16,
+        max_attempts: u16,
+        server: NativeLocalServer,
+    ) -> Result<Self, DedicatedError> {
+        let socket = bind_udp_with_port_fallback(bind_ip, base_port, max_attempts)?;
+        Ok(Self::from_bound_socket(socket, server))
+    }
+
+    fn from_bound_socket(socket: UdpSocket, server: NativeLocalServer) -> Self {
+        Self {
             socket,
             server,
             master_servers: Vec::new(),
@@ -5165,7 +5312,7 @@ impl NativeDedicatedRunner {
             ),
             rcon_bad_bucket: RateBucket::new(OOB_ADDR_RATE_BURST, OOB_ADDR_RATE_PERIOD_MS),
             recv_buf: NativeRecvBuffer(vec![0_u8; MAX_UDP_PACKET_SIZE]),
-        })
+        }
     }
 
     /// Spawn a [`NativeLocalServer`] from IBSP v46 bytes and bind a live UDP
@@ -5184,6 +5331,26 @@ impl NativeDedicatedRunner {
     ) -> Result<Self, DedicatedError> {
         let server = spawn_native_local_server(map_name, bsp_bytes, config, game_cfg)?;
         Self::bind(bind_addr, server)
+    }
+
+    /// Spawn a [`NativeLocalServer`] from IBSP v46 bytes and bind a live UDP
+    /// socket with `NET_OpenIP`-style sequential port fallback on `AddrInUse`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError::ServerError`] on BSP/config failure or
+    /// [`DedicatedError::BindFailed`] on socket bind failure.
+    pub fn bind_native_with_port_fallback(
+        bind_ip: IpAddr,
+        base_port: u16,
+        max_attempts: u16,
+        map_name: &str,
+        bsp_bytes: &[u8],
+        config: LocalServerConfig,
+        game_cfg: NativeGameConfig,
+    ) -> Result<Self, DedicatedError> {
+        let server = spawn_native_local_server(map_name, bsp_bytes, config, game_cfg)?;
+        Self::bind_with_port_fallback(bind_ip, base_port, max_attempts, server)
     }
 
     /// Return the actual bound local UDP [`SocketAddr`].
