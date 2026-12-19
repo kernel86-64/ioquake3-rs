@@ -770,7 +770,7 @@ impl MpWorldClient {
         if zoom_fov.is_finite() && zoom_fov > 0.0 {
             self.cgame.view_config.zoom_fov = zoom_fov.clamp(1.0, 160.0);
         }
-        let zoom_time_ms = self.server_time_ms(now_ms);
+        let zoom_time_ms = self.ensure_server_time_for_frame(now_ms);
         let mut zoom = self.cgame.view_config.zoom_state;
         match state {
             MpZoomState::Zoomed => zoom.zoom_down(zoom_time_ms),
@@ -4430,6 +4430,9 @@ mod tests {
                 ps,
                 ..ioq3_cgame::cg_public::CgameSnapshot::default()
             });
+        // Seed `CL_FirstSnapshot` server clock delta (now_ms 1000 -> server_time 1000).
+        client.update_server_time_anchor(1_000, 1_000);
+        client.latest_server_time = Some(2_000);
 
         let mut render_fov = |cl: &mut MpWorldClient, t: i32, r: &mut Q3Renderer<MockGl>| -> f32 {
             r.begin_frame(StereoFrame::Center);
