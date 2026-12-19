@@ -31,7 +31,9 @@ use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_vectors, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
-use ioq3_renderer::gl_state::{GlDriverInfo, SystemGl};
+use ioq3_renderer::gl_state::{
+    GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl,
+};
 use ioq3_renderer::{
     FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity,
     RefEntityType, RefExport, SkyRenderMode, StereoFrame, VertexLightMode,
@@ -323,7 +325,15 @@ unsafe extern "C" {
     fn SDL_SetWindowPosition(window: *mut c_void, x: c_int, y: c_int);
     fn SDL_SetWindowBrightness(window: *mut c_void, brightness: f32) -> c_int;
     fn SDL_GetWindowDisplayIndex(window: *mut c_void) -> c_int;
+    fn SDL_GetDesktopDisplayMode(display_index: c_int, mode: *mut SdlDisplayMode) -> c_int;
     fn SDL_GetCurrentDisplayMode(display_index: c_int, mode: *mut SdlDisplayMode) -> c_int;
+    fn SDL_GetClosestDisplayMode(
+        display_index: c_int,
+        mode: *const SdlDisplayMode,
+        closest: *mut SdlDisplayMode,
+    ) -> *mut SdlDisplayMode;
+    fn SDL_SetWindowDisplayMode(window: *mut c_void, mode: *const SdlDisplayMode) -> c_int;
+    fn SDL_GL_GetProcAddress(proc: *const c_char) -> *mut c_void;
     fn SDL_GL_CreateContext(window: *mut c_void) -> *mut c_void;
     fn SDL_GL_DeleteContext(context: *mut c_void);
     fn SDL_GL_MakeCurrent(window: *mut c_void, context: *mut c_void) -> c_int;
@@ -388,8 +398,156 @@ fn video_mode_for_dimensions(width: i32, height: i32) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Query current desktop display mode `(width, height)` for `display_index`, or `(0, 0)`.
+/// Select authentic SDL2 fullscreen flags for `(fullscreen, r_mode)`:
+///
+/// - Windowed (`r_fullscreen 0`) -> `0`
+/// - Fullscreen desktop (`r_fullscreen 1`, `r_mode -2`) -> `SDL_WINDOW_FULLSCREEN_DESKTOP` (`0x1001`)
+/// - Fullscreen explicit mode (`r_fullscreen 1`, `r_mode >= 0` or `-1`) -> `SDL_WINDOW_FULLSCREEN` (`0x1`)
+const fn fullscreen_window_flags(fullscreen: FullscreenMode, r_mode: i32) -> u32 {
+    if !fullscreen.is_fullscreen() {
+        0
+    } else if r_mode == -2 {
+        SDL_WINDOW_FULLSCREEN_DESKTOP
+    } else {
+        SDL_WINDOW_FULLSCREEN
+    }
+}
+
+/// Whether the logical render resolution follows live SDL drawable resize events or stays locked
+/// to an explicit fullscreen `r_mode` (scaled to the physical drawable via offscreen FBO on
+/// compositors such as Wayland/Hyprland that keep the surface at native desktop resolution).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderSizePolicy {
+    FollowDrawable,
+    LockedToMode,
+}
+
+/// Resolved logical render dimensions vs. actual SDL GL backbuffer drawable dimensions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ResolvedVideoSizes {
+    render_w: i32,
+    render_h: i32,
+    drawable_w: i32,
+    drawable_h: i32,
+    policy: RenderSizePolicy,
+}
+
+/// Compute effective render and drawable sizes after applying a video mode.
+fn resolve_video_sizes(
+    fullscreen: FullscreenMode,
+    r_mode: i32,
+    target_w: i32,
+    target_h: i32,
+    desktop_w: i32,
+    desktop_h: i32,
+    drawable: Option<(i32, i32)>,
+) -> ResolvedVideoSizes {
+    let target_w = target_w.max(1);
+    let target_h = target_h.max(1);
+    if fullscreen.is_fullscreen() {
+        if r_mode == -2 {
+            let fallback = if desktop_w > 0 && desktop_h > 0 {
+                (desktop_w, desktop_h)
+            } else {
+                (target_w, target_h)
+            };
+            let (dw, dh) = drawable.unwrap_or(fallback);
+            let dw = dw.max(1);
+            let dh = dh.max(1);
+            ResolvedVideoSizes {
+                render_w: dw,
+                render_h: dh,
+                drawable_w: dw,
+                drawable_h: dh,
+                policy: RenderSizePolicy::FollowDrawable,
+            }
+        } else {
+            let (dw, dh) = drawable.unwrap_or((target_w, target_h));
+            ResolvedVideoSizes {
+                render_w: target_w,
+                render_h: target_h,
+                drawable_w: dw.max(1),
+                drawable_h: dh.max(1),
+                policy: RenderSizePolicy::LockedToMode,
+            }
+        }
+    } else {
+        let (dw, dh) = drawable.unwrap_or((target_w, target_h));
+        ResolvedVideoSizes {
+            render_w: target_w,
+            render_h: target_h,
+            drawable_w: dw.max(1),
+            drawable_h: dh.max(1),
+            policy: RenderSizePolicy::FollowDrawable,
+        }
+    }
+}
+
+/// Startup video parameters resolved from CLI flags, `q3config.cfg`, and desktop dimensions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StartupVideoConfig {
+    width: i32,
+    height: i32,
+    fullscreen: FullscreenMode,
+    r_mode: i32,
+}
+
+/// Whether `q3config.cfg` was loaded from disk before startup video resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConfigLoadStatus {
+    Defaults,
+    Loaded,
+}
+
+/// Resolve startup resolution and fullscreen mode, synchronizing cvars when CLI/first-run
+/// overrides force windowed mode so frame-1 fullscreen reconciliation never stomps them.
+fn resolve_startup_video_config(
+    config: &WindowConfig<'_>,
+    config_status: ConfigLoadStatus,
+    desktop_w: i32,
+    desktop_h: i32,
+    console: &mut ConsoleState,
+) -> StartupVideoConfig {
+    if config.size_override.is_explicit()
+        || config_status == ConfigLoadStatus::Defaults
+        || config.frames.is_some()
+    {
+        let w = c_int::try_from(config.width).unwrap_or(1280).max(1);
+        let h = c_int::try_from(config.height).unwrap_or(720).max(1);
+        let mode = video_mode_for_dimensions(w, h);
+        console.set_cvar_external("r_mode", &mode.to_string());
+        console.set_cvar_external("r_customwidth", &w.to_string());
+        console.set_cvar_external("r_customheight", &h.to_string());
+        console.set_cvar_external("r_fullscreen", "0");
+        StartupVideoConfig {
+            width: w,
+            height: h,
+            fullscreen: FullscreenMode::Windowed,
+            r_mode: mode,
+        }
+    } else {
+        let r_mode = console.cvar_int("r_mode");
+        let (w, h) = resolve_video_mode(
+            r_mode,
+            console.cvar_int("r_customwidth"),
+            console.cvar_int("r_customheight"),
+            desktop_w,
+            desktop_h,
+        );
+        let fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
+        StartupVideoConfig {
+            width: w,
+            height: h,
+            fullscreen,
+            r_mode,
+        }
+    }
+}
+
+/// Query desktop display mode `(width, height)` for `display_index` (`SDL_GetDesktopDisplayMode`,
+/// falling back to `SDL_GetCurrentDisplayMode`), matching `GLimp_SetMode` in `sdl_glimp.c`.
 fn query_desktop_mode(display_index: c_int) -> (i32, i32) {
+    let idx = display_index.max(0);
     let mut dm = SdlDisplayMode {
         format: 0,
         w: 0,
@@ -398,14 +556,407 @@ fn query_desktop_mode(display_index: c_int) -> (i32, i32) {
         driverdata: std::ptr::null_mut(),
     };
     // SAFETY: SDL is initialized and `dm` is a valid writable `SDL_DisplayMode`.
-    if unsafe { SDL_GetCurrentDisplayMode(display_index.max(0), &raw mut dm) } == 0
-        && dm.w > 0
-        && dm.h > 0
-    {
+    if unsafe { SDL_GetDesktopDisplayMode(idx, &raw mut dm) } == 0 && dm.w > 0 && dm.h > 0 {
+        return (dm.w, dm.h);
+    }
+    // SAFETY: SDL is initialized and `dm` is a valid writable `SDL_DisplayMode`.
+    if unsafe { SDL_GetCurrentDisplayMode(idx, &raw mut dm) } == 0 && dm.w > 0 && dm.h > 0 {
         (dm.w, dm.h)
     } else {
         (0, 0)
     }
+}
+
+/// Configure an exclusive fullscreen display mode via `SDL_GetClosestDisplayMode` +
+/// `SDL_SetWindowDisplayMode`, matching `GLimp_SetMode` in `code/sdl/sdl_glimp.c`.
+fn apply_exclusive_display_mode(
+    window_ptr: *mut c_void,
+    display_index: c_int,
+    target_w: i32,
+    target_h: i32,
+    refresh_rate: i32,
+) {
+    let desired = SdlDisplayMode {
+        format: 0,
+        w: target_w.max(1),
+        h: target_h.max(1),
+        refresh_rate: refresh_rate.max(0),
+        driverdata: std::ptr::null_mut(),
+    };
+    let mut closest = SdlDisplayMode {
+        format: 0,
+        w: 0,
+        h: 0,
+        refresh_rate: 0,
+        driverdata: std::ptr::null_mut(),
+    };
+    // SAFETY: SDL is initialized; `desired` is readable and `closest` is writable.
+    let matched = unsafe {
+        SDL_GetClosestDisplayMode(display_index.max(0), &raw const desired, &raw mut closest)
+    };
+    let mode_ptr = if matched.is_null() {
+        &raw const desired
+    } else {
+        &raw const closest
+    };
+    // SAFETY: `window_ptr` is a live SDL window and `mode_ptr` points to a valid `SdlDisplayMode`.
+    let _ = unsafe { SDL_SetWindowDisplayMode(window_ptr, mode_ptr) };
+}
+
+const GL_FRAMEBUFFER: u32 = 0x8d40;
+const GL_READ_FRAMEBUFFER: u32 = 0x8ca8;
+const GL_DRAW_FRAMEBUFFER: u32 = 0x8ca9;
+const GL_RENDERBUFFER: u32 = 0x8d41;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
+const GL_DEPTH_ATTACHMENT: u32 = 0x8d00;
+const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821a;
+const GL_DEPTH24_STENCIL8: u32 = 0x88f0;
+const GL_DEPTH_COMPONENT24: u32 = 0x81a6;
+const GL_DEPTH_COMPONENT16: u32 = 0x81a5;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8cd5;
+const GL_RGBA8: u32 = 0x8058;
+const GL_LINEAR: u32 = 0x2601;
+
+type GlGenFramebuffersFn = unsafe extern "C" fn(c_int, *mut u32);
+type GlDeleteFramebuffersFn = unsafe extern "C" fn(c_int, *const u32);
+type GlBindFramebufferFn = unsafe extern "C" fn(u32, u32);
+type GlGenRenderbuffersFn = unsafe extern "C" fn(c_int, *mut u32);
+type GlDeleteRenderbuffersFn = unsafe extern "C" fn(c_int, *const u32);
+type GlBindRenderbufferFn = unsafe extern "C" fn(u32, u32);
+type GlRenderbufferStorageFn = unsafe extern "C" fn(u32, u32, c_int, c_int);
+type GlFramebufferRenderbufferFn = unsafe extern "C" fn(u32, u32, u32, u32);
+type GlCheckFramebufferStatusFn = unsafe extern "C" fn(u32) -> u32;
+type GlBlitFramebufferFn =
+    unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, u32, u32);
+
+#[derive(Clone, Copy)]
+struct FboProcs {
+    gen_framebuffers: GlGenFramebuffersFn,
+    delete_framebuffers: GlDeleteFramebuffersFn,
+    bind_framebuffer: GlBindFramebufferFn,
+    gen_renderbuffers: GlGenRenderbuffersFn,
+    delete_renderbuffers: GlDeleteRenderbuffersFn,
+    bind_renderbuffer: GlBindRenderbufferFn,
+    renderbuffer_storage: GlRenderbufferStorageFn,
+    framebuffer_renderbuffer: GlFramebufferRenderbufferFn,
+    check_framebuffer_status: GlCheckFramebufferStatusFn,
+    blit_framebuffer: GlBlitFramebufferFn,
+}
+
+fn load_gl_proc(primary: &CStr, fallback: &CStr) -> Option<*mut c_void> {
+    // SAFETY: `primary` is a NUL-terminated static C string and a GL context is current.
+    let ptr = unsafe { SDL_GL_GetProcAddress(primary.as_ptr()) };
+    if !ptr.is_null() {
+        return Some(ptr);
+    }
+    // SAFETY: `fallback` is a NUL-terminated static C string and a GL context is current.
+    let ext_ptr = unsafe { SDL_GL_GetProcAddress(fallback.as_ptr()) };
+    if ext_ptr.is_null() {
+        None
+    } else {
+        Some(ext_ptr)
+    }
+}
+
+impl FboProcs {
+    fn probe() -> Option<Self> {
+        let gen_fbo_sym = load_gl_proc(c"glGenFramebuffers", c"glGenFramebuffersEXT")?;
+        let del_fbo_sym = load_gl_proc(c"glDeleteFramebuffers", c"glDeleteFramebuffersEXT")?;
+        let bind_fbo_sym = load_gl_proc(c"glBindFramebuffer", c"glBindFramebufferEXT")?;
+        let create_rbo_sym = load_gl_proc(c"glGenRenderbuffers", c"glGenRenderbuffersEXT")?;
+        let free_rbo_sym = load_gl_proc(c"glDeleteRenderbuffers", c"glDeleteRenderbuffersEXT")?;
+        let attach_rbo_bind_sym = load_gl_proc(c"glBindRenderbuffer", c"glBindRenderbufferEXT")?;
+        let rbo_storage_sym = load_gl_proc(c"glRenderbufferStorage", c"glRenderbufferStorageEXT")?;
+        let fbo_attach_sym = load_gl_proc(
+            c"glFramebufferRenderbuffer",
+            c"glFramebufferRenderbufferEXT",
+        )?;
+        let check_status_sym =
+            load_gl_proc(c"glCheckFramebufferStatus", c"glCheckFramebufferStatusEXT")?;
+        let blit_sym = load_gl_proc(c"glBlitFramebuffer", c"glBlitFramebufferEXT")?;
+
+        // SAFETY: Each non-null symbol returned by `SDL_GL_GetProcAddress` matches the
+        // standard OpenGL 3.0 / EXT_framebuffer_object / EXT_framebuffer_blit C ABI signature.
+        let gen_framebuffers =
+            unsafe { std::mem::transmute::<*mut c_void, GlGenFramebuffersFn>(gen_fbo_sym) };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let delete_framebuffers =
+            unsafe { std::mem::transmute::<*mut c_void, GlDeleteFramebuffersFn>(del_fbo_sym) };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let bind_framebuffer =
+            unsafe { std::mem::transmute::<*mut c_void, GlBindFramebufferFn>(bind_fbo_sym) };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let gen_renderbuffers =
+            unsafe { std::mem::transmute::<*mut c_void, GlGenRenderbuffersFn>(create_rbo_sym) };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let delete_renderbuffers =
+            unsafe { std::mem::transmute::<*mut c_void, GlDeleteRenderbuffersFn>(free_rbo_sym) };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let bind_renderbuffer = unsafe {
+            std::mem::transmute::<*mut c_void, GlBindRenderbufferFn>(attach_rbo_bind_sym)
+        };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let renderbuffer_storage =
+            unsafe { std::mem::transmute::<*mut c_void, GlRenderbufferStorageFn>(rbo_storage_sym) };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let framebuffer_renderbuffer = unsafe {
+            std::mem::transmute::<*mut c_void, GlFramebufferRenderbufferFn>(fbo_attach_sym)
+        };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let check_framebuffer_status = unsafe {
+            std::mem::transmute::<*mut c_void, GlCheckFramebufferStatusFn>(check_status_sym)
+        };
+        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+        let blit_framebuffer =
+            unsafe { std::mem::transmute::<*mut c_void, GlBlitFramebufferFn>(blit_sym) };
+
+        Some(Self {
+            gen_framebuffers,
+            delete_framebuffers,
+            bind_framebuffer,
+            gen_renderbuffers,
+            delete_renderbuffers,
+            bind_renderbuffer,
+            renderbuffer_storage,
+            framebuffer_renderbuffer,
+            check_framebuffer_status,
+            blit_framebuffer,
+        })
+    }
+}
+
+/// Offscreen RGBA8 + Depth/Stencil renderbuffer FBO used to render at the exact requested `r_mode`
+/// resolution and hardware-blit to the physical drawable when a compositor (e.g., Wayland/Hyprland)
+/// keeps the fullscreen surface at native desktop resolution.
+struct ScaledFramebuffer {
+    procs: Option<FboProcs>,
+    fbo: u32,
+    color_rbo: u32,
+    depth_rbo: u32,
+    width: i32,
+    height: i32,
+}
+
+impl ScaledFramebuffer {
+    fn probe() -> Self {
+        Self {
+            procs: FboProcs::probe(),
+            fbo: 0,
+            color_rbo: 0,
+            depth_rbo: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+
+    fn destroy(&mut self) {
+        let Some(procs) = self.procs else {
+            return;
+        };
+        // SAFETY: A GL context is current; unbinding framebuffer 0 is always valid.
+        unsafe { (procs.bind_framebuffer)(GL_FRAMEBUFFER, 0) };
+        if self.depth_rbo != 0 {
+            let rbo = self.depth_rbo;
+            // SAFETY: `rbo` was created by `glGenRenderbuffers` in this GL context.
+            unsafe { (procs.delete_renderbuffers)(1, &raw const rbo) };
+            self.depth_rbo = 0;
+        }
+        if self.color_rbo != 0 {
+            let rbo = self.color_rbo;
+            // SAFETY: `rbo` was created by `glGenRenderbuffers` in this GL context.
+            unsafe { (procs.delete_renderbuffers)(1, &raw const rbo) };
+            self.color_rbo = 0;
+        }
+        if self.fbo != 0 {
+            let fbo = self.fbo;
+            // SAFETY: `fbo` was created by `glGenFramebuffers` in this GL context.
+            unsafe { (procs.delete_framebuffers)(1, &raw const fbo) };
+            self.fbo = 0;
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+
+    fn bind_default(&mut self) {
+        if self.fbo != 0 {
+            self.destroy();
+        } else if let Some(procs) = self.procs {
+            // SAFETY: A GL context is current; binding default framebuffer 0 is always valid.
+            unsafe { (procs.bind_framebuffer)(GL_FRAMEBUFFER, 0) };
+        }
+    }
+
+    fn ensure_and_bind(&mut self, width: i32, height: i32) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        let Some(procs) = self.procs else {
+            return false;
+        };
+        if self.fbo != 0 && self.width == w && self.height == h {
+            // SAFETY: `self.fbo` is a valid complete framebuffer in the active GL context.
+            unsafe { (procs.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo) };
+            return true;
+        }
+        self.destroy();
+
+        let mut fbo = 0_u32;
+        let mut color_rbo = 0_u32;
+        let mut depth_rbo = 0_u32;
+        // SAFETY: Output pointer is valid writable `u32` with current GL context.
+        unsafe { (procs.gen_framebuffers)(1, &raw mut fbo) };
+        // SAFETY: Output pointer is valid writable `u32` with current GL context.
+        unsafe { (procs.gen_renderbuffers)(1, &raw mut color_rbo) };
+        // SAFETY: Output pointer is valid writable `u32` with current GL context.
+        unsafe { (procs.gen_renderbuffers)(1, &raw mut depth_rbo) };
+        if fbo == 0 || color_rbo == 0 || depth_rbo == 0 {
+            self.fbo = fbo;
+            self.color_rbo = color_rbo;
+            self.depth_rbo = depth_rbo;
+            self.destroy();
+            return false;
+        }
+
+        // SAFETY: `fbo` was just allocated by `glGenFramebuffers`.
+        unsafe { (procs.bind_framebuffer)(GL_FRAMEBUFFER, fbo) };
+        // SAFETY: `color_rbo` was just allocated by `glGenRenderbuffers`.
+        unsafe { (procs.bind_renderbuffer)(GL_RENDERBUFFER, color_rbo) };
+        // SAFETY: `w` and `h` are positive; `GL_RGBA8` is a standard color-renderable format.
+        unsafe { (procs.renderbuffer_storage)(GL_RENDERBUFFER, GL_RGBA8, w, h) };
+        // SAFETY: Attaching `color_rbo` to `GL_COLOR_ATTACHMENT0` of the bound FBO.
+        unsafe {
+            (procs.framebuffer_renderbuffer)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_RENDERBUFFER,
+                color_rbo,
+            );
+        }
+
+        // SAFETY: `depth_rbo` was just allocated by `glGenRenderbuffers`.
+        unsafe { (procs.bind_renderbuffer)(GL_RENDERBUFFER, depth_rbo) };
+        let depth_candidates = [
+            (GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT),
+            (GL_DEPTH_COMPONENT24, GL_DEPTH_ATTACHMENT),
+            (GL_DEPTH_COMPONENT16, GL_DEPTH_ATTACHMENT),
+        ];
+        let mut complete = false;
+        for (format, attachment) in depth_candidates {
+            // SAFETY: `w` and `h` are positive; `format` is a standard depth/stencil format.
+            unsafe { (procs.renderbuffer_storage)(GL_RENDERBUFFER, format, w, h) };
+            // SAFETY: Attaching `depth_rbo` to the bound FBO.
+            unsafe {
+                (procs.framebuffer_renderbuffer)(
+                    GL_FRAMEBUFFER,
+                    attachment,
+                    GL_RENDERBUFFER,
+                    depth_rbo,
+                );
+            }
+            // SAFETY: Querying completeness of the currently bound FBO.
+            if unsafe { (procs.check_framebuffer_status)(GL_FRAMEBUFFER) }
+                == GL_FRAMEBUFFER_COMPLETE
+            {
+                complete = true;
+                break;
+            }
+        }
+        // SAFETY: Unbinding renderbuffer target 0 is always valid.
+        unsafe { (procs.bind_renderbuffer)(GL_RENDERBUFFER, 0) };
+
+        self.fbo = fbo;
+        self.color_rbo = color_rbo;
+        self.depth_rbo = depth_rbo;
+        if complete {
+            self.width = w;
+            self.height = h;
+            true
+        } else {
+            self.destroy();
+            false
+        }
+    }
+
+    fn present_to_drawable(
+        &self,
+        renderer: &mut Q3Renderer<SystemGl>,
+        drawable_w: i32,
+        drawable_h: i32,
+    ) {
+        let Some(procs) = self.procs else {
+            return;
+        };
+        if self.fbo == 0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let dw = drawable_w.max(1);
+        let dh = drawable_h.max(1);
+        // SAFETY: `self.fbo` is complete and valid as `GL_READ_FRAMEBUFFER`.
+        unsafe { (procs.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.fbo) };
+        // SAFETY: Default backbuffer `0` is always valid as `GL_DRAW_FRAMEBUFFER`.
+        unsafe { (procs.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0) };
+        renderer.gl_state_mut().gl_mut().disable(GL_SCISSOR_TEST);
+        renderer.gl_state_mut().gl_mut().color_mask([true; 4]);
+        renderer
+            .gl_state_mut()
+            .gl_mut()
+            .clear_color([0.0, 0.0, 0.0, 1.0]);
+        renderer.gl_state_mut().gl_mut().clear(GL_COLOR_BUFFER_BIT);
+        // SAFETY: Source rect `[0, 0, self.width, self.height]` and dest rect `[0, 0, dw, dh]`
+        // are positive bounds on valid bound read/draw framebuffers.
+        unsafe {
+            (procs.blit_framebuffer)(
+                0,
+                0,
+                self.width,
+                self.height,
+                0,
+                0,
+                dw,
+                dh,
+                GL_COLOR_BUFFER_BIT,
+                GL_LINEAR,
+            );
+        }
+        // SAFETY: Restoring default framebuffer `0` on both read and draw targets.
+        unsafe { (procs.bind_framebuffer)(GL_FRAMEBUFFER, 0) };
+    }
+
+    fn bind_read_if_matching(&self, width: i32, height: i32) -> bool {
+        let Some(procs) = self.procs else {
+            return false;
+        };
+        if self.fbo != 0 && self.width == width && self.height == height {
+            // SAFETY: `self.fbo` is a valid complete FBO matching `(width, height)`.
+            unsafe { (procs.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.fbo) };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restore_read_default(&self) {
+        if let Some(procs) = self.procs {
+            // SAFETY: Restoring default framebuffer `0` on `GL_READ_FRAMEBUFFER`.
+            unsafe { (procs.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0) };
+        }
+    }
+}
+
+impl Drop for ScaledFramebuffer {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+/// Framebuffer binding result for the current frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScaledFrameStatus {
+    /// Render size matches physical drawable; render directly into default framebuffer `0`.
+    Direct,
+    /// Offscreen FBO matching `(width, height)` is bound and must be blitted before swap.
+    ScaledFbo,
+    /// Render size differs from drawable but FBO scaling is unavailable on this GL driver.
+    FallbackToDrawable,
 }
 
 /// Live SDL2 window & drawable state shared across `vid_restart`, resize events, and gamma sync.
@@ -413,7 +964,11 @@ struct VideoHostState {
     window_ptr: *mut c_void,
     width: i32,
     height: i32,
+    drawable_width: i32,
+    drawable_height: i32,
     fullscreen: FullscreenMode,
+    render_size_policy: RenderSizePolicy,
+    scaled_fbo: ScaledFramebuffer,
     last_applied_gamma: f32,
     ui_cursor: UiCursorState,
 }
@@ -425,6 +980,24 @@ impl VideoHostState {
         // SAFETY: window_ptr is live and output pointers are valid writable ints.
         unsafe { SDL_GL_GetDrawableSize(self.window_ptr, &raw mut w, &raw mut h) };
         if w > 0 && h > 0 { Some((w, h)) } else { None }
+    }
+
+    fn prepare_render_target(&mut self) -> ScaledFrameStatus {
+        if self.width == self.drawable_width && self.height == self.drawable_height {
+            self.scaled_fbo.bind_default();
+            return ScaledFrameStatus::Direct;
+        }
+        if self.scaled_fbo.ensure_and_bind(self.width, self.height) {
+            ScaledFrameStatus::ScaledFbo
+        } else {
+            self.scaled_fbo.bind_default();
+            ScaledFrameStatus::FallbackToDrawable
+        }
+    }
+
+    fn present_render_target(&self, renderer: &mut Q3Renderer<SystemGl>) {
+        self.scaled_fbo
+            .present_to_drawable(renderer, self.drawable_width, self.drawable_height);
     }
 
     fn apply_gamma(&mut self, gamma: f32) {
@@ -1941,11 +2514,18 @@ impl UiCursorState {
         self.screen_y = (int_to_f32(vm_y) * yscale).clamp(0.0, max_y);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn move_delta(&mut self, rel_x: i32, rel_y: i32) {
+        self.move_delta_scaled(rel_x, rel_y, self.width, self.height);
+    }
+
+    fn move_delta_scaled(&mut self, rel_x: i32, rel_y: i32, drawable_w: i32, drawable_h: i32) {
         let max_x = int_to_f32(self.width.saturating_sub(1));
         let max_y = int_to_f32(self.height.saturating_sub(1));
-        self.screen_x = (self.screen_x + int_to_f32(rel_x)).clamp(0.0, max_x);
-        self.screen_y = (self.screen_y + int_to_f32(rel_y)).clamp(0.0, max_y);
+        let sx = int_to_f32(self.width) / int_to_f32(drawable_w.max(1));
+        let sy = int_to_f32(self.height) / int_to_f32(drawable_h.max(1));
+        self.screen_x = int_to_f32(rel_x).mul_add(sx, self.screen_x).clamp(0.0, max_x);
+        self.screen_y = int_to_f32(rel_y).mul_add(sy, self.screen_y).clamp(0.0, max_y);
     }
 
     fn menu_x_bounds(&self) -> (f32, f32) {
@@ -2213,6 +2793,19 @@ fn open_ui_runtime_with_console<'a>(
 fn sync_host_cvars_to_console(host: &mut UiVmHost, console: &mut ConsoleState) {
     for (name, value) in host.take_dirty_cvars() {
         console.set_cvar_external(&name, &value);
+    }
+}
+
+/// Flush all UI VM cvar writes into `console` BEFORE executing any queued UI commands
+/// (such as `vid_restart` emitted by `GraphicsOptions_ApplyChanges` in `ui.qvm`), ensuring
+/// commands always observe the freshly written `r_mode`, `r_fullscreen`, `r_picmip`, etc.
+fn drain_ui_host_to_console(host: &mut UiVmHost, console: &mut ConsoleState) {
+    sync_host_cvars_to_console(host, console);
+    for line in host.prints.drain(..) {
+        console.print(&line);
+    }
+    for command in host.commands.drain(..) {
+        console.exec_ui_command(&command);
     }
 }
 
@@ -3298,8 +3891,7 @@ fn apply_fs_or_renderer_command(
     map_world: &ActiveMapWorld,
     sub: &mut ClientSubsystems,
     console: &mut ConsoleState,
-    width_i32: i32,
-    height_i32: i32,
+    video: &VideoHostState,
 ) -> bool {
     match lowered {
         "path" => {
@@ -3406,7 +3998,8 @@ fn apply_fs_or_renderer_command(
         }
         "modelist" => {
             console.print(&format!(
-                "Current mode: {width_i32}x{height_i32}\nStandard Q3 modes: 0=320x240, 1=400x300, 2=512x384, 3=640x480, 4=800x600, 5=960x720, 6=1024x768, 7=1152x864, 8=1280x1024, 9=1600x1200, -1=custom, -2=desktop\n"
+                "Current mode: {}x{} (drawable {}x{})\nStandard Q3 modes: 0=320x240, 1=400x300, 2=512x384, 3=640x480, 4=800x600, 5=960x720, 6=1024x768, 7=1152x864, 8=1280x1024, 9=1600x1200, 10=2048x1536, 11=856x480, -1=custom, -2=desktop\n",
+                video.width, video.height, video.drawable_width, video.drawable_height
             ));
             true
         }
@@ -3420,9 +4013,16 @@ fn apply_fs_or_renderer_command(
                 (rest, "png", ImageFormat::Png)
             };
             let path = next_screenshot_path(arg, ext, &mut sub.screenshot_counter);
-            let w_u32 = u32::try_from(width_i32.max(1)).unwrap_or(1280);
-            let h_u32 = u32::try_from(height_i32.max(1)).unwrap_or(720);
-            match capture_screenshot_with_format(renderer, w_u32, h_u32, &path, format) {
+            let w_u32 = u32::try_from(video.width.max(1)).unwrap_or(1280);
+            let h_u32 = u32::try_from(video.height.max(1)).unwrap_or(720);
+            let read_from_fbo = video
+                .scaled_fbo
+                .bind_read_if_matching(video.width, video.height);
+            let result = capture_screenshot_with_format(renderer, w_u32, h_u32, &path, format);
+            if read_from_fbo {
+                video.scaled_fbo.restore_read_default();
+            }
+            match result {
                 Ok(()) => console.print(&format!("Wrote {}\n", path.display())),
                 Err(err) => console.print(&format!("^1{lowered} failed: {err}\n")),
             }
@@ -3658,7 +4258,7 @@ fn apply_connect_command(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "synchronizes video dimensions across renderer, console, and UI VM runtime"
+    reason = "synchronizes video dimensions across renderer, gl_config, console, and UI VM runtime"
 )]
 fn sync_video_size_to_subsystems<'a>(
     new_width: i32,
@@ -3666,6 +4266,7 @@ fn sync_video_size_to_subsystems<'a>(
     fullscreen: FullscreenMode,
     video: &mut VideoHostState,
     renderer: &mut Q3Renderer<SystemGl>,
+    sub_gl_config: &mut UiGlConfig,
     ui_runtime: &mut Option<UiVmRuntime<'a>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
@@ -3680,6 +4281,10 @@ fn sync_video_size_to_subsystems<'a>(
     video.fullscreen = fullscreen;
     renderer.set_vid_size(w, h);
     renderer.set_fullscreen(fullscreen);
+    sub_gl_config.vid_width = w;
+    sub_gl_config.vid_height = h;
+    sub_gl_config.window_aspect = window_aspect_ratio(w, h);
+    sub_gl_config.is_fullscreen = fullscreen.is_fullscreen();
     console.set_columns(console_columns(w, console.cvar_float("con_scale")));
 
     if let Some(prev_runtime) = ui_runtime.as_mut() {
@@ -3729,6 +4334,7 @@ fn sync_video_size_to_subsystems<'a>(
 )]
 fn apply_vid_restart<'a>(
     video: &mut VideoHostState,
+    sub_gl_config: &mut UiGlConfig,
     conn_state: ClientConnState,
     paks: &'a PakSet,
     renderer: &mut Q3Renderer<SystemGl>,
@@ -3750,17 +4356,29 @@ fn apply_vid_restart<'a>(
     let r_mode = console.cvar_int("r_mode");
     let custom_w = console.cvar_int("r_customwidth");
     let custom_h = console.cvar_int("r_customheight");
+    let refresh_rate = console.cvar_int("r_displayRefresh");
     let fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
     let (target_w, target_h) = resolve_video_mode(r_mode, custom_w, custom_h, desktop_w, desktop_h);
+    let fs_flags = fullscreen_window_flags(fullscreen, r_mode);
 
-    let fs_flags = if fullscreen.is_fullscreen() {
-        SDL_WINDOW_FULLSCREEN_DESKTOP
+    if fs_flags == SDL_WINDOW_FULLSCREEN {
+        apply_exclusive_display_mode(
+            video.window_ptr,
+            display_index,
+            target_w,
+            target_h,
+            refresh_rate,
+        );
+        // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
+        unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
+        // SAFETY: video.window_ptr is a live SDL window; `SDL_WINDOW_FULLSCREEN` enables true exclusive mode.
+        let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, SDL_WINDOW_FULLSCREEN) };
+    } else if fs_flags == SDL_WINDOW_FULLSCREEN_DESKTOP {
+        // SAFETY: video.window_ptr is a live SDL window; `SDL_WINDOW_FULLSCREEN_DESKTOP` uses native desktop mode.
+        let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, SDL_WINDOW_FULLSCREEN_DESKTOP) };
     } else {
-        0
-    };
-    // SAFETY: video.window_ptr is a live SDL window; fs_flags is 0 or SDL_WINDOW_FULLSCREEN_DESKTOP.
-    let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, fs_flags) };
-    if !fullscreen.is_fullscreen() {
+        // SAFETY: video.window_ptr is a live SDL window; `0` exits fullscreen to windowed mode.
+        let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, 0) };
         // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
         unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
         // SAFETY: video.window_ptr is a live SDL window; SDL_WINDOWPOS_CENTERED centers on display.
@@ -3772,19 +4390,27 @@ fn apply_vid_restart<'a>(
             );
         }
     }
-    let fallback_size = if fullscreen.is_fullscreen() && desktop_w > 0 && desktop_h > 0 {
-        (desktop_w, desktop_h)
-    } else {
-        (target_w, target_h)
-    };
-    let (actual_w, actual_h) = video.query_drawable_size().unwrap_or(fallback_size);
+
+    let resolved = resolve_video_sizes(
+        fullscreen,
+        r_mode,
+        target_w,
+        target_h,
+        desktop_w,
+        desktop_h,
+        video.query_drawable_size(),
+    );
+    video.drawable_width = resolved.drawable_w;
+    video.drawable_height = resolved.drawable_h;
+    video.render_size_policy = resolved.policy;
 
     sync_video_size_to_subsystems(
-        actual_w,
-        actual_h,
+        resolved.render_w,
+        resolved.render_h,
         fullscreen,
         video,
         renderer,
+        sub_gl_config,
         ui_runtime,
         ui_shaders,
         ui_fullscreen,
@@ -3795,14 +4421,19 @@ fn apply_vid_restart<'a>(
     video.last_applied_gamma = f32::NAN;
     video.apply_gamma(live.gamma);
 
+    let mode_label = if video.fullscreen.is_fullscreen() {
+        "fullscreen"
+    } else {
+        "windowed"
+    };
     match renderer.load_world_bytes(&map_world.bsp_bytes) {
         Ok(()) => console.print(&format!(
-            "vid_restart: {}x{} fullscreen={} reloaded {} (r_mode={}, r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
+            "vid_restart: mode {r_mode} ({}x{}) {mode_label}, drawable {}x{} reloaded {} (r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
             video.width,
             video.height,
-            i32::from(video.fullscreen.is_fullscreen()),
+            video.drawable_width,
+            video.drawable_height,
             map_world.map_name,
-            r_mode,
             renderer.picmip(),
             i32::from(renderer.vertex_light().is_vertex()),
             console.cvar_int("r_overBrightBits"),
@@ -3859,15 +4490,7 @@ fn apply_extended_host_command<'a>(
         return;
     }
     if apply_fs_or_renderer_command(
-        &lowered,
-        rest,
-        paks,
-        renderer,
-        map_world,
-        sub,
-        console,
-        video.width,
-        video.height,
+        &lowered, rest, paks, renderer, map_world, sub, console, video,
     ) {
         return;
     }
@@ -3963,6 +4586,7 @@ fn apply_extended_host_command<'a>(
         "vid_restart" => {
             apply_vid_restart(
                 video,
+                &mut sub.gl_config,
                 *conn_state,
                 paks,
                 renderer,
@@ -3973,10 +4597,6 @@ fn apply_extended_host_command<'a>(
                 console,
                 audio,
             );
-            sub.gl_config.vid_width = video.width;
-            sub.gl_config.vid_height = video.height;
-            sub.gl_config.window_aspect = window_aspect_ratio(video.width, video.height);
-            sub.gl_config.is_fullscreen = video.fullscreen.is_fullscreen();
         }
         "status" => print_status_report(map_world, session, sub, console),
         "exec" => {
@@ -4364,38 +4984,20 @@ pub(crate) fn run_window(
     let _sdl = SdlGuard;
 
     let (desktop_w, desktop_h) = query_desktop_mode(0);
-    let (initial_w, initial_h, initial_fullscreen) = if config.size_override.is_explicit()
-        || !loaded_q3config
-        || config.frames.is_some()
-    {
-        let w = c_int::try_from(config.width).unwrap_or(1280);
-        let h = c_int::try_from(config.height).unwrap_or(720);
-        console.set_cvar_external("r_mode", &video_mode_for_dimensions(w, h).to_string());
-        console.set_cvar_external("r_customwidth", &w.to_string());
-        console.set_cvar_external("r_customheight", &h.to_string());
-        let fs =
-            if loaded_q3config && !config.size_override.is_explicit() && config.frames.is_none() {
-                FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"))
-            } else {
-                FullscreenMode::Windowed
-            };
-        (w, h, fs)
+    let config_status = if loaded_q3config {
+        ConfigLoadStatus::Loaded
     } else {
-        let (w, h) = resolve_video_mode(
-            console.cvar_int("r_mode"),
-            console.cvar_int("r_customwidth"),
-            console.cvar_int("r_customheight"),
-            desktop_w,
-            desktop_h,
-        );
-        let fs = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
-        (w, h, fs)
+        ConfigLoadStatus::Defaults
     };
+    let startup_video =
+        resolve_startup_video_config(config, config_status, desktop_w, desktop_h, &mut console);
+    let initial_w = startup_video.width;
+    let initial_h = startup_video.height;
+    let initial_fullscreen = startup_video.fullscreen;
+    let initial_r_mode = startup_video.r_mode;
 
-    let mut window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
-    if initial_fullscreen.is_fullscreen() {
-        window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-    }
+    let fs_flags = fullscreen_window_flags(initial_fullscreen, initial_r_mode);
+    let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | fs_flags;
 
     // SAFETY: title is a valid CString and dimensions are valid ints.
     let window_ptr = unsafe {
@@ -4412,6 +5014,18 @@ pub(crate) fn run_window(
         return Err(sdl_error("SDL_CreateWindow"));
     }
     let _window = WindowGuard(window_ptr);
+
+    if fs_flags == SDL_WINDOW_FULLSCREEN {
+        // SAFETY: window_ptr is a live SDL window.
+        let display_index = unsafe { SDL_GetWindowDisplayIndex(window_ptr) };
+        apply_exclusive_display_mode(
+            window_ptr,
+            display_index,
+            initial_w,
+            initial_h,
+            console.cvar_int("r_displayRefresh"),
+        );
+    }
 
     // SAFETY: window_ptr is a live SDL window.
     let context_ptr = unsafe { SDL_GL_CreateContext(window_ptr) };
@@ -4433,15 +5047,29 @@ pub(crate) fn run_window(
         window_ptr,
         width: initial_w,
         height: initial_h,
+        drawable_width: initial_w,
+        drawable_height: initial_h,
         fullscreen: initial_fullscreen,
+        render_size_policy: RenderSizePolicy::FollowDrawable,
+        scaled_fbo: ScaledFramebuffer::probe(),
         last_applied_gamma: f32::NAN,
         ui_cursor: UiCursorState::centered(initial_w, initial_h),
     };
-    if let Some((draw_w, draw_h)) = video.query_drawable_size() {
-        video.width = draw_w;
-        video.height = draw_h;
-        video.ui_cursor.reset_centered(draw_w, draw_h);
-    }
+    let resolved_startup = resolve_video_sizes(
+        initial_fullscreen,
+        initial_r_mode,
+        initial_w,
+        initial_h,
+        desktop_w,
+        desktop_h,
+        video.query_drawable_size(),
+    );
+    video.width = resolved_startup.render_w;
+    video.height = resolved_startup.render_h;
+    video.drawable_width = resolved_startup.drawable_w;
+    video.drawable_height = resolved_startup.drawable_h;
+    video.render_size_policy = resolved_startup.policy;
+    video.ui_cursor.reset_centered(video.width, video.height);
 
     let mut renderer =
         Q3Renderer::from_pak_set(SystemGl::new(), Arc::clone(paks), video.width, video.height)
@@ -4637,21 +5265,27 @@ pub(crate) fn run_window(
                         let (new_w, new_h) = video
                             .query_drawable_size()
                             .unwrap_or((event.data_i32(16), event.data_i32(20)));
-                        if new_w > 0 && new_h > 0 && (new_w != video.width || new_h != video.height)
-                        {
-                            sync_video_size_to_subsystems(
-                                new_w,
-                                new_h,
-                                FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen")),
-                                &mut video,
-                                &mut renderer,
-                                &mut ui_runtime,
-                                &mut ui_shaders,
-                                &mut ui_fullscreen,
-                                conn_state,
-                                paks,
-                                &mut console,
-                            );
+                        if new_w > 0 && new_h > 0 {
+                            video.drawable_width = new_w;
+                            video.drawable_height = new_h;
+                            if video.render_size_policy == RenderSizePolicy::FollowDrawable
+                                && (new_w != video.width || new_h != video.height)
+                            {
+                                sync_video_size_to_subsystems(
+                                    new_w,
+                                    new_h,
+                                    video.fullscreen,
+                                    &mut video,
+                                    &mut renderer,
+                                    &mut sub.gl_config,
+                                    &mut ui_runtime,
+                                    &mut ui_shaders,
+                                    &mut ui_fullscreen,
+                                    conn_state,
+                                    paks,
+                                    &mut console,
+                                );
+                            }
                         }
                     }
                 }
@@ -4680,15 +5314,18 @@ pub(crate) fn run_window(
                             EscMenuAction::CloseConsole => console.close(),
                             EscMenuAction::PassEscapeToUi => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
+                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.key_event(Q3_KEY_ESCAPE, 1) {
                                         eprintln!("ioquake3: UI ESC event: {error}");
                                     }
+                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     drain_ui_sounds(runtime, &mut audio, paks);
                                 }
                             }
                             EscMenuAction::OpenInGameMenu => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
+                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     sync_console_cvars_to_host(&console, &mut runtime.host);
                                     if let Err(error) = runtime.set_active_menu(UIMENU_INGAME) {
                                         eprintln!("ioquake3: UI in-game menu: {error}");
@@ -4698,6 +5335,7 @@ pub(crate) fn run_window(
                                             UI_INGAME_CURSOR_Y,
                                         );
                                     }
+                                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                     drain_ui_sounds(runtime, &mut audio, paks);
                                 }
                             }
@@ -4726,6 +5364,7 @@ pub(crate) fn run_window(
                         if down && let Some(key) = console_key_from_sym(sym) {
                             console.handle_key(key, ctrl, shift);
                             if let Some(runtime) = ui_runtime.as_mut() {
+                                sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                 sync_console_cvars_to_host(&console, &mut runtime.host);
                             }
                         }
@@ -4761,6 +5400,7 @@ pub(crate) fn run_window(
                             if let Err(error) = runtime.key_event(key, i32::from(down)) {
                                 eprintln!("ioquake3: UI key event: {error}");
                             }
+                            sync_host_cvars_to_console(&mut runtime.host, &mut console);
                             drain_ui_sounds(runtime, &mut audio, paks);
                         }
                     } else if conn_state == ClientConnState::Active
@@ -4803,7 +5443,12 @@ pub(crate) fn run_window(
                     let rel_x = event.data_i32(28);
                     let rel_y = event.data_i32(32);
                     if rel_x != 0 || rel_y != 0 {
-                        video.ui_cursor.move_delta(rel_x, rel_y);
+                        video.ui_cursor.move_delta_scaled(
+                            rel_x,
+                            rel_y,
+                            video.drawable_width,
+                            video.drawable_height,
+                        );
                         if let Err(error) = video.ui_cursor.sync_to_vm(runtime) {
                             eprintln!("ioquake3: UI mouse event: {error}");
                         }
@@ -4828,6 +5473,7 @@ pub(crate) fn run_window(
                         if let Err(error) = runtime.key_event(key, i32::from(down)) {
                             eprintln!("ioquake3: UI mouse key: {error}");
                         }
+                        sync_host_cvars_to_console(&mut runtime.host, &mut console);
                         drain_ui_sounds(runtime, &mut audio, paks);
                     }
                 }
@@ -4893,15 +5539,10 @@ pub(crate) fn run_window(
 
         // 1. Drain UI commands queued by SDL input events BEFORE `UI_REFRESH`
         // (matching `Cbuf_Execute` before `SCR_UpdateScreen` in authentic ioq3 so
-        // `globalservers` sets `numglobalservers = -1` before `ArenaServers_DoRefresh`).
+        // `globalservers` sets `numglobalservers = -1` before `ArenaServers_DoRefresh`,
+        // and `vid_restart` always reads freshly written `r_mode`/`r_fullscreen`).
         if let Some(runtime) = ui_runtime.as_mut() {
-            sync_host_cvars_to_console(&mut runtime.host, &mut console);
-            for line in runtime.host.prints.drain(..) {
-                console.print(&line);
-            }
-            for command in runtime.host.commands.drain(..) {
-                console.exec_ui_command(&command);
-            }
+            drain_ui_host_to_console(&mut runtime.host, &mut console);
         }
         for cmd in console.drain_host_commands() {
             let mut bot_ctx = BotHostContext {
@@ -4955,14 +5596,8 @@ pub(crate) fn run_window(
                     sub.server_browser
                         .flush_outbox(&mut runtime.host.server_browser);
                     ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
-                    sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                    for line in runtime.host.prints.drain(..) {
-                        console.print(&line);
-                    }
                     drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
-                    for command in runtime.host.commands.drain(..) {
-                        console.exec_ui_command(&command);
-                    }
+                    drain_ui_host_to_console(&mut runtime.host, &mut console);
                     sync_console_cvars_to_host(&console, &mut runtime.host);
                 }
                 Err(error) => {
@@ -5018,6 +5653,7 @@ pub(crate) fn run_window(
         if want_fullscreen != video.fullscreen {
             apply_vid_restart(
                 &mut video,
+                &mut sub.gl_config,
                 conn_state,
                 paks,
                 &mut renderer,
@@ -5524,6 +6160,50 @@ pub(crate) fn run_window(
         }
 
         // ---- Render Frame via Real ioq3-renderer (`RefExport`) ----
+        if let Some((dw, dh)) = video.query_drawable_size()
+            && (dw != video.drawable_width || dh != video.drawable_height)
+        {
+            video.drawable_width = dw;
+            video.drawable_height = dh;
+            if video.render_size_policy == RenderSizePolicy::FollowDrawable
+                && (dw != video.width || dh != video.height)
+            {
+                sync_video_size_to_subsystems(
+                    dw,
+                    dh,
+                    video.fullscreen,
+                    &mut video,
+                    &mut renderer,
+                    &mut sub.gl_config,
+                    &mut ui_runtime,
+                    &mut ui_shaders,
+                    &mut ui_fullscreen,
+                    conn_state,
+                    paks,
+                    &mut console,
+                );
+            }
+        }
+        let frame_target = video.prepare_render_target();
+        if frame_target == ScaledFrameStatus::FallbackToDrawable
+            && (video.width != video.drawable_width || video.height != video.drawable_height)
+        {
+            video.render_size_policy = RenderSizePolicy::FollowDrawable;
+            sync_video_size_to_subsystems(
+                video.drawable_width,
+                video.drawable_height,
+                video.fullscreen,
+                &mut video,
+                &mut renderer,
+                &mut sub.gl_config,
+                &mut ui_runtime,
+                &mut ui_shaders,
+                &mut ui_fullscreen,
+                conn_state,
+                paks,
+                &mut console,
+            );
+        }
         renderer.begin_frame(StereoFrame::Center);
 
         if conn_state == ClientConnState::Connecting && !ui_fullscreen {
@@ -5970,6 +6650,10 @@ pub(crate) fn run_window(
             let shot_w = u32::try_from(video.width).unwrap_or(config.width);
             let shot_h = u32::try_from(video.height).unwrap_or(config.height);
             capture_screenshot(&mut renderer, shot_w, shot_h, path)?;
+        }
+
+        if frame_target == ScaledFrameStatus::ScaledFbo {
+            video.present_render_target(&mut renderer);
         }
 
         // SAFETY: window_ptr is live and owns the current GL context.
@@ -7709,5 +8393,357 @@ mod tests {
         assert!(!session.is_dead());
         assert_eq!(session.pm.ps.pm_type, PM_NORMAL);
         assert!((session.roll).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ui_video_cvar_writes_sync_to_console_before_vid_restart_executes() {
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("r_mode", "-2");
+        console.set_cvar_external("r_fullscreen", "1");
+        console.set_cvar_external("r_picmip", "0");
+
+        let mut host = UiVmHost::default();
+        sync_console_cvars_to_host(&console, &mut host);
+
+        // Simulate `GraphicsOptions_ApplyChanges` inside `UI_KEY_EVENT` when clicking ACCEPT:
+        // sets `r_mode 11` (856x480), `r_fullscreen 1`, `r_picmip 2`, and queues `vid_restart\n`.
+        host.set_cvar_from_vm("r_mode", "11");
+        host.set_cvar_from_vm("r_fullscreen", "1");
+        host.set_cvar_from_vm("r_picmip", "2");
+        host.commands.push("vid_restart\n".to_owned());
+
+        // Drain UI host into console: cvars MUST be visible in console before `vid_restart` runs.
+        drain_ui_host_to_console(&mut host, &mut console);
+
+        let host_cmds = console.drain_host_commands();
+        assert_eq!(
+            host_cmds,
+            vec!["vid_restart".to_owned()],
+            "vid_restart command must be queued for host execution"
+        );
+        assert_eq!(
+            console.cvar_int("r_mode"),
+            11,
+            "r_mode must sync from ui.qvm to console before vid_restart executes"
+        );
+        assert_eq!(
+            console.cvar_int("r_fullscreen"),
+            1,
+            "r_fullscreen must sync from ui.qvm to console before vid_restart executes"
+        );
+        assert_eq!(
+            console.cvar_int("r_picmip"),
+            2,
+            "r_picmip must sync from ui.qvm to console before vid_restart executes"
+        );
+
+        // Switching to windowed mode (`r_fullscreen 0`, `r_mode 4`) must not be clobbered
+        // even if console-to-host sync runs afterward in the same event batch.
+        host.set_cvar_from_vm("r_mode", "4");
+        host.set_cvar_from_vm("r_fullscreen", "0");
+        host.commands.push("vid_restart\n".to_owned());
+        sync_host_cvars_to_console(&mut host, &mut console);
+        sync_console_cvars_to_host(&console, &mut host);
+        drain_ui_host_to_console(&mut host, &mut console);
+        assert_eq!(
+            console.cvar_int("r_mode"),
+            4,
+            "r_mode 4 must survive console-to-host sync in same event batch"
+        );
+        assert_eq!(
+            console.cvar_int("r_fullscreen"),
+            0,
+            "r_fullscreen 0 must survive console-to-host sync in same event batch"
+        );
+        assert_eq!(
+            console.drain_host_commands(),
+            vec!["vid_restart".to_owned()],
+            "second vid_restart must be queued cleanly"
+        );
+    }
+
+    #[test]
+    fn fullscreen_window_flags_match_authentic_ioq3_modes() {
+        assert_eq!(
+            fullscreen_window_flags(FullscreenMode::Fullscreen, -2),
+            SDL_WINDOW_FULLSCREEN_DESKTOP,
+            "r_mode -2 fullscreen must use SDL_WINDOW_FULLSCREEN_DESKTOP"
+        );
+        assert_eq!(
+            fullscreen_window_flags(FullscreenMode::Fullscreen, -1),
+            SDL_WINDOW_FULLSCREEN,
+            "r_mode -1 custom fullscreen must use exclusive SDL_WINDOW_FULLSCREEN (0x1)"
+        );
+        for mode in 0..=11 {
+            assert_eq!(
+                fullscreen_window_flags(FullscreenMode::Fullscreen, mode),
+                SDL_WINDOW_FULLSCREEN,
+                "builtin r_mode {mode} fullscreen must use exclusive SDL_WINDOW_FULLSCREEN (0x1)"
+            );
+        }
+        for mode in [-2, -1, 0, 3, 6, 11] {
+            assert_eq!(
+                fullscreen_window_flags(FullscreenMode::Windowed, mode),
+                0,
+                "windowed r_mode {mode} must clear fullscreen flags"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_video_sizes_handles_wayland_compositor_and_hardware_modes() {
+        // Wayland/Hyprland keeps fullscreen drawable at 1920x1080 when r_mode 11 (856x480) is requested:
+        // render resolution MUST stay 856x480 (locked) while drawable tracks 1920x1080 for FBO scaling.
+        let wayland_mode11 = resolve_video_sizes(
+            FullscreenMode::Fullscreen,
+            11,
+            856,
+            480,
+            1920,
+            1080,
+            Some((1920, 1080)),
+        );
+        assert_eq!(
+            wayland_mode11,
+            ResolvedVideoSizes {
+                render_w: 856,
+                render_h: 480,
+                drawable_w: 1920,
+                drawable_h: 1080,
+                policy: RenderSizePolicy::LockedToMode,
+            },
+            "fullscreen r_mode 11 on Wayland must render at 856x480 and scale to 1920x1080 drawable"
+        );
+
+        // X11 RandR succeeds in switching hardware mode to 1024x768: render == drawable -> direct present.
+        let x11_mode6 = resolve_video_sizes(
+            FullscreenMode::Fullscreen,
+            6,
+            1024,
+            768,
+            1920,
+            1080,
+            Some((1024, 768)),
+        );
+        assert_eq!(
+            x11_mode6,
+            ResolvedVideoSizes {
+                render_w: 1024,
+                render_h: 768,
+                drawable_w: 1024,
+                drawable_h: 768,
+                policy: RenderSizePolicy::LockedToMode,
+            },
+            "fullscreen r_mode 6 with matching drawable must keep 1024x768"
+        );
+
+        // r_mode -2 fullscreen desktop uses native desktop drawable without locking.
+        let desktop_fs = resolve_video_sizes(
+            FullscreenMode::Fullscreen,
+            -2,
+            1920,
+            1080,
+            1920,
+            1080,
+            Some((1920, 1080)),
+        );
+        assert_eq!(
+            desktop_fs,
+            ResolvedVideoSizes {
+                render_w: 1920,
+                render_h: 1080,
+                drawable_w: 1920,
+                drawable_h: 1080,
+                policy: RenderSizePolicy::FollowDrawable,
+            },
+            "fullscreen r_mode -2 must follow native desktop drawable"
+        );
+
+        // Switching to windowed 800x600 while async WM drawable still briefly reports 1920x1080:
+        // render immediately becomes 800x600 while allowing subsequent resize events to follow.
+        let windowed_mode4 = resolve_video_sizes(
+            FullscreenMode::Windowed,
+            4,
+            800,
+            600,
+            1920,
+            1080,
+            Some((1920, 1080)),
+        );
+        assert_eq!(
+            windowed_mode4,
+            ResolvedVideoSizes {
+                render_w: 800,
+                render_h: 600,
+                drawable_w: 1920,
+                drawable_h: 1080,
+                policy: RenderSizePolicy::FollowDrawable,
+            },
+            "windowed r_mode 4 must adopt 800x600 immediately and follow subsequent WM resizes"
+        );
+    }
+
+    #[test]
+    fn r_mode_all_variants_and_q3config_persistence_round_trip() {
+        // Verify all builtin modes 0..=11, custom -1, and desktop -2.
+        for (idx, &(expected_w, expected_h)) in R_MODES.iter().enumerate() {
+            let mode = i32::try_from(idx).expect("mode index fits i32");
+            assert_eq!(
+                resolve_video_mode(mode, 1440, 900, 1920, 1080),
+                (expected_w, expected_h),
+                "builtin r_mode {mode} must resolve to {expected_w}x{expected_h}"
+            );
+        }
+        assert_eq!(
+            resolve_video_mode(-1, 1440, 900, 1920, 1080),
+            (1440, 900),
+            "r_mode -1 must use r_customwidth x r_customheight"
+        );
+        assert_eq!(
+            resolve_video_mode(-2, 1440, 900, 1920, 1080),
+            (1920, 1080),
+            "r_mode -2 must use desktop resolution"
+        );
+
+        // Save r_mode 11 + r_fullscreen 1 + custom dims to q3config.cfg and reload cleanly.
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("r_mode", "11");
+        console.set_cvar_external("r_fullscreen", "1");
+        console.set_cvar_external("r_customwidth", "1280");
+        console.set_cvar_external("r_customheight", "720");
+
+        let binds = ClientKeyBinds::with_q3_defaults();
+        let cfg_path = std::env::temp_dir().join(format!(
+            "ioq3_res_mode_test_{}_{}.cfg",
+            std::process::id(),
+            R_MODES.len()
+        ));
+        let _ = std::fs::remove_file(&cfg_path);
+        let saved_entries = binds
+            .save_q3config(console.cvars(), &cfg_path)
+            .expect("save q3config.cfg");
+        assert!(
+            saved_entries > 0,
+            "q3config.cfg must contain persisted entries"
+        );
+
+        let mut loaded_binds = ClientKeyBinds::with_q3_defaults();
+        let snapshot = loaded_binds
+            .load_q3config(&cfg_path)
+            .expect("load persisted q3config.cfg");
+        let _ = std::fs::remove_file(&cfg_path);
+
+        let mut reloaded_console = ConsoleState::new();
+        for (name, value) in &snapshot.archived_cvars {
+            reloaded_console.set_cvar_external(name, value);
+        }
+        assert_eq!(
+            reloaded_console.cvar_int("r_mode"),
+            11,
+            "reloaded q3config.cfg must preserve r_mode 11"
+        );
+        assert_eq!(
+            reloaded_console.cvar_int("r_fullscreen"),
+            1,
+            "reloaded q3config.cfg must preserve r_fullscreen 1"
+        );
+        assert_eq!(
+            reloaded_console.cvar_int("r_customwidth"),
+            1280,
+            "reloaded q3config.cfg must preserve r_customwidth"
+        );
+        assert_eq!(
+            reloaded_console.cvar_int("r_customheight"),
+            720,
+            "reloaded q3config.cfg must preserve r_customheight"
+        );
+    }
+
+    #[test]
+    fn resolve_startup_video_config_honors_q3config_and_cli_overrides() {
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("r_mode", "11");
+        console.set_cvar_external("r_fullscreen", "1");
+
+        // Verify startup config uses loaded q3config.cfg (856x480 exclusive fullscreen).
+        let default_win_cfg = WindowConfig {
+            width: 1280,
+            height: 720,
+            size_override: CliOverride::Default,
+            frames: None,
+            map_name: "q3dm1",
+            bsp_bytes: &[],
+            start_pos: None,
+            start_yaw: None,
+            start_pitch: None,
+            fov: 90.0,
+            fov_override: CliOverride::Default,
+            sensitivity: 5.0,
+            sensitivity_override: CliOverride::Default,
+            noclip: false,
+            screenshot: None,
+            console_open: false,
+            console_cmd: None,
+            ui_enabled: true,
+            initial_weapon: 0,
+            auto_fire: AutoFireMode::Disabled,
+            initial_bots: 0,
+            bot_skill: 2.0,
+            initial_connect: None,
+            protocol_version: 68,
+        };
+        let startup = resolve_startup_video_config(
+            &default_win_cfg,
+            ConfigLoadStatus::Loaded,
+            1920,
+            1080,
+            &mut console,
+        );
+        assert_eq!(
+            startup,
+            StartupVideoConfig {
+                width: 856,
+                height: 480,
+                fullscreen: FullscreenMode::Fullscreen,
+                r_mode: 11,
+            },
+            "startup with loaded q3config.cfg must select 856x480 fullscreen r_mode 11"
+        );
+        assert_eq!(
+            fullscreen_window_flags(startup.fullscreen, startup.r_mode),
+            SDL_WINDOW_FULLSCREEN,
+            "startup with r_mode 11 fullscreen must request exclusive SDL_WINDOW_FULLSCREEN"
+        );
+
+        // Verify explicit CLI --width/--height forces windowed AND updates r_fullscreen to 0
+        // so frame-1 fullscreen check does not snap back to fullscreen.
+        let explicit_cli_cfg = WindowConfig {
+            width: 800,
+            height: 600,
+            size_override: CliOverride::Explicit,
+            ..default_win_cfg
+        };
+        let cli_startup = resolve_startup_video_config(
+            &explicit_cli_cfg,
+            ConfigLoadStatus::Loaded,
+            1920,
+            1080,
+            &mut console,
+        );
+        assert_eq!(
+            cli_startup,
+            StartupVideoConfig {
+                width: 800,
+                height: 600,
+                fullscreen: FullscreenMode::Windowed,
+                r_mode: 4,
+            },
+            "explicit CLI size must override to windowed 800x600 (r_mode 4)"
+        );
+        assert_eq!(
+            console.cvar_int("r_fullscreen"),
+            0,
+            "explicit CLI windowed startup must sync r_fullscreen=0 so frame 1 stays windowed"
+        );
     }
 }
