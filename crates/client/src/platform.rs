@@ -60,8 +60,8 @@ use ioq3_renderer::gl_state::{
     is_valid_gl_proc_ptr, register_gl_proc_loader,
 };
 use ioq3_renderer::{
-    FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity,
-    RefEntityType, RefExport, SkyRenderMode, StereoFrame, VertexLightMode,
+    DynamicLightMode, FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef,
+    RefEntity, RefEntityType, RefExport, SkyRenderMode, StereoFrame, VertexLightMode,
 };
 use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
@@ -1983,6 +1983,9 @@ fn sync_live_cvars(
         SkyRenderMode::Normal
     };
     renderer.set_fastsky(fastsky);
+    renderer.set_dynamic_lights(DynamicLightMode::from_cvar_int(
+        console.cvar_int("r_dynamiclight"),
+    ));
     let vol = console.cvar_float("s_volume");
     if vol.is_finite() {
         audio.set_volume(vol.clamp(0.0, 4.0));

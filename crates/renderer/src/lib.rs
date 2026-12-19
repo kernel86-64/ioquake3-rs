@@ -32,7 +32,7 @@ pub mod types;
 pub mod world;
 
 pub use renderer::{
-    AssetSource, EmptyAssets, FullscreenMode, MemoryAssets, Q3Renderer, RenderFrameStats,
-    SkyRenderMode, VertexLightMode,
+    AssetSource, DynamicLightMode, EmptyAssets, FullscreenMode, MemoryAssets, Q3Renderer,
+    RenderFrameStats, SkyRenderMode, VertexLightMode,
 };
 pub use types::*;
