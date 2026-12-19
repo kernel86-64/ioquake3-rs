@@ -34,6 +34,7 @@ use crate::cg_draw::{
     AspectMode, CgHudMedia, GameType, HudDrawConfig, HudDrawStats, HudToggle, PlayerHudData,
     SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
 };
+use crate::cg_effects::PlayerFeedbackState;
 use crate::cg_ents::{PW_BATTLESUIT, PW_INVIS, PW_QUAD, PW_REGEN};
 use crate::cg_localents::{
     ExplosionKind, ExplosionParams, LocalEntityEvent, LocalEntityFlags, LocalEntityPool,
@@ -54,7 +55,8 @@ use crate::cg_view::{
     ZoomState, build_damage_blend_entity, calc_view_values, effective_camera_mode,
 };
 use crate::cg_weapons::{
-    CgameEffect, EV_FIRE_WEAPON, WEAPON_VISUAL_TABLE, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN,
+    CgameEffect, EV_EVENT_BITS, EV_FIRE_WEAPON, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL,
+    EV_FOOTWADE, EV_SWIM, WEAPON_VISUAL_TABLE, WP_BFG, WP_GRENADE_LAUNCHER, WP_PLASMAGUN,
     WP_RAILGUN, WP_ROCKET_LAUNCHER, apply_view_weapon_offset, calculate_weapon_position,
     dispatch_entity_event,
 };
@@ -225,6 +227,8 @@ pub struct ClientPlayerInfo {
     pub name: String,
     /// Player team assignment (`t` key in `CS_PLAYERS`).
     pub team: Team,
+    /// Player body model/skin string (`model` key in `CS_PLAYERS`, e.g. `"sarge"` or `"visor/blue"`).
+    pub model: String,
 }
 
 /// Registered first-person viewmodel handles for a single weapon (`weaponInfo_t`).
@@ -392,6 +396,8 @@ pub struct CgRuntime {
     /// Timestamp when damage from the most recent attacker was observed.
     pub attacker_time_ms: i32,
     client_infos: Vec<ClientPlayerInfo>,
+    ps_transitions: PlayerFeedbackState,
+    footstep_seed: i32,
     world_loaded_path: Option<String>,
     pending_model_registrations: Vec<usize>,
     pending_shader_remaps: Option<String>,
@@ -484,6 +490,8 @@ impl CgRuntime {
             attacker_name: String::new(),
             attacker_time_ms: 0,
             client_infos: vec![ClientPlayerInfo::default(); MAX_CLIENTS],
+            ps_transitions: PlayerFeedbackState::new(),
+            footstep_seed: 0,
             world_loaded_path: None,
             pending_model_registrations: Vec::new(),
             pending_shader_remaps: None,
@@ -556,6 +564,8 @@ impl CgRuntime {
     /// queued and applied automatically on the next [`Self::draw_active_frame`] call.
     pub fn ingest_gamestate(&mut self, gamestate: &CgameGameState) {
         self.configstrings = ConfigStringTable::from_game_state(gamestate);
+        self.ps_transitions = PlayerFeedbackState::new();
+        self.last_predicted_ps = None;
         self.refresh_from_configstrings();
     }
 
@@ -686,7 +696,12 @@ impl CgRuntime {
             predictor,
         );
 
-        self.apply_view_transition(&cur_snap, &predicted_ps, effective_time);
+        let predicted_events_dispatched = self.transition_predicted_player_state(
+            &cur_snap,
+            &predicted_ps,
+            &step.new_events,
+            effective_time,
+        );
 
         let mut effective_view_config = self.view_config;
         effective_view_config.third_person =
@@ -718,7 +733,9 @@ impl CgRuntime {
             renderer,
         );
 
-        let local_events_count = dispatched_entity_events.saturating_add(local_ent_events.len());
+        let local_events_count = dispatched_entity_events
+            .saturating_add(predicted_events_dispatched)
+            .saturating_add(local_ent_events.len());
         self.last_local_events = local_ent_events;
         self.last_refdef = Some(view_values.refdef);
         self.last_predicted_ps = Some(predicted_ps);
@@ -975,6 +992,8 @@ impl CgRuntime {
         self.pending_shader_remaps = None;
         self.last_effects.clear();
         self.last_local_events.clear();
+        self.ps_transitions = PlayerFeedbackState::new();
+        self.last_predicted_ps = None;
         self.initialized = false;
     }
 
@@ -1251,8 +1270,15 @@ impl CgRuntime {
             });
 
         let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
+        let effective_parm = self.footstep_variant_parm(event, event_parm);
         let effects = dispatch_entity_event(
-            event, event_parm, origin, old_origin, dir_byte, weapon, entity_num,
+            event,
+            effective_parm,
+            origin,
+            old_origin,
+            dir_byte,
+            weapon,
+            entity_num,
         );
 
         if event == EV_FIRE_WEAPON {
@@ -1274,6 +1300,93 @@ impl CgRuntime {
         for effect in effects {
             self.apply_cgame_effect(&effect, entity_num, effective_time, local_client_num);
             self.last_effects.push(effect);
+        }
+    }
+
+    fn transition_predicted_player_state(
+        &mut self,
+        cur_snap: &CgSnapshot,
+        predicted_ps: &PlayerState,
+        step_events: &[(i32, i32, i32)],
+        effective_time: i32,
+    ) -> usize {
+        let old_ps = self.last_predicted_ps.unwrap_or(cur_snap.ps);
+        let ps_transition =
+            self.ps_transitions
+                .transition_player_state(&old_ps, predicted_ps, effective_time);
+        let mut dispatched = 0_usize;
+        for ps_ev in &ps_transition.events {
+            let already_dispatched = step_events.iter().any(|&(ent_num, raw_ev, _)| {
+                ent_num == predicted_ps.client_num && (raw_ev & !EV_EVENT_BITS) == ps_ev.event
+            });
+            if !already_dispatched {
+                self.handle_predicted_player_event(
+                    predicted_ps,
+                    ps_ev.event,
+                    ps_ev.parm,
+                    effective_time,
+                );
+                dispatched += 1;
+            }
+        }
+
+        self.apply_view_transition(cur_snap, predicted_ps, effective_time);
+
+        dispatched
+    }
+
+    fn handle_predicted_player_event(
+        &mut self,
+        predicted_ps: &PlayerState,
+        event: i32,
+        event_parm: i32,
+        effective_time: i32,
+    ) {
+        let entity_num = predicted_ps.client_num;
+        let origin = predicted_ps.origin;
+        let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
+        let effective_parm = self.footstep_variant_parm(event, event_parm);
+        let effects = dispatch_entity_event(
+            event,
+            effective_parm,
+            origin,
+            [0.0; 3],
+            dir_byte,
+            predicted_ps.weapon,
+            entity_num,
+        );
+
+        if (event & !EV_EVENT_BITS) == EV_FIRE_WEAPON
+            && usize::try_from(PW_QUAD).is_ok_and(|idx| {
+                predicted_ps.powerups.get(idx).copied().unwrap_or(0) > effective_time
+            })
+        {
+            self.last_effects.push(CgameEffect::PlaySound {
+                path: "sound/items/damage3.wav",
+                origin,
+                entity_num,
+            });
+        }
+
+        for effect in effects {
+            self.apply_cgame_effect(&effect, entity_num, effective_time, Some(entity_num));
+            self.last_effects.push(effect);
+        }
+    }
+
+    fn footstep_variant_parm(&mut self, event: i32, event_parm: i32) -> i32 {
+        let base_event = event & !EV_EVENT_BITS;
+        if event_parm == 0
+            && matches!(
+                base_event,
+                EV_FOOTSTEP | EV_FOOTSTEP_METAL | EV_FOOTSPLASH | EV_FOOTWADE | EV_SWIM
+            )
+        {
+            let seed = self.footstep_seed;
+            self.footstep_seed = self.footstep_seed.wrapping_add(1);
+            seed
+        } else {
+            event_parm
         }
     }
 
@@ -2113,7 +2226,7 @@ fn decode_constant_light(constant_light: i32) -> (f32, [f32; 3]) {
     (intensity, [r, g, b])
 }
 
-/// Decode player display name (`n`) and team (`t`) from `CS_PLAYERS + client_num`.
+/// Decode player display name (`n`), team (`t`), and body model (`model`) from `CS_PLAYERS + client_num`.
 fn update_client_info_slot(client_infos: &mut [ClientPlayerInfo], client_num: usize, info: &str) {
     let Some(slot) = client_infos.get_mut(client_num) else {
         return;
@@ -2125,9 +2238,11 @@ fn update_client_info_slot(client_infos: &mut [ClientPlayerInfo], client_num: us
     let bytes = info.as_bytes();
     let name_bytes = info_value_for_key(bytes, b"n").unwrap_or_default();
     let team_bytes = info_value_for_key(bytes, b"t").unwrap_or_default();
+    let model_bytes = info_value_for_key(bytes, b"model").unwrap_or_default();
     slot.name = String::from_utf8_lossy(&name_bytes).into_owned();
     let team_str = String::from_utf8_lossy(&team_bytes);
     slot.team = team_from_i32(parse_c_int(&team_str));
+    slot.model = String::from_utf8_lossy(&model_bytes).into_owned();
 }
 
 /// Apply `CS_SHADERSTATE` remaps (`old=new:timeOffset@old2=new2:time2@`).

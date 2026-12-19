@@ -1583,6 +1583,8 @@ pub enum EntityEventKind {
     FootstepMetal,
     /// `EV_FOOTSPLASH` (3).
     Footsplash,
+    /// `EV_FOOTWADE` (4).
+    Footwade,
     /// `EV_SWIM` (5).
     Swim,
     /// `EV_FALL_SHORT` (10).
@@ -1652,6 +1654,7 @@ impl EntityEventKind {
             EV_FOOTSTEP => Self::Footstep,
             EV_FOOTSTEP_METAL => Self::FootstepMetal,
             EV_FOOTSPLASH => Self::Footsplash,
+            EV_FOOTWADE => Self::Footwade,
             EV_SWIM => Self::Swim,
             EV_FALL_SHORT => Self::FallShort,
             EV_FALL_MEDIUM => Self::FallMedium,
@@ -1691,6 +1694,7 @@ impl EntityEventKind {
             Self::Footstep => EV_FOOTSTEP,
             Self::FootstepMetal => EV_FOOTSTEP_METAL,
             Self::Footsplash => EV_FOOTSPLASH,
+            Self::Footwade => EV_FOOTWADE,
             Self::Swim => EV_SWIM,
             Self::FallShort => EV_FALL_SHORT,
             Self::FallMedium => EV_FALL_MEDIUM,
@@ -1916,7 +1920,7 @@ pub fn dispatch_entity_event(
                 entity_num,
             });
         }
-        EntityEventKind::Footsplash | EntityEventKind::Swim => {
+        EntityEventKind::Footsplash | EntityEventKind::Footwade | EntityEventKind::Swim => {
             let variant = seed_index(event_parm, 4);
             effects.push(CgameEffect::PlaySound {
                 path: FootstepKind::Splash.sound_path(variant),

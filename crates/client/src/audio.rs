@@ -191,6 +191,66 @@ pub(crate) const MENU2_SOUND_PATH: &str = "sound/misc/menu2.wav";
 pub(crate) const MENU3_SOUND_PATH: &str = "sound/misc/menu3.wav";
 /// UI menu buzz/error `.wav` asset path (`menu_buzz_sound` in `ui_qmenu.c`).
 pub(crate) const MENU4_SOUND_PATH: &str = "sound/misc/menu4.wav";
+/// Default Quake III Arena player model name used as the fallback for `*<sound>` custom sounds.
+pub(crate) const DEFAULT_PLAYER_MODEL: &str = "sarge";
+/// Authentic Quake III Arena chat notification sound (`cgs.media.talkSound` in `cg_main.c`).
+pub(crate) const TALK_SOUND_PATH: &str = "sound/player/talk.wav";
+/// Authentic Quake III Arena short landing sound (`cgs.media.landSound` in `cg_main.c`).
+pub(crate) const LAND_SOUND_PATH: &str = "sound/player/land1.wav";
+/// Authentic Quake III Arena water entry sound (`cgs.media.watrInSound` in `cg_main.c`).
+pub(crate) const WATER_IN_SOUND_PATH: &str = "sound/player/watr_in.wav";
+/// Authentic Quake III Arena water exit sound (`cgs.media.watrOutSound` in `cg_main.c`).
+pub(crate) const WATER_OUT_SOUND_PATH: &str = "sound/player/watr_out.wav";
+/// Authentic Quake III Arena underwater immersion sound (`cgs.media.watrUnSound` in `cg_main.c`).
+pub(crate) const WATER_UNDER_SOUND_PATH: &str = "sound/player/watr_un.wav";
+/// Authentic 4-variant normal footstep sounds (`cgs.media.footsteps[FOOTSTEP_NORMAL]` in `cg_main.c`).
+pub(crate) const FOOTSTEP_NORMAL_SOUND_PATHS: [&str; 4] = [
+    "sound/player/footsteps/step1.wav",
+    "sound/player/footsteps/step2.wav",
+    "sound/player/footsteps/step3.wav",
+    "sound/player/footsteps/step4.wav",
+];
+/// Authentic 4-variant metal footstep sounds (`cgs.media.footsteps[FOOTSTEP_METAL]` in `cg_main.c`).
+pub(crate) const FOOTSTEP_METAL_SOUND_PATHS: [&str; 4] = [
+    "sound/player/footsteps/clank1.wav",
+    "sound/player/footsteps/clank2.wav",
+    "sound/player/footsteps/clank3.wav",
+    "sound/player/footsteps/clank4.wav",
+];
+/// Authentic 4-variant water splash footstep sounds (`cgs.media.footsteps[FOOTSTEP_SPLASH]` in `cg_main.c`).
+pub(crate) const FOOTSTEP_SPLASH_SOUND_PATHS: [&str; 4] = [
+    "sound/player/footsteps/splash1.wav",
+    "sound/player/footsteps/splash2.wav",
+    "sound/player/footsteps/splash3.wav",
+    "sound/player/footsteps/splash4.wav",
+];
+
+/// Surface category for player footstep sound playback (`EV_FOOTSTEP*` / `EV_SWIM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FootstepSurface {
+    /// Standard solid ground (`sound/player/footsteps/step1..4.wav`).
+    Normal,
+    /// Metallic surface (`sound/player/footsteps/clank1..4.wav`).
+    Metal,
+    /// Shallow water splash / wading / swimming (`sound/player/footsteps/splash1..4.wav`).
+    Splash,
+}
+
+/// Normalize a player `model` cvar / `CS_PLAYERS` value into its lowercase model directory name
+/// (stripping any `/skin` or `\skin` suffix and falling back to [`DEFAULT_PLAYER_MODEL`] `"sarge"`).
+pub(crate) fn normalize_player_model_base(model_name: &str) -> String {
+    let base = model_name
+        .trim()
+        .split(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        DEFAULT_PLAYER_MODEL.to_owned()
+    } else {
+        base.to_ascii_lowercase()
+    }
+}
 
 /// Function pointer type matching `SDL_AudioCallback` in `SDL_audio.h`.
 type SdlAudioCallback = unsafe extern "C" fn(userdata: *mut c_void, stream: *mut u8, len: c_int);
@@ -363,6 +423,14 @@ pub(crate) struct SoundEffects {
     pub(crate) menu2: SfxHandle,
     pub(crate) menu3: SfxHandle,
     pub(crate) menu4: SfxHandle,
+    pub(crate) talk: SfxHandle,
+    pub(crate) land: SfxHandle,
+    pub(crate) footstep_normal: [SfxHandle; 4],
+    pub(crate) footstep_metal: [SfxHandle; 4],
+    pub(crate) footstep_splash: [SfxHandle; 4],
+    pub(crate) water_in: SfxHandle,
+    pub(crate) water_out: SfxHandle,
+    pub(crate) water_under: SfxHandle,
 }
 
 impl Default for SoundEffects {
@@ -391,6 +459,14 @@ impl Default for SoundEffects {
             menu2: DEFAULT_SFX_HANDLE,
             menu3: DEFAULT_SFX_HANDLE,
             menu4: DEFAULT_SFX_HANDLE,
+            talk: DEFAULT_SFX_HANDLE,
+            land: DEFAULT_SFX_HANDLE,
+            footstep_normal: [DEFAULT_SFX_HANDLE; 4],
+            footstep_metal: [DEFAULT_SFX_HANDLE; 4],
+            footstep_splash: [DEFAULT_SFX_HANDLE; 4],
+            water_in: DEFAULT_SFX_HANDLE,
+            water_out: DEFAULT_SFX_HANDLE,
+            water_under: DEFAULT_SFX_HANDLE,
         }
     }
 }
@@ -414,6 +490,11 @@ impl SoundEffects {
         let weapon_missile_loop = WEAPON_MISSILE_LOOP_SOUND_PATHS
             .map(|opt| opt.map(|p| register_from_pak(sound, paks, p)));
         let grenade_bounce = GRENADE_BOUNCE_SOUND_PATHS.map(|p| register_from_pak(sound, paks, p));
+        let footstep_normal =
+            FOOTSTEP_NORMAL_SOUND_PATHS.map(|p| register_from_pak(sound, paks, p));
+        let footstep_metal = FOOTSTEP_METAL_SOUND_PATHS.map(|p| register_from_pak(sound, paks, p));
+        let footstep_splash =
+            FOOTSTEP_SPLASH_SOUND_PATHS.map(|p| register_from_pak(sound, paks, p));
 
         Self {
             weapon_fire,
@@ -439,6 +520,14 @@ impl SoundEffects {
             menu2: register_from_pak(sound, paks, MENU2_SOUND_PATH),
             menu3: register_from_pak(sound, paks, MENU3_SOUND_PATH),
             menu4: register_from_pak(sound, paks, MENU4_SOUND_PATH),
+            talk: register_from_pak(sound, paks, TALK_SOUND_PATH),
+            land: register_from_pak(sound, paks, LAND_SOUND_PATH),
+            footstep_normal,
+            footstep_metal,
+            footstep_splash,
+            water_in: register_from_pak(sound, paks, WATER_IN_SOUND_PATH),
+            water_out: register_from_pak(sound, paks, WATER_OUT_SOUND_PATH),
+            water_under: register_from_pak(sound, paks, WATER_UNDER_SOUND_PATH),
         }
     }
 }
@@ -511,6 +600,7 @@ pub(crate) struct ClientAudio {
     device: Option<SdlAudioDevice>,
     mg_rotator: MachinegunSoundRotator,
     grenade_bounce_toggle: usize,
+    footstep_counter: usize,
     lightning_firing: bool,
     last_mixed: Vec<i16>,
     pcm_bytes: Vec<u8>,
@@ -538,6 +628,7 @@ impl ClientAudio {
             device,
             mg_rotator: MachinegunSoundRotator::default(),
             grenade_bounce_toggle: 0,
+            footstep_counter: 0,
             lightning_firing: false,
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
@@ -563,6 +654,7 @@ impl ClientAudio {
             device: None,
             mg_rotator: MachinegunSoundRotator::default(),
             grenade_bounce_toggle: 0,
+            footstep_counter: 0,
             lightning_firing: false,
             last_mixed: Vec::new(),
             pcm_bytes: Vec::new(),
@@ -841,6 +933,170 @@ impl ClientAudio {
     pub(crate) fn play_regen_tick(&mut self) {
         self.sound
             .start_local_sound(self.effects.regen_tick, SoundChannelKind::Item);
+    }
+
+    /// Play the authentic Quake III Arena chat notification sound (`sound/player/talk.wav`)
+    /// on `CHAN_LOCAL_SOUND`, using the pre-registered handle when available and lazily
+    /// registering from `paks` otherwise. Returns `false` if the asset is missing.
+    pub(crate) fn play_chat_sound(&mut self, paks: &PakSet) -> bool {
+        let sfx = if self.sound.is_default_sound(self.effects.talk) {
+            let loaded = self.register_sound(paks, TALK_SOUND_PATH);
+            self.effects.talk = loaded;
+            loaded
+        } else {
+            self.effects.talk
+        };
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound
+            .start_local_sound(sfx, SoundChannelKind::LocalSound);
+        true
+    }
+
+    /// Resolve a player model-specific custom sound (`CG_CustomSound` in `code/cgame/cg_players.c`),
+    /// mapping `model_name` (stripping any `/skin` suffix and lowercasing) + `sound_file`
+    /// (with or without a leading `*`) to `sound/player/<model>/<sound_file>` and falling back
+    /// automatically to `sound/player/sarge/<sound_file>` when the model lacks that sound.
+    pub(crate) fn resolve_player_custom_sound(
+        &mut self,
+        paks: &PakSet,
+        model_name: &str,
+        sound_file: &str,
+    ) -> SfxHandle {
+        let file = sound_file
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches(['/', '\\']);
+        if file.is_empty() {
+            return DEFAULT_SFX_HANDLE;
+        }
+        let model_base = normalize_player_model_base(model_name);
+        let primary_path = format!("sound/player/{model_base}/{file}");
+        let primary = self.register_sound(paks, &primary_path);
+        if !self.sound.is_default_sound(primary) || model_base == DEFAULT_PLAYER_MODEL {
+            return primary;
+        }
+        let fallback_path = format!("sound/player/{DEFAULT_PLAYER_MODEL}/{file}");
+        self.register_sound(paks, &fallback_path)
+    }
+
+    /// Play a local (first-person) model-specific player sound (`jump1.wav`, `fall1.wav`,
+    /// `pain100_1.wav`, `gasp.wav`, `taunt.wav`, `death1..3.wav`) on `CHAN_VOICE`, with automatic
+    /// fallback to `sound/player/sarge/<sound_file>`. Returns `false` if neither asset exists.
+    pub(crate) fn play_player_custom_sound(
+        &mut self,
+        paks: &PakSet,
+        model_name: &str,
+        sound_file: &str,
+    ) -> bool {
+        let sfx = self.resolve_player_custom_sound(paks, model_name, sound_file);
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound.start_local_sound(sfx, SoundChannelKind::Voice);
+        true
+    }
+
+    /// Play a 3D spatialized model-specific player sound for a remote player or bot at `origin`
+    /// on `CHAN_VOICE`, with automatic fallback to `sound/player/sarge/<sound_file>`.
+    /// Returns `false` if neither asset exists.
+    pub(crate) fn play_player_custom_sound_at(
+        &mut self,
+        paks: &PakSet,
+        entity_num: i32,
+        origin: [f32; 3],
+        model_name: &str,
+        sound_file: &str,
+    ) -> bool {
+        let sfx = self.resolve_player_custom_sound(paks, model_name, sound_file);
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound
+            .start_sound(Some(origin), entity_num, SoundChannelKind::Voice, sfx);
+        true
+    }
+
+    /// Play the authentic short landing sound (`sound/player/land1.wav`) on `CHAN_AUTO`.
+    pub(crate) fn play_land(&mut self, paks: &PakSet) -> bool {
+        let sfx = if self.sound.is_default_sound(self.effects.land) {
+            let loaded = self.register_sound(paks, LAND_SOUND_PATH);
+            self.effects.land = loaded;
+            loaded
+        } else {
+            self.effects.land
+        };
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound.start_local_sound(sfx, SoundChannelKind::Auto);
+        true
+    }
+
+    /// Play a rotating 4-variant local footstep sound (`step1..4.wav`, `clank1..4.wav`, or
+    /// `splash1..4.wav`) on `CHAN_BODY`.
+    pub(crate) fn play_footstep(&mut self, paks: &PakSet, surface: FootstepSurface) -> bool {
+        let idx = self.footstep_counter & 3;
+        self.footstep_counter = self.footstep_counter.wrapping_add(1);
+        let (cached, path) = match surface {
+            FootstepSurface::Normal => (
+                self.effects.footstep_normal[idx],
+                FOOTSTEP_NORMAL_SOUND_PATHS[idx],
+            ),
+            FootstepSurface::Metal => (
+                self.effects.footstep_metal[idx],
+                FOOTSTEP_METAL_SOUND_PATHS[idx],
+            ),
+            FootstepSurface::Splash => (
+                self.effects.footstep_splash[idx],
+                FOOTSTEP_SPLASH_SOUND_PATHS[idx],
+            ),
+        };
+        let sfx = if self.sound.is_default_sound(cached) {
+            let loaded = self.register_sound(paks, path);
+            match surface {
+                FootstepSurface::Normal => self.effects.footstep_normal[idx] = loaded,
+                FootstepSurface::Metal => self.effects.footstep_metal[idx] = loaded,
+                FootstepSurface::Splash => self.effects.footstep_splash[idx] = loaded,
+            }
+            loaded
+        } else {
+            cached
+        };
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound.start_local_sound(sfx, SoundChannelKind::Body);
+        true
+    }
+
+    /// Play a water transition sound (`watr_in.wav`, `watr_out.wav`, `watr_un.wav`) locally
+    /// on `CHAN_AUTO`.
+    pub(crate) fn play_water_sound(&mut self, paks: &PakSet, path: &str) -> bool {
+        let cached = match path {
+            WATER_IN_SOUND_PATH => self.effects.water_in,
+            WATER_OUT_SOUND_PATH => self.effects.water_out,
+            WATER_UNDER_SOUND_PATH => self.effects.water_under,
+            _ => DEFAULT_SFX_HANDLE,
+        };
+        let sfx = if self.sound.is_default_sound(cached) {
+            let loaded = self.register_sound(paks, path);
+            match path {
+                WATER_IN_SOUND_PATH => self.effects.water_in = loaded,
+                WATER_OUT_SOUND_PATH => self.effects.water_out = loaded,
+                WATER_UNDER_SOUND_PATH => self.effects.water_under = loaded,
+                _ => {}
+            }
+            loaded
+        } else {
+            cached
+        };
+        if self.sound.is_default_sound(sfx) {
+            return false;
+        }
+        self.sound.start_local_sound(sfx, SoundChannelKind::Auto);
+        true
     }
 
     /// Lazily load and cache a `.wav` sound from `paks`, then play it as a centered
@@ -3163,5 +3419,195 @@ mod tests {
         assert_nonzero_stereo(&audio, "powerup wearoff mix");
 
         let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn player_custom_sound_normalization_fallback_and_talk_wav_unit() {
+        assert_eq!(normalize_player_model_base("sarge"), "sarge");
+        assert_eq!(normalize_player_model_base("Visor/blue"), "visor");
+        assert_eq!(normalize_player_model_base("Anarki\\default"), "anarki");
+        assert_eq!(normalize_player_model_base(""), "sarge");
+        assert_eq!(normalize_player_model_base("  /skin"), "sarge");
+
+        let basedir = make_temp_basedir("player_custom_sounds");
+        let player_dir = basedir.join("sound").join("player");
+        let sarge_dir = player_dir.join("sarge");
+        let visor_dir = player_dir.join("visor");
+        let footsteps_dir = player_dir.join("footsteps");
+        std::fs::create_dir_all(&sarge_dir).expect("create sarge dir");
+        std::fs::create_dir_all(&visor_dir).expect("create visor dir");
+        std::fs::create_dir_all(&footsteps_dir).expect("create footsteps dir");
+
+        let talk_wav = build_stereo_wav(&[[9_000, 9_000]; 512], 22_050);
+        let land_wav = build_stereo_wav(&[[7_500, 7_500]; 512], 22_050);
+        let sarge_jump = build_stereo_wav(&[[11_000, 11_000]; 512], 22_050);
+        let visor_jump = build_stereo_wav(&[[13_000, -13_000]; 512], 22_050);
+        let step_wav = build_stereo_wav(&[[6_000, 6_000]; 512], 22_050);
+
+        std::fs::write(player_dir.join("talk.wav"), &talk_wav).expect("write talk.wav");
+        std::fs::write(player_dir.join("land1.wav"), &land_wav).expect("write land1.wav");
+        std::fs::write(sarge_dir.join("jump1.wav"), &sarge_jump).expect("write sarge jump1.wav");
+        std::fs::write(visor_dir.join("jump1.wav"), &visor_jump).expect("write visor jump1.wav");
+        for i in 1..=4 {
+            std::fs::write(footsteps_dir.join(format!("step{i}.wav")), &step_wav)
+                .expect("write step wav");
+        }
+
+        let paks = PakSet::open(&basedir).expect("open temp pakset");
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        assert_loaded_sfx(&audio, audio.effects().talk, "talk.wav");
+        assert_loaded_sfx(&audio, audio.effects().land, "land1.wav");
+        for (idx, &handle) in audio.effects().footstep_normal.iter().enumerate() {
+            assert_loaded_sfx(&audio, handle, &format!("step{}", idx + 1));
+        }
+
+        // Visor/blue strips skin and lowercases to visor; *jump1.wav strips leading '*'.
+        let visor_handle = audio.resolve_player_custom_sound(&paks, "Visor/blue", "*jump1.wav");
+        let visor_plain = audio.resolve_player_custom_sound(&paks, "visor", "jump1.wav");
+        let sarge_handle = audio.resolve_player_custom_sound(&paks, "sarge", "jump1.wav");
+        assert_loaded_sfx(&audio, visor_handle, "visor jump1.wav");
+        assert_loaded_sfx(&audio, sarge_handle, "sarge jump1.wav");
+        assert_eq!(visor_handle, visor_plain);
+        assert_ne!(
+            visor_handle, sarge_handle,
+            "visor must use its own jump1.wav when present"
+        );
+
+        // Unknown model falls back cleanly to sarge.
+        let fallback_handle =
+            audio.resolve_player_custom_sound(&paks, "custom_bot/red", "*jump1.wav");
+        assert_eq!(
+            fallback_handle, sarge_handle,
+            "unknown model must fall back to sound/player/sarge/jump1.wav"
+        );
+
+        // Completely missing sound returns false without buzzing.
+        assert!(
+            !audio.play_player_custom_sound(&paks, "sarge", "nonexistent_sound.wav"),
+            "missing custom sound must return false rather than buzzing"
+        );
+
+        // Chat sound, local jump, spatialized jump, land, and footsteps all mix non-zero PCM.
+        audio.stop_all();
+        assert!(audio.play_chat_sound(&paks));
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&audio, "chat talk.wav");
+
+        audio.stop_all();
+        assert!(audio.play_player_custom_sound(&paks, "Visor/blue", "*jump1.wav"));
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&audio, "local visor jump1.wav");
+
+        audio.stop_all();
+        assert!(audio.play_player_custom_sound_at(
+            &paks,
+            2,
+            [64.0, 0.0, 0.0],
+            "unknown_model",
+            "jump1.wav",
+        ));
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&audio, "remote fallback jump1.wav");
+
+        audio.stop_all();
+        assert!(audio.play_land(&paks));
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&audio, "land1.wav");
+
+        audio.stop_all();
+        assert!(audio.play_footstep(&paks, FootstepSurface::Normal));
+        audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&audio, "footstep step1.wav");
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn headless_real_paks_load_talk_jump_land_fall_and_footstep_sounds() {
+        type PlaySoundCheck = (&'static str, fn(&mut ClientAudio, &PakSet) -> bool);
+
+        let Some(paks) = open_real_paks() else {
+            return;
+        };
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        // Verify authentic sound/player/talk.wav, land1.wav, water, and footsteps load from pak0.pk3.
+        let fx = *audio.effects();
+        assert_loaded_sfx(&audio, fx.talk, "sound/player/talk.wav");
+        assert_loaded_sfx(&audio, fx.land, "sound/player/land1.wav");
+        assert_loaded_sfx(&audio, fx.water_in, "sound/player/watr_in.wav");
+        assert_loaded_sfx(&audio, fx.water_out, "sound/player/watr_out.wav");
+        assert_loaded_sfx(&audio, fx.water_under, "sound/player/watr_un.wav");
+        for i in 0..4 {
+            assert_loaded_sfx(
+                &audio,
+                fx.footstep_normal[i],
+                &format!("sound/player/footsteps/step{}.wav", i + 1),
+            );
+            assert_loaded_sfx(
+                &audio,
+                fx.footstep_metal[i],
+                &format!("sound/player/footsteps/clank{}.wav", i + 1),
+            );
+            assert_loaded_sfx(
+                &audio,
+                fx.footstep_splash[i],
+                &format!("sound/player/footsteps/splash{}.wav", i + 1),
+            );
+        }
+
+        // Verify model-specific jump/fall/pain custom sounds load as distinct non-default PCM.
+        let sarge_jump = audio.resolve_player_custom_sound(&paks, "sarge", "jump1.wav");
+        let visor_jump = audio.resolve_player_custom_sound(&paks, "Visor/red", "*jump1.wav");
+        let sarge_fall = audio.resolve_player_custom_sound(&paks, "sarge", "fall1.wav");
+        let sarge_pain = audio.resolve_player_custom_sound(&paks, "sarge", "pain100_1.wav");
+        let fallback_jump = audio.resolve_player_custom_sound(&paks, "missing_model", "jump1.wav");
+
+        assert_loaded_sfx(&audio, sarge_jump, "sound/player/sarge/jump1.wav");
+        assert_loaded_sfx(&audio, visor_jump, "sound/player/visor/jump1.wav");
+        assert_loaded_sfx(&audio, sarge_fall, "sound/player/sarge/fall1.wav");
+        assert_loaded_sfx(&audio, sarge_pain, "sound/player/sarge/pain100_1.wav");
+        assert_ne!(
+            sarge_jump, visor_jump,
+            "sarge and visor must load distinct jump1.wav assets"
+        );
+        assert_eq!(
+            fallback_jump, sarge_jump,
+            "missing model must fall back to sound/player/sarge/jump1.wav"
+        );
+
+        // Verify each sound independently mixes audible non-zero stereo PCM.
+        let checks: [PlaySoundCheck; 8] = [
+            ("talk", ClientAudio::play_chat_sound),
+            ("sarge_jump", |a, p| {
+                a.play_player_custom_sound(p, "sarge", "jump1.wav")
+            }),
+            ("visor_jump", |a, p| {
+                a.play_player_custom_sound(p, "visor/blue", "*jump1.wav")
+            }),
+            ("land", ClientAudio::play_land),
+            ("fall_far", |a, p| {
+                a.play_player_custom_sound(p, "sarge", "fall1.wav")
+            }),
+            ("fall_medium", |a, p| {
+                a.play_player_custom_sound(p, "sarge", "pain100_1.wav")
+            }),
+            ("footstep_normal", |a, p| {
+                a.play_footstep(p, FootstepSurface::Normal)
+            }),
+            ("remote_jump_3d", |a, p| {
+                a.play_player_custom_sound_at(p, 1, [48.0, 0.0, 0.0], "anarki", "jump1.wav")
+            }),
+        ];
+        for (label, play_fn) in checks {
+            audio.stop_all();
+            assert!(
+                play_fn(&mut audio, &paks),
+                "{label} must play cleanly from real pak0.pk3"
+            );
+            audio.update([0.0; 3], IDENTITY_AXIS, 0.05);
+            assert_nonzero_stereo(&audio, label);
+        }
     }
 }

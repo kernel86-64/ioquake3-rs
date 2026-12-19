@@ -12,7 +12,7 @@ use std::time::Duration;
 use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_draw::HudToggle;
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
-use ioq3_cgame::cg_runtime::{CgRuntimeConfig, PredictionMode, ScoreboardVisibility};
+use ioq3_cgame::cg_runtime::{CgRuntime, CgRuntimeConfig, PredictionMode, ScoreboardVisibility};
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
 use ioq3_cgame::cg_view::{
     CameraMode, CgViewState, DEFAULT_BOB_PITCH, DEFAULT_BOB_ROLL, DEFAULT_BOB_UP, DEFAULT_FOV,
@@ -27,10 +27,13 @@ use ioq3_game::bg_pmove::{
     pmove,
 };
 use ioq3_game::bg_public::{
-    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, GT_FFA, GT_SINGLE_PLAYER, MINS_Z,
-    PERS_TEAM, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION,
-    PMF_DUCKED, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN,
-    Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR,
+    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, EV_EVENT_BITS, EV_FALL_FAR,
+    EV_FALL_MEDIUM, EV_FALL_SHORT, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL, EV_FOOTWADE,
+    EV_JUMP, EV_JUMP_PAD, EV_SWIM, EV_TAUNT, EV_WATER_CLEAR, EV_WATER_LEAVE, EV_WATER_TOUCH,
+    EV_WATER_UNDER, GT_FFA, GT_SINGLE_PLAYER, MINS_Z, PERS_TEAM, PLAYER_WIDTH, PM_DEAD,
+    PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED,
+    PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR,
+    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR,
 };
 use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
@@ -62,7 +65,10 @@ use ioq3_renderer::{
 use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
 
-use crate::audio::{ClientAudio, MapSpeakerAudio, WeaponLoopActivity};
+use crate::audio::{
+    ClientAudio, DEFAULT_PLAYER_MODEL, FootstepSurface, MapSpeakerAudio, WATER_IN_SOUND_PATH,
+    WATER_OUT_SOUND_PATH, WATER_UNDER_SOUND_PATH, WeaponLoopActivity,
+};
 use crate::bots::{
     AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
 };
@@ -1343,6 +1349,7 @@ struct GameplaySession {
     scoreboard: ScoreboardState,
     regen_residual_ms: i32,
     last_powerup_check_ms: i32,
+    last_ps_event_seq: i32,
 }
 
 impl GameplaySession {
@@ -1406,9 +1413,6 @@ impl GameplaySession {
     }
 }
 
-/// Authentic Quake III Arena chat notification sound (`CG_ServerCommand` `"chat"` / `"tchat"`).
-const TALK_SOUND_PATH: &str = "sound/misc/talk.wav";
-
 /// Whether hosting a multiplayer map should open a live UDP listen server and
 /// attach our local client over loopback (`InteractiveLoopback`), or remain pure
 /// offline simulation (`OfflineOnly`, used for deterministic `--frames` CLI runs).
@@ -1418,7 +1422,6 @@ enum ListenServerMode {
     InteractiveLoopback,
     OfflineOnly,
 }
-
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     mp_target_display: Option<String>,
@@ -2525,6 +2528,7 @@ fn create_gameplay_session(
         scoreboard: ScoreboardState::new(),
         regen_residual_ms: 0,
         last_powerup_check_ms: now_i32,
+        last_ps_event_seq: 0,
     }
 }
 
@@ -2659,6 +2663,7 @@ fn respawn_player_at_pose(
     session.pm.ps.powerups.fill(0);
     session.regen_residual_ms = 0;
     session.last_powerup_check_ms = now_i32;
+    session.last_ps_event_seq = session.pm.ps.event_sequence;
     session.weapons = WeaponSystem::starter_loadout_for_gametype(gametype);
     session.selected_weapon = WeaponSlot::Machinegun.index();
     session.damage_flash_alpha = 0.0_f32;
@@ -5525,7 +5530,7 @@ fn apply_chat_host_command(
             } else {
                 let player_name = active_player_name(console);
                 console.print(&format!("{player_name}: ^2{trimmed}\n"));
-                let _ = audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+                let _ = audio.play_chat_sound(paks);
             }
             true
         }
@@ -5544,7 +5549,7 @@ fn apply_chat_host_command(
             } else {
                 let player_name = active_player_name(console);
                 console.print(&format!("({player_name}): ^5{trimmed}\n"));
-                let _ = audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+                let _ = audio.play_chat_sound(paks);
             }
             true
         }
@@ -5565,7 +5570,7 @@ fn apply_chat_host_command(
             } else {
                 let player_name = active_player_name(console);
                 console.print(&format!("[{player_name} -> {target}]: ^6{trimmed}\n"));
-                let _ = audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+                let _ = audio.play_chat_sound(paks);
             }
             true
         }
@@ -5970,8 +5975,7 @@ fn handle_mp_events(
                 let cleaned = strip_chat_escape_chars(text);
                 if !cleaned.is_empty() {
                     console.print(&format!("{cleaned}\n"));
-                    let _ =
-                        audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+                    let _ = audio.play_chat_sound(paks);
                 }
             }
             MpFrameEvent::Disconnected(reason) => {
@@ -7772,6 +7776,15 @@ pub(crate) fn run_window(
             if trig.jumppad_triggered.is_some() {
                 audio.play_jumppad(session.pm.ps.origin);
             }
+            let player_model = console.cvar_string("model");
+            let footsteps_mode = FootstepAudioMode::from_cvar_int(console.cvar_int("cg_footsteps"));
+            let _ = dispatch_offline_player_events(
+                &mut session,
+                &player_model,
+                footsteps_mode,
+                &paks,
+                &mut audio,
+            );
             if let Some(dest_yaw) = trig.teleported {
                 session.yaw = dest_yaw;
                 session.pitch = 0.0_f32;
@@ -8245,26 +8258,15 @@ pub(crate) fn run_window(
                         &mut predictor,
                         &mut renderer,
                     );
-                    for effect in &mp.cgame().last_effects {
-                        if let CgameEffect::PlaySound {
-                            path,
-                            origin,
-                            entity_num,
-                        } = effect
-                            && !path.is_empty()
-                        {
-                            let is_local = mp
-                                .cgame()
-                                .last_predicted_ps
-                                .as_ref()
-                                .is_some_and(|ps| ps.client_num == *entity_num);
-                            if is_local {
-                                audio.play_sound_path(&paks, path);
-                            } else {
-                                audio.play_sound_path_at(&paks, *origin, path);
-                            }
-                        }
-                    }
+                    let local_model = console.cvar_string("model");
+                    let cgame = mp.cgame();
+                    let _ = play_cgame_effects(
+                        &cgame.last_effects,
+                        cgame,
+                        &local_model,
+                        &paks,
+                        &mut audio,
+                    );
                     sync_mp_player_state_to_session(mp, &mut session);
                 }
                 // Never fall back to rendering offline q3dm1 while attached to an MP session.
@@ -8816,6 +8818,146 @@ fn build_mp_usercmd(input: &MovementInput<'_>, weapon: u8, extra_buttons: i32) -
     }
 }
 
+/// Whether footstep audio events (`EV_FOOTSTEP*` / `EV_SWIM`) are enabled (`cg_footsteps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FootstepAudioMode {
+    Enabled,
+    Disabled,
+}
+
+impl FootstepAudioMode {
+    const fn from_cvar_int(value: i32) -> Self {
+        if value != 0 {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+
+    const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+/// Dispatch newly emitted `session.pm.ps.events` (`EV_JUMP`, `EV_JUMP_PAD` vocal, `EV_FALL_*`,
+/// `EV_FOOTSTEP*`, `EV_WATER_*`, `EV_TAUNT`) into `ClientAudio` once per event sequence.
+///
+/// Mirrors `CG_CheckPlayerstateEvents` + `CG_EntityEvent` (`code/cgame/cg_event.c`):
+/// - `EV_JUMP_PAD` plays only the player jump vocal (`*jump1.wav`) because `sound/world/jumppad.wav`
+///   is already played by `trig.jumppad_triggered` (`audio.play_jumppad`).
+/// - Returns the number of events that triggered an audible sound.
+fn dispatch_offline_player_events(
+    session: &mut GameplaySession,
+    player_model: &str,
+    footsteps_mode: FootstepAudioMode,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+) -> usize {
+    let ps = &session.pm.ps;
+    if session.last_ps_event_seq > ps.event_sequence {
+        session.last_ps_event_seq = ps.event_sequence;
+    }
+    let min_seq = ps.event_sequence.saturating_sub(2);
+    let start_seq = session.last_ps_event_seq.max(min_seq);
+    let mut played = 0_usize;
+
+    for seq in start_seq..ps.event_sequence {
+        let slot = usize::try_from(seq & 1).unwrap_or(0);
+        let ev = ps.events[slot] & !EV_EVENT_BITS;
+        let did_play = match ev {
+            EV_JUMP | EV_JUMP_PAD => {
+                audio.play_player_custom_sound(paks, player_model, "jump1.wav")
+            }
+            EV_FALL_SHORT => audio.play_land(paks),
+            EV_FALL_MEDIUM => audio.play_player_custom_sound(paks, player_model, "pain100_1.wav"),
+            EV_FALL_FAR => audio.play_player_custom_sound(paks, player_model, "fall1.wav"),
+            EV_FOOTSTEP => {
+                footsteps_mode.is_enabled() && audio.play_footstep(paks, FootstepSurface::Normal)
+            }
+            EV_FOOTSTEP_METAL => {
+                footsteps_mode.is_enabled() && audio.play_footstep(paks, FootstepSurface::Metal)
+            }
+            EV_FOOTSPLASH | EV_FOOTWADE | EV_SWIM => {
+                footsteps_mode.is_enabled() && audio.play_footstep(paks, FootstepSurface::Splash)
+            }
+            EV_WATER_TOUCH => audio.play_water_sound(paks, WATER_IN_SOUND_PATH),
+            EV_WATER_LEAVE => audio.play_water_sound(paks, WATER_OUT_SOUND_PATH),
+            EV_WATER_UNDER => audio.play_water_sound(paks, WATER_UNDER_SOUND_PATH),
+            EV_WATER_CLEAR => audio.play_player_custom_sound(paks, player_model, "gasp.wav"),
+            EV_TAUNT => audio.play_player_custom_sound(paks, player_model, "taunt.wav"),
+            _ => false,
+        };
+        if did_play {
+            played += 1;
+        }
+    }
+
+    session.last_ps_event_seq = ps.event_sequence;
+    played
+}
+
+/// Play audio for all [`CgameEffect::PlaySound`] effects emitted by `cgame` on the current frame,
+/// resolving `*<sound>` custom player voice paths via `CS_PLAYERS` model info (falling back to
+/// `local_model_fallback` for the local client and `"sarge"` otherwise).
+fn play_cgame_effects(
+    effects: &[CgameEffect],
+    cgame: &CgRuntime,
+    local_model_fallback: &str,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+) -> usize {
+    let local_client_num = cgame.last_predicted_ps.as_ref().map(|ps| ps.client_num);
+    let mut played = 0_usize;
+
+    for effect in effects {
+        let CgameEffect::PlaySound {
+            path,
+            origin,
+            entity_num,
+        } = effect
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+
+        let is_local = local_client_num == Some(*entity_num);
+        let did_play = if path.starts_with('*') {
+            let model_from_cs = usize::try_from(*entity_num)
+                .ok()
+                .and_then(|idx| cgame.client_info(idx))
+                .map(|info| info.model.as_str())
+                .filter(|m| !m.is_empty());
+            let model = model_from_cs.unwrap_or(if is_local && !local_model_fallback.is_empty() {
+                local_model_fallback
+            } else {
+                DEFAULT_PLAYER_MODEL
+            });
+            if is_local {
+                audio.play_player_custom_sound(paks, model, path)
+            } else {
+                audio.play_player_custom_sound_at(paks, *entity_num, *origin, model, path)
+            }
+        } else if is_local {
+            audio.play_local_sound(paks, path, SoundChannelKind::Auto)
+        } else {
+            let sfx = audio.register_sound(paks, path);
+            if audio.is_default_sound(sfx) {
+                false
+            } else {
+                audio.play_at(*origin, sfx);
+                true
+            }
+        };
+        if did_play {
+            played += 1;
+        }
+    }
+
+    played
+}
+
 /// Sync the server-authoritative multiplayer [`PlayerState`] into `session` so window HUD
 /// telemetry, 3D audio listener origin, and weapon-selection helpers stay aligned with the server.
 fn sync_mp_player_state_to_session(mp: &MpWorldClient, session: &mut GameplaySession) {
@@ -8823,6 +8965,7 @@ fn sync_mp_player_state_to_session(mp: &MpWorldClient, session: &mut GameplaySes
         return;
     };
     session.pm.ps = ps;
+    session.last_ps_event_seq = ps.event_sequence;
     session.player = [ps.origin[0], ps.origin[1], ps.origin[2] - 24.0_f32];
     session.eye_height = 24.0_f32 + int_to_f32(ps.viewheight);
     let owned_mask = ps.stats[STAT_WEAPONS];
@@ -9953,6 +10096,7 @@ mod tests {
             center_print_until_ms: 0,
             regen_residual_ms: 0,
             last_powerup_check_ms: now_i32,
+            last_ps_event_seq: 0,
         }
     }
 
@@ -12103,11 +12247,12 @@ mod tests {
         let basedir =
             std::env::temp_dir().join(format!("ioq3_chat_test_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&basedir);
-        std::fs::create_dir_all(basedir.join("sound").join("misc")).expect("create sound/misc dir");
+        std::fs::create_dir_all(basedir.join("sound").join("player"))
+            .expect("create sound/player dir");
         std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
         let talk_wav = build_test_stereo_wav(&[[9_000, 9_000]; 256], 22_050);
         std::fs::write(
-            basedir.join("sound").join("misc").join("talk.wav"),
+            basedir.join("sound").join("player").join("talk.wav"),
             talk_wav,
         )
         .expect("write talk.wav");
@@ -12146,8 +12291,9 @@ mod tests {
 
         assert!(
             audio.sound().active_channel_count() >= 1,
-            "offline say must trigger sound/misc/talk.wav"
+            "offline say must trigger sound/player/talk.wav"
         );
+        assert_audio_mixes_nonzero(&mut audio, "offline say talk.wav");
 
         let notify: Vec<String> = console
             .notify_lines(1_100, 8)
@@ -12251,7 +12397,7 @@ mod tests {
         );
 
         // Incoming server `chat "Sarge\x19: ^2gg"` renders `Sarge: ^2gg` in console + notify
-        // with all 0x19 chat escape bytes stripped cleanly and plays sound/misc/talk.wav.
+        // with all 0x19 chat escape bytes stripped cleanly and plays sound/player/talk.wav.
         let mut gameplay = make_test_session(1_500);
         let parsed = ioq3_cgame::cg_snapshot::parse_server_command("chat \"Sarge\x19: ^2gg\"");
         let parsed_text = match parsed {
@@ -12277,8 +12423,9 @@ mod tests {
         assert!(!disconnected);
         assert!(
             audio.sound().active_channel_count() >= 1,
-            "incoming server chat must play sound/misc/talk.wav"
+            "incoming server chat must play sound/player/talk.wav"
         );
+        assert_audio_mixes_nonzero(&mut audio, "incoming server chat talk.wav");
 
         let notify: Vec<String> = console
             .notify_lines(1_600, 8)
@@ -12939,5 +13086,298 @@ mod tests {
                 "{map_name} offline camera must smooth BSP stair steps (< 3.5 u/frame instead of {max_raw_step_jump:.1} u snap; got {max_cam_jump:.3})"
             );
         }
+    }
+
+    fn assert_audio_mixes_nonzero(audio: &mut ClientAudio, label: &str) {
+        audio.update(
+            [0.0; 3],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            0.05,
+        );
+        assert!(
+            audio.last_mixed_pcm().iter().any(|&s| s != 0),
+            "{label} must mix non-zero PCM output"
+        );
+    }
+
+    fn make_movement_sound_test_pakset(tag: &str) -> (PathBuf, PakSet) {
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let basedir = std::env::temp_dir().join(format!(
+            "ioq3_movement_sound_test_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&basedir);
+        std::fs::create_dir_all(basedir.join("sound").join("player").join("sarge"))
+            .expect("create sarge sound dir");
+        std::fs::create_dir_all(basedir.join("sound").join("player").join("footsteps"))
+            .expect("create footsteps sound dir");
+        std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+
+        let wav = build_test_stereo_wav(&[[10_000, 10_000]; 512], 22_050);
+        for rel in [
+            "sound/player/sarge/jump1.wav",
+            "sound/player/sarge/fall1.wav",
+            "sound/player/sarge/pain100_1.wav",
+            "sound/player/land1.wav",
+            "sound/player/footsteps/step1.wav",
+            "sound/player/footsteps/step2.wav",
+            "sound/player/footsteps/step3.wav",
+            "sound/player/footsteps/step4.wav",
+        ] {
+            std::fs::write(basedir.join(rel), &wav).expect("write synthetic wav");
+        }
+        let paks = PakSet::open(&basedir).expect("open synthetic pakset");
+        (basedir, paks)
+    }
+
+    #[test]
+    fn offline_pmove_jump_emits_ev_jump_and_plays_jump1_once_per_jump() {
+        let (basedir, paks) = make_movement_sound_test_pakset("jump");
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+        let mut session = make_test_session(1_000);
+        session.pm.ps.origin = [0.0, 0.0, 24.0];
+        session.pm.ps.velocity = [0.0; 3];
+
+        // Settle on flat floor so ground_entity_num != ENTITYNUM_NONE.
+        let mut time_ms = 1_016;
+        session.pm.cmd = UserCmd {
+            server_time: time_ms,
+            ..UserCmd::default()
+        };
+        pmove(&mut session.pm, &mut FlatFloorPmoveHost);
+        let _ = dispatch_offline_player_events(
+            &mut session,
+            "sarge",
+            FootstepAudioMode::Enabled,
+            &paks,
+            &mut audio,
+        );
+        audio.stop_all();
+
+        // Press jump -> pmove emits EV_JUMP and dispatch plays jump1.wav ONCE.
+        time_ms += 16;
+        session.pm.cmd = UserCmd {
+            server_time: time_ms,
+            up_move: 127,
+            ..UserCmd::default()
+        };
+        let seq_before_jump = session.pm.ps.event_sequence;
+        pmove(&mut session.pm, &mut FlatFloorPmoveHost);
+        assert!(
+            session.pm.ps.event_sequence > seq_before_jump,
+            "pressing jump on ground must advance ps.event_sequence"
+        );
+        let jumped_slot = usize::try_from((session.pm.ps.event_sequence - 1) & 1).unwrap_or(0);
+        assert_eq!(
+            session.pm.ps.events[jumped_slot] & !EV_EVENT_BITS,
+            EV_JUMP,
+            "pmove jump must emit EV_JUMP"
+        );
+
+        let played_on_jump = dispatch_offline_player_events(
+            &mut session,
+            "sarge",
+            FootstepAudioMode::Enabled,
+            &paks,
+            &mut audio,
+        );
+        assert_eq!(
+            played_on_jump, 1,
+            "jump must trigger sound/player/sarge/jump1.wav once"
+        );
+        assert_audio_mixes_nonzero(&mut audio, "jump1.wav");
+
+        // Stay airborne for 10 frames with jump still held -> must NEVER replay EV_JUMP.
+        for frame in 0..10 {
+            time_ms += 16;
+            session.pm.cmd = UserCmd {
+                server_time: time_ms,
+                up_move: 127,
+                ..UserCmd::default()
+            };
+            pmove(&mut session.pm, &mut FlatFloorPmoveHost);
+            let played_air = dispatch_offline_player_events(
+                &mut session,
+                "sarge",
+                FootstepAudioMode::Enabled,
+                &paks,
+                &mut audio,
+            );
+            assert_eq!(
+                played_air, 0,
+                "airborne frame {frame} must not repeat jump sound"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn offline_fall_and_footstep_events_trigger_expected_sounds() {
+        let (basedir, paks) = make_movement_sound_test_pakset("fall_step");
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+        let mut session = make_test_session(1_000);
+
+        for ev in [EV_FALL_SHORT, EV_FALL_MEDIUM, EV_FALL_FAR] {
+            audio.stop_all();
+            let slot = usize::try_from(session.pm.ps.event_sequence & 1).unwrap_or(0);
+            session.pm.ps.events[slot] = ev;
+            session.pm.ps.event_sequence += 1;
+            assert_eq!(
+                dispatch_offline_player_events(
+                    &mut session,
+                    "sarge",
+                    FootstepAudioMode::Enabled,
+                    &paks,
+                    &mut audio,
+                ),
+                1,
+                "fall event {ev} must trigger one sound"
+            );
+            assert_audio_mixes_nonzero(&mut audio, &format!("fall event {ev}"));
+        }
+
+        // Footsteps disabled when cg_footsteps = 0, enabled when cg_footsteps = 1.
+        let slot0 = usize::try_from(session.pm.ps.event_sequence & 1).unwrap_or(0);
+        session.pm.ps.events[slot0] = EV_FOOTSTEP;
+        session.pm.ps.event_sequence += 1;
+        assert_eq!(
+            dispatch_offline_player_events(
+                &mut session,
+                "sarge",
+                FootstepAudioMode::Disabled,
+                &paks,
+                &mut audio,
+            ),
+            0,
+            "cg_footsteps = 0 must suppress footstep playback"
+        );
+        let slot1 = usize::try_from(session.pm.ps.event_sequence & 1).unwrap_or(0);
+        session.pm.ps.events[slot1] = EV_FOOTSTEP;
+        session.pm.ps.event_sequence += 1;
+        assert_eq!(
+            dispatch_offline_player_events(
+                &mut session,
+                "sarge",
+                FootstepAudioMode::Enabled,
+                &paks,
+                &mut audio,
+            ),
+            1,
+            "cg_footsteps = 1 must play footstep sound"
+        );
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn real_pak0_chat_and_multiplayer_cgame_effects_mix_audible_pcm() {
+        use ioq3_cgame::cg_public::{CgameGameState, CgameSnapshot};
+        use ioq3_cgame::cg_snapshot::CS_PLAYERS;
+        use ioq3_cgame::cg_view::PmovePredictor;
+        use ioq3_cgame::cg_weapons::EV_JUMP as CG_EV_JUMP;
+
+        struct NoOpTestPredictor;
+        impl PmovePredictor for NoOpTestPredictor {
+            fn step(&mut self, _ps: &mut PlayerState, _cmd: &UserCmd, _clip: Option<&ClipMap>) {}
+        }
+
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            eprintln!("skipping real_pak0_chat_and_multiplayer_cgame_effects_mix_audible_pcm");
+            return;
+        }
+        let paks = PakSet::open(basedir).expect("open real baseq3 pak set");
+        let mut audio = ClientAudio::open_headless(Some(&paks));
+
+        // 1. Offline `say` plays real sound/player/talk.wav and mixes non-zero PCM.
+        let mut console = ConsoleState::new();
+        console.update(1_000, 0.0);
+        console.set_cvar_external("name", "Sarge");
+        let mut sub = ClientSubsystems::new();
+        assert!(apply_chat_host_command(
+            &HostCommand::Say("real pak0 chat".to_owned()),
+            ClientConnState::Active,
+            &paks,
+            &mut sub,
+            &mut console,
+            &mut audio,
+        ));
+        assert_audio_mixes_nonzero(&mut audio, "real pak0 offline say talk.wav");
+
+        // 2. Incoming MP MpFrameEvent::Chat plays real sound/player/talk.wav.
+        audio.stop_all();
+        let server_sock =
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback test socket");
+        let server_addr = server_sock.local_addr().expect("query local addr");
+        let udp_session =
+            UdpClientSession::connect(&server_addr.to_string(), ClientUserInfo::default(), 1_000)
+                .expect("connect test UDP session");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        let mp = MpWorldClient::new(udp_session, MpWorldConfig::default(), &mut renderer);
+        let mut gameplay = make_test_session(1_500);
+        assert!(!handle_mp_events(
+            &mp,
+            &[MpFrameEvent::Chat("Visor: ^2glhf".to_owned())],
+            &mut gameplay,
+            &paks,
+            &mut audio,
+            &mut console,
+            1_500,
+        ));
+        assert_audio_mixes_nonzero(&mut audio, "real pak0 MP chat talk.wav");
+
+        // 3. Multiplayer CgameEffect::PlaySound resolves *jump1.wav via CS_PLAYERS model info.
+        audio.stop_all();
+        let mut cgame = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        let mut gs = CgameGameState::new();
+        assert!(gs.set_configstring(CS_PLAYERS, r"n\Local\t\0\model\visor/blue"));
+        assert!(gs.set_configstring(CS_PLAYERS + 1, r"n\Remote\t\0\model\anarki"));
+        cgame.ingest_gamestate(&gs);
+
+        let ps_init = PlayerState {
+            client_num: 0,
+            origin: [0.0, 0.0, 24.0],
+            ..PlayerState::default()
+        };
+        cgame.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_000,
+            ps: ps_init,
+            ..CgameSnapshot::default()
+        });
+        let mut pred = NoOpTestPredictor;
+        let _ = cgame.draw_active_frame(1_000, &[], None, &mut pred, &mut renderer);
+
+        let mut ps_jump = ps_init;
+        ps_jump.events[0] = CG_EV_JUMP;
+        ps_jump.event_sequence = 1;
+        cgame.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_050,
+            ps: ps_jump,
+            ..CgameSnapshot::default()
+        });
+        let _ = cgame.draw_active_frame(1_050, &[], None, &mut pred, &mut renderer);
+
+        assert_eq!(
+            play_cgame_effects(&cgame.last_effects, &cgame, "sarge", &paks, &mut audio),
+            1,
+            "local multiplayer EV_JUMP must resolve *jump1.wav and play audibly"
+        );
+        assert_audio_mixes_nonzero(&mut audio, "local multiplayer *jump1.wav");
+
+        audio.stop_all();
+        let remote_effects = [CgameEffect::PlaySound {
+            path: "*jump1.wav",
+            origin: [48.0, 0.0, 24.0],
+            entity_num: 1,
+        }];
+        assert_eq!(
+            play_cgame_effects(&remote_effects, &cgame, "sarge", &paks, &mut audio),
+            1,
+            "remote multiplayer *jump1.wav must resolve anarki/jump1.wav and play audibly"
+        );
+        assert_audio_mixes_nonzero(&mut audio, "remote multiplayer *jump1.wav");
     }
 }

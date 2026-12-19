@@ -1176,3 +1176,167 @@ fn remote_player_interpolates_smoothly_across_intermediate_timestamps() {
         "remote player X must advance strictly monotonically between snapshots: {sampled_x:?}"
     );
 }
+
+#[test]
+fn multiplayer_local_and_remote_jump_events_emit_play_sound_once_and_parse_model() {
+    use ioq3_cgame::cg_weapons::EV_JUMP;
+
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+    let mut gs = build_synthetic_gamestate();
+    assert!(gs.set_configstring(
+        CS_PLAYERS,
+        r"n\VisorPlayer\t\0\model\visor/blue\hmodel\visor/blue",
+    ));
+    assert!(gs.set_configstring(
+        CS_PLAYERS + 1,
+        r"n\AnarkiBot\t\0\model\anarki\hmodel\anarki",
+    ));
+    runtime.ingest_gamestate(&gs);
+
+    assert_eq!(
+        runtime.client_info(0).map(|ci| ci.model.as_str()),
+        Some("visor/blue"),
+        "CS_PLAYERS + 0 must parse model key"
+    );
+    assert_eq!(
+        runtime.client_info(1).map(|ci| ci.model.as_str()),
+        Some("anarki"),
+        "CS_PLAYERS + 1 must parse model key"
+    );
+
+    // Frame 1: establish initial snapshot with no events yet.
+    let ps1 = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0);
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps: ps1,
+        entities: vec![make_interpolated_player_entity(1, [128.0, 0.0, 24.0])],
+        ..CgameSnapshot::default()
+    });
+    let mut predictor = NoOpPredictor;
+    let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+    assert!(
+        runtime.last_effects.is_empty(),
+        "initial quiet frame should emit no sound effects"
+    );
+
+    // Frame 2: local player jumps (ps.events) and remote player 1 jumps (es.event).
+    let mut ps2 = make_player_state(0, 1050, [0.0, 0.0, 40.0], 100, 0);
+    ps2.events[0] = EV_JUMP;
+    ps2.event_sequence = 1;
+    let mut remote_jump = make_interpolated_player_entity(1, [128.0, 0.0, 40.0]);
+    remote_jump.event = EV_JUMP;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1050,
+        ps: ps2,
+        entities: vec![remote_jump],
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1050, &[], None, &mut predictor, &mut renderer);
+
+    let count_jumps = |effects: &[CgameEffect], ent: i32| {
+        effects
+            .iter()
+            .filter(|eff| {
+                matches!(
+                    eff,
+                    CgameEffect::PlaySound {
+                        path: "*jump1.wav",
+                        entity_num,
+                        ..
+                    } if *entity_num == ent
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        count_jumps(&runtime.last_effects, 0),
+        1,
+        "local EV_JUMP must emit *jump1.wav once"
+    );
+    assert_eq!(
+        count_jumps(&runtime.last_effects, 1),
+        1,
+        "remote EV_JUMP must emit *jump1.wav once"
+    );
+
+    // Frame 3: same event_sequence while airborne -> EV_JUMP must NOT repeat!
+    let _ = runtime.draw_active_frame(1070, &[], None, &mut predictor, &mut renderer);
+    assert_eq!(
+        count_jumps(&runtime.last_effects, 0),
+        0,
+        "airborne frame with unchanged event_sequence must not replay local *jump1.wav"
+    );
+}
+
+#[test]
+fn multiplayer_local_and_remote_fall_and_footstep_events_emit_play_sound() {
+    use ioq3_cgame::cg_weapons::{EV_FALL_FAR, EV_FALL_SHORT, EV_FOOTSTEP};
+
+    let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+    let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+    runtime.ingest_gamestate(&build_synthetic_gamestate());
+
+    let ps1 = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 0);
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1000,
+        ps: ps1,
+        entities: vec![make_interpolated_player_entity(1, [128.0, 0.0, 24.0])],
+        ..CgameSnapshot::default()
+    });
+    let mut predictor = NoOpPredictor;
+    let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+    // Local player lands (EV_FALL_SHORT) and steps (EV_FOOTSTEP), remote player falls far.
+    let mut ps2 = make_player_state(0, 1100, [16.0, 0.0, 24.0], 100, 0);
+    ps2.events[0] = EV_FALL_SHORT;
+    ps2.events[1] = EV_FOOTSTEP;
+    ps2.event_sequence = 2;
+    let mut remote_fall = make_interpolated_player_entity(1, [128.0, 0.0, 24.0]);
+    remote_fall.event = EV_FALL_FAR;
+    runtime.ingest_parsed_snapshot(CgameSnapshot {
+        server_time: 1100,
+        ps: ps2,
+        entities: vec![remote_fall],
+        ..CgameSnapshot::default()
+    });
+    let _ = runtime.draw_active_frame(1100, &[], None, &mut predictor, &mut renderer);
+
+    assert!(
+        runtime.last_effects.iter().any(|eff| matches!(
+            eff,
+            CgameEffect::PlaySound {
+                path: "sound/player/land1.wav",
+                entity_num: 0,
+                ..
+            }
+        )),
+        "local EV_FALL_SHORT must emit sound/player/land1.wav, got {:?}",
+        runtime.last_effects
+    );
+    assert!(
+        runtime.last_effects.iter().any(|eff| matches!(
+            eff,
+            CgameEffect::PlaySound {
+                path,
+                entity_num: 0,
+                ..
+            } if path.starts_with("sound/player/footsteps/step")
+        )),
+        "local EV_FOOTSTEP must emit sound/player/footsteps/step*.wav, got {:?}",
+        runtime.last_effects
+    );
+    assert!(
+        runtime.last_effects.iter().any(|eff| matches!(
+            eff,
+            CgameEffect::PlaySound {
+                path: "*fall1.wav",
+                entity_num: 1,
+                ..
+            }
+        )),
+        "remote EV_FALL_FAR must emit *fall1.wav, got {:?}",
+        runtime.last_effects
+    );
+}
