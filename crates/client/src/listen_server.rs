@@ -81,7 +81,7 @@ impl Default for ListenServerConfig {
             pure_mode: PureMode::Disabled,
             password: None,
             fs_game: String::new(),
-            host_player_name: Some("UnnamedPlayer".to_owned()),
+            host_player_name: None,
             rcon_password: None,
         }
     }
@@ -134,18 +134,6 @@ impl ListenServerConfig {
         let rcon_password = normalize_optional_secret(&console.cvar_string("rconPassword"));
         let fs_game = console.cvar_string("fs_game").trim().to_owned();
 
-        let host_player_name = if console.cvar_int("dedicated") == 0 {
-            let raw_name = console.cvar_string("name");
-            let trimmed = raw_name.trim();
-            Some(if trimmed.is_empty() {
-                "UnnamedPlayer".to_owned()
-            } else {
-                trimmed.to_owned()
-            })
-        } else {
-            None
-        };
-
         Self {
             bind_ip,
             base_port,
@@ -164,7 +152,9 @@ impl ListenServerConfig {
             pure_mode: PureMode::Disabled,
             password,
             fs_game,
-            host_player_name,
+            // Local host joins as real client slot 0 over loopback UDP (`MpWorldClient`),
+            // never via a fake shadow `StatusPlayer` entry.
+            host_player_name: None,
             rcon_password,
         }
     }
@@ -289,6 +279,18 @@ impl ListenServer {
     /// queries and joining players see the bot in the match.
     pub(crate) fn add_bot(&mut self, name: &str) -> Option<usize> {
         self.runner.server_mut().add_bot(name)
+    }
+
+    /// Spawn a bot with explicit model and skill onto the listen server.
+    pub(crate) fn add_bot_with_spec(
+        &mut self,
+        name: &str,
+        model: &str,
+        skill: f32,
+    ) -> Option<usize> {
+        self.runner
+            .server_mut()
+            .add_bot_with_model_and_skill(name, model, skill)
     }
 
     /// Execute an operator command (e.g. `kick`, `map_restart 0`) on the listen server.
@@ -646,10 +648,30 @@ mod tests {
 
         let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
         cfg.base_port = 0; // ephemeral port for deterministic parallel test runs
+        assert!(
+            cfg.host_player_name.is_none(),
+            "from_console must not register a fake local_host shadow entry"
+        );
         let mut server =
             ListenServer::start("q3dm17", &bsp, &cfg).expect("start listen server on q3dm17");
-        server.sync_from_client(&console, 7);
+        server.sync_from_client(&console, 0);
         let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        // Connect the local host player over loopback UDP as real client slot 0.
+        let mut sim_ms = 100_i32;
+        let host_info = ClientUserInfo {
+            name: "RangerHost".to_owned(),
+            model: "sarge".to_owned(),
+            rate: 25_000,
+            snaps: 20,
+            handicap: 100,
+        };
+        let mut host_client =
+            UdpClientSession::connect_addr(target, host_info, BindScope::LoopbackOnly, sim_ms)
+                .expect("connect local host client");
+        let (got_gs, got_snap) =
+            drive_udp_client_to_active(&mut server, &mut host_client, "q3dm17", &mut sim_ms);
+        assert!(got_gs && got_snap, "local host client must enter Active");
 
         // 1. Vanilla Q3A `CL_LocalServers_f` sends `\xff\xff\xff\xffgetinfo xxx`.
         let info_pkt =
@@ -673,7 +695,11 @@ mod tests {
         );
         assert_eq!(kv(b"hostname"), "Vanilla Discovery Test");
         assert_eq!(kv(b"mapname"), "q3dm17");
-        assert_eq!(kv(b"clients"), "1", "local host player counts as 1 client");
+        assert_eq!(
+            kv(b"clients"),
+            "1",
+            "real local host slot 0 counts as 1 client"
+        );
         assert_eq!(kv(b"g_humanplayers"), "1");
         assert_eq!(kv(b"sv_maxclients"), "12");
         assert_eq!(kv(b"gametype"), "3");
@@ -688,7 +714,7 @@ mod tests {
         assert_eq!(parsed_entry.max_clients, 12);
         assert_eq!(parsed_entry.gametype, 3);
 
-        // 2. Vanilla Q3A `getstatus <challenge>` query.
+        // 2. Vanilla Q3A `getstatus <challenge>` query lists the real slot-0 host.
         let status_pkt = query_oob_sync(&mut server, target, "getstatus lan_st_9")
             .expect("must answer getstatus");
         let parsed_status =
@@ -698,8 +724,7 @@ mod tests {
         assert_eq!(parsed_status.server.hostname, "Vanilla Discovery Test");
         assert_eq!(parsed_status.server.mapname, "q3dm17");
         assert_eq!(parsed_status.players.len(), 1);
-        assert_eq!(parsed_status.players[0].score, 7);
-        assert_eq!(parsed_status.players[0].ping, 0);
+        assert_eq!(parsed_status.players[0].score, 0);
         assert_eq!(parsed_status.players[0].name, "RangerHost");
 
         // 3. Adding a bot increases client count while keeping human_players at 1.
@@ -719,6 +744,7 @@ mod tests {
             info_value_for_key(info_str2.as_bytes(), b"g_humanplayers").expect("humanplayers"),
             b"1"
         );
+        host_client.disconnect();
     }
 
     fn drive_udp_client_to_active(
@@ -850,6 +876,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ServerBrowserNet discovery plus raw vanilla 1.32c wire handshake test"
+    )]
     fn server_browser_localservers_discovers_listen_server_and_vanilla_132c_raw_handshake_succeeds()
     {
         use ioq3_q3ui::server_browser::ServerBrowserState;
@@ -870,12 +900,27 @@ mod tests {
         let server_addr =
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
 
+        // Connect real local host client into slot 0 over loopback UDP.
+        let mut sim_ms = 200_i32;
+        let host_info = ClientUserInfo {
+            name: "ArenaHost".to_owned(),
+            model: "sarge".to_owned(),
+            rate: 25_000,
+            snaps: 20,
+            handicap: 100,
+        };
+        let mut host_client =
+            UdpClientSession::connect_addr(server_addr, host_info, BindScope::LoopbackOnly, sim_ms)
+                .expect("connect local host client");
+        let (got_gs, got_snap) =
+            drive_udp_client_to_active(&mut server, &mut host_client, "q3dm17", &mut sim_ms);
+        assert!(got_gs && got_snap, "local host must be active in slot 0");
+
         // 1. Discover through our real `ServerBrowserNet` (`CL_LocalServers_f`).
         let mut browser_net = ServerBrowserNet::new();
         let mut browser_state = ServerBrowserState::new();
         browser_net.start_local_servers_on_targets(&mut browser_state, &[server_addr]);
 
-        let mut sim_ms = 200_i32;
         for _ in 0..20 {
             sim_ms = sim_ms.saturating_add(20);
             let _ = server.poll_and_step(sim_ms, 20).expect("step server");
@@ -961,6 +1006,511 @@ mod tests {
             got_netchan_gamestate,
             "vanilla 1.32c client must receive NetChan SVC_GAMESTATE packet"
         );
+        host_client.disconnect();
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive end-to-end two-client listen-server parity test covering spawn physics, CS_PLAYERS, mutual 3D visibility, TAB scores, chat, and combat"
+    )]
+    fn two_clients_host_mpworld_and_vanilla_q3a_protocol68_see_each_other_move_score_and_frag() {
+        use ioq3_cgame::cg_snapshot::{
+            CS_PLAYERS, ET_PLAYER, ServerCmdEvent, TR_INTERPOLATE, parse_server_command,
+        };
+        use ioq3_cgame::cl_parse::ClientMessageParser;
+        use ioq3_game::bg_pmove::BUTTON_ATTACK;
+        use ioq3_game::bg_public::PMF_TIME_KNOCKBACK;
+        use ioq3_renderer::Q3Renderer;
+        use ioq3_renderer::gl_state::MockGl;
+
+        use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
+
+        let bsp = test_arena_bsp();
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("sv_hostname", "Wave5 Parity Host");
+        console.set_cvar_external("sv_maxclients", "8");
+        console.set_cvar_external("g_gametype", "0");
+
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0;
+        let mut server =
+            ListenServer::start("q3dm17", &bsp, &cfg).expect("start listen server for two clients");
+        let server_addr =
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+
+        let mut sim_ms = 500_i32;
+
+        // Client A: Local Rust host using real `MpWorldClient` over loopback UDP.
+        let host_session = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo {
+                name: "RustHost".to_owned(),
+                model: "sarge".to_owned(),
+                rate: 25_000,
+                snaps: 20,
+                handicap: 100,
+            },
+            BindScope::LoopbackOnly,
+            sim_ms,
+        )
+        .expect("connect Client A (RustHost)");
+        let mut renderer_a = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut client_a =
+            MpWorldClient::new(host_session, MpWorldConfig::default(), &mut renderer_a);
+
+        // Client B: Simulated vanilla Q3A 1.32c Protocol 68 client (`UdpClientSession` + `ClientMessageParser`).
+        let mut client_b = UdpClientSession::connect_addr(
+            server_addr,
+            ClientUserInfo {
+                name: "VanillaQ3".to_owned(),
+                model: "visor".to_owned(),
+                rate: 25_000,
+                snaps: 20,
+                handicap: 100,
+            },
+            BindScope::LoopbackOnly,
+            sim_ms,
+        )
+        .expect("connect Client B (VanillaQ3)");
+        let mut parser_b = ClientMessageParser::new();
+        let mut b_configstrings: Vec<String> = vec![String::new(); 1024];
+        let mut b_server_cmds: Vec<String> = Vec::new();
+        let mut b_first_snap_time: Option<i32> = None;
+        let mut b_latest_snap = None;
+
+        // Drive BOTH clients through full handshake + first active snapshot (within < 500ms!).
+        let mut a_chat_seen = Vec::new();
+        let clip_map = ioq3_qcommon::cm_load::ClipMap::load(&bsp).expect("load test ClipMap");
+        let step_both = |server: &mut ListenServer,
+                         client_a: &mut MpWorldClient,
+                         renderer_a: &mut Q3Renderer<MockGl>,
+                         client_b: &mut UdpClientSession,
+                         parser_b: &mut ClientMessageParser,
+                         b_cs: &mut [String],
+                         b_cmds: &mut Vec<String>,
+                         b_first: &mut Option<i32>,
+                         b_snap: &mut Option<ioq3_cgame::cl_parse::ParsedSnapshot>,
+                         a_chats: &mut Vec<String>,
+                         cmd_a: Option<UserCmd>,
+                         cmd_b: Option<UserCmd>,
+                         b_reliable: &[(i32, &str)],
+                         sim_ms: &mut i32| {
+            *sim_ms = sim_ms.saturating_add(50);
+            let _ = server
+                .poll_and_step(*sim_ms, 50)
+                .expect("step listen server");
+
+            let poll_a = client_a.poll_incoming(*sim_ms);
+            for ev in poll_a.events {
+                if let MpFrameEvent::Chat(text) = ev {
+                    a_chats.push(text);
+                }
+            }
+            if client_a.is_ready_to_render_world() {
+                let mut noop =
+                    |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                     cmd: &UserCmd,
+                     _cm: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                        ps.command_time = cmd.server_time;
+                    };
+                let _ = client_a.render_world_predicted(*sim_ms, &clip_map, &mut noop, renderer_a);
+            }
+            if client_a.state() == NetSessionState::Active {
+                let mut ca = cmd_a.unwrap_or_default();
+                ca.server_time = *sim_ms;
+                let _ = client_a.push_local_usercmd(ca, *sim_ms);
+            }
+            client_a.flush_outgoing_packet(*sim_ms);
+
+            for ev in client_b.poll(*sim_ms) {
+                match ev {
+                    NetServerEvent::GamestateReceived {
+                        server_message_sequence,
+                        raw_payload,
+                    }
+                    | NetServerEvent::SnapshotPacket {
+                        server_message_sequence,
+                        raw_payload,
+                    } => {
+                        if let Ok(outcome) =
+                            parser_b.parse_server_message(&raw_payload, server_message_sequence)
+                        {
+                            if outcome.received_gamestate {
+                                for (idx, slot) in b_cs.iter_mut().enumerate() {
+                                    if let Some(val) = parser_b.game_state.configstring(idx)
+                                        && !val.is_empty()
+                                    {
+                                        val.clone_into(slot);
+                                    }
+                                }
+                            }
+                            for (_seq, text) in outcome.server_commands {
+                                if let ServerCmdEvent::ConfigString { index, value } =
+                                    parse_server_command(&text)
+                                    && let Some(slot) = b_cs.get_mut(index)
+                                {
+                                    *slot = value;
+                                }
+                                b_cmds.push(text);
+                            }
+                            if let Some(snap) = outcome.snapshot {
+                                if b_first.is_none() {
+                                    *b_first = Some(snap.server_time);
+                                }
+                                *b_snap = Some(snap);
+                            }
+                        }
+                    }
+                    NetServerEvent::Disconnected(reason) => {
+                        panic!("Client B disconnected unexpectedly: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            if client_b.state() == NetSessionState::Active {
+                let mut cb = cmd_b.unwrap_or_default();
+                cb.server_time = b_snap
+                    .as_ref()
+                    .map_or(*sim_ms, |s| s.server_time.saturating_add(50));
+                let _ = client_b.send_usercmds(
+                    client_b.server_id(),
+                    client_b.incoming_sequence(),
+                    client_b.server_command_sequence(),
+                    &[cb],
+                    b_reliable,
+                );
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+
+        for _ in 0..25 {
+            step_both(
+                &mut server,
+                &mut client_a,
+                &mut renderer_a,
+                &mut client_b,
+                &mut parser_b,
+                &mut b_configstrings,
+                &mut b_server_cmds,
+                &mut b_first_snap_time,
+                &mut b_latest_snap,
+                &mut a_chat_seen,
+                None,
+                None,
+                &[],
+                &mut sim_ms,
+            );
+            if client_a.is_ready_to_render_world() && b_latest_snap.is_some() {
+                break;
+            }
+        }
+
+        assert!(
+            client_a.is_ready_to_render_world(),
+            "Client A (local host MpWorldClient) must reach active snapshot"
+        );
+        assert_eq!(client_b.protocol_mode(), ProtocolMode::Legacy68);
+        let first_snap_b = b_latest_snap
+            .clone()
+            .expect("Client B (vanilla Q3A Protocol 68) must receive first snapshot immediately");
+
+        // 1. Verify first-snapshot physics parity (NO 5-second floor sliding!).
+        assert!(
+            (first_snap_b.server_time - first_snap_b.ps.command_time).abs() <= 200,
+            "first snapshot ps.command_time ({}) must match snap.server_time ({})",
+            first_snap_b.ps.command_time,
+            first_snap_b.server_time
+        );
+        assert_eq!(first_snap_b.ps.gravity, 800, "gravity must be 800");
+        assert_eq!(first_snap_b.ps.speed, 320, "speed must be 320");
+        assert_eq!(
+            first_snap_b.ps.pm_flags & PMF_TIME_KNOCKBACK,
+            0,
+            "PMF_TIME_KNOCKBACK must NEVER be stuck on spawn (causes zero ground friction!)"
+        );
+        assert_eq!(first_snap_b.ps.pm_time, 0, "pm_time must be 0 on spawn");
+
+        // 2. Verify BOTH clients have CS_PLAYERS + 0 and CS_PLAYERS + 1 populated!
+        let a_cs0 = client_a.cgame().configstrings.get(CS_PLAYERS).unwrap_or("");
+        let a_cs1 = client_a
+            .cgame()
+            .configstrings
+            .get(CS_PLAYERS + 1)
+            .unwrap_or("");
+        assert!(
+            a_cs0.contains("n\\RustHost\\t\\0\\model\\"),
+            "Client A must see CS_PLAYERS+0 for RustHost, got {a_cs0:?}"
+        );
+        assert!(
+            a_cs1.contains("n\\VanillaQ3\\t\\0\\model\\"),
+            "Client A must see CS_PLAYERS+1 for VanillaQ3, got {a_cs1:?}"
+        );
+        assert!(
+            b_configstrings[CS_PLAYERS].contains("n\\RustHost\\t\\0\\model\\"),
+            "Client B must see CS_PLAYERS+0 for RustHost, got {:?}",
+            b_configstrings[CS_PLAYERS]
+        );
+        assert!(
+            b_configstrings[CS_PLAYERS + 1].contains("n\\VanillaQ3\\t\\0\\model\\"),
+            "Client B must see CS_PLAYERS+1 for VanillaQ3, got {:?}",
+            b_configstrings[CS_PLAYERS + 1]
+        );
+
+        // 3. Walk both players forward and verify immediate controlled movement, friction stop,
+        //    AND mutual ET_PLAYER EntityState visibility with live updated origins!
+        let a_start = client_a.current_player_state().expect("Client A ps").origin;
+        let b_start = first_snap_b.ps.origin;
+
+        let forward_cmd = UserCmd {
+            forward_move: 127,
+            ..UserCmd::default()
+        };
+        for _ in 0..12 {
+            step_both(
+                &mut server,
+                &mut client_a,
+                &mut renderer_a,
+                &mut client_b,
+                &mut parser_b,
+                &mut b_configstrings,
+                &mut b_server_cmds,
+                &mut b_first_snap_time,
+                &mut b_latest_snap,
+                &mut a_chat_seen,
+                Some(forward_cmd),
+                Some(forward_cmd),
+                &[],
+                &mut sim_ms,
+            );
+        }
+
+        // Release keys and step 12 ticks: ground friction must stop both players cleanly (no ice slide!).
+        for _ in 0..12 {
+            step_both(
+                &mut server,
+                &mut client_a,
+                &mut renderer_a,
+                &mut client_b,
+                &mut parser_b,
+                &mut b_configstrings,
+                &mut b_server_cmds,
+                &mut b_first_snap_time,
+                &mut b_latest_snap,
+                &mut a_chat_seen,
+                None,
+                None,
+                &[],
+                &mut sim_ms,
+            );
+        }
+
+        let a_snap = client_a
+            .parser()
+            .latest_snapshot()
+            .expect("Client A latest snapshot");
+        let b_snap = b_latest_snap.as_ref().expect("Client B latest snapshot");
+
+        let a_disp = (a_snap.ps.origin[0] - a_start[0]).hypot(a_snap.ps.origin[1] - a_start[1]);
+        let b_disp = (b_snap.ps.origin[0] - b_start[0]).hypot(b_snap.ps.origin[1] - b_start[1]);
+        assert!(
+            a_disp > 30.0 && a_disp < 500.0,
+            "Client A must move cleanly without runaway sliding (disp={a_disp:.1})"
+        );
+        assert!(
+            b_disp > 30.0 && b_disp < 500.0,
+            "Client B must move cleanly without runaway sliding (disp={b_disp:.1})"
+        );
+        let b_horiz_speed = b_snap.ps.velocity[0].hypot(b_snap.ps.velocity[1]);
+        assert!(
+            b_horiz_speed < 5.0,
+            "Client B must decelerate cleanly to rest via ground friction (speed={b_horiz_speed:.1})"
+        );
+
+        let b_seen_by_a = a_snap
+            .entities
+            .iter()
+            .find(|e| e.number == 1 && e.e_type == ET_PLAYER)
+            .expect("Client A snapshot MUST contain Client B as ET_PLAYER");
+        assert_eq!(b_seen_by_a.client_num, 1);
+        assert_eq!(b_seen_by_a.pos.tr_type, TR_INTERPOLATE);
+        assert_eq!(b_seen_by_a.apos.tr_type, TR_INTERPOLATE);
+        assert_ne!(
+            b_seen_by_a.solid, 0,
+            "ET_PLAYER must carry encoded solid bbox"
+        );
+        let b_track_err = (b_seen_by_a.pos.tr_base[0] - b_snap.ps.origin[0])
+            .hypot(b_seen_by_a.pos.tr_base[1] - b_snap.ps.origin[1]);
+        assert!(
+            b_track_err < 16.0,
+            "Client A must see Client B's live moved origin (err={b_track_err:.1})"
+        );
+
+        let a_seen_by_b = b_snap
+            .entities
+            .iter()
+            .find(|e| e.number == 0 && e.e_type == ET_PLAYER)
+            .expect("Client B snapshot MUST contain Client A as ET_PLAYER");
+        assert_eq!(a_seen_by_b.client_num, 0);
+        assert_eq!(a_seen_by_b.pos.tr_type, TR_INTERPOLATE);
+        assert_eq!(a_seen_by_b.apos.tr_type, TR_INTERPOLATE);
+        assert_ne!(a_seen_by_b.solid, 0);
+        let a_track_err = (a_seen_by_b.pos.tr_base[0] - a_snap.ps.origin[0])
+            .hypot(a_seen_by_b.pos.tr_base[1] - a_snap.ps.origin[1]);
+        assert!(
+            a_track_err < 16.0,
+            "Client B must see Client A's live moved origin (err={a_track_err:.1})"
+        );
+
+        // 4. Both clients request `score` + send chat (`say`) -> verify authentic 14-field `scores 2 ...`!
+        client_a.send_reliable_command("score");
+        let b_req: [(i32, &str); 2] = [(1, "score"), (2, "say \"hello from vanilla\"")];
+        for tick in 0..8 {
+            let rel: &[(i32, &str)] = if tick == 0 { &b_req } else { &[] };
+            step_both(
+                &mut server,
+                &mut client_a,
+                &mut renderer_a,
+                &mut client_b,
+                &mut parser_b,
+                &mut b_configstrings,
+                &mut b_server_cmds,
+                &mut b_first_snap_time,
+                &mut b_latest_snap,
+                &mut a_chat_seen,
+                None,
+                None,
+                rel,
+                &mut sim_ms,
+            );
+        }
+
+        // Verify Client B received authentic 14-field `scores 2 ...` parsing cleanly via `parse_server_command`.
+        let b_scores_event = b_server_cmds
+            .iter()
+            .rev()
+            .find_map(|cmd| match parse_server_command(cmd) {
+                ev @ ServerCmdEvent::Scores { .. } => Some(ev),
+                _ => None,
+            })
+            .expect("Client B must receive authentic `scores` command in response to `score`");
+        let ServerCmdEvent::Scores {
+            num_scores, rows, ..
+        } = b_scores_event
+        else {
+            unreachable!();
+        };
+        assert_eq!(
+            num_scores, 2,
+            "scoreboard must list BOTH players (client 0 & 1)"
+        );
+        assert_eq!(rows.len(), 2);
+        let row_clients: Vec<i32> = rows.iter().map(|r| r.client).collect();
+        assert!(
+            row_clients.contains(&0) && row_clients.contains(&1),
+            "scores rows must contain both client 0 and client 1, got {row_clients:?}"
+        );
+        assert!(
+            a_chat_seen
+                .iter()
+                .any(|c| c.contains("VanillaQ3") && c.contains("hello from vanilla")),
+            "Client A must receive Client B's chat message, got {a_chat_seen:?}"
+        );
+        assert_eq!(
+            client_a.cgame().scoreboard.entries.len(),
+            2,
+            "Client A MpWorldClient scoreboard must list BOTH host and vanilla Q3A player"
+        );
+
+        // 5. Place Client A directly facing Client B at close range and fire until Client A frags Client B!
+        {
+            let game = server.runner.server_mut().game_mut();
+            if let Some(ps0) = game.player_state_mut(0) {
+                ps0.origin = [0.0, 0.0, 24.0];
+                ps0.velocity = [0.0; 3];
+                ps0.delta_angles = [0; 3];
+                ps0.viewangles = [0.0, 0.0, 0.0];
+                ps0.stats[0] = 100;
+            }
+            if let Some(ps1) = game.player_state_mut(1) {
+                ps1.origin = [64.0, 0.0, 24.0];
+                ps1.velocity = [0.0; 3];
+                ps1.stats[0] = 20;
+            }
+        }
+        let fire_cmd = UserCmd {
+            buttons: BUTTON_ATTACK,
+            weapon: 2, // WP_MACHINEGUN
+            ..UserCmd::default()
+        };
+        for _ in 0..12 {
+            step_both(
+                &mut server,
+                &mut client_a,
+                &mut renderer_a,
+                &mut client_b,
+                &mut parser_b,
+                &mut b_configstrings,
+                &mut b_server_cmds,
+                &mut b_first_snap_time,
+                &mut b_latest_snap,
+                &mut a_chat_seen,
+                Some(fire_cmd),
+                None,
+                &[],
+                &mut sim_ms,
+            );
+            if server.runner.server().game().client_frags(0) >= 1 {
+                break;
+            }
+        }
+        assert!(
+            server.runner.server().game().client_frags(0) >= 1,
+            "Client A must be able to shoot and frag Client B"
+        );
+
+        // Re-request `score` from Client B and verify updated frag score!
+        b_server_cmds.clear();
+        let score_only: [(i32, &str); 1] = [(3, "score")];
+        for tick in 0..6 {
+            let rel: &[(i32, &str)] = if tick == 0 { &score_only } else { &[] };
+            step_both(
+                &mut server,
+                &mut client_a,
+                &mut renderer_a,
+                &mut client_b,
+                &mut parser_b,
+                &mut b_configstrings,
+                &mut b_server_cmds,
+                &mut b_first_snap_time,
+                &mut b_latest_snap,
+                &mut a_chat_seen,
+                None,
+                None,
+                rel,
+                &mut sim_ms,
+            );
+        }
+        let updated_scores = b_server_cmds
+            .iter()
+            .rev()
+            .find_map(|cmd| match parse_server_command(cmd) {
+                ServerCmdEvent::Scores { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("Client B must receive updated `scores` after frag");
+        let host_row = updated_scores
+            .iter()
+            .find(|r| r.client == 0)
+            .expect("client 0 row");
+        assert!(
+            host_row.score >= 1,
+            "updated scoreboard must reflect Client A's frag (score={})",
+            host_row.score
+        );
+
+        client_a.disconnect();
+        client_b.disconnect();
     }
 
     #[test]

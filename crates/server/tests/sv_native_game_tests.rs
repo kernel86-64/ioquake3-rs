@@ -2298,3 +2298,265 @@ fn asset_q3dm6_native_game_server_filters_items_by_gametype_and_map_restart() {
         "map_restart 0 after set_gametype(GT_TEAM) must spawn notfree ammo_bullets"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end live UDP parity test verifying spawn physics, clock-reset safety, mutual visibility, and 14-field scores"
+)]
+fn live_udp_vanilla_q3a_protocol68_spawn_physics_visibility_and_14_field_scores() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use ioq3_game::bg_misc::TR_INTERPOLATE;
+    use ioq3_game::bg_public::{ET_PLAYER, PMF_TIME_KNOCKBACK};
+    use ioq3_server::sv_init::{CS_ITEMS, CS_PLAYERS, CS_SYSTEMINFO};
+    use ioq3_server::sv_native_game::ProtocolPolicy;
+
+    let bsp = synthetic_ffa_bsp();
+    let local_cfg = LocalServerConfig {
+        max_clients: 8,
+        sv_fps: 20,
+        hostname: "Wave5 Vanilla Parity".to_owned(),
+        map_name: "wave5arena".to_owned(),
+        protocol: PROTOCOL_LEGACY_68,
+        protocol_compat: ProtocolCompat::Legacy,
+        ..LocalServerConfig::default()
+    };
+    let game_cfg = NativeGameConfig {
+        map_name: "wave5arena".to_owned(),
+        gametype: 0,
+        frag_limit: 20,
+        max_clients: 8,
+        bot_count: 0,
+        ..NativeGameConfig::default()
+    };
+    let mut runner = must_ok(
+        NativeDedicatedRunner::bind_native(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            "wave5arena",
+            &bsp,
+            local_cfg,
+            game_cfg,
+        ),
+        "bind native parity runner",
+    );
+    runner
+        .server_mut()
+        .set_protocol_policy(ProtocolPolicy::CrossPlay68And71);
+    let server_addr = must_ok(runner.local_addr(), "runner local_addr");
+
+    // Advance server clock to 2000ms before clients join to verify late-join command_time sync.
+    for step in 0..40 {
+        let _ = must_ok(runner.poll_and_step(step * 50, 50), "warmup server");
+    }
+
+    let mut host = UdpTestClient::new(server_addr, 31001, "HostA", PROTOCOL_MODERN_71);
+    let mut vanilla = UdpTestClient::new(server_addr, 31002, "VanillaB", PROTOCOL_LEGACY_68);
+
+    host.connect_handshake(&mut runner, 2100, 20);
+    vanilla.connect_handshake(&mut runner, 2150, 20);
+    assert_eq!(host.client_num, 0);
+    assert_eq!(vanilla.client_num, 1);
+
+    // Verify CS_SYSTEMINFO includes authentic pmove_fixed, pmove_msec, sv_pure, timescale,
+    // and CS_ITEMS is populated.
+    let sysinfo = must_some(vanilla.configstring(CS_SYSTEMINFO), "CS_SYSTEMINFO");
+    assert_eq!(
+        info_key(sysinfo.as_bytes(), b"pmove_fixed").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        info_key(sysinfo.as_bytes(), b"pmove_msec").as_deref(),
+        Some("8")
+    );
+    assert_eq!(
+        info_key(sysinfo.as_bytes(), b"timescale").as_deref(),
+        Some("1")
+    );
+    assert!(
+        vanilla
+            .configstring(CS_ITEMS)
+            .is_some_and(|s| s.contains('1')),
+        "CS_ITEMS must mark present weapons/items"
+    );
+
+    // Simulate a vanilla Q3A client sending an out-of-sync CA_PRIMED UserCmd (stale future clock
+    // 500_000ms) on its very first packet to prove the server sanitizes it and never freezes/slides!
+    let base_sv_time = runner.server().server_time();
+    host.send_client_packet(
+        2200,
+        &[],
+        Some((
+            MoveDeltaMode::NoDelta,
+            &[UserCmd {
+                server_time: base_sv_time,
+                ..UserCmd::default()
+            }],
+        )),
+    );
+    vanilla.send_client_packet(
+        2200,
+        &[],
+        Some((
+            MoveDeltaMode::NoDelta,
+            &[UserCmd {
+                server_time: 500_000,
+                ..UserCmd::default()
+            }],
+        )),
+    );
+    let _ = must_ok(runner.poll_and_step(2200, 50), "enter world");
+    host.recv_at_least_one_and_drain();
+    vanilla.recv_at_least_one_and_drain();
+
+    let first_snap = &must_some(vanilla.snapshots.last(), "vanilla first snapshot").snapshot;
+    assert_eq!(first_snap.ps.gravity, 800, "spawn gravity must be 800");
+    assert_eq!(first_snap.ps.speed, 320, "spawn speed must be 320");
+    assert_eq!(
+        first_snap.ps.pm_flags & PMF_TIME_KNOCKBACK,
+        0,
+        "PMF_TIME_KNOCKBACK must be clear on spawn so ground friction works immediately"
+    );
+    assert_eq!(first_snap.ps.pm_time, 0);
+    assert!(
+        (first_snap.server_time - first_snap.ps.command_time).abs() <= 100,
+        "ps.command_time ({}) must lock onto snap.server_time ({}) on snapshot #1",
+        first_snap.ps.command_time,
+        first_snap.server_time
+    );
+
+    // Now vanilla Q3A locks onto snap.server_time (like CL_FirstSnapshot) and walks forward,
+    // then stops. Verify immediate forward movement + full friction stop!
+    let mut sv_t = first_snap.server_time;
+    let start_origin = first_snap.ps.origin;
+    for step in 1..=8 {
+        sv_t += 50;
+        let now = 2200 + step * 50;
+        let cmd_move = UserCmd {
+            server_time: sv_t,
+            forward_move: 127,
+            ..UserCmd::default()
+        };
+        host.send_client_packet(now, &[], Some((MoveDeltaMode::Delta, &[cmd_move])));
+        vanilla.send_client_packet(now, &[], Some((MoveDeltaMode::Delta, &[cmd_move])));
+        let _ = must_ok(runner.poll_and_step(now, 50), "walk tick");
+        host.drain_udp();
+        vanilla.drain_udp();
+    }
+    for step in 9..=20 {
+        sv_t += 50;
+        let now = 2200 + step * 50;
+        let stop_cmd = UserCmd {
+            server_time: sv_t,
+            ..UserCmd::default()
+        };
+        host.send_client_packet(now, &[], Some((MoveDeltaMode::Delta, &[stop_cmd])));
+        vanilla.send_client_packet(now, &[], Some((MoveDeltaMode::Delta, &[stop_cmd])));
+        let _ = must_ok(runner.poll_and_step(now, 50), "stop tick");
+        host.drain_udp();
+        vanilla.drain_udp();
+    }
+
+    let moved_snap = &must_some(vanilla.snapshots.last(), "vanilla moved snapshot").snapshot;
+    let moved_dist = (moved_snap.ps.origin[0] - start_origin[0])
+        .hypot(moved_snap.ps.origin[1] - start_origin[1]);
+    assert!(
+        moved_dist > 30.0 && moved_dist < 400.0,
+        "vanilla Q3A must move cleanly right after clock lock (dist={moved_dist:.1})"
+    );
+    let rest_speed = moved_snap.ps.velocity[0].hypot(moved_snap.ps.velocity[1]);
+    assert!(
+        rest_speed < 5.0,
+        "ground friction must stop player completely without ice sliding (speed={rest_speed:.1})"
+    );
+
+    // Verify mutual CS_PLAYERS and ET_PLAYER visibility with TR_INTERPOLATE & non-zero solid!
+    assert!(
+        host.configstring(CS_PLAYERS)
+            .is_some_and(|s| s.contains("n\\HostA\\t\\0\\model\\")),
+        "HostA must have CS_PLAYERS+0"
+    );
+    let expected_cs_prefix = format!("cs {} ", CS_PLAYERS + 1);
+    assert!(
+        host.server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.starts_with(&expected_cs_prefix)
+                && cmd.contains("n\\VanillaB\\t\\0\\model\\")),
+        "HostA must receive CS_PLAYERS+1 via reliable cs broadcast, got {:?}",
+        host.server_commands
+    );
+    assert!(
+        vanilla
+            .configstring(CS_PLAYERS)
+            .is_some_and(|s| s.contains("n\\HostA\\t\\0\\model\\")),
+        "VanillaB must have CS_PLAYERS+0 from gamestate"
+    );
+    assert!(
+        vanilla
+            .configstring(CS_PLAYERS + 1)
+            .is_some_and(|s| s.contains("n\\VanillaB\\t\\0\\model\\")),
+        "VanillaB must have CS_PLAYERS+1 from gamestate"
+    );
+
+    let host_last = &must_some(host.snapshots.last(), "host last snap").snapshot;
+    let b_in_host = must_some(
+        host_last
+            .entities
+            .iter()
+            .find(|e| e.number == 1 && e.e_type == ET_PLAYER),
+        "HostA must see VanillaB ET_PLAYER entity",
+    );
+    assert_eq!(b_in_host.pos.tr_type, TR_INTERPOLATE);
+    assert_eq!(b_in_host.apos.tr_type, TR_INTERPOLATE);
+    assert_ne!(b_in_host.solid, 0);
+
+    let a_in_vanilla = must_some(
+        moved_snap
+            .entities
+            .iter()
+            .find(|e| e.number == 0 && e.e_type == ET_PLAYER),
+        "VanillaB must see HostA ET_PLAYER entity",
+    );
+    assert_eq!(a_in_vanilla.pos.tr_type, TR_INTERPOLATE);
+    assert_eq!(a_in_vanilla.apos.tr_type, TR_INTERPOLATE);
+    assert_ne!(a_in_vanilla.solid, 0);
+
+    // Send reliable "score" from BOTH clients and verify exact 14-field Q3A 1.32 format!
+    sv_t += 50;
+    let score_cmd = UserCmd {
+        server_time: sv_t,
+        ..UserCmd::default()
+    };
+    host.send_client_packet(3300, &["score"], Some((MoveDeltaMode::Delta, &[score_cmd])));
+    vanilla.send_client_packet(3300, &["score"], Some((MoveDeltaMode::Delta, &[score_cmd])));
+    for extra in 1..=4 {
+        let _ = must_ok(runner.poll_and_step(3300 + extra * 50, 50), "score tick");
+        host.drain_udp();
+        vanilla.drain_udp();
+    }
+
+    for (label, client) in [("HostA", &host), ("VanillaB", &vanilla)] {
+        let (_, score_text) = must_some(
+            client
+                .server_commands
+                .iter()
+                .rev()
+                .find(|(_, cmd)| cmd.starts_with("scores ")),
+            &format!("{label} must receive `scores` command"),
+        );
+        let tokens: Vec<&str> = score_text.split_whitespace().collect();
+        // `scores` + numScores + teamRed + teamBlue + 2 clients * 14 fields = 32 tokens.
+        assert_eq!(
+            tokens.len(),
+            4 + 2 * 14,
+            "{label} `scores` command must contain exact 14 integer fields per client, got {score_text:?}"
+        );
+        assert_eq!(tokens[1], "2", "{label} must list 2 players on scoreboard");
+        let c0 = tokens[4];
+        let c1 = tokens[4 + 14];
+        assert!(
+            (c0 == "0" && c1 == "1") || (c0 == "1" && c1 == "0"),
+            "{label} scoreboard must contain both client 0 and client 1, got {c0} & {c1}"
+        );
+    }
+}

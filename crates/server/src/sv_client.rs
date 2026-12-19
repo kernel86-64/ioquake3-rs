@@ -1498,6 +1498,13 @@ impl SvClient {
         let mut new_usercmds = Vec::new();
         if let Some(latest_cmd) = usercmds.last().copied() {
             let latest_time = latest_cmd.server_time;
+            // Handle client serverTime resets (e.g., `CL_FirstSnapshot` locking onto `sv.time`
+            // after an out-of-sync `CA_PRIMED` command, `CL_AdjustTimeDelta <RESET>`, or
+            // `map_restart 0` resetting `sv.time`). Because `NetChan` already discards
+            // out-of-order packets, `latest_time` moving >200ms backwards means a clock reset.
+            if has_received_usercmd && latest_time < last_usercmd.server_time.saturating_sub(200) {
+                has_received_usercmd = false;
+            }
             if !has_received_usercmd && let Some(&first_cmd) = usercmds.first() {
                 last_usercmd = first_cmd;
                 has_received_usercmd = true;

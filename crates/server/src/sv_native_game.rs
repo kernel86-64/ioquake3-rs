@@ -7,33 +7,38 @@
 //! `vm/qagame.qvm`.
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
 };
-use ioq3_game::bg_misc::{BG_NUM_ITEMS, bg_itemlist, bg_player_touches_item, delta, item_index};
+use ioq3_game::bg_misc::{
+    BG_NUM_ITEMS, TR_INTERPOLATE, bg_itemlist, bg_player_touches_item, delta, item_index,
+};
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
 use ioq3_game::bg_public::{
     CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEFAULT_GRAVITY, EF_DEAD,
     EF_NODRAW, ET_ITEM, ET_PLAYER, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_USE_ITEM0,
     HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID,
-    MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_CAPTURES, PERS_KILLED, PERS_RANK, PERS_SCORE,
-    PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT,
-    PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH,
-    STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
-    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
+    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_IMPRESSIVE_COUNT,
+    PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES,
+    PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD,
+    PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET,
+    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
+    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
 };
 use ioq3_game::g_bot::clamp_bot_skill;
 use ioq3_game::g_client::{
-    ClientUserInfo, DEFAULT_HANDICAP, MACHINEGUN_AMMO_FFA, MACHINEGUN_AMMO_TEAM, PLAYER_MAXS,
-    PLAYER_MINS, SpawnPoint, build_player_configstring, clean_client_name, client_respawn,
-    client_spawn, collect_spawn_points, parse_client_userinfo, select_initial_spawn_point,
+    ClientUserInfo, DEFAULT_GRAVITY_INT, DEFAULT_HANDICAP, DEFAULT_PLAYER_SPEED,
+    DEFAULT_VIEWHEIGHT_INT, MACHINEGUN_AMMO_FFA, MACHINEGUN_AMMO_TEAM, PLAYER_MAXS, PLAYER_MINS,
+    SpawnPoint, build_player_configstring, clean_client_name, client_respawn, client_spawn,
+    collect_spawn_points, parse_client_userinfo, select_initial_spawn_point,
     select_random_furthest_spawn_point, select_spawn_point, spot_would_telefrag,
 };
 use ioq3_game::g_cmd_handlers::{
@@ -87,7 +92,7 @@ use ioq3_qcommon::md4;
 use ioq3_qcommon::msg::{Msg, UserCmd};
 use ioq3_qcommon::net::{MAX_MSGLEN, NetAdr, NetAdrType, NetChanError, NetSrc};
 use ioq3_qcommon::pak::PakSet;
-use ioq3_qcommon::player_state::PlayerState;
+use ioq3_qcommon::player_state::{MAX_POWERUPS, PlayerState};
 use ioq3_qcommon::q_math::{
     angle_vectors, bounds_intersect, dot_product, q_crandom, q_rand, vector_add, vector_length,
     vector_ma, vector_scale, vector_subtract,
@@ -761,6 +766,10 @@ struct NativeClient {
     cheat_flags: PlayerCheatFlags,
     frags: i32,
     deaths: i32,
+    accuracy_shots: i32,
+    accuracy_hits: i32,
+    cached_event: i32,
+    cached_event_parm: i32,
     enter_time_ms: i32,
     respawn_at_ms: Option<i32>,
     last_kill_time_ms: Option<i32>,
@@ -1105,6 +1114,71 @@ impl NativeGameBackend {
             .map(|c| &mut c.ps)
     }
 
+    /// Synchronize a client's calculated round-trip ping (`SvClient::ping`) into
+    /// `PlayerState::ping` so snapshots and `scores` commands report real pings.
+    pub fn set_client_ping(&mut self, client_num: usize, ping_ms: i32) {
+        if let Some(Some(client)) = self.slots.get_mut(client_num) {
+            client.ps.ping = if client.client_type == ClientType::Bot {
+                0
+            } else {
+                ping_ms.clamp(0, 999)
+            };
+        }
+    }
+
+    /// Reset match state in place for `map_restart 0`, keeping connected clients
+    /// and respawning them cleanly at `new_level_time_ms`.
+    pub fn reset_for_restart(&mut self, new_level_time_ms: i32) -> NativeGameSideEffects {
+        let mut effects = NativeGameSideEffects::default();
+        self.level_time_ms = new_level_time_ms;
+        self.level_start_time_ms = new_level_time_ms;
+        self.ended = None;
+        self.missiles.clear();
+        self.team_game.red_score = 0;
+        self.team_game.blue_score = 0;
+        for item in &mut self.items {
+            if item.inuse {
+                let _ = respawn_item(item);
+            }
+        }
+        effects.set_cs(CS_LEVEL_START_TIME, new_level_time_ms.to_string());
+        effects.set_cs(CS_INTERMISSION, "0".to_owned());
+
+        let active_slots: Vec<(usize, Team, ClientUserInfo)> = self
+            .slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|c| (c.slot, c.team, c.userinfo.clone()))
+            .collect();
+        for (slot, team, userinfo) in active_slots {
+            let spot = self.choose_spawn_point(team, SpawnPhase::Initial, None);
+            let ps = self.build_spawn_player_state(slot, &userinfo, team, &spot, None);
+            if let Some(Some(client)) = self.slots.get_mut(slot) {
+                client.ps = ps;
+                client.frags = 0;
+                client.deaths = 0;
+                client.accuracy_shots = 0;
+                client.accuracy_hits = 0;
+                client.cached_event = 0;
+                client.cached_event_parm = 0;
+                client.enter_time_ms = new_level_time_ms;
+                client.respawn_at_ms = None;
+                client.carrying_flag = None;
+                client.prev_origin = spot.origin;
+                client.last_cmd = UserCmd {
+                    server_time: new_level_time_ms,
+                    weapon: u8::try_from(client.ps.weapon).unwrap_or(0),
+                    ..UserCmd::default()
+                };
+            }
+            if let Some(cs) = self.build_player_cs(slot) {
+                effects.set_cs(CS_PLAYERS + slot, cs);
+            }
+        }
+        self.update_ranks_and_exit_rules(&mut effects);
+        effects
+    }
+
     /// Active [`Team`] assigned to `client_num`, if connected.
     #[must_use]
     pub fn client_team(&self, client_num: usize) -> Option<Team> {
@@ -1322,9 +1396,37 @@ impl NativeGameBackend {
         } else {
             i32::try_from(WP_MACHINEGUN).unwrap_or(2)
         };
-        // Clear respawn attack latch so newly spawned clients can move and fire immediately.
-        ps.pm_flags &= !PMF_RESPAWNED;
+        // Clear respawn attack latch and all timed pmove flags (`PMF_TIME_KNOCKBACK` must
+        // NEVER remain set with `pm_time == 0`, otherwise `PM_DropTimers` never clears it and
+        // `PM_Friction` applies zero ground friction, causing indefinite ice-floor sliding!).
+        ps.pm_flags &= !(PMF_RESPAWNED | PMF_ALL_TIMES);
         ps.pm_time = 0;
+        ps.velocity = [0.0; 3];
+        ps.gravity = DEFAULT_GRAVITY_INT;
+        ps.speed = DEFAULT_PLAYER_SPEED;
+        ps.viewheight = DEFAULT_VIEWHEIGHT_INT;
+        ps.command_time = self.level_time_ms;
+
+        // Drop cleanly onto a floor immediately below the `+9` spawn clearance offset
+        // (matching `ClientSpawn` in `g_client.c`) so players start grounded when spawned over
+        // solid geometry while preserving mid-air spawns (e.g. jump pads / high drop-ins).
+        if team != Team::Spectator {
+            let floor_probe = [ps.origin[0], ps.origin[1], ps.origin[2] - 16.0];
+            let tr = box_trace(
+                &self.clip_map,
+                ps.origin,
+                floor_probe,
+                PLAYER_MINS,
+                PLAYER_MAXS,
+                0,
+                MASK_PLAYERSOLID,
+                false,
+            );
+            if tr.fraction < 1.0 && !tr.startsolid && !tr.allsolid && tr.plane.normal[2] >= 0.7 {
+                ps.origin = tr.endpos;
+                ps.ground_entity_num = ENTITYNUM_WORLD;
+            }
+        }
         ps
     }
 
@@ -1431,12 +1533,28 @@ impl NativeGameBackend {
         if cmd.weapon == 0 && current_weapon > 0 {
             cmd.weapon = u8::try_from(current_weapon).unwrap_or(0);
         }
+
+        // Authentic `ClientThink_real` (`code/game/g_active.c`) command-time sanity clamp:
+        // prevents pre-active or drifted client clocks from launching `ps.command_time` far into
+        // the future or causing multi-second catch-up sliding.
+        let max_server_time = self.level_time_ms.saturating_add(200);
+        let min_server_time = self.level_time_ms.saturating_sub(1_000);
+        if cmd.server_time > max_server_time {
+            cmd.server_time = max_server_time;
+        }
+        if cmd.server_time < min_server_time {
+            cmd.server_time = min_server_time;
+        }
+
         // Ensure forward progress if client sends a timestamp equal to command_time during tick.
         if cmd.server_time < prev_cmd_time {
             return;
         }
         if cmd.server_time == prev_cmd_time && self.level_time_ms > prev_cmd_time {
             cmd.server_time = self.level_time_ms;
+        }
+        if cmd.server_time <= prev_cmd_time {
+            return;
         }
 
         let colliders = self.build_player_colliders();
@@ -1449,6 +1567,13 @@ impl NativeGameBackend {
             if !is_spectator {
                 apply_noclip_to_player_state(&cheat_flags, &mut client.ps);
             }
+            // Refresh authoritative physics constants every think (`ClientThink_real`).
+            client.ps.gravity = DEFAULT_GRAVITY_INT;
+            client.ps.speed = if client.ps.powerups[PW_HASTE] > self.level_time_ms {
+                (DEFAULT_PLAYER_SPEED * 13) / 10
+            } else {
+                DEFAULT_PLAYER_SPEED
+            };
             let old_seq = client.ps.event_sequence;
             let tracemask = if client.ps.pm_type == PM_DEAD {
                 MASK_DEADSOLID
@@ -1884,6 +2009,9 @@ impl NativeGameBackend {
         };
 
         self.total_shots = self.total_shots.saturating_add(1);
+        if let Some(Some(shooter)) = self.slots.get_mut(attacker) {
+            shooter.accuracy_shots = shooter.accuracy_shots.saturating_add(1);
+        }
         self.events.push(NativeGameEvent::WeaponFired {
             client_num: attacker,
             weapon,
@@ -2208,6 +2336,14 @@ impl NativeGameBackend {
             req.dflags,
             DEFAULT_PLAYER_MASS,
         );
+
+        if let Some(att_idx) = req.attacker
+            && att_idx != req.victim
+            && outcome.health_delta < 0
+            && let Some(Some(att)) = self.slots.get_mut(att_idx)
+        {
+            att.accuracy_hits = att.accuracy_hits.saturating_add(1);
+        }
 
         let mut dropped_flag_info = None;
         let mut victim_origin = [0.0_f32; 3];
@@ -2937,6 +3073,98 @@ impl NativeGameBackend {
         }
     }
 
+    /// Build the authentic Quake III Arena 1.32 `scores` server command
+    /// (`DeathmatchScoreboardMessage` in `code/game/g_cmds.c`, exact 14 fields per player).
+    fn build_scoreboard_command(&self) -> String {
+        let mut rows: Vec<PlayerScoreRow> = self
+            .slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|c| PlayerScoreRow {
+                client_num: i32::try_from(c.slot).unwrap_or(0),
+                connected: true,
+                team: c.team.to_i32(),
+                score: c.frags,
+                ping: c.ps.ping,
+                enter_time: c.enter_time_ms,
+                is_bot: c.client_type == ClientType::Bot,
+                rank: c.ps.persistant[PERS_RANK],
+            })
+            .collect();
+
+        let summary = calculate_ranks_for_gametype(
+            &mut rows,
+            self.gametype,
+            self.team_game.red_score,
+            self.team_game.blue_score,
+        );
+
+        let mut entries = String::new();
+        let mut emitted = 0_usize;
+        for &cid in &summary.sorted_clients {
+            let Ok(slot) = usize::try_from(cid) else {
+                continue;
+            };
+            let Some(cl) = self.slots.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            let ping = if !cl.in_world {
+                -1
+            } else if cl.client_type == ClientType::Bot {
+                0
+            } else {
+                cl.ps.ping.clamp(0, 999)
+            };
+            let time_min = self.level_time_ms.saturating_sub(cl.enter_time_ms).max(0) / 60_000;
+            let score_flags = 0_i32;
+            let mut powerups_mask = 0_i32;
+            for (idx, &timer) in cl.ps.powerups.iter().enumerate().take(MAX_POWERUPS) {
+                if timer != 0 {
+                    powerups_mask |= 1_i32 << idx;
+                }
+            }
+            let accuracy = if cl.accuracy_shots > 0 {
+                (cl.accuracy_hits.saturating_mul(100) / cl.accuracy_shots).clamp(0, 100)
+            } else {
+                0
+            };
+            let perfect =
+                i32::from(cl.ps.persistant[PERS_RANK] == 0 && cl.ps.persistant[PERS_KILLED] == 0);
+
+            let mut entry = String::new();
+            let _ = write!(
+                entry,
+                " {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                cid,
+                cl.ps.persistant[PERS_SCORE],
+                ping,
+                time_min,
+                score_flags,
+                powerups_mask,
+                accuracy,
+                cl.ps.persistant[PERS_IMPRESSIVE_COUNT],
+                cl.ps.persistant[PERS_EXCELLENT_COUNT],
+                cl.ps.persistant[PERS_GAUNTLET_FRAG_COUNT],
+                cl.ps.persistant[PERS_DEFEND_COUNT],
+                cl.ps.persistant[PERS_ASSIST_COUNT],
+                perfect,
+                cl.ps.persistant[PERS_CAPTURES],
+            );
+            // Match `g_cmds.c` 1000-byte entry buffer cap so the command stays under
+            // `MAX_RELIABLE_COMMAND_LEN` (1022).
+            if entries.len().saturating_add(entry.len()) >= 980 {
+                break;
+            }
+            entries.push_str(&entry);
+            emitted = emitted.saturating_add(1);
+        }
+
+        format!(
+            "scores {} {} {}{}",
+            emitted, self.team_game.red_score, self.team_game.blue_score, entries
+        )
+    }
+
     fn handle_team_command(
         &mut self,
         slot: usize,
@@ -3177,6 +3405,10 @@ impl ServerGameBackend for NativeGameBackend {
             cheat_flags: PlayerCheatFlags::default(),
             frags: 0,
             deaths: 0,
+            accuracy_shots: 0,
+            accuracy_hits: 0,
+            cached_event: 0,
+            cached_event_parm: 0,
             enter_time_ms: self.level_time_ms,
             respawn_at_ms: None,
             last_kill_time_ms: None,
@@ -3228,6 +3460,7 @@ impl ServerGameBackend for NativeGameBackend {
             effects.set_cs(CS_PLAYERS + client_num, cs);
         }
         effects.broadcast_cmd(format!("print \"{name}^7 entered the game\\n\""));
+        self.update_ranks_and_exit_rules(&mut effects);
         effects
     }
 
@@ -3282,7 +3515,17 @@ impl ServerGameBackend for NativeGameBackend {
         let rest_args = String::from_utf8_lossy(&cmd_sys.args()).into_owned();
         let game_cheats = game_cheat_policy(cheats);
 
-        if verb.eq_ignore_ascii_case("say") {
+        if verb.eq_ignore_ascii_case("score") {
+            let is_bot = self
+                .slots
+                .get(client_num)
+                .and_then(Option::as_ref)
+                .is_some_and(|c| c.client_type == ClientType::Bot);
+            if !is_bot {
+                let score_cmd = self.build_scoreboard_command();
+                effects.send_cmd(client_num, score_cmd);
+            }
+        } else if verb.eq_ignore_ascii_case("say") {
             if let Some(client) = self.slots.get(client_num).and_then(Option::as_ref) {
                 let formatted = format_chat_command(
                     ChatScope::All,
@@ -3378,6 +3621,7 @@ impl ServerGameBackend for NativeGameBackend {
             "print \"{}^7 disconnected\\n\"",
             client.userinfo.name
         ));
+        self.update_ranks_and_exit_rules(&mut effects);
         effects
     }
 
@@ -3394,6 +3638,24 @@ impl ServerGameBackend for NativeGameBackend {
         self.respawn_ready_items();
         self.step_ai_bots(&mut effects);
         self.step_missiles(&mut effects);
+        for client in self.slots.iter_mut().flatten() {
+            if client.ps.external_event != 0 {
+                client.cached_event = client.ps.external_event;
+                client.cached_event_parm = client.ps.external_event_parm;
+            } else if client.ps.entity_event_sequence < client.ps.event_sequence {
+                let threshold = client.ps.event_sequence.wrapping_sub(MAX_PS_EVENTS);
+                if client.ps.entity_event_sequence < threshold {
+                    client.ps.entity_event_sequence = threshold;
+                }
+                let seq = client.ps.entity_event_sequence & (MAX_PS_EVENTS - 1);
+                let idx = usize::try_from(seq).unwrap_or(0);
+                let ev = client.ps.events.get(idx).copied().unwrap_or(0);
+                let parm = client.ps.event_parms.get(idx).copied().unwrap_or(0);
+                client.cached_event = ev | ((client.ps.entity_event_sequence & 3) << 8);
+                client.cached_event_parm = parm;
+                client.ps.entity_event_sequence = client.ps.entity_event_sequence.wrapping_add(1);
+            }
+        }
         self.update_ranks_and_exit_rules(&mut effects);
         effects
     }
@@ -3409,27 +3671,48 @@ impl ServerGameBackend for NativeGameBackend {
         let mut out = Vec::new();
         let max_ents = usize::try_from(MAX_GENTITIES).unwrap_or(MAX_GENTITIES_USIZE);
 
-        // 1. Active player & bot entities at `0..max_clients`.
+        // 1. Active player & bot entities at `0..max_clients` (`BG_PlayerStateToEntityState`).
         for client in self.slots.iter().flatten() {
             if !client.in_world || client.team == Team::Spectator {
                 continue;
             }
             let slot_i32 = i32::try_from(client.slot).unwrap_or(0);
+            let mut e_flags = client.ps.e_flags;
+            if client.ps.stats[STAT_HEALTH] <= 0 {
+                e_flags |= EF_DEAD;
+            } else {
+                e_flags &= !EF_DEAD;
+            }
+            let mut powerups = 0_i32;
+            for (idx, &timer) in client.ps.powerups.iter().enumerate().take(MAX_POWERUPS) {
+                if timer != 0 {
+                    powerups |= 1_i32 << idx;
+                }
+            }
             let mut state = EntityState {
                 number: slot_i32,
                 e_type: ET_PLAYER,
-                e_flags: client.ps.e_flags,
+                e_flags,
                 client_num: slot_i32,
                 origin: client.ps.origin,
                 angles: client.ps.viewangles,
+                angles2: [0.0, i32_to_f32(client.ps.movement_dir), 0.0],
+                modelindex: 0,
                 weapon: client.ps.weapon,
                 legs_anim: client.ps.legs_anim,
                 torso_anim: client.ps.torso_anim,
                 ground_entity_num: client.ps.ground_entity_num,
+                powerups,
+                event: client.cached_event,
+                event_parm: client.cached_event_parm,
+                loop_sound: client.ps.loop_sound,
+                generic1: client.ps.generic1,
                 ..EntityState::default()
             };
+            state.pos.tr_type = TR_INTERPOLATE;
             state.pos.tr_base = client.ps.origin;
             state.pos.tr_delta = client.ps.velocity;
+            state.apos.tr_type = TR_INTERPOLATE;
             state.apos.tr_base = client.ps.viewangles;
             out.push(NativeWorldEntity {
                 number: client.slot,
@@ -3864,11 +4147,27 @@ impl NativeLocalServer {
     ///
     /// Returns the assigned client slot index, or `None` if all slots are occupied.
     pub fn add_bot(&mut self, name: &str) -> Option<usize> {
+        let skill = self.game.config().bot_skill;
+        self.add_bot_with_model_and_skill(name, "sarge", skill)
+    }
+
+    /// Spawn an AI-controlled bot with explicit character model and skill (`1.0..=5.0`).
+    pub fn add_bot_with_model_and_skill(
+        &mut self,
+        name: &str,
+        model: &str,
+        skill: f32,
+    ) -> Option<usize> {
         let slot = self.find_free_slot()?;
         let cleaned = clean_client_name(name);
+        let eff_model = if model.trim().is_empty() {
+            "sarge"
+        } else {
+            model.trim()
+        };
+        let clamped_skill = clamp_bot_skill(skill);
         let userinfo = format!(
-            "\\name\\{cleaned}\\model\\sarge\\skill\\{}\\isbot\\1",
-            self.game.config().bot_skill
+            "\\name\\{cleaned}\\model\\{eff_model}\\headmodel\\{eff_model}\\team_model\\{eff_model}\\team_headmodel\\{eff_model}\\skill\\{clamped_skill}\\isbot\\1",
         );
         let bot_addr = NetAdr {
             kind: NetAdrType::Bot,
@@ -3928,9 +4227,10 @@ impl NativeLocalServer {
             return outbound;
         }
 
-        for client in &mut self.clients {
+        for (slot, client) in self.clients.iter_mut().enumerate() {
             if client.state == ClientState::Active {
-                let _ = client.calculate_ping();
+                let ping = client.calculate_ping();
+                self.game.set_client_ping(slot, ping);
             }
         }
 
@@ -4542,7 +4842,14 @@ impl NativeLocalServer {
             cl.gamestate_message_num > 0 && outcome.message_acknowledge >= cl.gamestate_message_num
         });
         if is_primed && (outcome.move_mode.is_some() || gamestate_acked) {
-            let first_cmd = outcome.usercmds.first().copied();
+            // Never let a stale pre-active client timestamp (e.g. from before `CL_FirstSnapshot`)
+            // poison `client.last_usercmd.server_time` above the server's clock domain.
+            let first_cmd = outcome.usercmds.first().copied().map(|mut cmd| {
+                if cmd.server_time > self.time_ms {
+                    cmd.server_time = self.time_ms;
+                }
+                cmd
+            });
             if let Some(client) = self.clients.get_mut(slot) {
                 client.enter_world(first_cmd);
             }
@@ -4555,10 +4862,23 @@ impl NativeLocalServer {
             self.sync_world_entities();
         }
 
+        // Never allow an out-of-domain client timestamp (e.g. pre-FirstSnapshot `cls.realtime`)
+        // to push `client.last_usercmd.server_time` far ahead of `self.time_ms`.
+        let max_valid_cmd_time = self.time_ms.saturating_add(200);
+        if let Some(client) = self.clients.get_mut(slot)
+            && client.last_usercmd.server_time > max_valid_cmd_time
+        {
+            client.last_usercmd.server_time = max_valid_cmd_time;
+        }
+
         if !outcome.new_usercmds.is_empty()
             && let Some(extra) = self.client_extras.get_mut(slot)
         {
             for &cmd in &outcome.new_usercmds {
+                // Skip out-of-domain pre-active cmds that were generated before `CL_FirstSnapshot`.
+                if is_primed && cmd.server_time > max_valid_cmd_time {
+                    continue;
+                }
                 if extra.pending_usercmds.len() >= MAX_PENDING_USERCMDS {
                     let _ = extra.pending_usercmds.pop_front();
                 }
@@ -4622,7 +4942,11 @@ impl NativeLocalServer {
                 .client_extras
                 .get_mut(slot)
                 .map_or_default(|extra| extra.pending_usercmds.drain(..).collect());
-            for cmd in cmds {
+            let max_cmd_time = self.time_ms.saturating_add(200);
+            for mut cmd in cmds {
+                if cmd.server_time > max_cmd_time {
+                    cmd.server_time = max_cmd_time;
+                }
                 if let Some(client) = self.clients.get_mut(slot) {
                     client.last_usercmd = cmd;
                 }
@@ -4637,7 +4961,7 @@ impl NativeLocalServer {
         let mut seen = vec![false; MAX_GENTITIES_USIZE];
         let cm = self.game.clip_map();
 
-        for ent in exported {
+        for mut ent in exported {
             if ent.number >= MAX_GENTITIES_USIZE {
                 continue;
             }
@@ -4651,6 +4975,9 @@ impl NativeLocalServer {
                 sv_ent.sv_flags = ent.sv_flags;
             }
             self.world.link_entity(cm, ent.number);
+            if let Some(sv_ent) = self.world.entities.get(ent.number) {
+                ent.state.solid = sv_ent.encoded_solid;
+            }
             if let Some(slot) = self.active_entities.get_mut(ent.number) {
                 *slot = Some(ent);
             }
@@ -4729,7 +5056,7 @@ impl NativeLocalServer {
         }
     }
 
-    fn send_client_messages(&mut self, ticks: u32, outbound: &mut Vec<OutboundDatagram>) {
+    fn send_client_messages(&mut self, _ticks: u32, outbound: &mut Vec<OutboundDatagram>) {
         let svs_time = self.timer.svs_time();
         let slot_count = self.clients.len();
         for slot in 0..slot_count {
@@ -4748,7 +5075,7 @@ impl NativeLocalServer {
                 if client.netchan.unsent_fragments || !extra.netchan_queue.is_empty() {
                     false
                 } else if !extra.has_sent_snapshot {
-                    ticks > 0
+                    true
                 } else {
                     svs_time.saturating_sub(client.last_snapshot_time) >= client.snapshot_msec
                 }
@@ -5142,14 +5469,20 @@ impl NativeLocalServer {
             self.snapshot_entities.clear();
             for extra in &mut self.client_extras {
                 extra.snapshot_history.clear();
+                extra.pending_usercmds.clear();
                 extra.has_sent_snapshot = false;
             }
             for client in &mut self.clients {
                 if client.state == ClientState::Active {
                     client.delta_message = -1;
                     client.last_snapshot_time = 0;
+                    client.last_usercmd = UserCmd::default();
                 }
             }
+            let effects = self.game.reset_for_restart(0);
+            self.apply_side_effects(effects);
+            self.sync_world_entities();
+            self.broadcast_server_command("map_restart");
         }
         vec![format!("Map restart scheduled in {delay_seconds}s.")]
     }
@@ -5206,6 +5539,10 @@ impl NativeLocalServer {
         self.seed_cvar("sv_cheats", cheats_str, CVAR_SYSTEMINFO | CVAR_ROM);
         self.seed_cvar("sv_serverid", &server_id_str, CVAR_SYSTEMINFO | CVAR_ROM);
         self.seed_cvar("sv_pure", pure_str, CVAR_SYSTEMINFO);
+        self.seed_cvar("pmove_fixed", "0", CVAR_SYSTEMINFO);
+        self.seed_cvar("pmove_msec", "8", CVAR_SYSTEMINFO);
+        self.seed_cvar("g_synchronousClients", "0", CVAR_SYSTEMINFO);
+        self.seed_cvar("timescale", "1", CVAR_SYSTEMINFO);
         self.seed_cvar("sv_fps", &fps_str, 0);
         self.seed_cvar("sv_mapChecksum", &checksum_str, CVAR_ROM);
         self.seed_cvar("sv_running", "1", 0);

@@ -4,8 +4,10 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt::{self, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_draw::HudToggle;
@@ -86,7 +88,7 @@ use crate::mp_world::{
     MpFrameEvent, MpFreelook, MpGamestateReady, MpNetCvars, MpWeaponCycleDir, MpWorldClient,
     MpWorldConfig,
 };
-use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
+use crate::net_client::{BindScope, ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::pak_downloader::{
     DownloadStartResult, DownloadStepEvent, DownloadUiProgress, PakDownloadManager,
 };
@@ -1403,10 +1405,21 @@ impl GameplaySession {
 /// Authentic Quake III Arena chat notification sound (`CG_ServerCommand` `"chat"` / `"tchat"`).
 const TALK_SOUND_PATH: &str = "sound/misc/talk.wav";
 
+/// Whether hosting a multiplayer map should open a live UDP listen server and
+/// attach our local client over loopback (`InteractiveLoopback`), or remain pure
+/// offline simulation (`OfflineOnly`, used for deterministic `--frames` CLI runs).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ListenServerMode {
+    #[default]
+    InteractiveLoopback,
+    OfflineOnly,
+}
+
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     mp_target_display: Option<String>,
     listen_server: Option<ListenServer>,
+    listen_server_mode: ListenServerMode,
     pak_downloader: PakDownloadManager,
     demo_player: Option<ClientDemoPlayer>,
     map_speakers: MapSpeakerAudio,
@@ -1432,6 +1445,7 @@ impl ClientSubsystems {
             mp_client: None,
             mp_target_display: None,
             listen_server: None,
+            listen_server_mode: ListenServerMode::InteractiveLoopback,
             pak_downloader: PakDownloadManager::default(),
             demo_player: None,
             map_speakers: MapSpeakerAudio::default(),
@@ -1461,6 +1475,98 @@ impl ClientSubsystems {
     fn disconnect_all_and_sync(&mut self, console: &mut ConsoleState) {
         self.disconnect_all();
         console.set_cvar_external("sv_running", "0");
+    }
+
+    /// Build [`ClientUserInfo`] from live client cvars (`name`, `model`, `rate`, `snaps`, `handicap`).
+    fn client_userinfo_from_console(console: &ConsoleState) -> ClientUserInfo {
+        let rate = console.cvar_int("rate");
+        let snaps = console.cvar_int("snaps");
+        let handicap = console.cvar_int("handicap");
+        ClientUserInfo {
+            name: console.cvar_string("name"),
+            model: console.cvar_string("model"),
+            rate: if rate > 0 { rate } else { 25_000 },
+            snaps: if snaps > 0 { snaps } else { 40 },
+            handicap: if handicap > 0 { handicap } else { 100 },
+        }
+    }
+
+    /// Start the embedded UDP listen server for `map_world` and connect our local
+    /// client (`self.mp_client`) directly to `127.0.0.1:<port>` so the host player
+    /// enters the authoritative server world as `client_num = 0` alongside any
+    /// joining remote vanilla Quake III or ioquake3 clients.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "starts listen server and fast-pumps local loopback client handshake into active gameplay"
+    )]
+    fn start_and_connect_listen_server(
+        &mut self,
+        map_world: &ActiveMapWorld,
+        session: &mut GameplaySession,
+        renderer: &mut Q3Renderer<SystemGl>,
+        console: &mut ConsoleState,
+        width_i32: i32,
+        height_i32: i32,
+        allow_cheats: CheatPolicy,
+        now_i32: i32,
+    ) {
+        self.start_listen_server_for_map(map_world, console, allow_cheats);
+        let Some(listen_port) = self.listen_server.as_ref().map(ListenServer::bound_port) else {
+            return;
+        };
+        let loopback_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, listen_port));
+        let userinfo = Self::client_userinfo_from_console(console);
+        match UdpClientSession::connect_addr(
+            loopback_addr,
+            userinfo,
+            BindScope::LoopbackOnly,
+            now_i32,
+        ) {
+            Ok(client) => {
+                let fov = console.cvar_float("cg_fov").clamp(30.0, 140.0);
+                let mp_cfg = MpWorldConfig {
+                    screen_width: width_i32,
+                    screen_height: height_i32,
+                    fov,
+                    ..MpWorldConfig::default()
+                };
+                let mut mp = MpWorldClient::new(client, mp_cfg, renderer);
+
+                // Fast-pump the loopback handshake (`getchallenge` -> `connect` ->
+                // `SVC_GAMESTATE` -> `CLC_MOVE` -> initial `SVC_SNAPSHOT`) so the local
+                // host spawns immediately as `client_num = 0` without a connecting delay.
+                if let Some(listen) = self.listen_server.as_mut() {
+                    let mut pump_ms = now_i32;
+                    for step in 0..32_i32 {
+                        let dt_ms = if step == 0 { 20 } else { 10 };
+                        pump_ms = pump_ms.saturating_add(dt_ms);
+                        let _ = listen.poll_and_step(pump_ms, dt_ms);
+                        let _ = mp.poll_incoming(pump_ms);
+                        if mp.state() == NetSessionState::Active && !mp.is_ready_to_render_world() {
+                            let _ = mp.push_local_usercmd(UserCmd::default(), pump_ms);
+                        }
+                        mp.flush_outgoing_packet(pump_ms);
+                        if mp.is_ready_to_render_world() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    mp.send_reliable_command("score");
+                    mp.flush_outgoing_packet(pump_ms);
+                    let _ = listen.poll_and_step(pump_ms, 0);
+                }
+
+                sync_mp_player_state_to_session(&mp, session);
+                self.mp_target_display = Some(format!("localhost:{listen_port}"));
+                self.last_connect_addr = Some(loopback_addr.to_string());
+                self.mp_client = Some(mp);
+            }
+            Err(err) => {
+                console.print(&format!(
+                    "^3Failed to connect local client to listen server {loopback_addr}: {err}\n"
+                ));
+            }
+        }
     }
 
     fn start_listen_server_for_map(
@@ -4830,11 +4936,15 @@ fn apply_gameplay_or_misc_command(
             true
         }
         "viewpos" | "where" => {
-            let [x, y, z] = session.pm.ps.origin;
-            console.print(&format!(
-                "({:.0} {:.0} {:.0}) : {:.0}\n",
-                x, y, z, session.yaw
-            ));
+            if let Some(mp) = sub.mp_client.as_mut() {
+                mp.send_reliable_command("where");
+            } else {
+                let [x, y, z] = session.pm.ps.origin;
+                console.print(&format!(
+                    "({:.0} {:.0} {:.0}) : {:.0}\n",
+                    x, y, z, session.yaw
+                ));
+            }
             true
         }
         "weapnext" => {
@@ -4919,13 +5029,38 @@ fn apply_gameplay_or_misc_command(
             true
         }
         "kickbots" | "kickall" => {
-            let removed = session.bots.kick_bots("allbots");
-            console.print(&format!("Kicked {removed} bot(s).\n"));
+            if let Some(listen) = sub.listen_server.as_mut() {
+                let target = if lowered == "kickbots" {
+                    "allbots"
+                } else {
+                    "all"
+                };
+                match listen.execute_command(&format!("kick {target}"), now_i32) {
+                    Ok(lines) => {
+                        for line in lines {
+                            console.print(&format!("{line}\n"));
+                        }
+                    }
+                    Err(err) => console.print(&format!("^3{lowered} failed: {err}\n")),
+                }
+            } else {
+                let removed = session.bots.kick_bots("allbots");
+                console.print(&format!("Kicked {removed} bot(s).\n"));
+            }
             true
         }
         "clientkick" | "kicknum" => {
             if rest.is_empty() {
                 console.print(&format!("usage: {lowered} <clientnum>\n"));
+            } else if let Some(listen) = sub.listen_server.as_mut() {
+                match listen.execute_command(&format!("clientkick {rest}"), now_i32) {
+                    Ok(lines) => {
+                        for line in lines {
+                            console.print(&format!("{line}\n"));
+                        }
+                    }
+                    Err(err) => console.print(&format!("^3{lowered} failed: {err}\n")),
+                }
             } else {
                 let removed = session.bots.kick_bots(rest);
                 console.print(&format!("Kicked {removed} client(s) matching \"{rest}\"\n"));
@@ -5480,6 +5615,70 @@ fn apply_extended_host_command(
         }
         return;
     }
+    if matches!(
+        lowered.as_str(),
+        "kill" | "god" | "noclip" | "give" | "setviewpos"
+    ) && let Some(mp) = sub
+        .mp_client
+        .as_mut()
+        .filter(|mp| mp.state() != NetSessionState::Disconnected)
+    {
+        let full = if rest.is_empty() {
+            lowered
+        } else {
+            format!("{lowered} {rest}")
+        };
+        mp.send_reliable_command(&full);
+        return;
+    }
+    if lowered == "addbot" && sub.listen_server.is_some() && sub.mp_client.is_some() {
+        let Some(parsed) = parse_addbot_args(rest) else {
+            console.print("Usage: addbot <botname> [skill 1-5] [team] [msec delay] [altname]\n");
+            return;
+        };
+        let sp_skill = console.cvar_float("g_spSkill");
+        let fallback_skill = if sp_skill >= 1.0 {
+            sp_skill
+        } else {
+            bot_ctx.default_skill
+        };
+        let skill = parsed.skill.unwrap_or(fallback_skill).clamp(1.0, 5.0);
+        let bot_name = parsed.altname.as_deref().unwrap_or(&parsed.name);
+        let model_spec = bot_ctx
+            .roster
+            .by_name(&parsed.name)
+            .and_then(|def| def.value_for_key("model"))
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| parsed.name.clone());
+        if let Some(listen) = sub.listen_server.as_mut() {
+            if let Some(slot) = listen.add_bot_with_spec(bot_name, &model_spec, skill) {
+                let _ = bot_ctx.assets.ensure_rig(renderer, &model_spec);
+                console.print(&format!(
+                    "Added bot {bot_name} ({model_spec}) to slot {slot} (skill {skill:.1})\n"
+                ));
+            } else {
+                console.print("^3addbot: listen server is full\n");
+            }
+        }
+        return;
+    }
+    if lowered == "kick" && sub.listen_server.is_some() && sub.mp_client.is_some() {
+        if let Some(target) = parse_kick_arg(rest) {
+            if let Some(listen) = sub.listen_server.as_mut() {
+                match listen.execute_command(&format!("kick {target}"), now_i32) {
+                    Ok(lines) => {
+                        for line in lines {
+                            console.print(&format!("{line}\n"));
+                        }
+                    }
+                    Err(err) => console.print(&format!("^3kick failed: {err}\n")),
+                }
+            }
+        } else {
+            console.print("usage: kick <player|all|allbots>\n");
+        }
+        return;
+    }
     if apply_bot_or_cheat_command(&lowered, rest, renderer, bot_ctx, session, console, now_i32) {
         if let Some(listen) = sub.listen_server.as_mut() {
             if lowered == "addbot" {
@@ -5578,6 +5777,20 @@ fn apply_extended_host_command(
             }
         }
         "map_restart" => {
+            if let Some(listen) = sub.listen_server.as_mut() {
+                match listen.execute_command("map_restart 0", now_i32) {
+                    Ok(lines) => {
+                        for line in lines {
+                            console.print(&format!("{line}\n"));
+                        }
+                    }
+                    Err(err) => console.print(&format!("^3map_restart failed: {err}\n")),
+                }
+                if sub.mp_client.is_some() {
+                    console.print(&format!("Map restarted: {}\n", map_world.map_name));
+                    return;
+                }
+            }
             let bot_count = session.bots.bots().len();
             let noclip = session.noclip;
             let gametype = console.cvar_int("g_gametype");
@@ -5603,9 +5816,6 @@ fn apply_extended_host_command(
                 console,
                 now_i32,
             );
-            if let Some(listen) = sub.listen_server.as_mut() {
-                let _ = listen.execute_command("map_restart 0", now_i32);
-            }
             console.print(&format!("Map restarted: {}\n", map_world.map_name));
         }
         "vid_restart" => {
@@ -5751,6 +5961,14 @@ fn hot_load_downloaded_paks(
     ));
 }
 
+/// Whether an incoming multiplayer gamestate originated from a remote server
+/// or our own embedded local listen server (whose BSP world is already loaded).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MpServerOrigin {
+    RemoteServer,
+    LocalListenServer,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "finalizes multiplayer gamestate across pure checksums, BSP world, map speakers, and music"
@@ -5764,6 +5982,7 @@ fn finalize_mp_gamestate_load(
     map_speakers: &mut MapSpeakerAudio,
     audio: &mut ClientAudio,
     console: &mut ConsoleState,
+    server_origin: MpServerOrigin,
     now_i32: i32,
 ) -> Result<(), String> {
     if gs.sv_pure
@@ -5773,17 +5992,25 @@ fn finalize_mp_gamestate_load(
         console.print("Sent pure server checksums (cp).\n");
     }
     if !gs.map_name.is_empty() {
-        let bsp = paks
-            .load_bsp(&gs.map_name)
-            .map_err(|err| format!("Map maps/{}.bsp not found locally ({err})", gs.map_name))?;
-        let clip = ClipMap::load(&bsp).map_err(|e| format!("ClipMap {}: {e}", gs.map_name))?;
-        let gametype = mp.cgame_mut().server_info.gametype;
-        let new_world = load_map_world(&gs.map_name, &bsp, clip, gametype, renderer)
-            .map_err(|e| e.to_string())?;
-        *map_world = new_world;
-        *map_speakers =
-            MapSpeakerAudio::from_speakers(map_world.world_sim.speakers(), paks, audio, now_i32);
-        apply_mp_gamestate_music(&gs.music, &map_world.entity_string, paks, audio, console);
+        let already_loaded_for_host = server_origin == MpServerOrigin::LocalListenServer
+            && map_world.map_name.eq_ignore_ascii_case(&gs.map_name);
+        if !already_loaded_for_host {
+            let bsp = paks
+                .load_bsp(&gs.map_name)
+                .map_err(|err| format!("Map maps/{}.bsp not found locally ({err})", gs.map_name))?;
+            let clip = ClipMap::load(&bsp).map_err(|e| format!("ClipMap {}: {e}", gs.map_name))?;
+            let gametype = mp.cgame_mut().server_info.gametype;
+            let new_world = load_map_world(&gs.map_name, &bsp, clip, gametype, renderer)
+                .map_err(|e| e.to_string())?;
+            *map_world = new_world;
+            *map_speakers = MapSpeakerAudio::from_speakers(
+                map_world.world_sim.speakers(),
+                paks,
+                audio,
+                now_i32,
+            );
+            apply_mp_gamestate_music(&gs.music, &map_world.entity_string, paks, audio, console);
+        }
     }
     Ok(())
 }
@@ -5811,6 +6038,11 @@ fn step_multiplayer_network(
     let mut should_disconnect = false;
     let mut download_blocks = Vec::new();
     let mut disconnected_for_http_now = false;
+    let server_origin = if sub.listen_server.is_some() {
+        MpServerOrigin::LocalListenServer
+    } else {
+        MpServerOrigin::RemoteServer
+    };
 
     if let Some(mp) = sub.mp_client.as_mut() {
         mp.set_net_cvars(MpNetCvars {
@@ -5881,6 +6113,7 @@ fn step_multiplayer_network(
                         &mut sub.map_speakers,
                         audio,
                         console,
+                        server_origin,
                         now_i32,
                     ) {
                         console.print(&format!("^1{err}\n"));
@@ -5898,6 +6131,7 @@ fn step_multiplayer_network(
                         &mut sub.map_speakers,
                         audio,
                         console,
+                        server_origin,
                         now_i32,
                     ) {
                         console.print(&format!("^1{err}\n"));
@@ -5948,6 +6182,7 @@ fn step_multiplayer_network(
                             &mut sub.map_speakers,
                             audio,
                             console,
+                            server_origin,
                             now_i32,
                         ) {
                             console.print(&format!("^1{err}\n"));
@@ -6022,6 +6257,7 @@ fn step_multiplayer_network(
                         &mut sub.map_speakers,
                         audio,
                         console,
+                        server_origin,
                         now_i32,
                     )
                 {
@@ -6047,6 +6283,7 @@ fn step_multiplayer_network(
                         &mut sub.map_speakers,
                         audio,
                         console,
+                        server_origin,
                         now_i32,
                     ) {
                         console.print(&format!("^1{err}\n"));
@@ -6114,6 +6351,8 @@ fn apply_start_map_command(
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
+    width_i32: i32,
+    height_i32: i32,
     now_i32: i32,
 ) {
     sub.disconnect_all_and_sync(console);
@@ -6182,16 +6421,27 @@ fn apply_start_map_command(
                 console,
                 now_i32,
             );
-            if should_start_listen_server(raw_cmd, console) {
+            if sub.listen_server_mode == ListenServerMode::InteractiveLoopback
+                && should_start_listen_server(raw_cmd, console)
+            {
                 let allow_cheats = if is_devmap_command(raw_cmd) {
                     CheatPolicy::Enabled
                 } else {
                     CheatPolicy::Disabled
                 };
-                sub.start_listen_server_for_map(map_world, console, allow_cheats);
+                sub.start_and_connect_listen_server(
+                    map_world,
+                    session,
+                    renderer,
+                    console,
+                    width_i32,
+                    height_i32,
+                    allow_cheats,
+                    now_i32,
+                );
                 if let Some(listen) = sub.listen_server.as_mut() {
                     for bot in session.bots.bots() {
-                        let _ = listen.add_bot(&bot.name);
+                        let _ = listen.add_bot_with_spec(&bot.name, &bot.model_spec(), bot.skill);
                     }
                     listen.sync_from_client(console, session.score);
                 }
@@ -6297,6 +6547,8 @@ fn apply_host_command(
                 ui_fullscreen,
                 console,
                 audio,
+                video.width,
+                video.height,
                 now_i32,
             );
             false
@@ -6324,6 +6576,11 @@ pub(crate) fn run_window(
     let mut console = ConsoleState::new();
     console.set_write_dir(write_gamedir.clone());
     let mut sub = ClientSubsystems::with_write_gamedir(write_gamedir.clone());
+    sub.listen_server_mode = if config.frames.is_some() {
+        ListenServerMode::OfflineOnly
+    } else {
+        ListenServerMode::InteractiveLoopback
+    };
     let mut loaded_q3config = false;
     if let Some(q3config_path) = find_startup_q3config_path(&write_gamedir) {
         match sub.keybinds.load_q3config(&q3config_path) {
@@ -6566,13 +6823,22 @@ pub(crate) fn run_window(
     if conn_state == ClientConnState::Active {
         start_map_music(&map_world.entity_string, &paks, &mut audio, &mut console);
         if config.initial_connect.is_none()
-            && config.frames.is_none()
+            && sub.listen_server_mode == ListenServerMode::InteractiveLoopback
             && should_start_listen_server("map", &console)
         {
-            sub.start_listen_server_for_map(&map_world, &mut console, CheatPolicy::Disabled);
+            sub.start_and_connect_listen_server(
+                &map_world,
+                &mut session,
+                &mut renderer,
+                &mut console,
+                video.width,
+                video.height,
+                CheatPolicy::Disabled,
+                initial_now_i32,
+            );
             if let Some(listen) = sub.listen_server.as_mut() {
                 for bot in session.bots.bots() {
-                    let _ = listen.add_bot(&bot.name);
+                    let _ = listen.add_bot_with_spec(&bot.name, &bot.model_spec(), bot.skill);
                 }
                 listen.sync_from_client(&console, session.score);
             }
@@ -7198,6 +7464,17 @@ pub(crate) fn run_window(
             fps = fps * 0.9_f32 + (1.0_f32 / dt) * 0.1_f32;
         }
 
+        // Tick the embedded listen server BEFORE polling our own multiplayer client
+        // (`Com_Frame`: `SV_Frame` -> `CL_Frame`) so loopback and LAN clients receive
+        // fresh snapshots with zero extra frame latency.
+        if let Some(listen) = sub.listen_server.as_mut() {
+            listen.sync_from_client(&console, session.score);
+            let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
+            if let Err(err) = listen.poll_and_step(now_i32, listen_dt_ms) {
+                console.print(&format!("^3Listen server error: {err}\n"));
+            }
+        }
+
         // Always pump incoming live multiplayer UDP packets and active pak downloads BEFORE
         // generating this frame's UserCmd (matching authentic Q3A `Com_EventLoop` -> `CL_SetCGameTime`
         // -> `CL_CreateNewCommands`) so `cl.serverTime` and incoming snapshots are fresh first.
@@ -7350,6 +7627,9 @@ pub(crate) fn run_window(
                 sub.last_usercmd = mp.push_local_usercmd(cmd, now_i32);
             }
             mp.flush_outgoing_packet(now_i32);
+            if let Some(listen) = sub.listen_server.as_mut() {
+                let _ = listen.poll_and_step(now_i32, 0);
+            }
             audio.reset_weapon_trigger_state();
         } else if conn_state == ClientConnState::Active && sub.demo_player.is_none() {
             let force_respawn_secs = console.cvar_int("g_forcerespawn");
@@ -7763,14 +8043,6 @@ pub(crate) fn run_window(
             }
         } else {
             audio.reset_weapon_trigger_state();
-        }
-
-        if let Some(listen) = sub.listen_server.as_mut() {
-            listen.sync_from_client(&console, session.score);
-            let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(1, 100);
-            if let Err(err) = listen.poll_and_step(now_i32, listen_dt_ms) {
-                console.print(&format!("^3Listen server error: {err}\n"));
-            }
         }
 
         let (listener_eye, view_axis) = if let Some(mp) = sub.mp_client.as_ref()
