@@ -2044,7 +2044,7 @@ impl ConsoleState {
                 self.host_commands.push(name.to_owned());
                 true
             }
-            "addbot" | "kick" | "clientkick" => {
+            "addbot" | "kick" | "clientkick" | "rcon" => {
                 self.push_host_command(name, &format_quoted_host_args(&tokens[1..]));
                 true
             }
@@ -2068,7 +2068,7 @@ impl ConsoleState {
             | "sayto" | "vsay" | "vsay_team" | "vtell" | "vtaunt" | "callvote" | "vote"
             | "callteamvote" | "teamvote" | "team" | "teamtask" | "follow" | "demo" | "record"
             | "cinematic" | "stopcinematic" | "ui_cinematics" | "video" | "bind" | "unbind"
-            | "globalservers" | "ping" | "serverstatus" | "rcon" | "play" | "screenshot"
+            | "globalservers" | "ping" | "serverstatus" | "play" | "screenshot"
             | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile" | "weapon"
             | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker" | "testgun"
             | "testmodel" | "setenv" => {

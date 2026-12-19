@@ -19,6 +19,7 @@ mod keybinds;
 mod listen_server;
 mod mp_world;
 mod net_client;
+mod oob_admin;
 mod pak_downloader;
 mod platform;
 mod scoreboard;

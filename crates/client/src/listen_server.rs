@@ -425,6 +425,9 @@ fn normalize_optional_secret(raw: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_arena_bsp;
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -449,7 +452,7 @@ mod tests {
 
     use super::{ListenServer, ListenServerConfig, is_devmap_command, should_start_listen_server};
 
-    fn test_arena_bsp() -> Vec<u8> {
+    pub(crate) fn test_arena_bsp() -> Vec<u8> {
         const HEADER_LUMPS: usize = 17;
         const HEADER_SIZE: usize = 8 + HEADER_LUMPS * 8;
         const LUMP_ENTITIES: usize = 0;

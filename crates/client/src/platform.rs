@@ -107,6 +107,10 @@ use crate::mp_world::{
     MpWorldConfig, MpZoomState,
 };
 use crate::net_client::{BindScope, ClientUserInfo, NetSessionState, UdpClientSession};
+use crate::oob_admin::{
+    AddressFamily, DEFAULT_SERVER_PORT, EMPTY_RCON_PASSWORD_MSG, MISSING_RCON_TARGET_MSG,
+    OobAdminClient, SERVER_STATUS_USAGE_MSG, parse_serverstatus_args, resolve_host_addr,
+};
 use crate::pak_downloader::{
     DownloadStartResult, DownloadStepEvent, DownloadUiProgress, PakDownloadManager,
 };
@@ -1600,6 +1604,7 @@ struct ClientSubsystems {
     chat_prompt: ChatPromptState,
     last_usercmd: UserCmd,
     server_browser: ServerBrowserNet,
+    oob_admin: OobAdminClient,
     fallback_browser_state: ServerBrowserState,
     gl_config: UiGlConfig,
     last_connect_addr: Option<String>,
@@ -1627,6 +1632,7 @@ impl ClientSubsystems {
             chat_prompt: ChatPromptState::new(),
             last_usercmd: UserCmd::default(),
             server_browser: ServerBrowserNet::new(),
+            oob_admin: OobAdminClient::new(),
             fallback_browser_state: ServerBrowserState::new(),
             gl_config: UiGlConfig::default(),
             last_connect_addr: None,
@@ -5637,7 +5643,7 @@ fn apply_gameplay_or_misc_command(
             }
             true
         }
-        "callvote" | "vote" | "team" | "follow" | "rcon" => {
+        "callvote" | "vote" | "team" | "follow" => {
             if let Some(mp) = sub.mp_client.as_mut() {
                 let full = if rest.is_empty() {
                     lowered.to_owned()
@@ -5650,16 +5656,93 @@ fn apply_gameplay_or_misc_command(
             }
             true
         }
+        "rcon" => {
+            apply_rcon_command(rest, sub, console);
+            true
+        }
         "serverstatus" => {
-            if rest.is_empty() {
-                console.print("usage: serverstatus <host[:port]>\n");
-            } else {
-                console.print(&format!("Querying serverstatus for {rest}...\n"));
-            }
+            apply_serverstatus_command(rest, sub, console, now_i32);
             true
         }
         "+scores" | "-scores" | "scoresup" | "scoresdown" => true,
         _ => false,
+    }
+}
+
+fn active_server_remote_addr(sub: &ClientSubsystems) -> Option<std::net::SocketAddr> {
+    if let Some(mp) = sub.mp_client.as_ref() {
+        return Some(mp.session().remote_addr());
+    }
+    sub.listen_server.as_ref().map(|listen| {
+        std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            listen.bound_port(),
+        ))
+    })
+}
+
+fn apply_rcon_command(rest: &str, sub: &mut ClientSubsystems, console: &mut ConsoleState) {
+    let password = console.cvar_string("rconPassword");
+    if password.is_empty() {
+        console.print(EMPTY_RCON_PASSWORD_MSG);
+        return;
+    }
+
+    let rcon_addr_cvar = console.cvar_string("rconAddress");
+    let target_addr = if !rcon_addr_cvar.trim().is_empty() {
+        match resolve_host_addr(&rcon_addr_cvar, AddressFamily::Any, DEFAULT_SERVER_PORT) {
+            Ok(addr) => addr,
+            Err(err) => {
+                console.print(&err);
+                return;
+            }
+        }
+    } else if let Some(connected_addr) = active_server_remote_addr(sub) {
+        connected_addr
+    } else {
+        console.print(MISSING_RCON_TARGET_MSG);
+        return;
+    };
+
+    if let Err(err) = sub.oob_admin.send_rcon(target_addr, &password, rest.trim()) {
+        console.print(&err);
+    }
+}
+
+fn apply_serverstatus_command(
+    rest: &str,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    now_i32: i32,
+) {
+    let parsed = match parse_serverstatus_args(rest) {
+        Ok(parsed) => parsed,
+        Err(usage) => {
+            console.print(&usage);
+            return;
+        }
+    };
+
+    let target_addr = if let Some((family, host_spec)) = parsed {
+        match resolve_host_addr(host_spec, family, DEFAULT_SERVER_PORT) {
+            Ok(addr) => addr,
+            Err(err) => {
+                console.print(&err);
+                return;
+            }
+        }
+    } else {
+        let Some(connected_addr) = active_server_remote_addr(sub) else {
+            console.print("Not connected to a server.\n");
+            console.print(SERVER_STATUS_USAGE_MSG);
+            return;
+        };
+        connected_addr
+    };
+
+    match sub.oob_admin.send_serverstatus(target_addr, now_i32) {
+        Ok(()) => console.print(&format!("Querying serverstatus for {target_addr}...\n")),
+        Err(err) => console.print(&err),
     }
 }
 
@@ -8110,6 +8193,9 @@ pub(crate) fn run_window(
             let browser_state =
                 active_browser_state(&mut ui_runtime, &mut sub.fallback_browser_state);
             let _ = sub.server_browser.poll(browser_state, now_i32);
+            for line in sub.oob_admin.poll(now_i32) {
+                console.print(&line);
+            }
         }
 
         let mut refresh_error = None;
@@ -15072,6 +15158,164 @@ mod tests {
         assert!(
             !is_clipboard_copy_shortcut(i32::from(b'c'), LCTRL | LALT),
             "Ctrl+Alt+C must not trigger copy"
+        );
+    }
+
+    #[test]
+    fn oob_admin_console_rcon_wire_up() {
+        let mut sub = ClientSubsystems::new();
+        let mut console = ConsoleState::new();
+
+        // 1. Empty rconPassword prints authentic CL_Rcon_f rejection.
+        apply_rcon_command("status", &mut sub, &mut console);
+        let lines: Vec<String> = console
+            .lines()
+            .iter()
+            .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("You must set 'rconpassword' before issuing an rcon command.")),
+            "empty rconPassword must report authentic error, got {lines:?}"
+        );
+
+        // 2. Non-empty rconPassword with empty rconAddress and disconnected prints target error.
+        console.set_cvar_external("rconPassword", "secret");
+        apply_rcon_command("status", &mut sub, &mut console);
+        let lines: Vec<String> = console
+            .lines()
+            .iter()
+            .map(|l| String::from_utf8_lossy(&l.text).into_owned())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("You must either be connected, or set the 'rconAddress' cvar")),
+            "disconnected rcon without rconAddress must report missing target, got {lines:?}"
+        );
+
+        // 3. Explicit rconAddress sends OOB rcon packet over loopback and receives `print` reply.
+        let rcon_sock = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap_or_else(|e| panic!("bind loopback rcon sock: {e}"));
+        rcon_sock
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap_or_else(|e| panic!("set_read_timeout: {e}"));
+        let rcon_addr = rcon_sock
+            .local_addr()
+            .unwrap_or_else(|e| panic!("rcon local_addr: {e}"));
+        console.set_cvar_external("rconAddress", &rcon_addr.to_string());
+        apply_rcon_command("map q3dm17", &mut sub, &mut console);
+
+        let mut buf = [0_u8; 512];
+        let (len, from) = rcon_sock
+            .recv_from(&mut buf)
+            .unwrap_or_else(|e| panic!("recv rcon datagram: {e}"));
+        assert_eq!(
+            &buf[..len],
+            b"\xff\xff\xff\xffrcon secret map q3dm17\n",
+            "rcon command must send OOB rcon packet to rconAddress"
+        );
+        let _ = rcon_sock.send_to(b"\xff\xff\xff\xffprint\nChanging map to q3dm17\n", from);
+
+        let mut polled = Vec::new();
+        for _ in 0..40 {
+            polled = sub.oob_admin.poll(1_000);
+            if !polled.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            polled,
+            vec!["Changing map to q3dm17\n".to_owned()],
+            "oob_admin.poll must return rcon print response"
+        );
+    }
+
+    #[test]
+    fn oob_admin_console_rcon_fallback_and_serverstatus_wire_up() {
+        let mut sub = ClientSubsystems::new();
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("rconPassword", "secret");
+        let mut buf = [0_u8; 512];
+
+        // 1. Empty rconAddress falls back to connected mp_client remote_addr.
+        let mp_sock = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap_or_else(|e| panic!("bind loopback mp sock: {e}"));
+        mp_sock
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap_or_else(|e| panic!("set_read_timeout: {e}"));
+        let mp_addr = mp_sock
+            .local_addr()
+            .unwrap_or_else(|e| panic!("mp local_addr: {e}"));
+        let session =
+            UdpClientSession::connect(&mp_addr.to_string(), ClientUserInfo::default(), 1_000)
+                .unwrap_or_else(|e| panic!("connect mp session: {e}"));
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        sub.mp_client = Some(MpWorldClient::new(
+            session,
+            MpWorldConfig::default(),
+            &mut renderer,
+        ));
+        console.set_cvar_external("rconAddress", "");
+        apply_rcon_command("status", &mut sub, &mut console);
+
+        // Drain initial getchallenge if present before the rcon datagram.
+        let mut saw_rcon = false;
+        for _ in 0..4 {
+            if let Ok((n, _)) = mp_sock.recv_from(&mut buf)
+                && &buf[..n] == b"\xff\xff\xff\xffrcon secret status\n"
+            {
+                saw_rcon = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rcon,
+            "rcon with empty rconAddress must fall back to connected mp_client remote address"
+        );
+
+        // 5. serverstatus with explicit host[:port] sends getstatus and prints status table.
+        let status_sock = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap_or_else(|e| panic!("bind loopback status sock: {e}"));
+        status_sock
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap_or_else(|e| panic!("set_read_timeout: {e}"));
+        let status_addr = status_sock
+            .local_addr()
+            .unwrap_or_else(|e| panic!("status local_addr: {e}"));
+        apply_serverstatus_command(&status_addr.to_string(), &mut sub, &mut console, 2_000);
+
+        let (slen, sfrom) = status_sock
+            .recv_from(&mut buf)
+            .unwrap_or_else(|e| panic!("recv getstatus datagram: {e}"));
+        assert_eq!(
+            &buf[..slen],
+            b"\xff\xff\xff\xffgetstatus\n",
+            "serverstatus command must send OOB getstatus packet"
+        );
+        let _ = status_sock.send_to(
+            b"\xff\xff\xff\xffstatusResponse\n\\sv_hostname\\Wired Server\\mapname\\q3dm17\n7 19 \"Sarge\"\n",
+            sfrom,
+        );
+        let mut status_polled = Vec::new();
+        for _ in 0..40 {
+            status_polled = sub.oob_admin.poll(2_100);
+            if !status_polled.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            status_polled.len(),
+            1,
+            "serverstatus poll must yield formatted status response"
+        );
+        assert!(
+            status_polled[0].contains("Wired Server") && status_polled[0].contains("\"Sarge\""),
+            "formatted status response must include server settings and player row: {}",
+            status_polled[0]
         );
     }
 }
