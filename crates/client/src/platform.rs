@@ -3947,6 +3947,7 @@ fn draw_console_layer<R: RefExport>(
 ///
 /// Mirrors `Com_Frame` (`code/qcommon/common.c`): `com_maxfps <= 0` is uncapped (`0` ms),
 /// while positive values cap frame rate to `1..=1000` Hz.
+#[cfg(test)]
 fn frame_delay_ms_for_maxfps(maxfps: i32, elapsed_ms: u32) -> u32 {
     if maxfps <= 0 {
         return 0;
@@ -3954,6 +3955,55 @@ fn frame_delay_ms_for_maxfps(maxfps: i32, elapsed_ms: u32) -> u32 {
     let clamped = u32::try_from(maxfps.clamp(1, 1000)).unwrap_or(85);
     let target_ms = (1000 / clamped).max(1);
     target_ms.saturating_sub(elapsed_ms)
+}
+
+/// Authentic `Com_Frame` (`code/qcommon/common.c:3128-3167`) millisecond frame pacer.
+///
+/// Guarantees every display frame advances `SDL_GetTicks()` by at least `1 ms` (eliminating
+/// `0 ms` duplicate-timestamp frames at 1000+ FPS that stall `cl.serverTime` and waste
+/// prediction history) while carrying over fractional millisecond bias for steady `com_maxfps`.
+#[derive(Clone, Copy, Debug, Default)]
+struct FramePacer {
+    bias_ms: i32,
+}
+
+impl FramePacer {
+    /// Compute the target minimum millisecond duration for this frame given `maxfps` and the
+    /// previous frame's actual elapsed milliseconds (`prev_elapsed_ms`).
+    fn next_target_ms(&mut self, maxfps: i32, prev_elapsed_ms: i32) -> u32 {
+        let base_min = if maxfps > 0 {
+            let clamped = maxfps.clamp(1, 1000);
+            (1000 / clamped).max(1)
+        } else {
+            1
+        };
+        if prev_elapsed_ms > 0 {
+            self.bias_ms = (self.bias_ms + prev_elapsed_ms - base_min).clamp(-base_min, base_min);
+        }
+        let adjusted = (base_min - self.bias_ms).max(1);
+        u32::try_from(adjusted).unwrap_or(1)
+    }
+
+    /// Wait until `SDL_GetTicks()` has advanced at least `target_ms` (`>= 1 ms`) past
+    /// `frame_start_ticks`, sleeping with `SDL_Delay` when `>= 2 ms` remain and yielding for
+    /// the final millisecond to avoid OS timer oversleep jitter.
+    fn wait_until_next_tick(frame_start_ticks: u32, target_ms: u32) {
+        let min_target = target_ms.max(1);
+        loop {
+            // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+            let elapsed = unsafe { SDL_GetTicks() }.wrapping_sub(frame_start_ticks);
+            if elapsed >= min_target {
+                break;
+            }
+            let remaining = min_target - elapsed;
+            if remaining >= 2 {
+                // SAFETY: SDL_Delay accepts milliseconds.
+                unsafe { SDL_Delay(remaining - 1) };
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
 }
 
 /// Resolve the destination path for `screenshot [name]` / `screenshotJPEG [name]` inside
@@ -6305,6 +6355,7 @@ fn step_multiplayer_network(
             console.cvar_float("cg_tracerWidth"),
             console.cvar_float("cg_tracerLength"),
         );
+        let poll = mp.poll_incoming(now_i32);
         mp.set_zoom(
             if session.zoomed {
                 MpZoomState::Zoomed
@@ -6314,7 +6365,6 @@ fn step_multiplayer_network(
             console.cvar_float("cg_zoomfov"),
             now_i32,
         );
-        let poll = mp.poll_incoming(now_i32);
         sync_mp_player_state_to_session(mp, session);
         download_blocks = poll.download_blocks;
         let mp_disconnected =
@@ -7163,6 +7213,7 @@ pub(crate) fn run_window(
     }
 
     let mut prev_ticks = 0_u32;
+    let mut frame_pacer = FramePacer::default();
     let mut event = SdlEvent::default();
     let mut frame = 0_u32;
     let mut fps = 60.0_f32;
@@ -7535,6 +7586,11 @@ pub(crate) fn run_window(
         };
         let dt = raw_dt.min(0.1_f32);
         let audio_dt = raw_dt.min(0.25_f32);
+        let frame_dt_ms = if prev_ticks == 0 {
+            0
+        } else {
+            i32::try_from(now.wrapping_sub(prev_ticks).min(200)).unwrap_or(0)
+        };
         prev_ticks = now;
         console.update(now, dt * 1000.0_f32);
         let console_scale = console.cvar_float("con_scale").clamp(1.0, 4.0);
@@ -8951,14 +9007,8 @@ pub(crate) fn run_window(
         {
             return Ok(());
         }
-        // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
-        let frame_end_ticks = unsafe { SDL_GetTicks() };
-        let frame_elapsed = frame_end_ticks.wrapping_sub(now);
-        let delay_ms = frame_delay_ms_for_maxfps(console.cvar_int("com_maxfps"), frame_elapsed);
-        if delay_ms > 0 {
-            // SAFETY: SDL_Delay accepts milliseconds.
-            unsafe { SDL_Delay(delay_ms) };
-        }
+        let target_ms = frame_pacer.next_target_ms(console.cvar_int("com_maxfps"), frame_dt_ms);
+        FramePacer::wait_until_next_tick(now, target_ms);
     }
 }
 
@@ -10815,6 +10865,25 @@ mod tests {
             frame_delay_ms_for_maxfps(125, 20),
             0,
             "elapsed >= target must not sleep"
+        );
+
+        let mut pacer = FramePacer::default();
+        assert_eq!(
+            pacer.next_target_ms(1000, 0),
+            1,
+            "com_maxfps 1000 must always enforce at least 1 ms per frame"
+        );
+        assert_eq!(
+            pacer.next_target_ms(0, 1),
+            1,
+            "com_maxfps 0 (uncapped) still enforces >= 1 ms so 0ms duplicate cmds never occur"
+        );
+        let mut pacer_125 = FramePacer::default();
+        assert_eq!(pacer_125.next_target_ms(125, 0), 8);
+        assert_eq!(
+            pacer_125.next_target_ms(125, 10),
+            6,
+            "overshoot reduces next target via bias"
         );
 
         let mut counter = 0_u32;

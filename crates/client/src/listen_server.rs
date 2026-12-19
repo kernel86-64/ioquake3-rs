@@ -62,6 +62,10 @@ pub(crate) struct ListenServerConfig {
     pub(crate) host_player_name: Option<String>,
     /// Optional remote admin password (`rconPassword`).
     pub(crate) rcon_password: Option<String>,
+    /// Fixed-cadence `pmove_fixed` toggle (`1` = 125 Hz physics independent of display FPS).
+    pub(crate) pmove_fixed: i32,
+    /// Fixed-cadence `pmove_msec` step in milliseconds (`8..=33`, default `8` = 125 Hz).
+    pub(crate) pmove_msec: i32,
 }
 
 impl Default for ListenServerConfig {
@@ -83,6 +87,8 @@ impl Default for ListenServerConfig {
             fs_game: String::new(),
             host_player_name: None,
             rcon_password: None,
+            pmove_fixed: 1,
+            pmove_msec: 8,
         }
     }
 }
@@ -133,6 +139,8 @@ impl ListenServerConfig {
         let password = normalize_optional_secret(&console.cvar_string("g_password"));
         let rcon_password = normalize_optional_secret(&console.cvar_string("rconPassword"));
         let fs_game = console.cvar_string("fs_game").trim().to_owned();
+        let pmove_fixed = i32::from(console.cvar_int("pmove_fixed") != 0);
+        let pmove_msec = console.cvar_int("pmove_msec").clamp(8, 33);
 
         Self {
             bind_ip,
@@ -156,6 +164,8 @@ impl ListenServerConfig {
             // never via a fake shadow `StatusPlayer` entry.
             host_player_name: None,
             rcon_password,
+            pmove_fixed,
+            pmove_msec,
         }
     }
 }
@@ -226,6 +236,9 @@ impl ListenServer {
             config.time_limit_minutes,
             config.capture_limit,
         );
+        runner
+            .server_mut()
+            .set_pmove_params(config.pmove_fixed, config.pmove_msec);
         if !config.fs_game.is_empty() {
             runner.server_mut().set_fs_game(&config.fs_game);
         }
@@ -327,6 +340,10 @@ impl ListenServer {
             console.cvar_int("capturelimit"),
         );
         server.set_force_respawn_secs(console.cvar_int("g_forcerespawn"));
+        server.set_pmove_params(
+            console.cvar_int("pmove_fixed"),
+            console.cvar_int("pmove_msec"),
+        );
 
         let password = normalize_optional_secret(&console.cvar_string("g_password"));
         server.set_password(password);
@@ -1777,6 +1794,7 @@ mod tests {
         console.set_cvar_external("sv_maxclients", "8");
         console.set_cvar_external("g_gametype", "0");
         console.set_cvar_external("sv_fps", "20");
+        console.set_cvar_external("pmove_fixed", "0");
 
         let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
         cfg.base_port = 0;
@@ -2053,6 +2071,7 @@ mod tests {
         let clip_map = ClipMap::load(&bsp).expect("load bhop ClipMap");
         let mut console = ConsoleState::new();
         console.set_cvar_external("sv_fps", "20");
+        console.set_cvar_external("pmove_fixed", "0");
         let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
         cfg.base_port = 0;
         let mut server = ListenServer::start("bhop_250", &bsp, &cfg).expect("start 250fps server");
@@ -2218,5 +2237,412 @@ mod tests {
             max_vel_err < 1.0,
             "250 FPS prediction must match server velocity (err={max_vel_err:.2})"
         );
+    }
+
+    fn connect_high_fps_test_pair(
+        bsp: &[u8],
+        name: &str,
+    ) -> (
+        ListenServer,
+        crate::mp_world::MpWorldClient,
+        ioq3_renderer::Q3Renderer<ioq3_renderer::gl_state::MockGl>,
+        i32,
+    ) {
+        use ioq3_cgame::cg_runtime::PredictionMode;
+        use ioq3_renderer::Q3Renderer;
+        use ioq3_renderer::gl_state::MockGl;
+
+        use crate::mp_world::{MpNetCvars, MpWorldClient, MpWorldConfig};
+
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("sv_hostname", name);
+        console.set_cvar_external("sv_maxclients", "8");
+        console.set_cvar_external("g_gametype", "0");
+        console.set_cvar_external("sv_fps", "20");
+
+        let mut cfg = ListenServerConfig::from_console(&console, CheatPolicy::Disabled);
+        cfg.base_port = 0;
+        let mut server = ListenServer::start(name, bsp, &cfg).expect("start");
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.bound_port()));
+        let mut sim_ms = 500_i32;
+        let session = UdpClientSession::connect_addr(
+            addr,
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            sim_ms,
+        )
+        .expect("connect");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+        mp.set_net_cvars(MpNetCvars {
+            max_packets: 125,
+            packet_dup: 1,
+            time_nudge_ms: 0,
+            error_decay_ms: 100,
+            prediction_mode: PredictionMode::Enabled,
+        });
+        for step in 0..32_i32 {
+            let d = if step == 0 { 20 } else { 10 };
+            sim_ms += d;
+            let _ = server.poll_and_step(sim_ms, d).expect("hs");
+            let _ = mp.poll_incoming(sim_ms);
+            if mp.state() == NetSessionState::Active && !mp.is_ready_to_render_world() {
+                let _ = mp.push_local_usercmd(UserCmd::default(), sim_ms);
+            }
+            mp.flush_outgoing_packet(sim_ms);
+            if mp.is_ready_to_render_world() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            mp.pmove_params(),
+            (1, 8),
+            "{name}: ListenServer must advertise pmove_fixed=1 pmove_msec=8"
+        );
+        (server, mp, renderer, sim_ms)
+    }
+
+    fn run_pmove_step(
+        ps: &mut ioq3_qcommon::player_state::PlayerState,
+        cmd: &UserCmd,
+        clip: Option<&ioq3_qcommon::cm_load::ClipMap>,
+        pmove_fixed: i32,
+        pmove_msec: i32,
+    ) {
+        use ioq3_game::bg_pmove::{ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove};
+        use ioq3_game::bg_public::{MASK_PLAYERSOLID, Pmove};
+        use ioq3_qcommon::cm_load::ClipMap;
+        use ioq3_qcommon::cm_trace::{TraceResult, box_trace};
+
+        struct LocalClipHost<'a> {
+            clip: &'a ClipMap,
+        }
+        impl PmoveHost for LocalClipHost<'_> {
+            fn trace(
+                &mut self,
+                start: [f32; 3],
+                end: [f32; 3],
+                mins: [f32; 3],
+                maxs: [f32; 3],
+                _pass: i32,
+                mask: i32,
+            ) -> (TraceResult, i32) {
+                let tr = box_trace(self.clip, start, end, mins, maxs, 0, mask, false);
+                let ent = if tr.fraction < 1.0 || tr.startsolid || tr.allsolid {
+                    ENTITYNUM_WORLD
+                } else {
+                    ENTITYNUM_NONE
+                };
+                (tr, ent)
+            }
+            fn point_contents(&mut self, point: [f32; 3], _pass: i32) -> i32 {
+                self.clip.point_contents(point, 0)
+            }
+        }
+
+        if let Some(cm) = clip {
+            let mut pm = Pmove {
+                ps: *ps,
+                cmd: *cmd,
+                tracemask: MASK_PLAYERSOLID,
+                pmove_fixed,
+                pmove_msec,
+                ..Pmove::default()
+            };
+            pmove(&mut pm, &mut LocalClipHost { clip: cm });
+            *ps = pm.ps;
+        }
+    }
+
+    #[derive(Default)]
+    struct JumpParityMetrics {
+        jump_takeoff_ms: Option<i32>,
+        jump_land_ms: Option<i32>,
+        max_z: f32,
+        base_z: f32,
+        jump_sound_count: u32,
+        jump_air_transitions: u32,
+        was_grounded: bool,
+        max_pos_err: f32,
+        max_err_decay: f32,
+        mismatch_frames: u32,
+    }
+
+    impl JumpParityMetrics {
+        fn observe(
+            &mut self,
+            elapsed: i32,
+            mp: &crate::mp_world::MpWorldClient,
+            sv: &ioq3_qcommon::player_state::PlayerState,
+        ) {
+            use ioq3_cgame::cg_weapons::CgameEffect;
+            use ioq3_game::bg_pmove::ENTITYNUM_NONE;
+
+            let pred = mp.cgame().last_predicted_ps.expect("pred");
+            if elapsed < 250 {
+                self.base_z = pred.origin[2];
+                return;
+            }
+            self.max_z = self.max_z.max(pred.origin[2] - self.base_z);
+            let grounded = pred.ground_entity_num != ENTITYNUM_NONE;
+            if self.was_grounded && !grounded {
+                self.jump_air_transitions += 1;
+                self.jump_takeoff_ms.get_or_insert(elapsed);
+            }
+            if !self.was_grounded && grounded && self.jump_takeoff_ms.is_some() {
+                self.jump_land_ms.get_or_insert(elapsed);
+            }
+            self.was_grounded = grounded;
+            let e = mp.cgame().predict.error_decay.error;
+            self.max_err_decay = self
+                .max_err_decay
+                .max((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
+            if pred.command_time == sv.command_time {
+                let dx = pred.origin[0] - sv.origin[0];
+                let dy = pred.origin[1] - sv.origin[1];
+                let dz = pred.origin[2] - sv.origin[2];
+                self.max_pos_err = self.max_pos_err.max((dx * dx + dy * dy + dz * dz).sqrt());
+            } else {
+                self.mismatch_frames += 1;
+            }
+            for fx in &mp.cgame().last_effects {
+                if matches!(
+                    fx,
+                    CgameEffect::PlaySound {
+                        path: "*jump1.wav",
+                        ..
+                    }
+                ) {
+                    self.jump_sound_count += 1;
+                }
+            }
+        }
+    }
+
+    fn assert_single_jump_parity(
+        bsp: &[u8],
+        clip_map: &ioq3_qcommon::cm_load::ClipMap,
+        label: &str,
+        dt_pattern: &[i32],
+    ) {
+        use ioq3_cgame::cl_input::angle_to_short;
+        use ioq3_server::sv_native_game::ServerGameBackend;
+
+        use crate::mp_world::MpZoomState;
+
+        let (mut server, mut mp, mut renderer, mut sim_ms) =
+            connect_high_fps_test_pair(bsp, "jump_parity");
+        let start_ms = sim_ms;
+        let mut metrics = JumpParityMetrics {
+            max_z: f32::NEG_INFINITY,
+            was_grounded: true,
+            ..JumpParityMetrics::default()
+        };
+        let mut frame = 0_usize;
+
+        while sim_ms - start_ms < 2000 {
+            let dt_ms = dt_pattern[frame % dt_pattern.len()];
+            frame += 1;
+            sim_ms += dt_ms;
+            let elapsed = sim_ms - start_ms;
+
+            let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv");
+            let _ = mp.poll_incoming(sim_ms);
+            mp.set_zoom(MpZoomState::Normal, 22.5, sim_ms);
+
+            let cmd = UserCmd {
+                angles: [0, angle_to_short(0.0), 0],
+                forward_move: 127,
+                up_move: if (300..380).contains(&elapsed) {
+                    127
+                } else {
+                    0
+                },
+                ..UserCmd::default()
+            };
+            let _ = mp.push_local_usercmd(cmd, sim_ms);
+            mp.flush_outgoing_packet(sim_ms);
+            let _ = server.poll_and_step(sim_ms, 0).expect("sv0");
+
+            let (pmove_fixed, pmove_msec) = mp.pmove_params();
+            let mut predictor =
+                |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                 c: &UserCmd,
+                 clip: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                    run_pmove_step(ps, c, clip, pmove_fixed, pmove_msec);
+                };
+            let _ = mp.render_world_predicted(sim_ms, clip_map, &mut predictor, &mut renderer);
+
+            let sv = server
+                .runner
+                .server()
+                .game()
+                .player_state(0)
+                .copied()
+                .expect("sv");
+            metrics.observe(elapsed, &mp, &sv);
+        }
+
+        let air_ms =
+            metrics.jump_land_ms.expect("landed") - metrics.jump_takeoff_ms.expect("took off");
+        mp.disconnect();
+
+        assert!(
+            (704..=728).contains(&air_ms),
+            "{label}: jump hang time must stay ~712ms, got {air_ms}ms"
+        );
+        assert!(
+            (47.5..=49.5).contains(&metrics.max_z),
+            "{label}: jump peak height must stay ~48.5u, got {:.2}",
+            metrics.max_z
+        );
+        assert_eq!(
+            metrics.jump_air_transitions, 1,
+            "{label}: 1 Space -> 1 jump"
+        );
+        assert_eq!(
+            metrics.jump_sound_count, 1,
+            "{label}: 1 Space -> 1 jump sfx"
+        );
+        assert_eq!(metrics.mismatch_frames, 0, "{label}: zero cmd mismatches");
+        assert!(
+            metrics.max_pos_err < 0.01,
+            "{label}: pos err {:.4}",
+            metrics.max_pos_err
+        );
+        assert!(
+            metrics.max_err_decay < 0.01,
+            "{label}: err decay {:.4}",
+            metrics.max_err_decay
+        );
+    }
+
+    fn assert_high_fps_bhop_parity(
+        bsp: &[u8],
+        clip_map: &ioq3_qcommon::cm_load::ClipMap,
+        label: &str,
+        dt_ms: i32,
+    ) {
+        use ioq3_cgame::cl_input::angle_to_short;
+        use ioq3_game::bg_pmove::ENTITYNUM_NONE;
+        use ioq3_server::sv_native_game::ServerGameBackend;
+
+        let (mut server, mut mp, mut renderer, mut sim_ms) =
+            connect_high_fps_test_pair(bsp, "bhop_highfps");
+        let start_ms = sim_ms;
+        let mut side = -1.0_f32;
+        let mut was_grounded = true;
+        let mut jumps = 0_u32;
+        let mut max_vel_err = 0.0_f32;
+
+        while sim_ms - start_ms < 4500 {
+            sim_ms += dt_ms;
+            let elapsed = sim_ms - start_ms;
+
+            let _ = server.poll_and_step(sim_ms, dt_ms).expect("sv");
+            let _ = mp.poll_incoming(sim_ms);
+
+            let cur_ps = mp
+                .cgame()
+                .last_predicted_ps
+                .or_else(|| mp.current_player_state().copied())
+                .expect("ps");
+            let grounded = cur_ps.ground_entity_num != ENTITYNUM_NONE;
+            if grounded && !was_grounded {
+                side = -side;
+            }
+            let speed = cur_ps.velocity[0].hypot(cur_ps.velocity[1]);
+            let yaw = if elapsed < 160 || speed < 50.0 {
+                0.0
+            } else {
+                let vel_angle = cur_ps.velocity[1].atan2(cur_ps.velocity[0]);
+                let target_cos = ((320.0_f32 - 320.0_f32 * 0.008_f32) / speed).clamp(-0.99, 0.99);
+                let opt_delta = target_cos.acos() + 0.02_f32;
+                (vel_angle + side * opt_delta - side * std::f32::consts::FRAC_PI_4).to_degrees()
+            };
+            let cmd = UserCmd {
+                angles: [0, angle_to_short(yaw), 0],
+                forward_move: 127,
+                right_move: if elapsed < 160 {
+                    0
+                } else if side < 0.0 {
+                    127
+                } else {
+                    -127
+                },
+                up_move: if elapsed >= 160 && grounded { 127 } else { 0 },
+                ..UserCmd::default()
+            };
+            let _ = mp.push_local_usercmd(cmd, sim_ms);
+            mp.flush_outgoing_packet(sim_ms);
+            let _ = server.poll_and_step(sim_ms, 0).expect("sv0");
+
+            let (pmove_fixed, pmove_msec) = mp.pmove_params();
+            let mut predictor =
+                |ps: &mut ioq3_qcommon::player_state::PlayerState,
+                 c: &UserCmd,
+                 clip: Option<&ioq3_qcommon::cm_load::ClipMap>| {
+                    run_pmove_step(ps, c, clip, pmove_fixed, pmove_msec);
+                };
+            let _ = mp.render_world_predicted(sim_ms, clip_map, &mut predictor, &mut renderer);
+
+            let pred = mp.cgame().last_predicted_ps.expect("pred");
+            let sv = server
+                .runner
+                .server()
+                .game()
+                .player_state(0)
+                .copied()
+                .expect("sv");
+            if pred.command_time == sv.command_time {
+                let err =
+                    (pred.velocity[0] - sv.velocity[0]).hypot(pred.velocity[1] - sv.velocity[1]);
+                max_vel_err = max_vel_err.max(err);
+            }
+            if was_grounded && pred.ground_entity_num == ENTITYNUM_NONE {
+                jumps += 1;
+                if jumps >= 5 {
+                    break;
+                }
+            }
+            was_grounded = pred.ground_entity_num != ENTITYNUM_NONE;
+        }
+
+        let sv_speed = server
+            .runner
+            .server()
+            .game()
+            .player_state(0)
+            .map_or(0.0, |ps| ps.velocity[0].hypot(ps.velocity[1]));
+        mp.disconnect();
+
+        assert!(
+            sv_speed > 650.0,
+            "{label}: strafe-jumping at high FPS must accelerate >650 u/s (got {sv_speed:.1})"
+        );
+        assert!(
+            max_vel_err < 1.0,
+            "{label}: client prediction must match server velocity (err={max_vel_err:.2})"
+        );
+    }
+
+    #[test]
+    fn listen_server_pmove_fixed_jump_and_bhop_parity_125_to_1000fps() {
+        let bsp = test_bhop_arena_bsp();
+        let clip_map = ioq3_qcommon::cm_load::ClipMap::load(&bsp).expect("parse clipmap");
+
+        for &(label, dt_pattern) in &[
+            ("125fps", &[8_i32][..]),
+            ("250fps", &[4_i32][..]),
+            ("500fps", &[2_i32][..]),
+            ("1000fps", &[1_i32][..]),
+            ("1000fps+jitter", &[0_i32, 1, 1, 0, 1, 2][..]),
+        ] {
+            assert_single_jump_parity(&bsp, &clip_map, label, dt_pattern);
+        }
+
+        assert_high_fps_bhop_parity(&bsp, &clip_map, "500fps bhop", 2);
+        assert_high_fps_bhop_parity(&bsp, &clip_map, "1000fps bhop", 1);
     }
 }

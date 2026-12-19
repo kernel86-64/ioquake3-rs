@@ -25,7 +25,7 @@ use ioq3_cgame::cg_snapshot::{
     CS_MUSIC, CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command,
 };
 use ioq3_cgame::cg_view::{CameraMode, DEFAULT_FOV, PmovePredictor};
-use ioq3_cgame::cl_input::{CMD_BACKUP, MAX_PACKET_USERCMDS, PITCH, YAW, angle_to_short};
+use ioq3_cgame::cl_input::{MAX_PACKET_USERCMDS, PITCH, YAW, angle_to_short};
 use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::msg::{MAX_STRING_CHARS, UserCmd};
@@ -109,7 +109,11 @@ const MAX_PITCH_STEP_DEG: f32 = 90.0;
 const DEFAULT_PMOVE_MSEC: i32 = 8;
 
 /// Maximum number of recent outgoing packet command watermarks retained for `cl_packetdup`.
-const OUT_PACKET_HISTORY: usize = 32;
+const OUT_PACKET_HISTORY: usize = 128;
+
+/// Extended local `UserCmd` ring-buffer capacity for client-side prediction at up to 1000 FPS.
+/// Outgoing UDP packets still respect the wire limit [`MAX_PACKET_USERCMDS`] (32).
+const LOCAL_CMD_HISTORY_CAP: usize = 512;
 
 /// Configuration for initializing an [`MpWorldClient`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,6 +366,7 @@ pub(crate) struct MpWorldClient {
     new_snapshots: bool,
     extrapolated_snapshot: bool,
     last_clock_advance_ms: Option<i32>,
+    last_frame_dt_ms: i32,
     latest_valid_snap_message_num: Option<i32>,
     active_snapshot_state: ActiveSnapshotState,
     selected_wp_id: u8,
@@ -427,6 +432,7 @@ impl MpWorldClient {
             new_snapshots: false,
             extrapolated_snapshot: false,
             last_clock_advance_ms: None,
+            last_frame_dt_ms: 8,
             latest_valid_snap_message_num: None,
             active_snapshot_state: ActiveSnapshotState::AwaitingFirstActive,
             selected_wp_id: 0,
@@ -438,8 +444,8 @@ impl MpWorldClient {
             pmove_msec: DEFAULT_PMOVE_MSEC,
             viewangles: [0.0; 3],
             cmd_number: 0,
-            cmd_history: Vec::with_capacity(CMD_BACKUP),
-            cmd_history_nums: Vec::with_capacity(CMD_BACKUP),
+            cmd_history: Vec::with_capacity(LOCAL_CMD_HISTORY_CAP),
+            cmd_history_nums: Vec::with_capacity(LOCAL_CMD_HISTORY_CAP),
             out_packet_cmd_numbers: VecDeque::with_capacity(OUT_PACKET_HISTORY),
             last_usercmd_packet_ms: None,
             reliable_sequence: 0,
@@ -588,7 +594,7 @@ impl MpWorldClient {
         }
 
         self.cmd_number = self.cmd_number.wrapping_add(1);
-        if self.cmd_history.len() >= CMD_BACKUP {
+        if self.cmd_history.len() >= LOCAL_CMD_HISTORY_CAP {
             let _ = self.cmd_history.remove(0);
             let _ = self.cmd_history_nums.remove(0);
         }
@@ -680,8 +686,12 @@ impl MpWorldClient {
             || self.snapshot_sync == SnapshotSyncMode::NeedsFullSnapshot;
 
         let is_loopback = self.session.remote_addr().ip().is_loopback();
+        let last_sent_cmd_num = self.out_packet_cmd_numbers.back().copied().unwrap_or(0);
+        let unsent_cmds =
+            usize::try_from(self.cmd_number.wrapping_sub(last_sent_cmd_num).max(0)).unwrap_or(0);
         let min_interval_ms = 1000 / self.max_packets.clamp(MIN_MAX_PACKETS, MAX_MAX_PACKETS);
         let rate_ready = is_loopback
+            || unsent_cmds >= MAX_PACKET_USERCMDS
             || self
                 .last_usercmd_packet_ms
                 .is_none_or(|prev| now_ms.wrapping_sub(prev) >= min_interval_ms);
@@ -1356,6 +1366,9 @@ impl MpWorldClient {
         if let Some(sys_info) = self.cgame.configstrings.get(CS_SYSTEMINFO) {
             let owned = sys_info.to_owned();
             self.update_pmove_params_from_sysinfo(&owned);
+        } else {
+            self.cgame
+                .set_pmove_params(self.pmove_fixed, self.pmove_msec);
         }
     }
 
@@ -1370,6 +1383,8 @@ impl MpWorldClient {
         {
             self.pmove_msec = v.clamp(8, 33);
         }
+        self.cgame
+            .set_pmove_params(self.pmove_fixed, self.pmove_msec);
     }
 
     fn extract_pure_server_info(&self) -> (bool, String) {
@@ -1590,7 +1605,7 @@ impl MpWorldClient {
                 cmd.weapon = self.selected_wp_id;
             }
             self.cmd_number = self.cmd_number.wrapping_add(1);
-            if self.cmd_history.len() >= CMD_BACKUP {
+            if self.cmd_history.len() >= LOCAL_CMD_HISTORY_CAP {
                 let _ = self.cmd_history.remove(0);
                 let _ = self.cmd_history_nums.remove(0);
             }
@@ -1676,6 +1691,12 @@ impl MpWorldClient {
     /// snapshots so `SnapshotTimeline` continuously interpolates between `snap` and `next_snap`,
     /// while guaranteeing time never flows backwards.
     pub(crate) fn advance_server_time(&mut self, now_ms: i32) -> i32 {
+        if let Some(prev_now) = self.last_clock_advance_ms {
+            let dt = now_ms.wrapping_sub(prev_now);
+            if dt > 0 {
+                self.last_frame_dt_ms = dt.min(200);
+            }
+        }
         self.last_clock_advance_ms = Some(now_ms);
         let Some(delta) = self.server_time_delta else {
             // Authentic Q3A `CA_PRIMED`: before `CL_FirstSnapshot`, `cl.serverTime` stays at `0`
@@ -1731,10 +1752,13 @@ impl MpWorldClient {
             self.server_time_delta = Some(delta.wrapping_add(new_delta.wrapping_sub(delta) / 2));
         } else if self.extrapolated_snapshot {
             self.extrapolated_snapshot = false;
-            // Converge cleanly into a 1-snapshot interpolation buffer over the first ~18
-            // snapshots using `-3ms` (never stalling even at 250 FPS / 4ms frames), then
-            // match exact ioq3 `-2ms` / `+1ms` steady-state drift (`cl_cgame.c:838-845`).
-            let step = if self.total_snapshots_received <= 18 {
+            // Converge cleanly into a 1-snapshot interpolation buffer without stalling
+            // `cl.serverTime` on high-FPS frames: step `-1ms` at 500–1000 FPS (`dt <= 2ms`),
+            // `-3ms` during initial convergence at <= 333 FPS, and `-2ms` steady-state
+            // (`cl_cgame.c:838-845`).
+            let step = if self.last_frame_dt_ms <= 2 {
+                1
+            } else if self.total_snapshots_received <= 18 {
                 3
             } else {
                 2
@@ -1796,6 +1820,8 @@ impl MpWorldClient {
         self.last_spawn_count = None;
         self.pmove_fixed = 0;
         self.pmove_msec = DEFAULT_PMOVE_MSEC;
+        self.cgame
+            .set_pmove_params(self.pmove_fixed, self.pmove_msec);
         self.viewangles = [0.0; 3];
         self.cmd_number = 0;
         self.cmd_history.clear();
