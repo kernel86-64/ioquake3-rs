@@ -12,7 +12,9 @@ use ioq3_qcommon::q_math::{dot_product, vector_length, vector_subtract};
 
 use crate::curve::{DEFAULT_LOD_CURVE_ERROR, lod_error_for_volume};
 use crate::effects::{
-    DEFAULT_GAMMA, GammaTable, MAX_GAMMA, MIN_GAMMA, VideoMapTexture, VideoMapUpdate,
+    DEFAULT_GAMMA, EntityPerspective, GammaTable, MAX_GAMMA, MIN_GAMMA, ProjectionShadowPass,
+    STENCIL_SHADOW_MIN_BITS, ShadowMode as EffectsShadowMode, StencilShadowPass, VideoMapTexture,
+    VideoMapUpdate,
 };
 use crate::flares::{FlareConfig, FlareManager, IqmModel};
 use crate::frustum::{
@@ -64,6 +66,8 @@ const DEFAULT_NO_WORLD_ZFAR: f32 = 8192.0;
 const DEFAULT_MAP_OVERBRIGHT_BITS: u8 = 2;
 const DEFAULT_WINDOWED_OVERBRIGHT_BITS: u8 = 0;
 const DLIGHT_FLARE_ID_BASE: usize = 1 << 30;
+/// 1-based handle for the internal `<stencil shadow>` shader registered at index `1` in [`ShaderRegistry::new`].
+const STENCIL_SHADOW_SHADER_HANDLE: QHandle = QHandle::new(2);
 const Q3_IMAGE_EXTENSIONS: [&str; 4] = [".tga", ".jpg", ".png", ".jpeg"];
 
 /// Asset lookup abstraction used by [`Q3Renderer`] to load BSP maps, MD3/IQM models,
@@ -164,6 +168,8 @@ pub struct RenderFrameStats {
     pub cmds_2d_drawn: usize,
     pub flares_drawn: usize,
     pub sky_drawn: bool,
+    pub stencil_shadow_volumes_drawn: usize,
+    pub stencil_shadow_finish_drawn: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -305,6 +311,41 @@ impl DynamicLightMode {
     }
 }
 
+/// Entity shadow rendering mode (`r_shadows` in `tr_init.c`, `tr_mesh.c`, `tr_shadows.c`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ShadowRenderMode {
+    /// No renderer shadow passes (`r_shadows 0` or cgame-only blob mark `r_shadows 1`).
+    #[default]
+    Off,
+    /// Two-pass extruded hardware stencil shadow volumes (`r_shadows 2`, `RB_ShadowTessEnd` +
+    /// `RB_ShadowFinish`).
+    Stencil,
+    /// Planar ground-projected entity shadows (`r_shadows 3`, `RB_ProjectionShadowDeform`).
+    Projected,
+}
+
+impl ShadowRenderMode {
+    /// Convert a Quake III `r_shadows` / `cg_shadows` integer cvar value.
+    #[must_use]
+    pub const fn from_cvar_int(value: i32) -> Self {
+        match value {
+            2 => Self::Stencil,
+            3 => Self::Projected,
+            _ => Self::Off,
+        }
+    }
+
+    /// Map to the lower-level [`crate::effects::ShadowMode`] pass selector.
+    #[must_use]
+    pub const fn to_effects_mode(self) -> EffectsShadowMode {
+        match self {
+            Self::Off => EffectsShadowMode::None,
+            Self::Stencil => EffectsShadowMode::StencilVolume,
+            Self::Projected => EffectsShadowMode::Projection,
+        }
+    }
+}
+
 /// Complete Quake III Arena OpenGL 1.x renderer implementing [`RefExport`].
 ///
 /// Generic over [`GlApi`], allowing production rendering with [`crate::gl_state::SystemGl`]
@@ -342,6 +383,7 @@ pub struct Q3Renderer<G: GlApi> {
     vertex_light: VertexLightMode,
     sky_mode: SkyRenderMode,
     dynamic_lights: DynamicLightMode,
+    shadow_mode: ShadowRenderMode,
     lod_curve_error: f32,
     gl2: Gl2FramePipeline,
     driver_info_applied: bool,
@@ -489,6 +531,7 @@ impl<G: GlApi> Q3Renderer<G> {
             vertex_light: VertexLightMode::Lightmap,
             sky_mode: SkyRenderMode::Normal,
             dynamic_lights: DynamicLightMode::Enabled,
+            shadow_mode: ShadowRenderMode::Off,
             lod_curve_error: DEFAULT_LOD_CURVE_ERROR,
             gl2: Gl2FramePipeline::new(),
             driver_info_applied: false,
@@ -858,6 +901,17 @@ impl<G: GlApi> Q3Renderer<G> {
         } else {
             "1.3".to_owned()
         };
+    }
+
+    /// Configure entity shadow rendering mode (`r_shadows` / `cg_shadows`).
+    pub const fn set_shadow_mode(&mut self, mode: ShadowRenderMode) {
+        self.shadow_mode = mode;
+    }
+
+    /// Current entity shadow rendering mode (`r_shadows` / `cg_shadows`).
+    #[must_use]
+    pub const fn shadow_mode(&self) -> ShadowRenderMode {
+        self.shadow_mode
     }
 
     /// Upload and cache a raw RGBA texture under `name`, returning its GL texture ID.
@@ -1470,7 +1524,8 @@ impl<G: GlApi> Q3Renderer<G> {
         let entity_count = self.scene.entities.len();
         for ent_idx in 0..entity_count {
             let ent = self.scene.entities[ent_idx];
-            if !view.is_portal && (ent.renderfx & RF_THIRD_PERSON) != 0 {
+            let personal_model = !view.is_portal && (ent.renderfx & RF_THIRD_PERSON) != 0;
+            if personal_model && self.shadow_mode != ShadowRenderMode::Projected {
                 continue;
             }
             if view.is_portal && (ent.renderfx & RF_FIRST_PERSON) != 0 {
@@ -1563,13 +1618,21 @@ impl<G: GlApi> Q3Renderer<G> {
             clip_plane,
         );
 
+        let stencil_clear = if self.gl_config.stencil_bits >= STENCIL_SHADOW_MIN_BITS {
+            self.shadow_mode.to_effects_mode().clear_buffer_bits()
+        } else {
+            0
+        };
         match (clear_mode, portal_rendered) {
             (ClearBehavior::ColorAndDepth(color), false) => {
-                self.gl
-                    .clear_buffers(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, Some(color));
+                self.gl.clear_buffers(
+                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | stencil_clear,
+                    Some(color),
+                );
             }
             (ClearBehavior::ColorAndDepth(_), true) | (ClearBehavior::DepthOnly, _) => {
-                self.gl.clear_buffers(GL_DEPTH_BUFFER_BIT, None);
+                self.gl
+                    .clear_buffers(GL_DEPTH_BUFFER_BIT | stencil_clear, None);
             }
         }
 
@@ -1593,14 +1656,19 @@ impl<G: GlApi> Q3Renderer<G> {
         let mut current_view_org = view.or.origin;
         let mut current_view_axis = view.or.axis;
         let mut current_dlights = world_dlights.clone();
+        let mut stencil_volumes_submitted = false;
 
         for ds in &view_draw_surfs {
+            let is_shadow_surf = matches!(
+                ds.kind,
+                DrawSurfKind::StencilShadowMd3 { .. } | DrawSurfKind::ProjectionShadowMd3 { .. }
+            );
             let shader = self.resolve_shader_by_handle(ds.shader_handle).clone();
-            if shader.is_sky {
+            if !is_shadow_surf && shader.is_sky {
                 continue;
             }
             let fog_pass = effective_fog_pass(&shader);
-            if shader.stages.is_empty() && fog_pass == FogPass::None {
+            if !is_shadow_surf && shader.stages.is_empty() && fog_pass == FogPass::None {
                 continue;
             }
 
@@ -1672,23 +1740,49 @@ impl<G: GlApi> Q3Renderer<G> {
             }
 
             self.stats.draw_surfs_rendered = self.stats.draw_surfs_rendered.saturating_add(1);
-            self.render_tess_stages(
-                &shader,
-                lightmap_index,
-                usize::from(ds.key.fog_index),
-                current_view_org,
-                current_view_axis,
-                entity_rgba,
-                entity_tc,
-                &entity_light,
-                &current_dlights,
-            );
+            match ds.kind {
+                DrawSurfKind::StencilShadowMd3 { .. } => {
+                    if self.render_stencil_shadow_surface(&entity_light) {
+                        stencil_volumes_submitted = true;
+                    }
+                }
+                DrawSurfKind::ProjectionShadowMd3 { .. } => {
+                    self.render_projection_shadow_surface(ent_num, &entity_light);
+                }
+                _ => {
+                    self.render_tess_stages(
+                        &shader,
+                        lightmap_index,
+                        usize::from(ds.key.fog_index),
+                        current_view_org,
+                        current_view_axis,
+                        entity_rgba,
+                        entity_tc,
+                        &entity_light,
+                        &current_dlights,
+                    );
+                }
+            }
         }
 
         // Restore world transform, depth range, and polygon offset cleanly.
         self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
         self.gl.set_depth_range(DepthRangeMode::Normal);
         self.gl.set_polygon_offset(PolygonOffsetMode::Disabled);
+
+        // Post-scene fullscreen stencil shadow darkening pass (`RB_ShadowFinish`).
+        if self.shadow_mode == ShadowRenderMode::Stencil
+            && stencil_volumes_submitted
+            && StencilShadowPass::execute_finish(
+                &mut self.gl,
+                self.white_tex_id,
+                EffectsShadowMode::StencilDarken,
+                self.gl_config.stencil_bits,
+            )
+        {
+            self.stats.stencil_shadow_finish_drawn = true;
+            self.gl.gl_mut().load_matrix_f(&view.world.model_matrix);
+        }
 
         // Evaluate depth visibility and draw additive lens-flare coronas (`RB_RenderFlares`).
         if collect_flares {
@@ -1908,6 +2002,43 @@ impl<G: GlApi> Q3Renderer<G> {
         );
     }
 
+    fn render_stencil_shadow_surface(&mut self, entity_light: &LightSample) -> bool {
+        let light_dir = normalize_shadow_light_dir(entity_light.light_dir);
+        let pass = StencilShadowPass::build_u32(&self.tess.xyz, &self.tess.indices, light_dir);
+        if !pass.execute(&mut self.gl, self.white_tex_id, self.gl_config.stencil_bits) {
+            return false;
+        }
+        self.stats.stencil_shadow_volumes_drawn =
+            self.stats.stencil_shadow_volumes_drawn.saturating_add(1);
+        self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(2);
+        self.stats.triangles_drawn = self
+            .stats
+            .triangles_drawn
+            .saturating_add(pass.front_pass.triangle_count().saturating_mul(2));
+        true
+    }
+
+    fn render_projection_shadow_surface(&mut self, ent_num: usize, entity_light: &LightSample) {
+        let Some(&ent) = self.scene.entities.get(ent_num) else {
+            return;
+        };
+        let light_dir = normalize_shadow_light_dir(entity_light.light_dir);
+        let pass = ProjectionShadowPass::from_tess(
+            &self.tess,
+            light_dir,
+            ent.axis,
+            ent.origin,
+            ent.shadow_plane,
+        );
+        if pass.execute(&mut self.gl, self.white_tex_id) {
+            self.stats.stages_drawn = self.stats.stages_drawn.saturating_add(1);
+            self.stats.triangles_drawn = self
+                .stats
+                .triangles_drawn
+                .saturating_add(pass.triangle_count());
+        }
+    }
+
     fn push_world_visible_surf(
         &self,
         world: &RenderWorld,
@@ -2058,6 +2189,19 @@ impl<G: GlApi> Q3Renderer<G> {
                             .and_then(|idx| self.skins.get(idx))
                             .cloned();
 
+                        let personal_model =
+                            !view.is_portal && (ent.renderfx & RF_THIRD_PERSON) != 0;
+                        let perspective = if personal_model {
+                            EntityPerspective::Personal
+                        } else {
+                            EntityPerspective::World
+                        };
+                        let shadow_shader_handle = STENCIL_SHADOW_SHADER_HANDLE;
+                        let shadow_shader_sorted = usize_to_u16_sat(
+                            self.resolve_shader_by_handle(shadow_shader_handle)
+                                .sorted_index,
+                        );
+
                         for (surf_idx, surf) in model.surfaces.iter().enumerate() {
                             let shader_handle = if ent.custom_shader.is_valid() {
                                 ent.custom_shader
@@ -2080,8 +2224,52 @@ impl<G: GlApi> Q3Renderer<G> {
                             if (shader.surface_flags & SURF_NODRAW) != 0 {
                                 continue;
                             }
+                            let surf_sort_tier = sort_tier_from_f32(shader.sort);
+                            let surf_sort =
+                                if surf_sort_tier == DrawSurfKey::sort_tier(ShaderSort::Opaque) {
+                                    ShaderSort::Opaque
+                                } else {
+                                    ShaderSort::Blend0
+                                };
+                            if self
+                                .shadow_mode
+                                .to_effects_mode()
+                                .should_cast_entity_shadow(ent, 0, surf_sort, perspective)
+                                && let Some((shadow_sort, shadow_kind)) = match self.shadow_mode {
+                                    ShadowRenderMode::Stencil => Some((
+                                        DrawSurfKey::sort_tier(ShaderSort::StencilShadow),
+                                        DrawSurfKind::StencilShadowMd3 {
+                                            model_handle: ent.h_model,
+                                            surface_index: surf_idx,
+                                        },
+                                    )),
+                                    ShadowRenderMode::Projected => Some((
+                                        DrawSurfKey::sort_tier(ShaderSort::Decal),
+                                        DrawSurfKind::ProjectionShadowMd3 {
+                                            model_handle: ent.h_model,
+                                            surface_index: surf_idx,
+                                        },
+                                    )),
+                                    ShadowRenderMode::Off => None,
+                                }
+                            {
+                                draw_surfs.push(DrawSurf {
+                                    key: DrawSurfKey {
+                                        sort: shadow_sort,
+                                        shader_index: shadow_shader_sorted,
+                                        entity_num: usize_to_u16_sat(ent_idx),
+                                        fog_index: 0,
+                                        dlight_map: 0,
+                                    },
+                                    shader_handle: shadow_shader_handle,
+                                    kind: shadow_kind,
+                                });
+                            }
+                            if personal_model {
+                                continue;
+                            }
                             let key = DrawSurfKey {
-                                sort: sort_tier_from_f32(shader.sort),
+                                sort: surf_sort_tier,
                                 shader_index: usize_to_u16_sat(shader.sorted_index),
                                 entity_num: usize_to_u16_sat(ent_idx),
                                 fog_index: 0,
@@ -2220,6 +2408,14 @@ impl<G: GlApi> Q3Renderer<G> {
                 }
             }
             DrawSurfKind::Md3Surface {
+                model_handle,
+                surface_index,
+            }
+            | DrawSurfKind::StencilShadowMd3 {
+                model_handle,
+                surface_index,
+            }
+            | DrawSurfKind::ProjectionShadowMd3 {
                 model_handle,
                 surface_index,
             } => {
@@ -3432,6 +3628,18 @@ fn apply_picmip_downscale(mut img: RgbaImageData, mip: MipmapFilter, picmip: u32
         img = crate::image_proc::mip_map(&img);
     }
     img
+}
+
+fn normalize_shadow_light_dir(light_dir: [f32; 3]) -> [f32; 3] {
+    if !light_dir.iter().all(|c| c.is_finite()) {
+        return [0.0, 0.0, 1.0];
+    }
+    let len = vector_length(&light_dir);
+    if !len.is_finite() || len <= f32::EPSILON {
+        [0.0, 0.0, 1.0]
+    } else {
+        [light_dir[0] / len, light_dir[1] / len, light_dir[2] / len]
+    }
 }
 
 /// Ensure default GL state matches [`GLS_DEFAULT`] constant expectations in unit tests.

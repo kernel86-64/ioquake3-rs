@@ -8,6 +8,7 @@ pub mod cg_main;
 pub mod cg_newdraw;
 pub mod cg_public;
 pub mod cg_runtime;
+pub mod cg_shadows;
 pub mod cg_snapshot;
 pub mod cg_view;
 pub mod cg_vm;

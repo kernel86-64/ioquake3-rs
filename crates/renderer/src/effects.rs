@@ -454,9 +454,18 @@ impl StencilShadowPass {
         }
 
         tracker.gl_mut().enable(GL_STENCIL_TEST);
+        tracker.gl_mut().color_mask([false, false, false, false]);
+        tracker.gl_mut().stencil_func(GL_ALWAYS, 1, 255);
         tracker.gl_mut().color4f([0.2, 0.2, 0.2, 1.0]);
+        tracker
+            .gl_mut()
+            .stencil_op(GL_KEEP, GL_KEEP, self.front_stencil_op().to_gl());
         self.front_pass.draw(tracker, white_tex_id);
+        tracker
+            .gl_mut()
+            .stencil_op(GL_KEEP, GL_KEEP, self.back_stencil_op().to_gl());
         self.back_pass.draw(tracker, white_tex_id);
+        tracker.gl_mut().color_mask([true, true, true, true]);
         tracker.gl_mut().disable(GL_STENCIL_TEST);
         true
     }
@@ -495,6 +504,7 @@ impl StencilShadowPass {
         }
 
         tracker.gl_mut().enable(GL_STENCIL_TEST);
+        tracker.gl_mut().stencil_func(GL_NOTEQUAL, 0, 255);
         tracker.gl_mut().disable(GL_CLIP_PLANE0);
         tracker.gl_mut().load_identity();
         tracker.gl_mut().color4f([0.6, 0.6, 0.6, 1.0]);

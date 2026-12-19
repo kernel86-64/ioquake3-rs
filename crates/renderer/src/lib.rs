@@ -41,6 +41,6 @@ pub use gl2_pipeline::{
 };
 pub use renderer::{
     AssetSource, DynamicLightMode, EmptyAssets, FullscreenMode, MemoryAssets, Q3Renderer,
-    RenderFrameStats, SkyRenderMode, VertexLightMode,
+    RenderFrameStats, ShadowRenderMode, SkyRenderMode, VertexLightMode,
 };
 pub use types::*;

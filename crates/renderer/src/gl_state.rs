@@ -216,6 +216,8 @@ pub trait GlApi {
     fn disable(&mut self, cap: u32);
     fn blend_func(&mut self, src: u32, dst: u32);
     fn color_mask(&mut self, rgba: [bool; 4]);
+    fn stencil_func(&mut self, func: u32, ref_val: i32, mask: u32);
+    fn stencil_op(&mut self, fail: u32, zfail: u32, zpass: u32);
     fn depth_mask(&mut self, write: DepthWrite);
     fn depth_func(&mut self, func: u32);
     fn depth_range(&mut self, near: f64, far: f64);
@@ -505,6 +507,8 @@ unsafe extern "system" {
     fn glDisable(cap: u32);
     fn glBlendFunc(sfactor: u32, dfactor: u32);
     fn glColorMask(red: u8, green: u8, blue: u8, alpha: u8);
+    fn glStencilFunc(func: u32, ref_val: c_int, mask: u32);
+    fn glStencilOp(fail: u32, zfail: u32, zpass: u32);
     fn glDepthMask(flag: u8);
     fn glDepthFunc(func: u32);
     fn glDepthRange(near_val: f64, far_val: f64);
@@ -725,6 +729,20 @@ impl GlApi for SystemGl {
                 u8::from(rgba[2]),
                 u8::from(rgba[3]),
             );
+        }
+    }
+
+    fn stencil_func(&mut self, func: u32, ref_val: i32, mask: u32) {
+        // SAFETY: `glStencilFunc` takes scalar stencil test parameters and requires only a current GL context.
+        unsafe {
+            glStencilFunc(func, ref_val, mask);
+        }
+    }
+
+    fn stencil_op(&mut self, fail: u32, zfail: u32, zpass: u32) {
+        // SAFETY: `glStencilOp` takes scalar stencil op enums and requires only a current GL context.
+        unsafe {
+            glStencilOp(fail, zfail, zpass);
         }
     }
 
@@ -1127,6 +1145,16 @@ pub enum GlCall {
         dst: u32,
     },
     ColorMask([bool; 4]),
+    StencilFunc {
+        func: u32,
+        ref_val: i32,
+        mask: u32,
+    },
+    StencilOp {
+        fail: u32,
+        zfail: u32,
+        zpass: u32,
+    },
     DepthMask(DepthWrite),
     DepthFunc(u32),
     DepthRange {
@@ -1287,6 +1315,18 @@ impl GlApi for MockGl {
 
     fn color_mask(&mut self, rgba: [bool; 4]) {
         self.calls.push(GlCall::ColorMask(rgba));
+    }
+
+    fn stencil_func(&mut self, func: u32, ref_val: i32, mask: u32) {
+        self.calls.push(GlCall::StencilFunc {
+            func,
+            ref_val,
+            mask,
+        });
+    }
+
+    fn stencil_op(&mut self, fail: u32, zfail: u32, zpass: u32) {
+        self.calls.push(GlCall::StencilOp { fail, zfail, zpass });
     }
 
     fn depth_mask(&mut self, write: DepthWrite) {

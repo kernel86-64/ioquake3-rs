@@ -41,6 +41,14 @@ pub enum DrawSurfKind {
         model_handle: QHandle,
         surface_index: usize,
     },
+    StencilShadowMd3 {
+        model_handle: QHandle,
+        surface_index: usize,
+    },
+    ProjectionShadowMd3 {
+        model_handle: QHandle,
+        surface_index: usize,
+    },
     Poly(usize),
     Sprite,
     Beam,

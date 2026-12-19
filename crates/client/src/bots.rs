@@ -13,6 +13,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ioq3_cgame::cg_shadows::{
+    PlayerShadowInput, PlayerShadowResult, SHADOW_SHADER_NAME, ShadowMode, player_shadow,
+};
 use ioq3_cgame::cg_weapons::{PlayerAnim, PlayerAnimationConfig, parse_animation_cfg};
 use ioq3_game::ai_main::{
     BotAiNode, BotBrain, BotCombatStyle, BotEnemyObservation, BotGoalTarget, BotSkillProfile,
@@ -341,6 +344,7 @@ pub(crate) struct BotModelAssets {
     pub(crate) rocketl_model: QHandle,
     pub(crate) railgun_model: QHandle,
     pub(crate) powerup_shaders: PowerupShaders,
+    pub(crate) shadow_shader: QHandle,
 }
 
 impl BotModelAssets {
@@ -376,6 +380,7 @@ impl BotModelAssets {
             rocketl_model: renderer.register_model("models/weapons2/rocketl/rocketl.md3"),
             railgun_model: renderer.register_model("models/weapons2/railgun/railgun.md3"),
             powerup_shaders: PowerupShaders::register(renderer),
+            shadow_shader: renderer.register_shader(SHADOW_SHADER_NAME),
         }
     }
 
@@ -1406,6 +1411,19 @@ impl BotArena {
         assets: &mut BotModelAssets,
         now_ms: i32,
     ) {
+        self.submit_to_renderer_with_shadows(renderer, assets, now_ms, None, ShadowMode::Off);
+    }
+
+    /// Submit all alive arena bots together with authentic `cg_shadows` floor decals /
+    /// stencil or projected shadow flags (`CG_PlayerShadow`).
+    pub(crate) fn submit_to_renderer_with_shadows<R: RefExport>(
+        &self,
+        renderer: &mut R,
+        assets: &mut BotModelAssets,
+        now_ms: i32,
+        clip: Option<&ClipMap>,
+        shadow_mode: ShadowMode,
+    ) {
         for bot in &self.bots {
             if !bot.is_alive() {
                 continue;
@@ -1417,7 +1435,7 @@ impl BotArena {
             if !rig.parts.lower_model.is_valid() {
                 continue;
             }
-            submit_articulated_bot(renderer, bot, rig, assets, now_ms);
+            submit_articulated_bot(renderer, bot, rig, assets, now_ms, clip, shadow_mode);
         }
     }
 
@@ -2162,9 +2180,10 @@ fn submit_articulated_bot<R: RefExport>(
     rig: CharacterModelRig,
     assets: &BotModelAssets,
     now_ms: i32,
+    clip: Option<&ClipMap>,
+    shadow_mode: ShadowMode,
 ) {
-    let parts = rig.parts;
-    let anim = rig.anim;
+    let (parts, anim) = (rig.parts, rig.anim);
     let legs_frame = select_legs_frame(bot, anim, now_ms);
     let torso_frame = select_torso_frame(bot, anim, now_ms);
     let shader_rgba = if now_ms < bot.pain_flash_until_ms {
@@ -2175,23 +2194,30 @@ fn submit_articulated_bot<R: RefExport>(
 
     let powerups_mask = powerups_bitmask_from_ps(&bot.ps, now_ms);
     submit_player_powerup_dlight(renderer, bot.ps.origin, powerups_mask, now_ms);
+    let shadow_input = PlayerShadowInput {
+        origin: bot.ps.origin,
+        legs_yaw_deg: bot.ps.viewangles[1],
+        powerups: powerups_mask,
+        mode: shadow_mode,
+        shadow_shader: assets.shadow_shader,
+    };
+    let shadow = player_shadow(&shadow_input, clip, renderer);
 
     // 1. Lower body (`lower.md3`) oriented strictly by yaw so legs remain upright.
-    let legs_axis = angles_to_axis(&[0.0, bot.ps.viewangles[1], 0.0]);
-    let lower = RefEntity {
+    let mut lower = RefEntity {
         re_type: RefEntityType::Model,
         h_model: parts.lower_model,
         custom_skin: parts.lower_skin,
         origin: bot.ps.origin,
         oldorigin: bot.ps.origin,
-        axis: legs_axis,
+        axis: angles_to_axis(&[0.0, bot.ps.viewangles[1], 0.0]),
         frame: legs_frame,
         oldframe: legs_frame,
-        backlerp: 0.0,
         renderfx: RF_MINLIGHT,
         shader_rgba,
         ..RefEntity::default()
     };
+    shadow.apply_to_entity(&mut lower);
     add_ref_entity_with_powerups(
         renderer,
         &lower,
@@ -2215,7 +2241,7 @@ fn submit_articulated_bot<R: RefExport>(
             |tag| position_rotated_on_tag(lower.origin, lower.axis, local_torso_axis, tag),
         );
 
-    let upper = RefEntity {
+    let mut upper = RefEntity {
         re_type: RefEntityType::Model,
         h_model: parts.upper_model,
         custom_skin: parts.upper_skin,
@@ -2229,6 +2255,7 @@ fn submit_articulated_bot<R: RefExport>(
         shader_rgba,
         ..RefEntity::default()
     };
+    shadow.apply_to_entity(&mut upper);
     if parts.upper_model.is_valid() {
         add_ref_entity_with_powerups(
             renderer,
@@ -2255,13 +2282,14 @@ fn submit_articulated_bot<R: RefExport>(
         shader_rgba,
         powerups_mask,
         &assets.powerup_shaders,
+        shadow,
         now_ms,
     );
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "articulated bot head/weapon helper threads torso pose, part handles, animation, and powerup overlay state"
+    reason = "articulated bot head/weapon helper threads torso pose, part handles, animation, shadow, and powerup overlay state"
 )]
 fn submit_bot_head_and_weapon<R: RefExport>(
     renderer: &mut R,
@@ -2273,6 +2301,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
     shader_rgba: [u8; 4],
     powerups_mask: i32,
     powerup_shaders: &PowerupShaders,
+    shadow: PlayerShadowResult,
     now_ms: i32,
 ) {
     // 3. Head (`head.md3`) attached to `upper.md3` via `tag_head`.
@@ -2290,7 +2319,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
                 |tag| position_rotated_on_tag(upper.origin, upper.axis, local_head_axis, tag),
             );
 
-        let head = RefEntity {
+        let mut head = RefEntity {
             re_type: RefEntityType::Model,
             h_model: parts.head_model,
             custom_skin: parts.head_skin,
@@ -2304,6 +2333,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
             shader_rgba,
             ..RefEntity::default()
         };
+        shadow.apply_to_entity(&mut head);
         add_ref_entity_with_powerups(renderer, &head, powerups_mask, powerup_shaders, now_ms);
     }
 
@@ -2327,7 +2357,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
                 |tag| position_on_tag(upper.origin, upper.axis, tag),
             );
 
-        let weapon = RefEntity {
+        let mut weapon = RefEntity {
             re_type: RefEntityType::Model,
             h_model: weapon_model,
             origin: weapon_origin,
@@ -2340,6 +2370,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
             shader_rgba: [255, 255, 255, 255],
             ..RefEntity::default()
         };
+        shadow.apply_to_entity(&mut weapon);
         add_weapon_with_powerups(renderer, &weapon, powerups_mask, powerup_shaders);
 
         // Attach spinning rotary barrel for Machinegun (`CG_AddPlayerWeapon` in `cg_weapons.c`).
@@ -2349,7 +2380,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
                 .map_or((weapon.origin, weapon.axis), |tag| {
                     position_on_tag(weapon.origin, weapon.axis, tag)
                 });
-            let barrel = RefEntity {
+            let mut barrel = RefEntity {
                 re_type: RefEntityType::Model,
                 h_model: barrel_model,
                 origin: barrel_origin,
@@ -2362,6 +2393,7 @@ fn submit_bot_head_and_weapon<R: RefExport>(
                 shader_rgba: [255, 255, 255, 255],
                 ..RefEntity::default()
             };
+            shadow.apply_to_entity(&mut barrel);
             add_weapon_with_powerups(renderer, &barrel, powerups_mask, powerup_shaders);
         }
     }
@@ -2495,6 +2527,7 @@ mod tests {
     struct RecordingRenderer {
         inner: Q3Renderer<MockGl>,
         entities: Vec<RefEntity>,
+        polys: Vec<(QHandle, Vec<PolyVert>)>,
         lights: Vec<([f32; 3], f32, [f32; 3])>,
     }
 
@@ -2503,6 +2536,7 @@ mod tests {
             Self {
                 inner,
                 entities: Vec::new(),
+                polys: Vec::new(),
                 lights: Vec::new(),
             }
         }
@@ -2532,6 +2566,7 @@ mod tests {
         }
         fn clear_scene(&mut self) {
             self.entities.clear();
+            self.polys.clear();
             self.lights.clear();
             self.inner.clear_scene();
         }
@@ -2540,6 +2575,7 @@ mod tests {
             self.inner.add_ref_entity_to_scene(entity);
         }
         fn add_poly_to_scene(&mut self, shader: QHandle, verts: &[PolyVert]) {
+            self.polys.push((shader, verts.to_vec()));
             self.inner.add_poly_to_scene(shader, verts);
         }
         fn light_for_point(&self, point: [f32; 3]) -> Option<EntityLight> {
@@ -3756,5 +3792,145 @@ aifile bots/anarki_c.c
             rec.lights[0].1
         );
         assert_eq!(rec.lights[0].2, crate::view_bob::QUAD_DLIGHT_RGB);
+    }
+
+    fn synthetic_solid_floor_clipmap() -> ClipMap {
+        use ioq3_qcommon::cm_load::{CBrush, CBrushSide, CLeaf, CModel, CNode, CPlane};
+
+        let mut planes = Vec::new();
+        let defs: [([f32; 3], f32); 6] = [
+            ([-1.0, 0.0, 0.0], 500.0),
+            ([1.0, 0.0, 0.0], 500.0),
+            ([0.0, -1.0, 0.0], 500.0),
+            ([0.0, 1.0, 0.0], 500.0),
+            ([0.0, 0.0, -1.0], 32.0),
+            ([0.0, 0.0, 1.0], 0.0),
+        ];
+        let mut sides = Vec::with_capacity(6);
+        for (normal, dist) in defs {
+            let signbits = u8::from(normal[0] < 0.0)
+                | (u8::from(normal[1] < 0.0) << 1)
+                | (u8::from(normal[2] < 0.0) << 2);
+            let plane_index = planes.len();
+            planes.push(CPlane {
+                normal,
+                dist,
+                signbits,
+            });
+            sides.push(CBrushSide {
+                plane_index,
+                surface_flags: 0,
+                shader_num: 0,
+            });
+        }
+        ClipMap {
+            planes,
+            nodes: vec![CNode {
+                plane_index: 0,
+                children: [-1, -1],
+            }],
+            leafs: vec![CLeaf {
+                cluster: 0,
+                area: 0,
+                mins: [-500.0, -500.0, -32.0],
+                maxs: [500.0, 500.0, 0.0],
+                first_leaf_surface: 0,
+                num_leaf_surfaces: 0,
+                first_leaf_brush: 0,
+                num_leaf_brushes: 1,
+            }],
+            leaf_brushes: vec![0],
+            brushes: vec![CBrush {
+                shader_num: 0,
+                contents: CONTENTS_SOLID,
+                bounds_min: [-500.0, -500.0, -32.0],
+                bounds_max: [500.0, 500.0, 0.0],
+                sides,
+                check_count: 0,
+            }],
+            models: vec![CModel::default()],
+            num_clusters: 1,
+            cluster_bytes: 1,
+            visibility: vec![0xff],
+            num_areas: 1,
+            area_portals: vec![0],
+            ..ClipMap::default()
+        }
+    }
+
+    #[test]
+    fn offline_bot_submission_respects_cg_shadows_modes() {
+        use super::{BotPartHandles, CharacterModelRig, anim_frames_for_model};
+        use ioq3_cgame::cg_shadows::ShadowMode;
+        use ioq3_renderer::RF_NOSHADOW;
+
+        let clip = synthetic_solid_floor_clipmap();
+
+        let mut arena = BotArena::from_map(SYNTHETIC_FOUR_SPAWN_ENTITIES, 1, 2.0, 1_000);
+        arena.bots_mut()[0].ps.origin = [0.0, 0.0, 24.0];
+
+        let inner = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut rec = RecordingRenderer::new(inner);
+        let mut assets = BotModelAssets::register(&mut rec);
+        let rig = CharacterModelRig {
+            parts: BotPartHandles {
+                lower_model: QHandle::new(30),
+                upper_model: QHandle::new(31),
+                head_model: QHandle::new(32),
+                lower_skin: QHandle::INVALID,
+                upper_skin: QHandle::INVALID,
+                head_skin: QHandle::INVALID,
+            },
+            anim: anim_frames_for_model("sarge"),
+        };
+        assets.rigs.insert("sarge/default".to_owned(), rig);
+
+        rec.clear_scene();
+        arena.submit_to_renderer_with_shadows(
+            &mut rec,
+            &mut assets,
+            2_000,
+            Some(&clip),
+            ShadowMode::BlobMark,
+        );
+        assert_eq!(
+            rec.polys.len(),
+            1,
+            "cg_shadows=1 must emit 1 floor blob shadow poly for offline bot"
+        );
+        assert_eq!(
+            rec.polys[0].0, assets.shadow_shader,
+            "offline bot shadow poly must use gfx/damage/shadow shader"
+        );
+
+        rec.clear_scene();
+        arena.submit_to_renderer_with_shadows(
+            &mut rec,
+            &mut assets,
+            2_000,
+            Some(&clip),
+            ShadowMode::Off,
+        );
+        assert!(
+            rec.polys.is_empty(),
+            "cg_shadows=0 must emit zero shadow polys for offline bot"
+        );
+
+        rec.clear_scene();
+        arena.submit_to_renderer_with_shadows(
+            &mut rec,
+            &mut assets,
+            2_000,
+            Some(&clip),
+            ShadowMode::Stencil,
+        );
+        assert!(
+            rec.polys.is_empty(),
+            "cg_shadows=2 must emit zero blob shadow polys for offline bot"
+        );
+        assert!(
+            rec.entities.iter().all(|e| (e.renderfx & RF_NOSHADOW) == 0),
+            "cg_shadows=2 must leave offline bot RefEntities without RF_NOSHADOW"
+        );
     }
 }

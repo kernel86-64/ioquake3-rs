@@ -60,6 +60,8 @@ use crate::cg_localents::{
     SmokePuffParams, Trajectory as LocalTrajectory, TrajectoryType, evaluate_trajectory,
 };
 use crate::cg_public::{CgameGameState, CgameSnapshot};
+pub use crate::cg_shadows::ShadowMode;
+use crate::cg_shadows::{PlayerShadowInput, PlayerShadowResult, SHADOW_SHADER_NAME, player_shadow};
 use crate::cg_snapshot::{
     CS_INTERMISSION, CS_LEVEL_START_TIME, CS_MODELS, CS_PLAYERS, CS_SCORES1, CS_SCORES2,
     CS_SHADERSTATE, CgSnapshot, ChatChannel, ConfigStringChange, ConfigStringTable, ET_EVENTS,
@@ -749,6 +751,8 @@ pub struct CgEffectMedia {
     pub regen_shader: QHandle,
     /// Blood splatter impact mark shader (`bloodMark`).
     pub blood_mark: QHandle,
+    /// Player ground blob shadow decal shader (`gfx/damage/shadow`).
+    pub shadow_mark: QHandle,
     /// Authentic 10 player gib MD3 models (`models/gibs/*.md3`).
     pub gib_models: [QHandle; 10],
 }
@@ -793,6 +797,7 @@ impl CgEffectMedia {
             invis_shader: renderer.register_shader("powerups/invisibility"),
             regen_shader: renderer.register_shader("powerups/regen"),
             blood_mark: renderer.register_shader("bloodMark"),
+            shadow_mark: renderer.register_shader(SHADOW_SHADER_NAME),
             gib_models,
         }
     }
@@ -842,6 +847,8 @@ pub struct CgRuntime {
     pub item_render_mode: ItemRenderMode,
     /// Persistent world impact decal toggle (`cg_marks`).
     pub marks_mode: MarksMode,
+    /// Player and entity shadow rendering mode (`cg_shadows`).
+    pub shadow_mode: ShadowMode,
     /// Player gib fragment toggle (`cg_gibs`).
     pub gibs_mode: GibsMode,
     /// Machinegun bullet tracer parameters (`cg_tracerChance`, `cg_tracerWidth`, `cg_tracerLength`).
@@ -966,6 +973,7 @@ impl CgRuntime {
             prediction_mode: PredictionMode::Enabled,
             item_render_mode: ItemRenderMode::Models,
             marks_mode: MarksMode::Enabled,
+            shadow_mode: ShadowMode::BlobMark,
             gibs_mode: GibsMode::Enabled,
             tracer_config: BulletTracerConfig::default(),
             aspect_mode: AspectMode::Stretch,
@@ -1055,6 +1063,11 @@ impl CgRuntime {
     /// Enable or disable persistent world impact mark rendering (`cg_marks`).
     pub const fn set_marks_mode(&mut self, mode: MarksMode) {
         self.marks_mode = mode;
+    }
+
+    /// Set the player and entity shadow rendering mode (`cg_shadows`).
+    pub const fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        self.shadow_mode = mode;
     }
 
     /// Enable or disable bouncing player gib fragments (`cg_gibs`).
@@ -3217,15 +3230,20 @@ impl CgRuntime {
 
         let is_local_first_person =
             es.number == predicted_ps.client_num && camera_mode == CameraMode::FirstPerson;
-        let renderfx = RF_LIGHTING_ORIGIN
+        let pose = self.advance_player_animation(&model_name, es, origin, angles, time_ms);
+        let shadow = if is_local_first_person {
+            PlayerShadowResult::default()
+        } else {
+            self.evaluate_player_shadow(origin, angles[1], es.powerups, clip, renderer)
+        };
+        let base_renderfx = RF_LIGHTING_ORIGIN
             | if is_local_first_person {
                 RF_THIRD_PERSON
             } else {
                 0
             };
-        let pose = self.advance_player_animation(&model_name, es, origin, angles, time_ms);
 
-        let legs = RefEntity {
+        let mut legs = RefEntity {
             re_type: RefEntityType::Model,
             h_model: rig.legs_model,
             custom_skin: rig.legs_skin,
@@ -3236,15 +3254,14 @@ impl CgRuntime {
             frame: pose.legs_frame,
             oldframe: pose.legs_old_frame,
             backlerp: pose.legs_backlerp,
-            renderfx,
+            renderfx: base_renderfx,
             skin_num: es.client_num,
             shader_rgba: [255, 255, 255, 255],
             ..RefEntity::default()
         };
+        shadow.apply_to_entity(&mut legs);
         self.submit_body_part(&legs, es.powerups, time_ms, renderer);
 
-        // Match `CG_Player`: if `legs.hModel` failed to load, stop after submitting the
-        // legs entity so the renderer's default nullmodel is shown without dangling parts.
         if !rig.legs_model.is_valid() || !rig.torso_model.is_valid() {
             return;
         }
@@ -3258,10 +3275,11 @@ impl CgRuntime {
             frame: pose.torso_frame,
             oldframe: pose.torso_old_frame,
             backlerp: pose.torso_backlerp,
-            renderfx,
+            renderfx: base_renderfx,
             shader_rgba: [255, 255, 255, 255],
             ..RefEntity::default()
         };
+        shadow.apply_to_entity(&mut torso);
         let _ = position_rotated_entity_on_tag(
             &mut torso,
             &legs,
@@ -3273,25 +3291,7 @@ impl CgRuntime {
         self.submit_body_part(&torso, es.powerups, time_ms, renderer);
 
         if rig.head_model.is_valid() {
-            let mut head = RefEntity {
-                re_type: RefEntityType::Model,
-                h_model: rig.head_model,
-                custom_skin: rig.head_skin,
-                lighting_origin: origin,
-                axis: pose.head_axis,
-                renderfx,
-                shader_rgba: [255, 255, 255, 255],
-                ..RefEntity::default()
-            };
-            let _ = position_rotated_entity_on_tag(
-                &mut head,
-                &torso,
-                rig.torso_model,
-                "tag_head",
-                &*renderer,
-            );
-            head.oldorigin = head.origin;
-            self.submit_body_part(&head, es.powerups, time_ms, renderer);
+            self.submit_player_head(&rig, &torso, pose.head_axis, es.powerups, time_ms, renderer);
         }
 
         if (es.e_flags & EF_DEAD) != 0 {
@@ -3303,7 +3303,7 @@ impl CgRuntime {
             &torso,
             rig.torso_model,
             origin,
-            renderfx,
+            torso.renderfx,
             time_ms,
             renderer,
         );
@@ -3314,6 +3314,58 @@ impl CgRuntime {
             let beam_start = weapon_flash_origin.unwrap_or(muzzle);
             self.emit_lightning_bolt(beam_start, muzzle, forward, time_ms, clip, renderer);
         }
+    }
+
+    fn evaluate_player_shadow(
+        &self,
+        origin: [f32; 3],
+        legs_yaw_deg: f32,
+        powerups: i32,
+        clip: Option<&ClipMap>,
+        renderer: &mut impl RefExport,
+    ) -> PlayerShadowResult {
+        player_shadow(
+            &PlayerShadowInput {
+                origin,
+                legs_yaw_deg,
+                powerups,
+                mode: self.shadow_mode,
+                shadow_shader: self.effect_media.shadow_mark,
+            },
+            clip,
+            renderer,
+        )
+    }
+
+    fn submit_player_head(
+        &self,
+        rig: &PlayerRigAssets,
+        torso: &RefEntity,
+        head_axis: [[f32; 3]; 3],
+        powerups: i32,
+        time_ms: i32,
+        renderer: &mut impl RefExport,
+    ) {
+        let mut head = RefEntity {
+            re_type: RefEntityType::Model,
+            h_model: rig.head_model,
+            custom_skin: rig.head_skin,
+            lighting_origin: torso.lighting_origin,
+            axis: head_axis,
+            renderfx: torso.renderfx,
+            shadow_plane: torso.shadow_plane,
+            shader_rgba: [255, 255, 255, 255],
+            ..RefEntity::default()
+        };
+        let _ = position_rotated_entity_on_tag(
+            &mut head,
+            torso,
+            rig.torso_model,
+            "tag_head",
+            &*renderer,
+        );
+        head.oldorigin = head.origin;
+        self.submit_body_part(&head, powerups, time_ms, renderer);
     }
 
     #[expect(
@@ -3341,6 +3393,7 @@ impl CgRuntime {
             h_model: wp.weapon,
             lighting_origin,
             renderfx,
+            shadow_plane: torso.shadow_plane,
             shader_rgba: [255, 255, 255, 255],
             ..RefEntity::default()
         };
@@ -3360,6 +3413,7 @@ impl CgRuntime {
                 h_model: wp.barrel,
                 lighting_origin,
                 renderfx,
+                shadow_plane: torso.shadow_plane,
                 axis: angles_to_axis(&[0.0, 0.0, barrel_roll]),
                 shader_rgba: [255, 255, 255, 255],
                 ..RefEntity::default()

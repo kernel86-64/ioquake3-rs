@@ -839,7 +839,10 @@ impl ShaderRegistry {
         if working.lightmap_index >= 0 && !has_lightmap_stage {
             working.lightmap_index = LIGHTMAP_NONE;
         }
-        if working.stages.is_empty() && !working.is_sky {
+        if working.stages.is_empty()
+            && !working.is_sky
+            && (working.sort - ShaderSort::StencilShadow.as_f32()).abs() > f32::EPSILON
+        {
             working.sort = ShaderSort::Fog.as_f32();
         }
 

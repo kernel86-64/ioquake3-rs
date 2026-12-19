@@ -21,7 +21,7 @@ use ioq3_cgame::cg_draw::HudToggle;
 use ioq3_cgame::cg_public::MAX_CONFIGSTRINGS;
 use ioq3_cgame::cg_runtime::{
     BulletTracerConfig, CgFrameReport, CgRuntime, CgRuntimeConfig, ItemRenderMode, MarksMode,
-    PredictionMode,
+    PredictionMode, ShadowMode,
 };
 use ioq3_cgame::cg_snapshot::{
     CS_MUSIC, CS_SERVERINFO, CS_SYSTEMINFO, ServerCmdEvent, parse_server_command,
@@ -513,6 +513,11 @@ impl MpWorldClient {
     /// Toggle persistent world impact decals (`cg_marks`) on the embedded `CgRuntime`.
     pub(crate) const fn set_marks_mode(&mut self, mode: MarksMode) {
         self.cgame.set_marks_mode(mode);
+    }
+
+    /// Set the player and entity shadow rendering mode (`cg_shadows`) on the embedded `CgRuntime`.
+    pub(crate) const fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        self.cgame.set_shadow_mode(mode);
     }
 
     /// Update live Machinegun bullet tracer cvars (`cg_tracerChance`, `cg_tracerWidth`,

@@ -948,3 +948,286 @@ fn stretch_pic_console_shader_stage0_disables_blend_for_opaque_backdrop() {
         draw_states[2]
     );
 }
+
+fn push_md3_cstr(buf: &mut Vec<u8>, text: &str, len: usize) {
+    let bytes = text.as_bytes();
+    let take = bytes.len().min(len.saturating_sub(1));
+    buf.extend_from_slice(&bytes[..take]);
+    buf.resize(buf.len() + (len - take), 0);
+}
+
+fn build_closed_cube_md3(shader_name: &str) -> Vec<u8> {
+    const MD3_IDENT: i32 = 0x3350_4449; // "IDP3"
+    const MD3_VERSION: i32 = 15;
+
+    // 8 cube vertices scaled by 64 (MD3 XYZ_SCALE = 1/64 -> +/-16 world units).
+    let verts: [[i16; 3]; 8] = [
+        [-1024, -1024, -1024],
+        [1024, -1024, -1024],
+        [1024, 1024, -1024],
+        [-1024, 1024, -1024],
+        [-1024, -1024, 1024],
+        [1024, -1024, 1024],
+        [1024, 1024, 1024],
+        [-1024, 1024, 1024],
+    ];
+    let tris: [[i32; 3]; 12] = [
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 2, 1],
+        [0, 3, 2],
+        [1, 2, 6],
+        [1, 6, 5],
+        [0, 4, 7],
+        [0, 7, 3],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 1, 5],
+        [0, 5, 4],
+    ];
+
+    let num_frames = 1_i32;
+    let num_tags = 0_i32;
+    let num_surfaces = 1_i32;
+    let num_verts = i32::try_from(verts.len()).unwrap_or(8);
+    let num_tris = i32::try_from(tris.len()).unwrap_or(12);
+
+    let ofs_frames = 108_i32;
+    let ofs_tags = ofs_frames + num_frames * 56;
+    let ofs_surfaces = ofs_tags;
+
+    let surf_ofs_shaders = 108_i32;
+    let surf_ofs_triangles = surf_ofs_shaders + 68;
+    let surf_ofs_st = surf_ofs_triangles + num_tris * 12;
+    let surf_ofs_xyz = surf_ofs_st + num_verts * 8;
+    let surf_ofs_end = surf_ofs_xyz + num_frames * num_verts * 8;
+    let ofs_end = ofs_surfaces + surf_ofs_end;
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&MD3_IDENT.to_le_bytes());
+    buf.extend_from_slice(&MD3_VERSION.to_le_bytes());
+    push_md3_cstr(&mut buf, "models/test/cube.md3", 64);
+    buf.extend_from_slice(&0_i32.to_le_bytes());
+    buf.extend_from_slice(&num_frames.to_le_bytes());
+    buf.extend_from_slice(&num_tags.to_le_bytes());
+    buf.extend_from_slice(&num_surfaces.to_le_bytes());
+    buf.extend_from_slice(&0_i32.to_le_bytes());
+    buf.extend_from_slice(&ofs_frames.to_le_bytes());
+    buf.extend_from_slice(&ofs_tags.to_le_bytes());
+    buf.extend_from_slice(&ofs_surfaces.to_le_bytes());
+    buf.extend_from_slice(&ofs_end.to_le_bytes());
+
+    for c in [-16.0_f32, -16.0, -16.0, 16.0, 16.0, 16.0, 0.0, 0.0, 0.0] {
+        buf.extend_from_slice(&c.to_le_bytes());
+    }
+    buf.extend_from_slice(&28.0_f32.to_le_bytes());
+    push_md3_cstr(&mut buf, "frame0", 16);
+
+    buf.extend_from_slice(&MD3_IDENT.to_le_bytes());
+    push_md3_cstr(&mut buf, "cube_surf", 64);
+    buf.extend_from_slice(&0_i32.to_le_bytes());
+    buf.extend_from_slice(&num_frames.to_le_bytes());
+    buf.extend_from_slice(&1_i32.to_le_bytes());
+    buf.extend_from_slice(&num_verts.to_le_bytes());
+    buf.extend_from_slice(&num_tris.to_le_bytes());
+    buf.extend_from_slice(&surf_ofs_triangles.to_le_bytes());
+    buf.extend_from_slice(&surf_ofs_shaders.to_le_bytes());
+    buf.extend_from_slice(&surf_ofs_st.to_le_bytes());
+    buf.extend_from_slice(&surf_ofs_xyz.to_le_bytes());
+    buf.extend_from_slice(&surf_ofs_end.to_le_bytes());
+
+    push_md3_cstr(&mut buf, shader_name, 64);
+    buf.extend_from_slice(&0_i32.to_le_bytes());
+
+    for tri in tris {
+        for idx in tri {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    for _ in 0..verts.len() {
+        buf.extend_from_slice(&0.0_f32.to_le_bytes());
+        buf.extend_from_slice(&0.0_f32.to_le_bytes());
+    }
+    for xyz in verts {
+        for c in xyz {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+    }
+
+    buf
+}
+
+fn setup_cube_shadow_renderer() -> (Q3Renderer<MockGl>, RefDef, RefEntity) {
+    use ioq3_renderer::shader::ShaderRegistry;
+
+    let mut assets = MemoryAssets::new();
+    assets.insert(
+        "models/test/cube.md3",
+        build_closed_cube_md3("textures/test/opaque_cube"),
+    );
+    let mut shaders = ShaderRegistry::new();
+    shaders.load_shader_text(
+        "scripts/test_cube.shader",
+        "textures/test/opaque_cube { { map $whiteimage } }",
+    );
+
+    let mut renderer = Q3Renderer::with_assets(MockGl::new(), shaders, Box::new(assets), 640, 480);
+    let cube_model = renderer.register_model("models/test/cube.md3");
+    assert!(
+        cube_model.is_valid(),
+        "synthetic cube MD3 must register cleanly"
+    );
+
+    let refdef = RefDef {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 480,
+        fov_x: 90.0,
+        fov_y: 73.74,
+        vieworg: [0.0, 0.0, 0.0],
+        viewaxis: q3_view_axis(0.0, 0.0),
+        time: 1000,
+        rdflags: RDF_NOWORLDMODEL,
+        ..RefDef::default()
+    };
+    let cube_entity = RefEntity {
+        re_type: RefEntityType::Model,
+        h_model: cube_model,
+        origin: [96.0, 0.0, 0.0],
+        oldorigin: [96.0, 0.0, 0.0],
+        axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        shader_rgba: [255, 255, 255, 255],
+        ..RefEntity::default()
+    };
+    (renderer, refdef, cube_entity)
+}
+
+#[test]
+fn stencil_shadows_r_shadows_2_wire_into_md3_scene_rendering() {
+    use ioq3_renderer::effects::{
+        GL_ALWAYS, GL_DECR, GL_INCR, GL_KEEP, GL_NOTEQUAL, GL_STENCIL_TEST,
+    };
+    use ioq3_renderer::gl_state::GL_STENCIL_BUFFER_BIT;
+    use ioq3_renderer::{RF_NOSHADOW, ShadowRenderMode};
+
+    let (mut renderer, refdef, cube_entity) = setup_cube_shadow_renderer();
+
+    assert_eq!(
+        renderer.shadow_mode(),
+        ShadowRenderMode::Off,
+        "Q3Renderer must default to ShadowRenderMode::Off"
+    );
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.add_ref_entity_to_scene(&cube_entity);
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+    assert_eq!(
+        renderer.last_frame_stats().stencil_shadow_volumes_drawn,
+        0,
+        "ShadowRenderMode::Off must draw zero stencil volumes"
+    );
+
+    renderer.set_shadow_mode(ShadowRenderMode::from_cvar_int(2));
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.add_ref_entity_to_scene(&cube_entity);
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+
+    let stats = renderer.last_frame_stats();
+    assert_eq!(
+        stats.stencil_shadow_volumes_drawn, 1,
+        "r_shadows=2 must build and submit stencil shadow volume for opaque MD3"
+    );
+    assert!(
+        stats.stencil_shadow_finish_drawn,
+        "r_shadows=2 must execute RB_ShadowFinish when stencil volumes were drawn"
+    );
+    let calls = renderer.gl_state().gl().calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, GlCall::Clear(mask) if (mask & GL_STENCIL_BUFFER_BIT) != 0)),
+        "r_shadows=2 must clear GL_STENCIL_BUFFER_BIT"
+    );
+    assert!(
+        calls.contains(&GlCall::Enable(GL_STENCIL_TEST))
+            && calls.contains(&GlCall::ColorMask([false, false, false, false]))
+            && calls.contains(&GlCall::StencilFunc {
+                func: GL_ALWAYS,
+                ref_val: 1,
+                mask: 255,
+            })
+            && calls.contains(&GlCall::StencilOp {
+                fail: GL_KEEP,
+                zfail: GL_KEEP,
+                zpass: GL_INCR,
+            })
+            && calls.contains(&GlCall::StencilOp {
+                fail: GL_KEEP,
+                zfail: GL_KEEP,
+                zpass: GL_DECR,
+            })
+            && calls.contains(&GlCall::StencilFunc {
+                func: GL_NOTEQUAL,
+                ref_val: 0,
+                mask: 255,
+            }),
+        "r_shadows=2 must issue full RB_ShadowTessEnd + RB_ShadowFinish stencil GL sequence"
+    );
+
+    let no_shadow_cube = RefEntity {
+        renderfx: RF_NOSHADOW,
+        ..cube_entity
+    };
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.add_ref_entity_to_scene(&no_shadow_cube);
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+    assert_eq!(
+        renderer.last_frame_stats().stencil_shadow_volumes_drawn,
+        0,
+        "RF_NOSHADOW entity must not cast stencil shadow volume"
+    );
+    assert!(
+        !renderer.last_frame_stats().stencil_shadow_finish_drawn,
+        "RB_ShadowFinish must skip when zero stencil shadow volumes were emitted"
+    );
+}
+
+#[test]
+fn projected_shadows_r_shadows_3_wire_into_md3_scene_rendering() {
+    use ioq3_renderer::gl_state::{GL_DST_COLOR, GL_ZERO};
+    use ioq3_renderer::{RF_SHADOW_PLANE, ShadowRenderMode};
+
+    let (mut renderer, refdef, cube_entity) = setup_cube_shadow_renderer();
+    renderer.set_shadow_mode(ShadowRenderMode::from_cvar_int(3));
+    let projected_cube = RefEntity {
+        renderfx: RF_SHADOW_PLANE,
+        shadow_plane: -16.0,
+        ..cube_entity
+    };
+
+    renderer.gl_state_mut().gl_mut().clear_calls();
+    renderer.begin_frame(StereoFrame::Center);
+    renderer.clear_scene();
+    renderer.add_ref_entity_to_scene(&projected_cube);
+    renderer.render_scene(&refdef);
+    let _ = renderer.end_frame();
+
+    let proj_calls = renderer.gl_state().gl().calls();
+    assert!(
+        proj_calls.contains(&GlCall::BlendFunc {
+            src: GL_DST_COLOR,
+            dst: GL_ZERO,
+        }),
+        "r_shadows=3 projected shadow must use multiplicative DST_COLOR/ZERO blend"
+    );
+}

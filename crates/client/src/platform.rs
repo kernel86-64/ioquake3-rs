@@ -14,7 +14,7 @@ use ioq3_cgame::cg_draw::{DEFAULT_CENTER_PRINT_TIME, HudToggle};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::{
     CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, GibsMode, ItemRenderMode, MarksMode,
-    PredictionMode, ScoreboardVisibility,
+    PredictionMode, ScoreboardVisibility, ShadowMode as CgShadowMode,
 };
 use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
 use ioq3_cgame::cg_view::{
@@ -65,8 +65,8 @@ use ioq3_renderer::gl_state::{
 };
 use ioq3_renderer::{
     DynamicLightMode, FullscreenMode, Gl2Settings, MultisampleMode, Q3Renderer, QHandle,
-    RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, RendererBackend, SkyRenderMode,
-    StereoFrame, VertexLightMode,
+    RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, RendererBackend, ShadowRenderMode,
+    SkyRenderMode, StereoFrame, VertexLightMode,
 };
 use ioq3_server::sv_loopback::CheatPolicy;
 use ioq3_sound::dma::SoundChannelKind;
@@ -2330,9 +2330,9 @@ fn sync_gl2_cvars<G: GlApi>(console: &ConsoleState, renderer: &mut Q3Renderer<G>
     renderer.set_renderer_backend(backend);
 }
 
-fn sync_live_cvars(
+fn sync_live_cvars<G: GlApi>(
     console: &ConsoleState,
-    renderer: &mut Q3Renderer<SystemGl>,
+    renderer: &mut Q3Renderer<G>,
     audio: &mut ClientAudio,
 ) -> LiveCvarState {
     let cg_fov_raw = console.cvar_float("cg_fov");
@@ -2394,6 +2394,9 @@ fn sync_live_cvars(
         console.cvar_int("r_dynamiclight"),
     ));
     sync_gl2_cvars(console, renderer);
+    renderer.set_shadow_mode(ShadowRenderMode::from_cvar_int(
+        console.cvar_int("cg_shadows"),
+    ));
     let vol = console.cvar_float("s_volume");
     if vol.is_finite() {
         audio.set_volume(vol.clamp(0.0, 4.0));
@@ -7262,6 +7265,7 @@ fn step_multiplayer_network(
             ItemRenderMode::Models
         });
         mp.set_marks_mode(MarksMode::from_cvar_int(console.cvar_int("cg_marks")));
+        mp.set_shadow_mode(CgShadowMode::from_cvar_int(console.cvar_int("cg_shadows")));
         mp.set_tracer_config(
             console.cvar_float("cg_tracerChance"),
             console.cvar_float("cg_tracerWidth"),
@@ -9879,10 +9883,15 @@ pub(crate) fn run_window(
                 vm_axis,
             );
 
-            // 5b. Articulated 3D arena bots (`lower.md3` + `upper.md3` + `head.md3` + weapon).
-            session
-                .bots
-                .submit_to_renderer(&mut renderer, &mut bot_assets, now_i32);
+            // 5b. Articulated 3D arena bots (`lower.md3` + `upper.md3` + `head.md3` + weapon)
+            //     plus authentic `cg_shadows` floor marks / stencil / projected shadow flags.
+            session.bots.submit_to_renderer_with_shadows(
+                &mut renderer,
+                &mut bot_assets,
+                now_i32,
+                Some(map_world.collider.map()),
+                CgShadowMode::from_cvar_int(console.cvar_int("cg_shadows")),
+            );
 
             let effective_fov = if session.zoomed || sub.gamepad_zoom == MpZoomState::Zoomed {
                 let z = console.cvar_float("cg_zoomfov");
@@ -10426,6 +10435,7 @@ fn sync_mp_cgame_cvars(mp: &mut MpWorldClient, console: &ConsoleState) {
         read_gun_axis_cvar(console, "cg_gunZ", "cg_gun_z"),
     ]);
     cgame.set_marks_mode(MarksMode::from_cvar_int(console.cvar_int("cg_marks")));
+    cgame.set_shadow_mode(CgShadowMode::from_cvar_int(console.cvar_int("cg_shadows")));
     cgame.set_gibs_mode(GibsMode::from_cvar_int(console.cvar_int("cg_gibs")));
 }
 
@@ -16111,5 +16121,39 @@ mod tests {
             !cfg.auto_exposure,
             "r_autoExposure=0 should disable auto exposure"
         );
+    }
+
+    #[test]
+    fn cg_shadows_cvar_syncs_to_renderer_and_mp_cgame() {
+        let mut console = ConsoleState::new();
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut audio = ClientAudio::open_headless(None);
+        let Ok(udp) =
+            UdpClientSession::connect("127.0.0.1:27960", ClientUserInfo::default(), 1_000)
+        else {
+            panic!("connect synthetic UDP session failed");
+        };
+        let mut mp = MpWorldClient::new(udp, MpWorldConfig::default(), &mut renderer);
+
+        for (cvar_val, expected_cg, expected_r) in [
+            ("0", CgShadowMode::Off, ShadowRenderMode::Off),
+            ("1", CgShadowMode::BlobMark, ShadowRenderMode::Off),
+            ("2", CgShadowMode::Stencil, ShadowRenderMode::Stencil),
+            ("3", CgShadowMode::Projected, ShadowRenderMode::Projected),
+        ] {
+            console.execute_line(&format!("set cg_shadows {cvar_val}"));
+            let _ = sync_live_cvars(&console, &mut renderer, &mut audio);
+            sync_mp_cgame_cvars(&mut mp, &console);
+            assert_eq!(
+                renderer.shadow_mode(),
+                expected_r,
+                "cg_shadows={cvar_val} must sync Q3Renderer::shadow_mode"
+            );
+            assert_eq!(
+                mp.cgame().shadow_mode,
+                expected_cg,
+                "cg_shadows={cvar_val} must sync CgRuntime::shadow_mode"
+            );
+        }
     }
 }
