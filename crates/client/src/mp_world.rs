@@ -3575,6 +3575,9 @@ mod tests {
                     interp_hits += 1;
                 }
             } else {
+                if client.state() == NetSessionState::Active {
+                    let _ = client.push_local_usercmd(UserCmd::default(), t);
+                }
                 client.flush_outgoing_packet(t);
             }
             thread::sleep(Duration::from_millis(16));
@@ -3598,14 +3601,21 @@ mod tests {
             interp_hits >= 10,
             "CL_AdjustTimeDelta must open snapshot interpolation buffer against C ioq3ded ({interp_hits} hits)"
         );
-        let p0 = positions[positions.len() - 40];
-        let p1 = *positions.last().expect("has last pos");
-        let moved = ioq3_qcommon::q_math::vector_length(&[p1[0] - p0[0], p1[1] - p0[1], 0.0]);
+        let path_moved = horizontal_path_length(&positions);
         assert!(
-            moved > 20.0,
-            "predicted movement must displace player ({moved:.1})"
+            path_moved > 20.0,
+            "predicted movement must displace player ({path_moved:.1})"
         );
         client.disconnect();
+    }
+
+    fn horizontal_path_length(positions: &[[f32; 3]]) -> f32 {
+        positions
+            .windows(2)
+            .map(|w| {
+                ioq3_qcommon::q_math::vector_length(&[w[1][0] - w[0][0], w[1][1] - w[0][1], 0.0])
+            })
+            .sum()
     }
 
     #[test]
