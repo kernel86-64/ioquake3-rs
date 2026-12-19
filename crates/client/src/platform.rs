@@ -235,8 +235,8 @@ pub(crate) struct WindowConfig<'a> {
     pub height: u32,
     pub size_override: CliOverride,
     pub frames: Option<u32>,
-    pub map_name: &'a str,
-    pub bsp_bytes: &'a [u8],
+    pub map_name: Option<&'a str>,
+    pub bsp_bytes: Option<&'a [u8]>,
     pub start_pos: Option<[f32; 3]>,
     pub start_yaw: Option<f32>,
     pub start_pitch: Option<f32>,
@@ -1292,6 +1292,33 @@ struct ActiveMapWorld {
     surf_count: usize,
     lm_count: usize,
     fog_count: usize,
+}
+
+impl ActiveMapWorld {
+    fn empty() -> Self {
+        let clip = ClipMap::default();
+        let world_sim = WorldTriggerSim::from_map_for_gametype("", &clip, 0);
+        Self {
+            map_name: String::new(),
+            bsp_bytes: Vec::new(),
+            entity_string: String::new(),
+            collider: Collider::new(clip),
+            world_sim,
+            item_models: Vec::new(),
+            scene: SceneEntities {
+                spawn: None,
+                brushes: Vec::new(),
+                portals: Vec::new(),
+            },
+            map_center: [0.0; 3],
+            map_radius: 0.0,
+            spawn_feet: [0.0; 3],
+            spawn_yaw: 0.0,
+            surf_count: 0,
+            lm_count: 0,
+            fog_count: 0,
+        }
+    }
 }
 
 /// Whether a respawn trigger button (fire or jump) is currently pressed.
@@ -5647,20 +5674,34 @@ fn apply_vid_restart(
     video.apply_swap_interval(live.swap_interval);
 
     let mode_label = video.presentation.label();
-    match renderer.load_world_bytes(&map_world.bsp_bytes) {
-        Ok(()) => console.print(&format!(
-            "vid_restart: mode {r_mode} ({}x{}) {mode_label}, drawable {}x{} reloaded {} (r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
+    if map_world.bsp_bytes.is_empty() {
+        console.print(&format!(
+            "vid_restart: mode {r_mode} ({}x{}) {mode_label}, drawable {}x{} (r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
             video.width,
             video.height,
             video.drawable_width,
             video.drawable_height,
-            map_world.map_name,
             renderer.picmip(),
             i32::from(renderer.vertex_light().is_vertex()),
             console.cvar_int("r_overBrightBits"),
             console.cvar_int("r_fastsky")
-        )),
-        Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
+        ));
+    } else {
+        match renderer.load_world_bytes(&map_world.bsp_bytes) {
+            Ok(()) => console.print(&format!(
+                "vid_restart: mode {r_mode} ({}x{}) {mode_label}, drawable {}x{} reloaded {} (r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
+                video.width,
+                video.height,
+                video.drawable_width,
+                video.drawable_height,
+                map_world.map_name,
+                renderer.picmip(),
+                i32::from(renderer.vertex_light().is_vertex()),
+                console.cvar_int("r_overBrightBits"),
+                console.cvar_int("r_fastsky")
+            )),
+            Err(err) => console.print(&format!("^1vid_restart failed: {err}\n")),
+        }
     }
 }
 
@@ -6078,6 +6119,10 @@ fn apply_extended_host_command(
                     console.print(&format!("Map restarted: {}\n", map_world.map_name));
                     return;
                 }
+            }
+            if map_world.bsp_bytes.is_empty() {
+                console.print("No map loaded.\n");
+                return;
             }
             let bot_count = session.bots.bots().len();
             let noclip = session.noclip;
@@ -6861,7 +6906,7 @@ fn apply_host_command(
 )]
 pub(crate) fn run_window(
     config: &WindowConfig<'_>,
-    collision: ClipMap,
+    collision: Option<ClipMap>,
     initial_paks: &Arc<PakSet>,
 ) -> Result<(), PlatformError> {
     let mut paks = Arc::clone(initial_paks);
@@ -7022,13 +7067,12 @@ pub(crate) fn run_window(
 
     let initial_gametype = console.cvar_int("g_gametype");
     let _gl_cfg = renderer.begin_registration();
-    let mut map_world = load_map_world(
-        config.map_name,
-        config.bsp_bytes,
-        collision,
-        initial_gametype,
-        &mut renderer,
-    )?;
+    let mut map_world = match (config.map_name, config.bsp_bytes, collision) {
+        (Some(map_name), Some(bsp_bytes), Some(clip)) => {
+            load_map_world(map_name, bsp_bytes, clip, initial_gametype, &mut renderer)?
+        }
+        _ => ActiveMapWorld::empty(),
+    };
     let white_shader = renderer.register_shader_no_mip("white");
     let console_shader = renderer.register_shader_no_mip("console");
     let font_shader = renderer.register_shader_no_mip("gfx/2d/bigchars");
@@ -7069,15 +7113,19 @@ pub(crate) fn run_window(
     if loaded_q3config {
         console.print(&format!("Loaded {Q3CONFIG_PATH}\n"));
     }
-    console.print(&format!(
-        "ioquake3-rs - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
-        map_world.map_name,
-        map_world.surf_count,
-        map_world.lm_count,
-        map_world.fog_count,
-        map_world.world_sim.items().len(),
-        map_world.world_sim.jump_pads().len()
-    ));
+    if map_world.map_name.is_empty() {
+        console.print("ioquake3-rs ready.\n");
+    } else {
+        console.print(&format!(
+            "ioquake3-rs - {} ready: {} surfs, {} lightmaps, {} fogs, {} items, {} jump pads\n",
+            map_world.map_name,
+            map_world.surf_count,
+            map_world.lm_count,
+            map_world.fog_count,
+            map_world.world_sim.items().len(),
+            map_world.world_sim.jump_pads().len()
+        ));
+    }
     console.print(
         "Press ~ or ` to open console. Commands: map, demo, connect, localservers, bind, addbot, god, noclip, give, r_picmip, cg_fov, vid_restart, writeconfig, exec\n",
     );
@@ -12367,8 +12415,8 @@ mod tests {
             height: 720,
             size_override: CliOverride::Default,
             frames: None,
-            map_name: "q3dm1",
-            bsp_bytes: &[],
+            map_name: None,
+            bsp_bytes: None,
             start_pos: None,
             start_yaw: None,
             start_pitch: None,
@@ -12457,8 +12505,8 @@ mod tests {
             height: 720,
             size_override: CliOverride::Default,
             frames: None,
-            map_name: "q3dm1",
-            bsp_bytes: &[],
+            map_name: None,
+            bsp_bytes: None,
             start_pos: None,
             start_yaw: None,
             start_pitch: None,

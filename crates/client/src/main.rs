@@ -39,7 +39,7 @@ struct Options {
     size_override: platform::CliOverride,
     frames: Option<u32>,
     basedir: Option<PathBuf>,
-    map: String,
+    map: Option<String>,
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
     pitch: Option<f32>,
@@ -78,7 +78,7 @@ where
         size_override: platform::CliOverride::Default,
         frames: None,
         basedir: None,
-        map: "q3dm1".to_string(),
+        map: None,
         pos: None,
         yaw: None,
         pitch: None,
@@ -145,7 +145,7 @@ where
                 }
             }
             "--map" => {
-                options.map = value("--map")?;
+                options.map = Some(value("--map")?);
             }
             "--fov" => {
                 let v = value("--fov")?;
@@ -282,15 +282,24 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         &resolved_basedir,
         &[download_fallback_root.as_path()],
     )?);
-    let bsp_bytes = paks.load_bsp(&options.map)?;
-    let collision = ioq3_qcommon::cm_load::ClipMap::load(&bsp_bytes)?;
+    let startup_map = options
+        .map
+        .as_deref()
+        .or_else(|| options.no_ui.then_some("q3dm1"));
+    let (bsp_bytes, collision) = if let Some(map_name) = startup_map {
+        let bytes = paks.load_bsp(map_name)?;
+        let clip = ioq3_qcommon::cm_load::ClipMap::load(&bytes)?;
+        (Some(bytes), Some(clip))
+    } else {
+        (None, None)
+    };
     let config = platform::WindowConfig {
         width: options.width,
         height: options.height,
         size_override: options.size_override,
         frames: options.frames,
-        map_name: &options.map,
-        bsp_bytes: &bsp_bytes,
+        map_name: startup_map,
+        bsp_bytes: bsp_bytes.as_deref(),
         start_pos: options.pos,
         start_yaw: options.yaw,
         start_pitch: options.pitch,
@@ -376,6 +385,14 @@ mod tests {
             default_opts.basedir.is_none(),
             "without --basedir or +set fs_basepath, basedir must be auto-discovered"
         );
+        assert!(
+            default_opts.map.is_none(),
+            "launching without --map must not preload q3dm1 in the main menu"
+        );
+
+        let map_opts = parse_args_from(["--map", "q3dm6"].into_iter().map(str::to_owned))
+            .expect("--map q3dm6");
+        assert_eq!(map_opts.map.as_deref(), Some("q3dm6"));
 
         let set_opts = parse_args_from(
             ["+set", "fs_basepath", "/games/q3a"]
