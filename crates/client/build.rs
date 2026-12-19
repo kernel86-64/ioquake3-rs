@@ -5,10 +5,48 @@
 //! `lib/arm64`, and `lib`), and standard macOS Homebrew/MacPorts prefixes.
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn emit_link_search(path: &Path) {
     println!("cargo:rustc-link-search=native={}", path.display());
+}
+
+fn try_embed_windows_icon() {
+    let manifest_dir = match env::var_os("CARGO_MANIFEST_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => return,
+    };
+    let icon_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("misc")
+        .join("windows")
+        .join("quake3.ico");
+    println!("cargo:rerun-if-changed={}", icon_path.display());
+    if !icon_path.is_file() {
+        return;
+    }
+    let out_dir = match env::var_os("OUT_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => return,
+    };
+    let rc_path = out_dir.join("ioquake3_icon.rc");
+    let res_path = out_dir.join("ioquake3_icon.res");
+    let icon_escaped = icon_path.to_string_lossy().replace('\\', "\\\\");
+    let rc_content = format!("1 ICON \"{icon_escaped}\"\r\n");
+    if fs::write(&rc_path, rc_content).is_err() {
+        return;
+    }
+    let status = Command::new("rc.exe")
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status();
+    if status.is_ok_and(|s| s.success()) && res_path.is_file() {
+        println!("cargo:rustc-link-arg-bin=ioquake3={}", res_path.display());
+    }
 }
 
 fn main() {
@@ -16,7 +54,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SDL2_DIR");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+
+    if target_os == "windows" && target_env == "msvc" {
+        try_embed_windows_icon();
+    }
 
     if let Some(lib_dir) = env::var_os("SDL2_LIB_DIR").filter(|v| !v.is_empty()) {
         emit_link_search(Path::new(&lib_dir));

@@ -342,6 +342,21 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(macos_dir) = exe_dir.as_deref()
+            && macos_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "MacOS")
+            && let Some(contents_dir) = macos_dir.parent()
+            && contents_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "Contents")
+            && let Some(app_dir) = contents_dir.parent()
+            && let Some(bundle_parent) = app_dir.parent()
+        {
+            standard_roots.push(bundle_parent.to_path_buf());
+        }
         if let Some(home) = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -353,6 +368,7 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
             );
             standard_roots.push(home.join(".q3a"));
         }
+        standard_roots.push(PathBuf::from("/Applications/ioquake3"));
         standard_roots.push(PathBuf::from("/Applications/Quake3"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]

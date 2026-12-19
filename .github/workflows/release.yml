@@ -1,0 +1,308 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v1.36.0)'
+        required: true
+        default: 'v1.36.0'
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Resolve Release Version
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve version from tag or input
+        id: resolve
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building release tag=${TAG} version=${VERSION}"
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-22.04
+    needs: version
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install SDL2 and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libgl1-mesa-dev zip dpkg-dev
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --bin ioquake3 --bin ioq3ded
+          strip target/release/ioquake3 target/release/ioq3ded
+      - name: Package Linux archive and Debian package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="release-linux/ioquake3-rs-linux-${VERSION}"
+          mkdir -p "${STAGE}/docs" release-out
+
+          cp target/release/ioquake3 "${STAGE}/ioquake3"
+          cp target/release/ioq3ded "${STAGE}/ioq3ded"
+          cp COPYING.txt README.md ChangeLog "${STAGE}/"
+          cp docs/* "${STAGE}/docs/"
+          cp misc/quake3.png misc/quake3.svg "${STAGE}/"
+          sed 's|~/ioquake3/ioq3ded|"$(dirname "$0")/ioq3ded"|g' misc/linux/start_server.sh > "${STAGE}/start_server.sh"
+          chmod +x "${STAGE}/ioquake3" "${STAGE}/ioq3ded" "${STAGE}/start_server.sh"
+
+          (cd release-linux && zip -r9 "../release-out/ioquake3-rs-linux-${VERSION}.zip" "ioquake3-rs-linux-${VERSION}")
+          tar -czf "release-out/ioquake3-rs-linux-${VERSION}.tar.gz" -C release-linux "ioquake3-rs-linux-${VERSION}"
+
+          # Build authentic Debian package matching ioquake3 layout (/opt/ioquake3-rs)
+          DEB_ROOT="deb-pkg"
+          mkdir -p \
+            "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/opt/ioquake3-rs/docs" \
+            "${DEB_ROOT}/usr/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps"
+
+          cp target/release/ioquake3 "${DEB_ROOT}/opt/ioquake3-rs/ioquake3"
+          cp target/release/ioq3ded "${DEB_ROOT}/opt/ioquake3-rs/ioq3ded"
+          cp COPYING.txt README.md ChangeLog "${DEB_ROOT}/opt/ioquake3-rs/"
+          cp docs/* "${DEB_ROOT}/opt/ioquake3-rs/docs/"
+          cp misc/quake3.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/ioquake3-rs.svg"
+          ln -s /opt/ioquake3-rs/ioquake3 "${DEB_ROOT}/usr/bin/ioquake3-rs"
+          ln -s /opt/ioquake3-rs/ioq3ded "${DEB_ROOT}/usr/bin/ioq3ded-rs"
+
+          cat > "${DEB_ROOT}/usr/share/applications/ioquake3-rs.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=ioquake3-rs
+          Comment=Quake III: Arena & Team Arena engine in pure Rust
+          Exec=/opt/ioquake3-rs/ioquake3
+          Icon=ioquake3-rs
+          Terminal=false
+          Type=Application
+          Categories=Game;ActionGame;
+          EOF
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: ioquake3-rs
+          Version: ${VERSION}
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Depends: libsdl2-2.0-0, libgl1
+          Maintainer: kernel86-64 <kernel86-64@users.noreply.github.com>
+          Homepage: https://github.com/kernel86-64/ioquake3-rs
+          Description: Pure-Rust implementation of the ioquake3 / Quake III: Arena engine
+           ioquake3-rs provides the ioquake3 client and ioq3ded dedicated server
+           compatible with Quake III: Arena and Team Arena game data (baseq3/*.pk3).
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "release-out/ioquake3-rs-linux-${VERSION}.deb"
+          ls -lh release-out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-out/*
+
+  windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows-2022
+    needs: version
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download SDL2 VC development libraries
+        shell: pwsh
+        run: |
+          $sdlVer = "2.30.11"
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$sdlVer/SDL2-devel-$sdlVer-VC.zip"
+          Invoke-WebRequest -Uri $url -OutFile "SDL2-devel.zip"
+          Expand-Archive -Path "SDL2-devel.zip" -DestinationPath "C:\SDL2" -Force
+          "SDL2_DIR=C:\SDL2\SDL2-$sdlVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin ioquake3 --bin ioq3ded
+      - name: Package drop-in Windows zip (extract directly beside quake3.exe and baseq3/)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $stage = "release-win-stage"
+          New-Item -ItemType Directory -Force -Path $stage, "release-out" | Out-Null
+
+          Copy-Item "target\release\ioquake3.exe" "$stage\ioquake3.exe"
+          Copy-Item "target\release\ioq3ded.exe" "$stage\ioq3ded.exe"
+          Copy-Item "$env:SDL2_DIR\lib\x64\SDL2.dll" "$stage\SDL2.dll"
+          Copy-Item "COPYING.txt" "$stage\COPYING.txt"
+          Copy-Item "README.md" "$stage\README.md"
+
+          $zipPath = "release-out\ioquake3-rs-windows-x86_64-$env:VERSION.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-ChildItem release-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-out/*
+
+  macos:
+    name: macOS (Apple Silicon arm64)
+    runs-on: macos-15
+    needs: version
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install SDL2 via Homebrew
+        run: |
+          brew install sdl2
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --bin ioquake3 --bin ioq3ded
+      - name: Package ioquake3.app bundle, DMG, and zip
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="release-macos"
+          APP="${STAGE}/ioquake3.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" release-out
+
+          cp target/release/ioquake3 "${APP}/Contents/MacOS/ioquake3"
+          cp target/release/ioq3ded "${APP}/Contents/MacOS/ioq3ded"
+          cp target/release/ioq3ded "${STAGE}/ioq3ded"
+          cp misc/macos/quake3_flat.icns "${APP}/Contents/Resources/quake3_flat.icns"
+          cp COPYING.txt README.md ChangeLog "${STAGE}/"
+
+          # Bundle libSDL2 inside ioquake3.app so users do not need Homebrew installed
+          SDL2_PREFIX="$(brew --prefix sdl2)"
+          SDL2_DYLIB="${SDL2_PREFIX}/lib/libSDL2-2.0.0.dylib"
+          cp "${SDL2_DYLIB}" "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
+          chmod 755 "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
+          install_name_tool -id "@executable_path/libSDL2-2.0.0.dylib" "${APP}/Contents/MacOS/libSDL2-2.0.0.dylib"
+
+          OLD_SDL_PATH="$(otool -L "${APP}/Contents/MacOS/ioquake3" | awk '/libSDL2/ {print $1; exit}')"
+          if [[ -n "${OLD_SDL_PATH}" ]]; then
+            install_name_tool -change "${OLD_SDL_PATH}" "@executable_path/libSDL2-2.0.0.dylib" "${APP}/Contents/MacOS/ioquake3"
+          fi
+          otool -L "${APP}/Contents/MacOS/ioquake3"
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key>
+          	<string>en</string>
+          	<key>CFBundleExecutable</key>
+          	<string>ioquake3</string>
+          	<key>CFBundleIconFile</key>
+          	<string>quake3_flat.icns</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>org.ioquake.ioquake3-rs</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>ioquake3-rs</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>${VERSION}</string>
+          	<key>CFBundleVersion</key>
+          	<string>${VERSION}</string>
+          	<key>NSHumanReadableCopyright</key>
+          	<string>QUAKE III ARENA Copyright © 1999-2000 id Software, Inc. All rights reserved.</string>
+          	<key>NSPrincipalClass</key>
+          	<string>NSApplication</string>
+          	<key>LSMinimumSystemVersion</key>
+          	<string>11.0</string>
+          	<key>LSApplicationCategoryType</key>
+          	<string>public.app-category.games</string>
+          	<key>NSHighResolutionCapable</key>
+          	<true/>
+          	<key>CFBundleURLTypes</key>
+          	<array>
+          		<dict>
+          			<key>CFBundleURLName</key>
+          			<string>ioquake3-rs</string>
+          			<key>CFBundleURLSchemes</key>
+          			<array>
+          				<string>quake3</string>
+          			</array>
+          		</dict>
+          	</array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP}"
+          codesign --force --sign - "${STAGE}/ioq3ded"
+
+          (cd "${STAGE}" && ditto -c -k --sequesterRsrc --keepParent "ioquake3.app" "../release-out/ioquake3-rs-macOS-arm64-${VERSION}.zip")
+
+          DMG_STAGE="dmg-stage"
+          mkdir -p "${DMG_STAGE}"
+          cp -R "${APP}" "${DMG_STAGE}/"
+          cp "${STAGE}/ioq3ded" "${STAGE}/COPYING.txt" "${STAGE}/README.md" "${DMG_STAGE}/"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create \
+            -volname "ioquake3-rs ${VERSION}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov -format UDZO \
+            "release-out/ioquake3-rs-macOS-arm64-${VERSION}.dmg"
+
+          ls -lh release-out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-out/*
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-22.04
+    needs: [version, linux, windows, macos]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+      - name: Collect release assets and compute SHA256 checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          find downloaded-artifacts -type f -exec mv -v {} release-artifacts/ \;
+          (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+          ls -lh release-artifacts/
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-artifacts/* --clobber
+            gh release edit "${TAG}" \
+              --title "Release ${VERSION}" \
+              --notes-file .github/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" release-artifacts/* \
+              --title "Release ${VERSION}" \
+              --notes-file .github/RELEASE_NOTES.md
+          fi
