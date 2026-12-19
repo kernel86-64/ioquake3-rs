@@ -2,6 +2,8 @@
 //! (`code/renderergl1/tr_backend.c`, `tr_shade.c`, `tr_image.c`, `tr_init.c`).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::image_proc::{RgbaImageData, build_mip_chain};
 use crate::shader::{
@@ -188,7 +190,8 @@ pub enum PolygonOffsetMode {
 
 /// Abstraction over OpenGL 1.x fixed-function and multitexture calls.
 ///
-/// Implemented by [`SystemGl`] (calling `libGL.so`) and [`MockGl`] (recording
+/// Implemented by [`SystemGl`] (calling `libGL` on Linux/Unix, `OpenGL.framework` on
+/// macOS, or `opengl32` + runtime `GlProcLoader` on Windows) and [`MockGl`] (recording
 /// calls for headless tests).
 pub trait GlApi {
     fn enable(&mut self, cap: u32);
@@ -233,8 +236,248 @@ pub trait GlApi {
     fn read_pixels_rgba(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8>;
 }
 
-#[link(name = "GL")]
-unsafe extern "C" {
+/// Function pointer type matching `SDL_GL_GetProcAddress` / `wglGetProcAddress`
+/// for runtime loading of OpenGL 1.2+ and ARB extension entry points.
+pub type GlProcLoader = fn(*const c_char) -> *mut c_void;
+
+type GlActiveTextureFn = unsafe extern "system" fn(u32);
+type GlClientActiveTextureFn = unsafe extern "system" fn(u32);
+
+/// Returns `true` when `ptr` is a usable OpenGL function pointer rather than NULL or
+/// one of the Windows `wglGetProcAddress` error sentinel values (`1`, `2`, `3`, `-1`).
+#[must_use]
+pub fn is_valid_gl_proc_ptr(ptr: *mut c_void) -> bool {
+    let addr = ptr.addr();
+    !ptr.is_null() && addr > 3 && addr != usize::MAX
+}
+
+/// Runtime-resolved OpenGL 1.3 / `GL_ARB_multitexture` extension entry points.
+///
+/// Microsoft's `opengl32.dll` only statically exports OpenGL 1.1 symbols, so
+/// `glActiveTexture` and `glClientActiveTexture` must be resolved via
+/// `SDL_GL_GetProcAddress` / `wglGetProcAddress` after creating a GL context.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GlExtensionProcs {
+    active_texture: Option<NonNull<c_void>>,
+    active_texture_symbol: Option<&'static str>,
+    client_active_texture: Option<NonNull<c_void>>,
+    client_active_texture_symbol: Option<&'static str>,
+}
+
+fn probe_proc_pair(
+    loader: GlProcLoader,
+    primary: (&CStr, &'static str),
+    fallback: (&CStr, &'static str),
+) -> (Option<NonNull<c_void>>, Option<&'static str>) {
+    let primary_ptr = loader(primary.0.as_ptr());
+    if is_valid_gl_proc_ptr(primary_ptr)
+        && let Some(nn) = NonNull::new(primary_ptr)
+    {
+        return (Some(nn), Some(primary.1));
+    }
+    let fallback_ptr = loader(fallback.0.as_ptr());
+    if is_valid_gl_proc_ptr(fallback_ptr)
+        && let Some(nn) = NonNull::new(fallback_ptr)
+    {
+        return (Some(nn), Some(fallback.1));
+    }
+    (None, None)
+}
+
+impl GlExtensionProcs {
+    /// Probe OpenGL multitexture extension entry points using `loader`, trying core
+    /// OpenGL 1.3 symbol names first and falling back to `ARB` extension names.
+    #[must_use]
+    pub fn probe(loader: GlProcLoader) -> Self {
+        let (active_texture, active_texture_symbol) = probe_proc_pair(
+            loader,
+            (c"glActiveTexture", "glActiveTexture"),
+            (c"glActiveTextureARB", "glActiveTextureARB"),
+        );
+        let (client_active_texture, client_active_texture_symbol) = probe_proc_pair(
+            loader,
+            (c"glClientActiveTexture", "glClientActiveTexture"),
+            (c"glClientActiveTextureARB", "glClientActiveTextureARB"),
+        );
+        Self {
+            active_texture,
+            active_texture_symbol,
+            client_active_texture,
+            client_active_texture_symbol,
+        }
+    }
+
+    /// Returns `true` if `glActiveTexture` (or `glActiveTextureARB`) was resolved.
+    #[must_use]
+    pub const fn has_active_texture(&self) -> bool {
+        self.active_texture.is_some()
+    }
+
+    /// Returns `true` if `glClientActiveTexture` (or `glClientActiveTextureARB`) was resolved.
+    #[must_use]
+    pub const fn has_client_active_texture(&self) -> bool {
+        self.client_active_texture.is_some()
+    }
+
+    /// Returns `true` if both multitexture entry points were resolved.
+    #[must_use]
+    pub const fn has_multitexture(&self) -> bool {
+        self.active_texture.is_some() && self.client_active_texture.is_some()
+    }
+
+    /// Name of the resolved `glActiveTexture*` symbol, if any.
+    #[must_use]
+    pub const fn active_texture_symbol(&self) -> Option<&'static str> {
+        self.active_texture_symbol
+    }
+
+    /// Name of the resolved `glClientActiveTexture*` symbol, if any.
+    #[must_use]
+    pub const fn client_active_texture_symbol(&self) -> Option<&'static str> {
+        self.client_active_texture_symbol
+    }
+
+    /// Invoke the resolved `glActiveTexture*` entry point if present.
+    ///
+    /// Returns `true` if a runtime entry point was invoked, or `false` if unavailable.
+    ///
+    /// # Safety
+    ///
+    /// The pointer stored in `self` must have been returned by a valid OpenGL proc
+    /// loader with signature `unsafe extern "system" fn(u32)` and must remain callable
+    /// on the current thread.
+    pub unsafe fn call_active_texture(&self, unit: u32) -> bool {
+        let Some(ptr) = self.active_texture else {
+            return false;
+        };
+        let tex_enum = texture_unit_enum(unit);
+        // SAFETY: Caller guarantees `ptr` came from a valid OpenGL proc loader for
+        // `glActiveTexture` / `glActiveTextureARB` with `extern "system" fn(u32)` ABI.
+        let func: GlActiveTextureFn = unsafe { std::mem::transmute(ptr.as_ptr()) };
+        // SAFETY: Caller guarantees `func` is valid and callable on the current thread.
+        unsafe {
+            func(tex_enum);
+        }
+        true
+    }
+
+    /// Invoke the resolved `glClientActiveTexture*` entry point if present.
+    ///
+    /// Returns `true` if a runtime entry point was invoked, or `false` if unavailable.
+    ///
+    /// # Safety
+    ///
+    /// The pointer stored in `self` must have been returned by a valid OpenGL proc
+    /// loader with signature `unsafe extern "system" fn(u32)` and must remain callable
+    /// on the current thread.
+    pub unsafe fn call_client_active_texture(&self, unit: u32) -> bool {
+        let Some(ptr) = self.client_active_texture else {
+            return false;
+        };
+        let tex_enum = texture_unit_enum(unit);
+        // SAFETY: Caller guarantees `ptr` came from a valid OpenGL proc loader for
+        // `glClientActiveTexture` / `glClientActiveTextureARB` with `extern "system" fn(u32)` ABI.
+        let func: GlClientActiveTextureFn = unsafe { std::mem::transmute(ptr.as_ptr()) };
+        // SAFETY: Caller guarantees `func` is valid and callable on the current thread.
+        unsafe {
+            func(tex_enum);
+        }
+        true
+    }
+}
+
+static GL_ACTIVE_TEXTURE_PROC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static GL_CLIENT_ACTIVE_TEXTURE_PROC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Resolve and register runtime OpenGL 1.2+/ARB entry points for [`SystemGl`].
+///
+/// Must be called after creating and making current an OpenGL context (for example with
+/// `SDL_GL_GetProcAddress` in the SDL2 host). On Windows this loads `glActiveTexture`
+/// and `glClientActiveTexture` (or their `ARB` aliases) which are absent from static
+/// `opengl32.dll` exports.
+///
+/// # Safety
+///
+/// `loader` must return either null / a Windows `wglGetProcAddress` error sentinel or a
+/// valid OpenGL function pointer matching the requested symbol's standard `extern "system"`
+/// C ABI signature that remains valid for the lifetime of the active OpenGL context.
+pub unsafe fn register_gl_proc_loader(loader: GlProcLoader) -> GlExtensionProcs {
+    let procs = GlExtensionProcs::probe(loader);
+    let active_ptr = procs
+        .active_texture
+        .map_or(std::ptr::null_mut(), NonNull::as_ptr);
+    let client_active_ptr = procs
+        .client_active_texture
+        .map_or(std::ptr::null_mut(), NonNull::as_ptr);
+    GL_ACTIVE_TEXTURE_PROC.store(active_ptr, Ordering::Release);
+    GL_CLIENT_ACTIVE_TEXTURE_PROC.store(client_active_ptr, Ordering::Release);
+    procs
+}
+
+/// Clear any previously registered runtime OpenGL extension function pointers.
+pub fn clear_gl_proc_loader() {
+    GL_ACTIVE_TEXTURE_PROC.store(std::ptr::null_mut(), Ordering::Release);
+    GL_CLIENT_ACTIVE_TEXTURE_PROC.store(std::ptr::null_mut(), Ordering::Release);
+}
+
+fn has_multitexture_support() -> bool {
+    let has_runtime = !GL_ACTIVE_TEXTURE_PROC.load(Ordering::Acquire).is_null()
+        && !GL_CLIENT_ACTIVE_TEXTURE_PROC
+            .load(Ordering::Acquire)
+            .is_null();
+    has_runtime || cfg!(unix)
+}
+
+fn dispatch_active_texture(tex_enum: u32) {
+    let ptr = GL_ACTIVE_TEXTURE_PROC.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: Non-null pointers in `GL_ACTIVE_TEXTURE_PROC` were registered via
+        // `register_gl_proc_loader` with the `glActiveTexture` `extern "system"` signature.
+        let func: GlActiveTextureFn = unsafe { std::mem::transmute(ptr) };
+        // SAFETY: `func` is a valid OpenGL entry point for the current GL context.
+        unsafe {
+            func(tex_enum);
+        }
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: On Unix/macOS `glActiveTexture` is statically linked from libGL / OpenGL.framework.
+        unsafe {
+            glActiveTexture(tex_enum);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tex_enum;
+}
+
+fn dispatch_client_active_texture(tex_enum: u32) {
+    let ptr = GL_CLIENT_ACTIVE_TEXTURE_PROC.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: Non-null pointers in `GL_CLIENT_ACTIVE_TEXTURE_PROC` were registered via
+        // `register_gl_proc_loader` with the `glClientActiveTexture` `extern "system"` signature.
+        let func: GlClientActiveTextureFn = unsafe { std::mem::transmute(ptr) };
+        // SAFETY: `func` is a valid OpenGL entry point for the current GL context.
+        unsafe {
+            func(tex_enum);
+        }
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: On Unix/macOS `glClientActiveTexture` is statically linked from libGL / OpenGL.framework.
+        unsafe {
+            glClientActiveTexture(tex_enum);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tex_enum;
+}
+
+#[cfg_attr(all(unix, not(target_os = "macos")), link(name = "GL"))]
+#[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
+#[cfg_attr(target_os = "windows", link(name = "opengl32"))]
+unsafe extern "system" {
     fn glEnable(cap: u32);
     fn glDisable(cap: u32);
     fn glBlendFunc(sfactor: u32, dfactor: u32);
@@ -256,8 +499,6 @@ unsafe extern "C" {
     fn glLoadIdentity();
     fn glLoadMatrixf(m: *const f32);
     fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64);
-    fn glActiveTexture(texture: u32);
-    fn glClientActiveTexture(texture: u32);
     fn glBindTexture(target: u32, texture: u32);
     fn glTexEnvi(target: u32, pname: u32, param: c_int);
     fn glGenTextures(n: c_int, textures: *mut u32);
@@ -295,6 +536,14 @@ unsafe extern "C" {
     fn glGetIntegerv(pname: u32, params: *mut c_int);
 }
 
+#[cfg(unix)]
+#[cfg_attr(all(unix, not(target_os = "macos")), link(name = "GL"))]
+#[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
+unsafe extern "C" {
+    fn glActiveTexture(texture: u32);
+    fn glClientActiveTexture(texture: u32);
+}
+
 const fn texture_unit_enum(unit: u32) -> u32 {
     if unit >= GL_TEXTURE0 {
         unit
@@ -326,7 +575,8 @@ pub struct GlDriverInfo {
     pub max_texture_units: i32,
 }
 
-/// Real OpenGL 1.x backend forwarding [`GlApi`] calls to the linked system `libGL`.
+/// Real OpenGL 1.x backend forwarding [`GlApi`] calls to the linked system OpenGL library
+/// (`libGL`, `OpenGL.framework`, or `opengl32.dll` + [`register_gl_proc_loader`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemGl;
 
@@ -580,19 +830,11 @@ impl GlApi for SystemGl {
     }
 
     fn active_texture(&mut self, unit: u32) {
-        let tex_enum = texture_unit_enum(unit);
-        // SAFETY: `glActiveTexture` takes a scalar texture unit enum and requires only a current GL context.
-        unsafe {
-            glActiveTexture(tex_enum);
-        }
+        dispatch_active_texture(texture_unit_enum(unit));
     }
 
     fn client_active_texture(&mut self, unit: u32) {
-        let tex_enum = texture_unit_enum(unit);
-        // SAFETY: `glClientActiveTexture` takes a scalar texture unit enum and requires only a current GL context.
-        unsafe {
-            glClientActiveTexture(tex_enum);
-        }
+        dispatch_client_active_texture(texture_unit_enum(unit));
     }
 
     fn bind_texture_2d(&mut self, tex_id: u32) {
@@ -710,9 +952,9 @@ impl GlApi for SystemGl {
             return;
         };
 
-        // SAFETY: Selecting client texture unit 0 requires only a current GL context.
-        unsafe {
-            glClientActiveTexture(GL_TEXTURE0);
+        let multitexture = has_multitexture_support();
+        if multitexture {
+            dispatch_client_active_texture(GL_TEXTURE0);
         }
         // SAFETY: Enabling `GL_VERTEX_ARRAY` requires only a current GL context.
         unsafe {
@@ -742,11 +984,10 @@ impl GlApi for SystemGl {
             glTexCoordPointer(2, GL_FLOAT, 0, uv0.as_ptr().cast::<c_void>());
         }
 
-        if let Some(uv1_slice) = uv1 {
-            // SAFETY: Selecting client texture unit 1 requires only a current GL context.
-            unsafe {
-                glClientActiveTexture(GL_TEXTURE1);
-            }
+        let bound_uv1 = if let Some(uv1_slice) = uv1
+            && multitexture
+        {
+            dispatch_client_active_texture(GL_TEXTURE1);
             // SAFETY: Enabling `GL_TEXTURE_COORD_ARRAY` on unit 1 requires only a current GL context.
             unsafe {
                 glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -756,7 +997,10 @@ impl GlApi for SystemGl {
             unsafe {
                 glTexCoordPointer(2, GL_FLOAT, 0, uv1_slice.as_ptr().cast::<c_void>());
             }
-        }
+            true
+        } else {
+            false
+        };
 
         // SAFETY: Every element of `indices` was bounds-checked against `xyz`, `uv0`, `colors`,
         // and `uv1` (when present), and all client array slices remain live for this call.
@@ -769,19 +1013,13 @@ impl GlApi for SystemGl {
             );
         }
 
-        if uv1.is_some() {
-            // SAFETY: Selecting client texture unit 1 requires only a current GL context.
-            unsafe {
-                glClientActiveTexture(GL_TEXTURE1);
-            }
+        if bound_uv1 {
+            dispatch_client_active_texture(GL_TEXTURE1);
             // SAFETY: Disabling `GL_TEXTURE_COORD_ARRAY` prevents dangling pointer reuse.
             unsafe {
                 glDisableClientState(GL_TEXTURE_COORD_ARRAY);
             }
-            // SAFETY: Restoring client texture unit 0 requires only a current GL context.
-            unsafe {
-                glClientActiveTexture(GL_TEXTURE0);
-            }
+            dispatch_client_active_texture(GL_TEXTURE0);
         }
 
         // SAFETY: Disabling `GL_TEXTURE_COORD_ARRAY` prevents dangling pointer reuse.

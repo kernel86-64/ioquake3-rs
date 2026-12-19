@@ -2600,6 +2600,7 @@ mod tests {
     }
 
     fn open_stock_paks(basedir: &std::path::Path) -> PakSet {
+        #[cfg(unix)]
         use std::fs;
         #[cfg(unix)]
         use std::os::unix::fs::symlink;

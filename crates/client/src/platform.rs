@@ -56,7 +56,8 @@ use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_math::{angle_vectors, angles_to_axis, vector_length, vector_ma};
 use ioq3_qcommon::q_shared::Parser;
 use ioq3_renderer::gl_state::{
-    GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl,
+    GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl, clear_gl_proc_loader,
+    is_valid_gl_proc_ptr, register_gl_proc_loader,
 };
 use ioq3_renderer::{
     FullscreenMode, Q3Renderer, QHandle, RDF_NOWORLDMODEL, RF_MINLIGHT, RefDef, RefEntity,
@@ -128,6 +129,7 @@ const SDL_INIT_EVENTS: u32 = 0x4000;
 const SDL_WINDOW_FULLSCREEN: u32 = 0x1;
 const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
+const SDL_WINDOW_BORDERLESS: u32 = 0x10;
 const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_GL_RED_SIZE: c_int = 0;
@@ -363,6 +365,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn SDL_DestroyWindow(window: *mut c_void);
     fn SDL_SetWindowFullscreen(window: *mut c_void, flags: u32) -> c_int;
+    fn SDL_SetWindowBordered(window: *mut c_void, bordered: c_int);
     fn SDL_SetWindowSize(window: *mut c_void, w: c_int, h: c_int);
     fn SDL_SetWindowPosition(window: *mut c_void, x: c_int, y: c_int);
     fn SDL_SetWindowBrightness(window: *mut c_void, brightness: f32) -> c_int;
@@ -440,19 +443,95 @@ fn video_mode_for_dimensions(width: i32, height: i32) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Select authentic SDL2 fullscreen flags for `(fullscreen, r_mode)`:
+/// Concrete SDL2 window presentation mode resolved from `r_fullscreen`, `r_noborder`, and `r_mode`.
 ///
-/// - Windowed (`r_fullscreen 0`) -> `0`
-/// - Fullscreen desktop (`r_fullscreen 1`, `r_mode -2`) -> `SDL_WINDOW_FULLSCREEN_DESKTOP` (`0x1001`)
-/// - Fullscreen explicit mode (`r_fullscreen 1`, `r_mode >= 0` or `-1`) -> `SDL_WINDOW_FULLSCREEN` (`0x1`)
-const fn fullscreen_window_flags(fullscreen: FullscreenMode, r_mode: i32) -> u32 {
-    if !fullscreen.is_fullscreen() {
-        0
-    } else if r_mode == -2 {
-        SDL_WINDOW_FULLSCREEN_DESKTOP
-    } else {
-        SDL_WINDOW_FULLSCREEN
+/// Supports both true exclusive hardware fullscreen (`SDL_WINDOW_FULLSCREEN`) and borderless
+/// fullscreen desktop window (`SDL_WINDOW_FULLSCREEN_DESKTOP`) across Windows, macOS, and Linux,
+/// as well as bordered and borderless windowed modes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowPresentation {
+    /// Regular bordered window (`r_fullscreen 0`, `r_noborder 0`).
+    Windowed,
+    /// Borderless floating window (`r_fullscreen 0`, `r_noborder != 0`).
+    BorderlessWindow,
+    /// True exclusive fullscreen (`r_fullscreen 1`, `r_noborder 0`, `r_mode != -2`).
+    /// Uses `SDL_WINDOW_FULLSCREEN` (`0x1`) with `SDL_GetClosestDisplayMode` +
+    /// `SDL_SetWindowDisplayMode` for hardware display mode switching.
+    ExclusiveFullscreen,
+    /// Borderless fullscreen desktop window (`r_fullscreen 2`, OR `r_fullscreen 1` with
+    /// `r_noborder != 0`, OR `r_fullscreen 1` with `r_mode -2`).
+    /// Uses `SDL_WINDOW_FULLSCREEN_DESKTOP` (`0x1001`) for instant Alt-Tab.
+    BorderlessFullscreen,
+}
+
+impl WindowPresentation {
+    const fn from_cvars(r_fullscreen: i32, r_noborder: i32, r_mode: i32) -> Self {
+        match r_fullscreen {
+            0 => {
+                if r_noborder != 0 {
+                    Self::BorderlessWindow
+                } else {
+                    Self::Windowed
+                }
+            }
+            2 => Self::BorderlessFullscreen,
+            _ => {
+                if r_noborder != 0 || r_mode == -2 {
+                    Self::BorderlessFullscreen
+                } else {
+                    Self::ExclusiveFullscreen
+                }
+            }
+        }
     }
+
+    const fn to_renderer_fullscreen(self) -> FullscreenMode {
+        match self {
+            Self::Windowed | Self::BorderlessWindow => FullscreenMode::Windowed,
+            Self::ExclusiveFullscreen | Self::BorderlessFullscreen => FullscreenMode::Fullscreen,
+        }
+    }
+
+    /// SDL2 window-creation flags (`SDL_WINDOW_FULLSCREEN`, `SDL_WINDOW_FULLSCREEN_DESKTOP`,
+    /// `SDL_WINDOW_BORDERLESS`, or `0`).
+    const fn sdl_create_flags(self) -> u32 {
+        match self {
+            Self::Windowed => 0,
+            Self::BorderlessWindow => SDL_WINDOW_BORDERLESS,
+            Self::ExclusiveFullscreen => SDL_WINDOW_FULLSCREEN,
+            Self::BorderlessFullscreen => SDL_WINDOW_FULLSCREEN_DESKTOP,
+        }
+    }
+
+    const fn is_fullscreen(self) -> bool {
+        matches!(self, Self::ExclusiveFullscreen | Self::BorderlessFullscreen)
+    }
+
+    const fn is_bordered_window(self) -> bool {
+        matches!(self, Self::Windowed)
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Windowed => "windowed",
+            Self::BorderlessWindow => "borderless-windowed",
+            Self::ExclusiveFullscreen => "exclusive-fullscreen",
+            Self::BorderlessFullscreen => "borderless-fullscreen",
+        }
+    }
+}
+
+/// Select SDL2 window presentation flags for `(r_fullscreen, r_noborder, r_mode)`:
+///
+/// - Windowed (`r_fullscreen 0`, `r_noborder 0`) -> `0`
+/// - Borderless window (`r_fullscreen 0`, `r_noborder != 0`) -> `SDL_WINDOW_BORDERLESS` (`0x10`)
+/// - Borderless fullscreen window (`r_fullscreen 2`, or `r_fullscreen 1` with `r_noborder != 0`
+///   or `r_mode == -2`) -> `SDL_WINDOW_FULLSCREEN_DESKTOP` (`0x1001`)
+/// - True exclusive fullscreen (`r_fullscreen 1`, `r_noborder 0`, `r_mode != -2`) ->
+///   `SDL_WINDOW_FULLSCREEN` (`0x1`)
+#[cfg(test)]
+const fn fullscreen_window_flags(r_fullscreen: i32, r_noborder: i32, r_mode: i32) -> u32 {
+    WindowPresentation::from_cvars(r_fullscreen, r_noborder, r_mode).sdl_create_flags()
 }
 
 /// Whether the logical render resolution follows live SDL drawable resize events or stays locked
@@ -542,6 +621,7 @@ struct StartupVideoConfig {
     width: i32,
     height: i32,
     fullscreen: FullscreenMode,
+    presentation: WindowPresentation,
     r_mode: i32,
 }
 
@@ -572,10 +652,12 @@ fn resolve_startup_video_config(
         console.set_cvar_external("r_customwidth", &w.to_string());
         console.set_cvar_external("r_customheight", &h.to_string());
         console.set_cvar_external("r_fullscreen", "0");
+        let presentation = WindowPresentation::from_cvars(0, console.cvar_int("r_noborder"), mode);
         StartupVideoConfig {
             width: w,
             height: h,
-            fullscreen: FullscreenMode::Windowed,
+            fullscreen: presentation.to_renderer_fullscreen(),
+            presentation,
             r_mode: mode,
         }
     } else {
@@ -587,11 +669,16 @@ fn resolve_startup_video_config(
             desktop_w,
             desktop_h,
         );
-        let fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
+        let presentation = WindowPresentation::from_cvars(
+            console.cvar_int("r_fullscreen"),
+            console.cvar_int("r_noborder"),
+            r_mode,
+        );
         StartupVideoConfig {
             width: w,
             height: h,
-            fullscreen,
+            fullscreen: presentation.to_renderer_fullscreen(),
+            presentation,
             r_mode,
         }
     }
@@ -670,17 +757,26 @@ const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8cd5;
 const GL_RGBA8: u32 = 0x8058;
 const GL_LINEAR: u32 = 0x2601;
 
-type GlGenFramebuffersFn = unsafe extern "C" fn(c_int, *mut u32);
-type GlDeleteFramebuffersFn = unsafe extern "C" fn(c_int, *const u32);
-type GlBindFramebufferFn = unsafe extern "C" fn(u32, u32);
-type GlGenRenderbuffersFn = unsafe extern "C" fn(c_int, *mut u32);
-type GlDeleteRenderbuffersFn = unsafe extern "C" fn(c_int, *const u32);
-type GlBindRenderbufferFn = unsafe extern "C" fn(u32, u32);
-type GlRenderbufferStorageFn = unsafe extern "C" fn(u32, u32, c_int, c_int);
-type GlFramebufferRenderbufferFn = unsafe extern "C" fn(u32, u32, u32, u32);
-type GlCheckFramebufferStatusFn = unsafe extern "C" fn(u32) -> u32;
+type GlGenFramebuffersFn = unsafe extern "system" fn(c_int, *mut u32);
+type GlDeleteFramebuffersFn = unsafe extern "system" fn(c_int, *const u32);
+type GlBindFramebufferFn = unsafe extern "system" fn(u32, u32);
+type GlGenRenderbuffersFn = unsafe extern "system" fn(c_int, *mut u32);
+type GlDeleteRenderbuffersFn = unsafe extern "system" fn(c_int, *const u32);
+type GlBindRenderbufferFn = unsafe extern "system" fn(u32, u32);
+type GlRenderbufferStorageFn = unsafe extern "system" fn(u32, u32, c_int, c_int);
+type GlFramebufferRenderbufferFn = unsafe extern "system" fn(u32, u32, u32, u32);
+type GlCheckFramebufferStatusFn = unsafe extern "system" fn(u32) -> u32;
 type GlBlitFramebufferFn =
-    unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, u32, u32);
+    unsafe extern "system" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, u32, u32);
+
+/// Adapter passing `SDL_GL_GetProcAddress` to `ioq3_renderer::gl_state::register_gl_proc_loader`.
+fn sdl_gl_proc_loader(name: *const c_char) -> *mut c_void {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `name` is a non-null NUL-terminated OpenGL symbol name and a GL context is current.
+    unsafe { SDL_GL_GetProcAddress(name) }
+}
 
 #[derive(Clone, Copy)]
 struct FboProcs {
@@ -699,15 +795,15 @@ struct FboProcs {
 fn load_gl_proc(primary: &CStr, fallback: &CStr) -> Option<*mut c_void> {
     // SAFETY: `primary` is a NUL-terminated static C string and a GL context is current.
     let ptr = unsafe { SDL_GL_GetProcAddress(primary.as_ptr()) };
-    if !ptr.is_null() {
+    if is_valid_gl_proc_ptr(ptr) {
         return Some(ptr);
     }
     // SAFETY: `fallback` is a NUL-terminated static C string and a GL context is current.
     let ext_ptr = unsafe { SDL_GL_GetProcAddress(fallback.as_ptr()) };
-    if ext_ptr.is_null() {
-        None
-    } else {
+    if is_valid_gl_proc_ptr(ext_ptr) {
         Some(ext_ptr)
+    } else {
+        None
     }
 }
 
@@ -1020,6 +1116,8 @@ struct VideoHostState {
     drawable_width: i32,
     drawable_height: i32,
     fullscreen: FullscreenMode,
+    presentation: WindowPresentation,
+    applied_r_mode: i32,
     render_size_policy: RenderSizePolicy,
     scaled_fbo: ScaledFramebuffer,
     last_applied_gamma: f32,
@@ -1097,6 +1195,7 @@ impl Drop for WindowGuard {
 struct ContextGuard(*mut c_void);
 impl Drop for ContextGuard {
     fn drop(&mut self) {
+        clear_gl_proc_loader();
         // SAFETY: pointer came from SDL_GL_CreateContext and is deleted once.
         unsafe { SDL_GL_DeleteContext(self.0) };
     }
@@ -5359,37 +5458,57 @@ fn apply_vid_restart(
     let custom_w = console.cvar_int("r_customwidth");
     let custom_h = console.cvar_int("r_customheight");
     let refresh_rate = console.cvar_int("r_displayRefresh");
-    let fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
+    let r_fullscreen = console.cvar_int("r_fullscreen");
+    let r_noborder = console.cvar_int("r_noborder");
+    let presentation = WindowPresentation::from_cvars(r_fullscreen, r_noborder, r_mode);
+    let fullscreen = presentation.to_renderer_fullscreen();
     let (target_w, target_h) = resolve_video_mode(r_mode, custom_w, custom_h, desktop_w, desktop_h);
-    let fs_flags = fullscreen_window_flags(fullscreen, r_mode);
 
-    if fs_flags == SDL_WINDOW_FULLSCREEN {
-        apply_exclusive_display_mode(
-            video.window_ptr,
-            display_index,
-            target_w,
-            target_h,
-            refresh_rate,
-        );
-        // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
-        unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
-        // SAFETY: video.window_ptr is a live SDL window; `SDL_WINDOW_FULLSCREEN` enables true exclusive mode.
-        let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, SDL_WINDOW_FULLSCREEN) };
-    } else if fs_flags == SDL_WINDOW_FULLSCREEN_DESKTOP {
-        // SAFETY: video.window_ptr is a live SDL window; `SDL_WINDOW_FULLSCREEN_DESKTOP` uses native desktop mode.
-        let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, SDL_WINDOW_FULLSCREEN_DESKTOP) };
-    } else {
-        // SAFETY: video.window_ptr is a live SDL window; `0` exits fullscreen to windowed mode.
-        let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, 0) };
-        // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
-        unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
-        // SAFETY: video.window_ptr is a live SDL window; SDL_WINDOWPOS_CENTERED centers on display.
-        unsafe {
-            SDL_SetWindowPosition(
+    match presentation {
+        WindowPresentation::ExclusiveFullscreen => {
+            if video.presentation == WindowPresentation::BorderlessFullscreen {
+                // Exit desktop fullscreen cleanly before switching hardware display mode
+                // on Windows Win32/DXGI and macOS CoreGraphics.
+                // SAFETY: video.window_ptr is a live SDL window; `0` resets fullscreen flags.
+                let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, 0) };
+            }
+            apply_exclusive_display_mode(
                 video.window_ptr,
-                SDL_WINDOWPOS_CENTERED,
-                SDL_WINDOWPOS_CENTERED,
+                display_index,
+                target_w,
+                target_h,
+                refresh_rate,
             );
+            // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
+            unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
+            // SAFETY: video.window_ptr is a live SDL window; `SDL_WINDOW_FULLSCREEN` enables true exclusive mode.
+            let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, SDL_WINDOW_FULLSCREEN) };
+        }
+        WindowPresentation::BorderlessFullscreen => {
+            // SAFETY: video.window_ptr is a live SDL window; `SDL_WINDOW_FULLSCREEN_DESKTOP` uses native borderless desktop mode.
+            let _ =
+                unsafe { SDL_SetWindowFullscreen(video.window_ptr, SDL_WINDOW_FULLSCREEN_DESKTOP) };
+        }
+        WindowPresentation::Windowed | WindowPresentation::BorderlessWindow => {
+            // SAFETY: video.window_ptr is a live SDL window; `0` exits fullscreen to windowed mode.
+            let _ = unsafe { SDL_SetWindowFullscreen(video.window_ptr, 0) };
+            // SAFETY: video.window_ptr is a live SDL window; `0`/`1` are valid `SDL_bool` values.
+            unsafe {
+                SDL_SetWindowBordered(
+                    video.window_ptr,
+                    c_int::from(presentation.is_bordered_window()),
+                );
+            }
+            // SAFETY: video.window_ptr is a live SDL window with valid positive dimensions.
+            unsafe { SDL_SetWindowSize(video.window_ptr, target_w, target_h) };
+            // SAFETY: video.window_ptr is a live SDL window; SDL_WINDOWPOS_CENTERED centers on display.
+            unsafe {
+                SDL_SetWindowPosition(
+                    video.window_ptr,
+                    SDL_WINDOWPOS_CENTERED,
+                    SDL_WINDOWPOS_CENTERED,
+                );
+            }
         }
     }
 
@@ -5405,6 +5524,8 @@ fn apply_vid_restart(
     video.drawable_width = resolved.drawable_w;
     video.drawable_height = resolved.drawable_h;
     video.render_size_policy = resolved.policy;
+    video.presentation = presentation;
+    video.applied_r_mode = r_mode;
 
     sync_video_size_to_subsystems(
         resolved.render_w,
@@ -5423,11 +5544,7 @@ fn apply_vid_restart(
     video.last_applied_gamma = f32::NAN;
     video.apply_gamma(live.gamma);
 
-    let mode_label = if video.fullscreen.is_fullscreen() {
-        "fullscreen"
-    } else {
-        "windowed"
-    };
+    let mode_label = video.presentation.label();
     match renderer.load_world_bytes(&map_world.bsp_bytes) {
         Ok(()) => console.print(&format!(
             "vid_restart: mode {r_mode} ({}x{}) {mode_label}, drawable {}x{} reloaded {} (r_picmip={}, r_vertexLight={}, r_overBrightBits={}, r_fastsky={})\n",
@@ -6699,10 +6816,11 @@ pub(crate) fn run_window(
     let initial_w = startup_video.width;
     let initial_h = startup_video.height;
     let initial_fullscreen = startup_video.fullscreen;
+    let initial_presentation = startup_video.presentation;
     let initial_r_mode = startup_video.r_mode;
 
-    let fs_flags = fullscreen_window_flags(initial_fullscreen, initial_r_mode);
-    let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | fs_flags;
+    let window_flags =
+        SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | initial_presentation.sdl_create_flags();
 
     // SAFETY: title is a valid CString and dimensions are valid ints.
     let window_ptr = unsafe {
@@ -6720,7 +6838,7 @@ pub(crate) fn run_window(
     }
     let _window = WindowGuard(window_ptr);
 
-    if fs_flags == SDL_WINDOW_FULLSCREEN {
+    if initial_presentation == WindowPresentation::ExclusiveFullscreen {
         // SAFETY: window_ptr is a live SDL window.
         let display_index = unsafe { SDL_GetWindowDisplayIndex(window_ptr) };
         apply_exclusive_display_mode(
@@ -6743,6 +6861,11 @@ pub(crate) fn run_window(
     if unsafe { SDL_GL_MakeCurrent(window_ptr, context_ptr) } != 0 {
         return Err(sdl_error("SDL_GL_MakeCurrent"));
     }
+    // Load OpenGL 1.2+ / ARB multitexture entry points via SDL_GL_GetProcAddress
+    // (required on Windows where opengl32.dll only statically exports OpenGL 1.1).
+    // SAFETY: An OpenGL context is current on this thread and `sdl_gl_proc_loader`
+    // forwards to `SDL_GL_GetProcAddress`, returning valid `extern "system"` GL entry points.
+    let _gl_ext = unsafe { register_gl_proc_loader(sdl_gl_proc_loader) };
     // SAFETY: context is current; best-effort vsync request.
     let _ = unsafe { SDL_GL_SetSwapInterval(1) };
     // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing.
@@ -6755,6 +6878,8 @@ pub(crate) fn run_window(
         drawable_width: initial_w,
         drawable_height: initial_h,
         fullscreen: initial_fullscreen,
+        presentation: initial_presentation,
+        applied_r_mode: initial_r_mode,
         render_size_policy: RenderSizePolicy::FollowDrawable,
         scaled_fbo: ScaledFramebuffer::probe(),
         last_applied_gamma: f32::NAN,
@@ -7483,21 +7608,37 @@ pub(crate) fn run_window(
                 active_browser_state(&mut ui_runtime, &mut sub.fallback_browser_state);
             sub.server_browser.flush_outbox(browser_state);
         }
-        let want_fullscreen = FullscreenMode::from_cvar_int(console.cvar_int("r_fullscreen"));
-        if want_fullscreen != video.fullscreen {
-            apply_vid_restart(
-                &mut video,
-                &mut sub.gl_config,
-                conn_state,
-                &paks,
-                &mut renderer,
-                &map_world,
-                &mut ui_runtime,
-                &mut ui_shaders,
-                &mut ui_fullscreen,
-                &mut console,
-                &mut audio,
-            );
+        let want_presentation = WindowPresentation::from_cvars(
+            console.cvar_int("r_fullscreen"),
+            console.cvar_int("r_noborder"),
+            video.applied_r_mode,
+        );
+        if want_presentation != video.presentation {
+            if !want_presentation.is_fullscreen() && !video.presentation.is_fullscreen() {
+                // Toggle window border live via SDL_SetWindowBordered without full vid_restart.
+                // SAFETY: `video.window_ptr` is a live SDL window; `0`/`1` are valid `SDL_bool` values.
+                unsafe {
+                    SDL_SetWindowBordered(
+                        video.window_ptr,
+                        c_int::from(want_presentation.is_bordered_window()),
+                    );
+                }
+                video.presentation = want_presentation;
+            } else {
+                apply_vid_restart(
+                    &mut video,
+                    &mut sub.gl_config,
+                    conn_state,
+                    &paks,
+                    &mut renderer,
+                    &map_world,
+                    &mut ui_runtime,
+                    &mut ui_shaders,
+                    &mut ui_fullscreen,
+                    &mut console,
+                    &mut audio,
+                );
+            }
         }
         let live_cvars = sync_live_cvars(&console, &mut renderer, &mut audio);
         video.apply_gamma(live_cvars.gamma);
@@ -11372,29 +11513,108 @@ mod tests {
 
     #[test]
     fn fullscreen_window_flags_match_authentic_ioq3_modes() {
-        assert_eq!(
-            fullscreen_window_flags(FullscreenMode::Fullscreen, -2),
-            SDL_WINDOW_FULLSCREEN_DESKTOP,
-            "r_mode -2 fullscreen must use SDL_WINDOW_FULLSCREEN_DESKTOP"
-        );
-        assert_eq!(
-            fullscreen_window_flags(FullscreenMode::Fullscreen, -1),
-            SDL_WINDOW_FULLSCREEN,
-            "r_mode -1 custom fullscreen must use exclusive SDL_WINDOW_FULLSCREEN (0x1)"
-        );
-        for mode in 0..=11 {
+        // 1. Windowed (r_fullscreen 0): bordered (r_noborder 0) -> 0, borderless (r_noborder 1) -> SDL_WINDOW_BORDERLESS.
+        for mode in [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
             assert_eq!(
-                fullscreen_window_flags(FullscreenMode::Fullscreen, mode),
-                SDL_WINDOW_FULLSCREEN,
-                "builtin r_mode {mode} fullscreen must use exclusive SDL_WINDOW_FULLSCREEN (0x1)"
+                fullscreen_window_flags(0, 0, mode),
+                0,
+                "windowed r_fullscreen 0, r_noborder 0, r_mode {mode} must use regular window flags (0)"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(0, 0, mode),
+                WindowPresentation::Windowed,
+                "windowed r_fullscreen 0, r_noborder 0, r_mode {mode} must be Windowed"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(0, 0, mode).to_renderer_fullscreen(),
+                FullscreenMode::Windowed,
+                "Windowed must map to FullscreenMode::Windowed"
+            );
+
+            assert_eq!(
+                fullscreen_window_flags(0, 1, mode),
+                SDL_WINDOW_BORDERLESS,
+                "borderless windowed r_fullscreen 0, r_noborder 1, r_mode {mode} must use SDL_WINDOW_BORDERLESS (0x10)"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(0, 1, mode),
+                WindowPresentation::BorderlessWindow,
+                "r_fullscreen 0, r_noborder 1, r_mode {mode} must be BorderlessWindow"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(0, 1, mode).to_renderer_fullscreen(),
+                FullscreenMode::Windowed,
+                "BorderlessWindow must map to FullscreenMode::Windowed"
             );
         }
-        for mode in [-2, -1, 0, 3, 6, 11] {
+
+        // 2. True Exclusive Fullscreen (r_fullscreen 1, r_noborder 0, r_mode != -2) -> SDL_WINDOW_FULLSCREEN (0x1).
+        for mode in [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
             assert_eq!(
-                fullscreen_window_flags(FullscreenMode::Windowed, mode),
-                0,
-                "windowed r_mode {mode} must clear fullscreen flags"
+                fullscreen_window_flags(1, 0, mode),
+                SDL_WINDOW_FULLSCREEN,
+                "r_fullscreen 1, r_noborder 0, r_mode {mode} must use true exclusive SDL_WINDOW_FULLSCREEN (0x1)"
             );
+            assert_eq!(
+                WindowPresentation::from_cvars(1, 0, mode),
+                WindowPresentation::ExclusiveFullscreen,
+                "r_fullscreen 1, r_noborder 0, r_mode {mode} must be ExclusiveFullscreen"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(1, 0, mode).to_renderer_fullscreen(),
+                FullscreenMode::Fullscreen,
+                "ExclusiveFullscreen must map to FullscreenMode::Fullscreen"
+            );
+        }
+
+        // 3. Borderless Fullscreen Desktop Window -> SDL_WINDOW_FULLSCREEN_DESKTOP (0x1001):
+        //    (a) r_fullscreen 1 + r_mode -2 (regardless of r_noborder)
+        for noborder in [0, 1] {
+            assert_eq!(
+                fullscreen_window_flags(1, noborder, -2),
+                SDL_WINDOW_FULLSCREEN_DESKTOP,
+                "r_fullscreen 1, r_noborder {noborder}, r_mode -2 must use SDL_WINDOW_FULLSCREEN_DESKTOP (0x1001)"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(1, noborder, -2),
+                WindowPresentation::BorderlessFullscreen,
+                "r_fullscreen 1, r_noborder {noborder}, r_mode -2 must be BorderlessFullscreen"
+            );
+        }
+
+        //    (b) r_fullscreen 1 + r_noborder 1 across all modes (-2, -1, 0..=11)
+        for mode in [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+            assert_eq!(
+                fullscreen_window_flags(1, 1, mode),
+                SDL_WINDOW_FULLSCREEN_DESKTOP,
+                "r_fullscreen 1, r_noborder 1, r_mode {mode} must use SDL_WINDOW_FULLSCREEN_DESKTOP (0x1001)"
+            );
+            assert_eq!(
+                WindowPresentation::from_cvars(1, 1, mode),
+                WindowPresentation::BorderlessFullscreen,
+                "r_fullscreen 1, r_noborder 1, r_mode {mode} must be BorderlessFullscreen"
+            );
+        }
+
+        //    (c) r_fullscreen 2 across all r_noborder (0/1) and r_mode (-2, -1, 0..=11)
+        for noborder in [0, 1] {
+            for mode in [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+                assert_eq!(
+                    fullscreen_window_flags(2, noborder, mode),
+                    SDL_WINDOW_FULLSCREEN_DESKTOP,
+                    "r_fullscreen 2, r_noborder {noborder}, r_mode {mode} must use SDL_WINDOW_FULLSCREEN_DESKTOP (0x1001)"
+                );
+                assert_eq!(
+                    WindowPresentation::from_cvars(2, noborder, mode),
+                    WindowPresentation::BorderlessFullscreen,
+                    "r_fullscreen 2, r_noborder {noborder}, r_mode {mode} must be BorderlessFullscreen"
+                );
+                assert_eq!(
+                    WindowPresentation::from_cvars(2, noborder, mode).to_renderer_fullscreen(),
+                    FullscreenMode::Fullscreen,
+                    "BorderlessFullscreen must map to FullscreenMode::Fullscreen"
+                );
+            }
         }
     }
 
@@ -11636,12 +11856,13 @@ mod tests {
                 width: 856,
                 height: 480,
                 fullscreen: FullscreenMode::Fullscreen,
+                presentation: WindowPresentation::ExclusiveFullscreen,
                 r_mode: 11,
             },
-            "startup with loaded q3config.cfg must select 856x480 fullscreen r_mode 11"
+            "startup with loaded q3config.cfg must select 856x480 exclusive fullscreen r_mode 11"
         );
         assert_eq!(
-            fullscreen_window_flags(startup.fullscreen, startup.r_mode),
+            startup.presentation.sdl_create_flags(),
             SDL_WINDOW_FULLSCREEN,
             "startup with r_mode 11 fullscreen must request exclusive SDL_WINDOW_FULLSCREEN"
         );
@@ -11667,6 +11888,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 fullscreen: FullscreenMode::Windowed,
+                presentation: WindowPresentation::Windowed,
                 r_mode: 4,
             },
             "explicit CLI size must override to windowed 800x600 (r_mode 4)"
@@ -11675,6 +11897,107 @@ mod tests {
             console.cvar_int("r_fullscreen"),
             0,
             "explicit CLI windowed startup must sync r_fullscreen=0 so frame 1 stays windowed"
+        );
+    }
+
+    #[test]
+    fn resolve_startup_video_config_supports_borderless_fullscreen_and_borderless_window() {
+        let mut console = ConsoleState::new();
+        console.set_cvar_external("r_mode", "11");
+        console.set_cvar_external("r_fullscreen", "2");
+        console.set_cvar_external("r_noborder", "0");
+
+        let default_win_cfg = WindowConfig {
+            width: 1280,
+            height: 720,
+            size_override: CliOverride::Default,
+            frames: None,
+            map_name: "q3dm1",
+            bsp_bytes: &[],
+            start_pos: None,
+            start_yaw: None,
+            start_pitch: None,
+            fov: 90.0,
+            fov_override: CliOverride::Default,
+            sensitivity: 5.0,
+            sensitivity_override: CliOverride::Default,
+            noclip: false,
+            screenshot: None,
+            console_open: false,
+            console_cmd: None,
+            ui_enabled: true,
+            initial_weapon: None,
+            auto_fire: AutoFireMode::Disabled,
+            initial_bots: 0,
+            bot_skill: 2.0,
+            initial_connect: None,
+            protocol_version: 68,
+        };
+
+        // r_fullscreen 2 selects BorderlessFullscreen even with explicit r_mode 11.
+        let borderless_fs = resolve_startup_video_config(
+            &default_win_cfg,
+            ConfigLoadStatus::Loaded,
+            1920,
+            1080,
+            &mut console,
+        );
+        assert_eq!(
+            borderless_fs,
+            StartupVideoConfig {
+                width: 856,
+                height: 480,
+                fullscreen: FullscreenMode::Fullscreen,
+                presentation: WindowPresentation::BorderlessFullscreen,
+                r_mode: 11,
+            },
+            "startup with r_fullscreen 2 must select BorderlessFullscreen"
+        );
+        assert_eq!(
+            borderless_fs.presentation.sdl_create_flags(),
+            SDL_WINDOW_FULLSCREEN_DESKTOP,
+            "r_fullscreen 2 must request SDL_WINDOW_FULLSCREEN_DESKTOP"
+        );
+
+        // r_fullscreen 1 + r_noborder 1 also selects BorderlessFullscreen.
+        console.set_cvar_external("r_fullscreen", "1");
+        console.set_cvar_external("r_noborder", "1");
+        let noborder_fs = resolve_startup_video_config(
+            &default_win_cfg,
+            ConfigLoadStatus::Loaded,
+            1920,
+            1080,
+            &mut console,
+        );
+        assert_eq!(
+            noborder_fs.presentation,
+            WindowPresentation::BorderlessFullscreen,
+            "r_fullscreen 1 + r_noborder 1 must select BorderlessFullscreen"
+        );
+        assert_eq!(
+            noborder_fs.presentation.sdl_create_flags(),
+            SDL_WINDOW_FULLSCREEN_DESKTOP,
+            "r_fullscreen 1 + r_noborder 1 must request SDL_WINDOW_FULLSCREEN_DESKTOP"
+        );
+
+        // r_fullscreen 0 + r_noborder 1 selects BorderlessWindow.
+        console.set_cvar_external("r_fullscreen", "0");
+        let borderless_win = resolve_startup_video_config(
+            &default_win_cfg,
+            ConfigLoadStatus::Loaded,
+            1920,
+            1080,
+            &mut console,
+        );
+        assert_eq!(
+            borderless_win.presentation,
+            WindowPresentation::BorderlessWindow,
+            "r_fullscreen 0 + r_noborder 1 must select BorderlessWindow"
+        );
+        assert_eq!(
+            borderless_win.presentation.sdl_create_flags(),
+            SDL_WINDOW_BORDERLESS,
+            "BorderlessWindow must request SDL_WINDOW_BORDERLESS"
         );
     }
 

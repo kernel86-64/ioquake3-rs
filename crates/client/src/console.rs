@@ -3048,6 +3048,7 @@ mod tests {
             "r_gamma",
             "r_vertexLight",
             "r_fullscreen",
+            "r_noborder",
             "r_mode",
             "r_fastsky",
             "s_volume",

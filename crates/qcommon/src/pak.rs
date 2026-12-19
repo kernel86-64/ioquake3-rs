@@ -75,16 +75,61 @@ fn probe_game_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Deterministic, testable implementation of [`default_q3_homepath`] for a target OS.
+///
+/// Matches authentic ioquake3 `Sys_DefaultHomePath` conventions:
+/// - `IOQ3_HOMEPATH` override always wins when present and non-empty.
+/// - `"windows"`: `%APPDATA%/Quake3`, falling back to `%USERPROFILE%/AppData/Roaming/Quake3`.
+/// - `"macos"`: `$HOME/Library/Application Support/Quake3`.
+/// - Linux / other Unix: `$HOME/.q3a`.
+#[must_use]
+pub fn default_q3_homepath_for_os(
+    target_os: &str,
+    override_dir: Option<&Path>,
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    userprofile: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir.to_path_buf());
+    }
+    match target_os {
+        "windows" => {
+            if let Some(app) = appdata.filter(|p| !p.as_os_str().is_empty()) {
+                return Some(app.join("Quake3"));
+            }
+            userprofile
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|profile| profile.join("AppData").join("Roaming").join("Quake3"))
+        }
+        "macos" => home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|h| h.join("Library").join("Application Support").join("Quake3")),
+        _ => home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|h| h.join(".q3a")),
+    }
+}
+
 /// Return the authentic Quake III Arena / ioquake3 per-user home directory (`fs_homepath`),
-/// e.g. `$HOME/.q3a` on Linux/macOS (overridable via `IOQ3_HOMEPATH` for testing/custom setups).
+/// overridable via `IOQ3_HOMEPATH` for testing/custom setups:
+///
+/// - Windows: `%APPDATA%\Quake3` (falling back to `%USERPROFILE%\AppData\Roaming\Quake3`)
+/// - macOS: `$HOME/Library/Application Support/Quake3`
+/// - Linux / other Unix: `$HOME/.q3a`
 #[must_use]
 pub fn default_q3_homepath() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("IOQ3_HOMEPATH").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(override_dir));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".q3a"))
+    let override_dir = std::env::var_os("IOQ3_HOMEPATH").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    default_q3_homepath_for_os(
+        std::env::consts::OS,
+        override_dir.as_deref(),
+        home.as_deref(),
+        appdata.as_deref(),
+        userprofile.as_deref(),
+    )
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -156,8 +201,11 @@ pub fn resolve_writable_gamedir_with_home(
 /// 2. `Q3_BASEDIR` / `IOQ3_BASEDIR` environment variable
 /// 3. Current working directory (`./baseq3/` or `./pak0.pk3`)
 /// 4. Directory containing the running executable (`<exe_dir>/baseq3/` or `<exe_dir>/pak0.pk3`)
-/// 5. Standard user home paths (`~/.q3a/baseq3`, `$XDG_DATA_HOME/ioquake3/baseq3`, `~/.local/share/ioquake3/baseq3`)
-/// 6. Standard system install paths (`/usr/share/games/quake3/baseq3`, `/usr/local/share/games/quake3/baseq3`)
+/// 5. Standard user home paths (`~/.q3a` / `$XDG_DATA_HOME/ioquake3` on Linux,
+///    `~/Library/Application Support/Quake3` on macOS, `%APPDATA%\Quake3` on Windows)
+/// 6. Standard system install paths (`/usr/share/games/quake3` on Linux,
+///    `/Applications/Quake3` on macOS, `C:\Program Files (x86)\Quake III Arena` and
+///    `C:\Program Files\Quake III Arena` on Windows)
 ///
 /// # Errors
 ///
@@ -174,22 +222,56 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
 
     let mut standard_roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    #[cfg(target_os = "windows")]
     {
-        standard_roots.push(home.join(".q3a"));
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        if let Some(appdata) = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
         {
-            standard_roots.push(xdg.join("ioquake3"));
-        } else {
-            standard_roots.push(home.join(".local").join("share").join("ioquake3"));
+            standard_roots.push(appdata.join("Quake3"));
+        } else if let Some(profile) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            standard_roots.push(profile.join("AppData").join("Roaming").join("Quake3"));
         }
+        standard_roots.push(PathBuf::from(r"C:\Program Files (x86)\Quake III Arena"));
+        standard_roots.push(PathBuf::from(r"C:\Program Files\Quake III Arena"));
     }
-    standard_roots.push(PathBuf::from("/usr/share/games/quake3"));
-    standard_roots.push(PathBuf::from("/usr/local/share/games/quake3"));
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            standard_roots.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Quake3"),
+            );
+            standard_roots.push(home.join(".q3a"));
+        }
+        standard_roots.push(PathBuf::from("/Applications/Quake3"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            standard_roots.push(home.join(".q3a"));
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                standard_roots.push(xdg.join("ioquake3"));
+            } else {
+                standard_roots.push(home.join(".local").join("share").join("ioquake3"));
+            }
+        }
+        standard_roots.push(PathBuf::from("/usr/share/games/quake3"));
+        standard_roots.push(PathBuf::from("/usr/local/share/games/quake3"));
+    }
 
     discover_game_basedir_with(
         explicit,
@@ -2221,5 +2303,76 @@ textures/test/culled
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_q3_homepath_for_os_resolves_linux_macos_and_windows_paths() {
+        let home = Path::new("/home/player");
+        let mac_home = Path::new("/Users/player");
+        let appdata = Path::new("C:/Users/player/AppData/Roaming");
+        let profile = Path::new("C:/Users/player");
+        let custom = Path::new("/custom/ioq3_home");
+
+        // Explicit IOQ3_HOMEPATH override wins on every OS.
+        for os in ["linux", "macos", "windows", "freebsd"] {
+            assert_eq!(
+                default_q3_homepath_for_os(
+                    os,
+                    Some(custom),
+                    Some(home),
+                    Some(appdata),
+                    Some(profile),
+                ),
+                Some(custom.to_path_buf()),
+                "IOQ3_HOMEPATH override must win on {os}"
+            );
+        }
+
+        // Empty override falls through to OS-specific defaults.
+        assert_eq!(
+            default_q3_homepath_for_os("linux", Some(Path::new("")), Some(home), None, None),
+            Some(home.join(".q3a")),
+            "Linux must default to $HOME/.q3a"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("freebsd", None, Some(home), None, None),
+            Some(home.join(".q3a")),
+            "other Unix targets must default to $HOME/.q3a"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("macos", None, Some(mac_home), None, None),
+            Some(
+                mac_home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Quake3")
+            ),
+            "macOS must default to $HOME/Library/Application Support/Quake3"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("windows", None, None, Some(appdata), Some(profile)),
+            Some(appdata.join("Quake3")),
+            "Windows must prefer %APPDATA%/Quake3 when APPDATA is set"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("windows", None, None, Some(Path::new("")), Some(profile),),
+            Some(profile.join("AppData").join("Roaming").join("Quake3")),
+            "Windows must fall back to %USERPROFILE%/AppData/Roaming/Quake3 when APPDATA is unset/empty"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("windows", None, Some(home), None, None),
+            None,
+            "Windows without APPDATA or USERPROFILE must return None"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("macos", None, None, Some(appdata), Some(profile)),
+            None,
+            "macOS without HOME must return None"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("linux", None, None, Some(appdata), Some(profile)),
+            None,
+            "Linux without HOME must return None"
+        );
     }
 }

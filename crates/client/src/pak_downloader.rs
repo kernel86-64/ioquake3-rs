@@ -2068,8 +2068,8 @@ fn download_via_curl(
     let hdr_path = header_sidecar_path(tmp_path);
     let _ = fs::remove_file(&hdr_path);
 
-    let mut child = Command::new("curl")
-        .arg("-fSL")
+    let mut cmd = Command::new("curl");
+    cmd.arg("-fSL")
         .arg("--max-redirs")
         .arg(MAX_REDIRECTS.to_string())
         .arg("--connect-timeout")
@@ -2084,7 +2084,15 @@ fn download_via_curl(
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// Win32 `CREATE_NO_WINDOW`: prevents `curl.exe` from flashing a console window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to launch curl for HTTPS download: {err}"))?;
 

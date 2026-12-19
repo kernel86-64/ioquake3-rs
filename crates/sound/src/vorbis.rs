@@ -1,9 +1,10 @@
 //! Dynamic Ogg Vorbis (`.ogg`) audio decoding via system `libvorbisfile`
 //! (`code/client/snd_codec_ogg.c`).
 //!
-//! Uses POSIX `dlopen`/`dlsym` on Unix targets so `ioq3-sound` requires zero
-//! external Cargo crates and degrades cleanly with [`VorbisError::LibraryUnavailable`]
-//! if `libvorbisfile` is not installed on the host machine.
+//! Uses POSIX `dlopen`/`dlsym` on Unix/macOS and Win32 `kernel32` `LoadLibraryA`/
+//! `GetProcAddress` on Windows so `ioq3-sound` requires zero external Cargo crates
+//! and degrades cleanly with [`VorbisError::LibraryUnavailable`] if `libvorbisfile`
+//! is not installed on the host machine.
 
 use std::fmt;
 
@@ -150,16 +151,99 @@ pub fn decode_ogg_vorbis(bytes: &[u8]) -> Result<DecodedPcm, VorbisError> {
     imp::decode(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 mod imp {
-    use std::ffi::{CStr, c_char, c_int, c_long, c_void};
+    use std::ffi::{c_char, c_int, c_long, c_void};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::OnceLock;
 
     use super::{DecodedPcm, VorbisError};
 
-    /// `RTLD_NOW` flag for POSIX `dlopen` (matches glibc Linux and macOS `<dlfcn.h>`).
-    const RTLD_NOW: c_int = 2;
+    #[cfg(unix)]
+    mod platform_dl {
+        use std::ffi::{CStr, c_char, c_int, c_void};
+
+        /// `RTLD_NOW` flag for POSIX `dlopen` (matches glibc Linux and macOS `<dlfcn.h>`).
+        const RTLD_NOW: c_int = 2;
+
+        #[cfg_attr(target_os = "linux", link(name = "dl"))]
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(super) const VORBIS_LIB_NAMES: &[&CStr] =
+            &[c"libvorbisfile.3.dylib", c"libvorbisfile.dylib"];
+
+        #[cfg(not(target_os = "macos"))]
+        pub(super) const VORBIS_LIB_NAMES: &[&CStr] = &[c"libvorbisfile.so.3", c"libvorbisfile.so"];
+
+        pub(super) fn open_library(name: &CStr) -> *mut c_void {
+            // SAFETY: `name` is a valid NUL-terminated C string and `RTLD_NOW` is a valid
+            // `dlopen` mode flag. Returned handle is intentionally kept open for process lifetime
+            // so resolved function pointers remain valid across calls.
+            unsafe { dlopen(name.as_ptr(), RTLD_NOW) }
+        }
+
+        pub(super) fn resolve_symbol(handle: *mut c_void, name: &CStr) -> Option<*mut c_void> {
+            // SAFETY: `handle` is a live non-null shared-library handle returned by `dlopen`,
+            // and `name` is a valid NUL-terminated C string.
+            let sym = unsafe { dlsym(handle, name.as_ptr()) };
+            if sym.is_null() { None } else { Some(sym) }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    mod platform_dl {
+        use std::ffi::{CStr, c_char, c_void};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        }
+
+        pub(super) const VORBIS_LIB_NAMES: &[&CStr] = &[
+            c"libvorbisfile-3.dll",
+            c"vorbisfile.dll",
+            c"libvorbisfile.dll",
+        ];
+
+        pub(super) fn open_library(name: &CStr) -> *mut c_void {
+            // SAFETY: `name` is a valid NUL-terminated ASCII DLL name. The returned module
+            // handle is intentionally kept loaded for process lifetime so resolved function
+            // pointers remain valid across calls.
+            unsafe { LoadLibraryA(name.as_ptr()) }
+        }
+
+        pub(super) fn resolve_symbol(handle: *mut c_void, name: &CStr) -> Option<*mut c_void> {
+            // SAFETY: `handle` is a live non-null module handle returned by `LoadLibraryA`,
+            // and `name` is a valid NUL-terminated ASCII export name.
+            let sym = unsafe { GetProcAddress(handle, name.as_ptr()) };
+            if sym.is_null() { None } else { Some(sym) }
+        }
+    }
+
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    const fn c_long_to_i64(value: c_long) -> i64 {
+        value
+    }
+
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
+    fn c_long_to_i64(value: c_long) -> i64 {
+        i64::from(value)
+    }
+
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    fn c_long_to_i32_or_min(value: c_long) -> i32 {
+        i32::try_from(value).unwrap_or(i32::MIN)
+    }
+
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
+    const fn c_long_to_i32_or_min(value: c_long) -> i32 {
+        value
+    }
 
     /// `SEEK_SET` / `SEEK_CUR` / `SEEK_END` constants for `ov_callbacks::seek_func`.
     const SEEK_SET: c_int = 0;
@@ -180,7 +264,7 @@ mod imp {
     const READ_CHUNK_BYTES: usize = 8192;
 
     /// Opaque storage large enough and over-aligned for `OggVorbis_File` (`944` bytes,
-    /// `8`-byte aligned on 64-bit Linux).
+    /// `8`-byte aligned on 64-bit Linux; `<= 944` bytes on Windows and macOS).
     #[repr(C, align(16))]
     struct OggVorbisFileBuf {
         bytes: [u8; 2048],
@@ -234,12 +318,6 @@ mod imp {
     ) -> c_long;
     type OvClearFn = unsafe extern "C" fn(*mut OggVorbisFileBuf) -> c_int;
 
-    #[cfg_attr(target_os = "linux", link(name = "dl"))]
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
     /// Function table resolved once from `libvorbisfile` for the lifetime of the process.
     #[derive(Clone, Copy)]
     struct VorbisLib {
@@ -252,26 +330,10 @@ mod imp {
 
     static VORBIS_LIB: OnceLock<Option<VorbisLib>> = OnceLock::new();
 
-    #[cfg(target_os = "macos")]
-    const VORBIS_LIB_NAMES: &[&CStr] = &[c"libvorbisfile.3.dylib", c"libvorbisfile.dylib"];
-
-    #[cfg(not(target_os = "macos"))]
-    const VORBIS_LIB_NAMES: &[&CStr] = &[c"libvorbisfile.so.3", c"libvorbisfile.so"];
-
-    fn resolve_symbol(handle: *mut c_void, name: &CStr) -> Option<*mut c_void> {
-        // SAFETY: `handle` is a live non-null shared-library handle returned by `dlopen`,
-        // and `name` is a valid NUL-terminated C string.
-        let sym = unsafe { dlsym(handle, name.as_ptr()) };
-        if sym.is_null() { None } else { Some(sym) }
-    }
-
     fn load_vorbis_lib() -> Option<VorbisLib> {
         let mut handle = std::ptr::null_mut();
-        for &lib_name in VORBIS_LIB_NAMES {
-            // SAFETY: `lib_name` is a valid NUL-terminated C string and `RTLD_NOW` is a valid
-            // `dlopen` mode flag. Returned handle is intentionally kept open for process lifetime
-            // so resolved function pointers remain valid across calls.
-            let candidate = unsafe { dlopen(lib_name.as_ptr(), RTLD_NOW) };
+        for &lib_name in platform_dl::VORBIS_LIB_NAMES {
+            let candidate = platform_dl::open_library(lib_name);
             if !candidate.is_null() {
                 handle = candidate;
                 break;
@@ -281,25 +343,25 @@ mod imp {
             return None;
         }
 
-        let open_ptr = resolve_symbol(handle, c"ov_open_callbacks")?;
-        let info_ptr = resolve_symbol(handle, c"ov_info")?;
-        let total_ptr = resolve_symbol(handle, c"ov_pcm_total")?;
-        let read_ptr = resolve_symbol(handle, c"ov_read")?;
-        let clear_ptr = resolve_symbol(handle, c"ov_clear")?;
+        let open_ptr = platform_dl::resolve_symbol(handle, c"ov_open_callbacks")?;
+        let info_ptr = platform_dl::resolve_symbol(handle, c"ov_info")?;
+        let total_ptr = platform_dl::resolve_symbol(handle, c"ov_pcm_total")?;
+        let read_ptr = platform_dl::resolve_symbol(handle, c"ov_read")?;
+        let clear_ptr = platform_dl::resolve_symbol(handle, c"ov_clear")?;
 
-        // SAFETY: `open_ptr` was resolved by `dlsym` for `ov_open_callbacks` from `libvorbisfile`,
+        // SAFETY: `open_ptr` was dynamically resolved for `ov_open_callbacks` from `libvorbisfile`,
         // whose C ABI signature matches `OvOpenCallbacksFn`.
         let ov_open_callbacks: OvOpenCallbacksFn = unsafe { std::mem::transmute(open_ptr) };
-        // SAFETY: `info_ptr` was resolved by `dlsym` for `ov_info` from `libvorbisfile`,
+        // SAFETY: `info_ptr` was dynamically resolved for `ov_info` from `libvorbisfile`,
         // whose C ABI signature matches `OvInfoFn`.
         let ov_info: OvInfoFn = unsafe { std::mem::transmute(info_ptr) };
-        // SAFETY: `total_ptr` was resolved by `dlsym` for `ov_pcm_total` from `libvorbisfile`,
+        // SAFETY: `total_ptr` was dynamically resolved for `ov_pcm_total` from `libvorbisfile`,
         // whose C ABI signature matches `OvPcmTotalFn`.
         let ov_pcm_total: OvPcmTotalFn = unsafe { std::mem::transmute(total_ptr) };
-        // SAFETY: `read_ptr` was resolved by `dlsym` for `ov_read` from `libvorbisfile`,
+        // SAFETY: `read_ptr` was dynamically resolved for `ov_read` from `libvorbisfile`,
         // whose C ABI signature matches `OvReadFn`.
         let ov_read: OvReadFn = unsafe { std::mem::transmute(read_ptr) };
-        // SAFETY: `clear_ptr` was resolved by `dlsym` for `ov_clear` from `libvorbisfile`,
+        // SAFETY: `clear_ptr` was dynamically resolved for `ov_clear` from `libvorbisfile`,
         // whose C ABI signature matches `OvClearFn`.
         let ov_clear: OvClearFn = unsafe { std::mem::transmute(clear_ptr) };
 
@@ -470,11 +532,7 @@ mod imp {
                 2 => 2,
                 other => return Err(VorbisError::UnsupportedChannels(other)),
             };
-            #[expect(
-                clippy::useless_conversion,
-                reason = "c_long is i64 on 64-bit Unix and i32 on 32-bit Unix"
-            )]
-            let rate_i64 = i64::from(info.rate);
+            let rate_i64 = c_long_to_i64(info.rate);
             let sample_rate = u32::try_from(rate_i64)
                 .ok()
                 .filter(|&rate| rate > 0)
@@ -532,7 +590,7 @@ mod imp {
                 continue;
             }
             if n < 0 {
-                let code = i32::try_from(n).unwrap_or(i32::MIN);
+                let code = c_long_to_i32_or_min(n);
                 return Err(VorbisError::DecodeFailed(code));
             }
             let Ok(byte_len) = usize::try_from(n) else {
@@ -562,7 +620,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 mod imp {
     use super::{DecodedPcm, VorbisError};
 

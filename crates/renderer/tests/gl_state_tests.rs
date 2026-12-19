@@ -1,6 +1,9 @@
 //! Headless integration tests for the OpenGL 1.x state machine, texture
 //! uploader, and backend draw executor (`crates/renderer/src/gl_state.rs`).
 
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use ioq3_renderer::gl_state::{
     DEPTH_HACK_FAR, DepthRangeMode, DepthWrite, GL_ALPHA_TEST, GL_BACK, GL_BLEND, GL_CLAMP_TO_EDGE,
     GL_CLIP_PLANE0, GL_COLOR_BUFFER_BIT, GL_COMBINE, GL_COMBINE_RGB, GL_CULL_FACE,
@@ -12,9 +15,10 @@ use ioq3_renderer::gl_state::{
     GL_PROJECTION, GL_RENDERER, GL_REPEAT, GL_RGB_SCALE, GL_SCISSOR_TEST, GL_SOURCE0_RGB,
     GL_SOURCE1_RGB, GL_SRC_ALPHA, GL_SRC_ALPHA_SATURATE, GL_SRC_COLOR, GL_TEXTURE, GL_TEXTURE_2D,
     GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
-    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_UNPACK_ALIGNMENT, GL_VENDOR, GL_VERSION, GL_ZERO,
-    GLS_2D_STATE_BITS, GlApi, GlCall, GlStateTracker, INITIAL_GL_STATE_BITS, MipmapFilter, MockGl,
-    PolygonOffsetMode, SystemGl, TextureWrapMode, WindingMode,
+    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE0, GL_TEXTURE1, GL_UNPACK_ALIGNMENT, GL_VENDOR,
+    GL_VERSION, GL_ZERO, GLS_2D_STATE_BITS, GlApi, GlCall, GlExtensionProcs, GlStateTracker,
+    INITIAL_GL_STATE_BITS, MipmapFilter, MockGl, PolygonOffsetMode, SystemGl, TextureWrapMode,
+    WindingMode, is_valid_gl_proc_ptr,
 };
 use ioq3_renderer::image_proc::{RgbaImageData, build_mip_chain};
 use ioq3_renderer::shader::{
@@ -1249,5 +1253,230 @@ fn system_gl_driver_info_constants_and_no_context_fallback() {
     assert!(
         info.max_texture_units >= 0,
         "max_texture_units is clamped non-negative"
+    );
+}
+
+static LAST_ACTIVE_UNIT: AtomicU32 = AtomicU32::new(0);
+static LAST_CLIENT_ACTIVE_UNIT: AtomicU32 = AtomicU32::new(0);
+static LAST_ARB_ACTIVE_UNIT: AtomicU32 = AtomicU32::new(0);
+static LAST_ARB_CLIENT_ACTIVE_UNIT: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn stub_active_texture(unit: u32) {
+    LAST_ACTIVE_UNIT.store(unit, Ordering::SeqCst);
+}
+
+unsafe extern "system" fn stub_client_active_texture(unit: u32) {
+    LAST_CLIENT_ACTIVE_UNIT.store(unit, Ordering::SeqCst);
+}
+
+unsafe extern "system" fn stub_active_texture_arb(unit: u32) {
+    LAST_ARB_ACTIVE_UNIT.store(unit, Ordering::SeqCst);
+}
+
+unsafe extern "system" fn stub_client_active_texture_arb(unit: u32) {
+    LAST_ARB_CLIENT_ACTIVE_UNIT.store(unit, Ordering::SeqCst);
+}
+
+fn gl_fn_to_void_ptr(func: unsafe extern "system" fn(u32)) -> *mut c_void {
+    #[expect(
+        clippy::as_conversions,
+        reason = "converting extern fn pointer to opaque *mut c_void mirrors SDL_GL_GetProcAddress"
+    )]
+    {
+        func as *mut c_void
+    }
+}
+
+fn cstr_from_loader_arg(name: *const c_char) -> &'static str {
+    if name.is_null() {
+        return "";
+    }
+    // SAFETY: `GlExtensionProcs::probe` only passes valid static NUL-terminated ASCII C strings.
+    unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
+}
+
+#[test]
+fn gl_proc_loader_resolves_primary_gl13_symbols_and_dispatches() {
+    fn primary_loader(name: *const c_char) -> *mut c_void {
+        match cstr_from_loader_arg(name) {
+            "glActiveTexture" => gl_fn_to_void_ptr(stub_active_texture),
+            "glClientActiveTexture" => gl_fn_to_void_ptr(stub_client_active_texture),
+            _ => std::ptr::null_mut(),
+        }
+    }
+
+    let procs = GlExtensionProcs::probe(primary_loader);
+    assert!(
+        procs.has_multitexture(),
+        "primary OpenGL 1.3 loader must resolve both multitexture entry points"
+    );
+    assert_eq!(
+        procs.active_texture_symbol(),
+        Some("glActiveTexture"),
+        "primary loader must prefer core glActiveTexture"
+    );
+    assert_eq!(
+        procs.client_active_texture_symbol(),
+        Some("glClientActiveTexture"),
+        "primary loader must prefer core glClientActiveTexture"
+    );
+
+    LAST_ACTIVE_UNIT.store(0, Ordering::SeqCst);
+    LAST_CLIENT_ACTIVE_UNIT.store(0, Ordering::SeqCst);
+    // SAFETY: `procs` holds pointers to `stub_active_texture` and `stub_client_active_texture`.
+    let called_active = unsafe { procs.call_active_texture(1) };
+    // SAFETY: `procs` holds pointers to `stub_active_texture` and `stub_client_active_texture`.
+    let called_client = unsafe { procs.call_client_active_texture(0) };
+    assert!(called_active, "call_active_texture must invoke loaded proc");
+    assert!(
+        called_client,
+        "call_client_active_texture must invoke loaded proc"
+    );
+    assert_eq!(
+        LAST_ACTIVE_UNIT.load(Ordering::SeqCst),
+        GL_TEXTURE1,
+        "unit 1 must map to GL_TEXTURE1"
+    );
+    assert_eq!(
+        LAST_CLIENT_ACTIVE_UNIT.load(Ordering::SeqCst),
+        GL_TEXTURE0,
+        "unit 0 must map to GL_TEXTURE0"
+    );
+}
+
+#[test]
+fn gl_proc_loader_falls_back_to_arb_multitexture_symbols() {
+    fn arb_only_loader(name: *const c_char) -> *mut c_void {
+        match cstr_from_loader_arg(name) {
+            "glActiveTextureARB" => gl_fn_to_void_ptr(stub_active_texture_arb),
+            "glClientActiveTextureARB" => gl_fn_to_void_ptr(stub_client_active_texture_arb),
+            _ => std::ptr::null_mut(),
+        }
+    }
+
+    let procs = GlExtensionProcs::probe(arb_only_loader);
+    assert!(
+        procs.has_multitexture(),
+        "ARB fallback loader must resolve both multitexture entry points"
+    );
+    assert_eq!(
+        procs.active_texture_symbol(),
+        Some("glActiveTextureARB"),
+        "missing glActiveTexture must fall back to glActiveTextureARB"
+    );
+    assert_eq!(
+        procs.client_active_texture_symbol(),
+        Some("glClientActiveTextureARB"),
+        "missing glClientActiveTexture must fall back to glClientActiveTextureARB"
+    );
+
+    LAST_ARB_ACTIVE_UNIT.store(0, Ordering::SeqCst);
+    LAST_ARB_CLIENT_ACTIVE_UNIT.store(0, Ordering::SeqCst);
+    // SAFETY: `procs` holds pointers to the ARB stub functions with `extern "system"` ABI.
+    let called_active = unsafe { procs.call_active_texture(GL_TEXTURE1) };
+    // SAFETY: `procs` holds pointers to the ARB stub functions with `extern "system"` ABI.
+    let called_client = unsafe { procs.call_client_active_texture(1) };
+    assert!(called_active, "ARB active texture proc must be invoked");
+    assert!(
+        called_client,
+        "ARB client active texture proc must be invoked"
+    );
+    assert_eq!(
+        LAST_ARB_ACTIVE_UNIT.load(Ordering::SeqCst),
+        GL_TEXTURE1,
+        "ARB active texture stub must receive GL_TEXTURE1"
+    );
+    assert_eq!(
+        LAST_ARB_CLIENT_ACTIVE_UNIT.load(Ordering::SeqCst),
+        GL_TEXTURE1,
+        "ARB client active texture stub must receive GL_TEXTURE1"
+    );
+}
+
+#[test]
+fn gl_proc_loader_rejects_null_and_windows_wgl_error_sentinels() {
+    fn sentinel_loader(name: *const c_char) -> *mut c_void {
+        match cstr_from_loader_arg(name) {
+            "glActiveTexture" => std::ptr::without_provenance_mut::<c_void>(1),
+            "glActiveTextureARB" => std::ptr::without_provenance_mut::<c_void>(usize::MAX),
+            "glClientActiveTexture" => std::ptr::without_provenance_mut::<c_void>(2),
+            "glClientActiveTextureARB" => std::ptr::without_provenance_mut::<c_void>(3),
+            _ => std::ptr::null_mut(),
+        }
+    }
+
+    for sentinel in [0_usize, 1, 2, 3, usize::MAX] {
+        let ptr = std::ptr::without_provenance_mut::<c_void>(sentinel);
+        assert!(
+            !is_valid_gl_proc_ptr(ptr),
+            "sentinel address {sentinel:#x} must be rejected as an invalid GL proc pointer"
+        );
+    }
+    assert!(
+        is_valid_gl_proc_ptr(gl_fn_to_void_ptr(stub_active_texture)),
+        "real function pointer must be accepted as a valid GL proc pointer"
+    );
+
+    let procs = GlExtensionProcs::probe(sentinel_loader);
+    assert!(
+        !procs.has_active_texture(),
+        "Windows wglGetProcAddress sentinels must not be treated as valid glActiveTexture"
+    );
+    assert!(
+        !procs.has_client_active_texture(),
+        "Windows wglGetProcAddress sentinels must not be treated as valid glClientActiveTexture"
+    );
+    assert!(
+        !procs.has_multitexture(),
+        "sentinel-only loader must report no multitexture support"
+    );
+    // SAFETY: `procs` has no loaded pointers; call cleanly no-ops and returns false.
+    let called_active = unsafe { procs.call_active_texture(0) };
+    assert!(
+        !called_active,
+        "missing active_texture proc must safely return false"
+    );
+    // SAFETY: `procs` has no loaded pointers; call cleanly no-ops and returns false.
+    let called_client = unsafe { procs.call_client_active_texture(0) };
+    assert!(
+        !called_client,
+        "missing client_active_texture proc must safely return false"
+    );
+}
+
+#[test]
+fn gl_proc_loader_handles_partial_and_missing_extensions_cleanly() {
+    fn null_loader(_name: *const c_char) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    fn partial_loader(name: *const c_char) -> *mut c_void {
+        match cstr_from_loader_arg(name) {
+            "glActiveTexture" => gl_fn_to_void_ptr(stub_active_texture),
+            _ => std::ptr::null_mut(),
+        }
+    }
+
+    let empty = GlExtensionProcs::probe(null_loader);
+    assert!(
+        !empty.has_active_texture() && !empty.has_client_active_texture(),
+        "null loader must resolve neither multitexture proc"
+    );
+    assert!(
+        !empty.has_multitexture(),
+        "null loader must report multitexture unavailable"
+    );
+
+    let partial = GlExtensionProcs::probe(partial_loader);
+    assert!(
+        partial.has_active_texture(),
+        "partial loader must resolve glActiveTexture"
+    );
+    assert!(
+        !partial.has_client_active_texture(),
+        "partial loader must report missing glClientActiveTexture"
+    );
+    assert!(
+        !partial.has_multitexture(),
+        "partial multitexture resolution must report has_multitexture() == false"
     );
 }
