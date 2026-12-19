@@ -2,7 +2,7 @@
 
 use crate::bg_misc::bg_itemlist;
 use crate::bg_public::{
-    ET_ITEM, ET_PUSH_TRIGGER, ET_TELEPORT_TRIGGER, GT_CTF, GT_FFA, GT_MAX_GAME_TYPE,
+    ET_ITEM, ET_PUSH_TRIGGER, ET_TELEPORT_TRIGGER, GT_1FCTF, GT_CTF, GT_FFA, GT_MAX_GAME_TYPE,
     GT_SINGLE_PLAYER, GT_TEAM, IT_POWERUP,
 };
 use crate::g_mover::{init_func_bobbing, init_func_door, init_func_plat, init_func_rotating};
@@ -390,6 +390,7 @@ pub fn should_spawn_entity_for_gametype(vars: &SpawnVars, gametype: i32) -> bool
             || classname.eq_ignore_ascii_case("team_CTF_blueflag")
             || classname.eq_ignore_ascii_case("team_CTF_neutralflag"))
             && gametype != GT_CTF
+            && gametype != GT_1FCTF
         {
             return false;
         }
@@ -416,10 +417,12 @@ pub fn should_spawn_entity_for_gametype(vars: &SpawnVars, gametype: i32) -> bool
         }
     }
 
-    // base Q3A (non-missionpack): check for "notq3a" flag
-    let (not_q3a, _) = spawn_int(vars, "notq3a", "0");
-    if not_q3a != 0 {
-        return false;
+    // base Q3A (non-missionpack): check for "notq3a" flag (Team Arena modes 5..7 allow them)
+    if gametype < GT_1FCTF {
+        let (not_q3a, _) = spawn_int(vars, "notq3a", "0");
+        if not_q3a != 0 {
+            return false;
+        }
     }
 
     // check for explicit "gametype" allowlist (space-delimited list; Q3A uses `strstr`)

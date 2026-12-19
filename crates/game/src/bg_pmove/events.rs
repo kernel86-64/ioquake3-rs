@@ -2,11 +2,12 @@ use super::{
     ANIM_TOGGLEBIT, BUTTON_ATTACK, BUTTON_GESTURE, BUTTON_USE_HOLDABLE, BUTTON_WALKING,
     ENTITYNUM_NONE, EV_CHANGE_WEAPON, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FALL_SHORT, EV_FIRE_WEAPON,
     EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL, EV_NOAMMO, EV_NONE, EV_SWIM, EV_TAUNT,
-    EV_USE_ITEM0, EV_WATER_CLEAR, EV_WATER_LEAVE, EV_WATER_TOUCH, EV_WATER_UNDER, Frame, HI_MEDKIT,
-    PERS_TEAM, PM_DEAD, PMF_BACKWARDS_JUMP, PMF_BACKWARDS_RUN, PMF_DUCKED, PMF_RESPAWNED,
-    PMF_USE_ITEM_HELD, PW_HASTE, PW_INVULNERABILITY, PmoveHost, STAT_HEALTH, STAT_HOLDABLE_ITEM,
-    STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR, WEAPON_DROPPING, WEAPON_FIRING, WEAPON_RAISING,
-    WEAPON_READY, WP_GAUNTLET, WP_NONE, WP_NUM_WEAPONS,
+    EV_USE_ITEM0, EV_WATER_CLEAR, EV_WATER_LEAVE, EV_WATER_TOUCH, EV_WATER_UNDER, Frame,
+    HI_INVULNERABILITY, HI_MEDKIT, IT_HOLDABLE, PERS_TEAM, PM_DEAD, PMF_BACKWARDS_JUMP,
+    PMF_BACKWARDS_RUN, PMF_DUCKED, PMF_RESPAWNED, PMF_USE_ITEM_HELD, PW_AMMOREGEN, PW_HASTE,
+    PW_INVULNERABILITY, PW_SCOUT, PmoveHost, STAT_HEALTH, STAT_HOLDABLE_ITEM, STAT_MAX_HEALTH,
+    STAT_WEAPONS, TEAM_SPECTATOR, WEAPON_DROPPING, WEAPON_FIRING, WEAPON_RAISING, WEAPON_READY,
+    WP_GAUNTLET, WP_MISSIONPACK_NUM_WEAPONS, WP_NONE,
 };
 
 #[expect(
@@ -279,24 +280,8 @@ impl<H: PmoveHost> Frame<'_, H> {
             self.pm.ps.weapon = c_usize_to_i32(WP_NONE);
             return;
         }
-        if self.pm.cmd.buttons & BUTTON_USE_HOLDABLE != 0 {
-            if self.pm.ps.pm_flags & PMF_USE_ITEM_HELD == 0 {
-                let item = usize::try_from(self.pm.ps.stats[STAT_HOLDABLE_ITEM]).unwrap_or(0);
-                let tag = crate::bg_misc::bg_itemlist()
-                    .get(item)
-                    .map_or(0, |definition| definition.gi_tag);
-                let at_max = tag == c_usize_to_i32(HI_MEDKIT)
-                    && self.pm.ps.stats[STAT_HEALTH] >= self.pm.ps.stats[STAT_MAX_HEALTH] + 25;
-                if at_max {
-                    return;
-                }
-                self.pm.ps.pm_flags |= PMF_USE_ITEM_HELD;
-                self.event(EV_USE_ITEM0 + tag);
-                self.pm.ps.stats[STAT_HOLDABLE_ITEM] = 0;
-                return;
-            }
-        } else {
-            self.pm.ps.pm_flags &= !PMF_USE_ITEM_HELD;
+        if self.check_use_holdable() {
+            return;
         }
         if self.pm.ps.weapon_time > 0 {
             self.pm.ps.weapon_time -= self.msec;
@@ -356,23 +341,58 @@ impl<H: PmoveHost> Frame<'_, H> {
         self.event(EV_FIRE_WEAPON);
         let delay = match self.pm.ps.weapon {
             6 => 50,
-            3 => 1000,
+            3 | 11 => 1000,
             2 | 8 => 100,
-            4 | 5 => 800,
+            4 | 5 | 12 => 800,
             7 => 1500,
             9 => 200,
+            13 => 30,
             _ => 400,
         };
-        let delay = if self.pm.ps.powerups[PW_HASTE] != 0 {
+        let delay = if self.pm.ps.powerups[PW_SCOUT] != 0 {
+            c_i32_div_float(delay, 1.5_f64)
+        } else if self.pm.ps.powerups[PW_AMMOREGEN] != 0 || self.pm.ps.powerups[PW_HASTE] != 0 {
             c_i32_div_float(delay, 1.3_f64)
         } else {
             delay
         };
         self.pm.ps.weapon_time += delay;
     }
+    fn check_use_holdable(&mut self) -> bool {
+        if self.pm.cmd.buttons & BUTTON_USE_HOLDABLE == 0 {
+            self.pm.ps.pm_flags &= !PMF_USE_ITEM_HELD;
+            return false;
+        }
+        if self.pm.ps.pm_flags & PMF_USE_ITEM_HELD != 0 {
+            return false;
+        }
+        let item = usize::try_from(self.pm.ps.stats[STAT_HOLDABLE_ITEM]).unwrap_or(0);
+        let tag = crate::bg_misc::bg_itemlist()
+            .get(item)
+            .filter(|definition| definition.gi_type == IT_HOLDABLE)
+            .map_or_else(
+                || {
+                    if (1..=HI_INVULNERABILITY).contains(&item) {
+                        c_usize_to_i32(item)
+                    } else {
+                        0
+                    }
+                },
+                |definition| definition.gi_tag,
+            );
+        let at_max = tag == c_usize_to_i32(HI_MEDKIT)
+            && self.pm.ps.stats[STAT_HEALTH] >= self.pm.ps.stats[STAT_MAX_HEALTH] + 25;
+        if at_max {
+            return true;
+        }
+        self.pm.ps.pm_flags |= PMF_USE_ITEM_HELD;
+        self.event(EV_USE_ITEM0 + tag);
+        self.pm.ps.stats[STAT_HOLDABLE_ITEM] = 0;
+        true
+    }
     fn begin_weapon_change(&mut self, weapon: i32) {
         if weapon <= c_usize_to_i32(WP_NONE)
-            || weapon >= c_usize_to_i32(WP_NUM_WEAPONS)
+            || weapon >= c_usize_to_i32(WP_MISSIONPACK_NUM_WEAPONS)
             || self.pm.ps.stats[STAT_WEAPONS] & (1 << weapon) == 0
             || self.pm.ps.weaponstate == WEAPON_DROPPING
         {
@@ -386,7 +406,7 @@ impl<H: PmoveHost> Frame<'_, H> {
     fn finish_weapon_change(&mut self) {
         let mut weapon = i32::from(self.pm.cmd.weapon);
         if weapon < c_usize_to_i32(WP_NONE)
-            || weapon >= c_usize_to_i32(WP_NUM_WEAPONS)
+            || weapon >= c_usize_to_i32(WP_MISSIONPACK_NUM_WEAPONS)
             || self.pm.ps.stats[STAT_WEAPONS] & (1 << weapon) == 0
         {
             weapon = c_usize_to_i32(WP_NONE);

@@ -15,26 +15,29 @@ use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
 };
 use ioq3_game::bg_misc::{
-    BG_NUM_ITEMS, TR_INTERPOLATE, TR_SINE, TR_STATIONARY, bg_add_predictable_event_to_playerstate,
-    bg_itemlist, bg_player_touches_item, delta, item_index,
+    BG_NUM_ITEMS, TR_GRAVITY, TR_INTERPOLATE, TR_LINEAR, TR_SINE, TR_STATIONARY,
+    bg_add_predictable_event_to_playerstate, bg_itemlist, bg_player_touches_item, delta,
+    item_index,
 };
 use ioq3_game::bg_pmove::{
     BUTTON_ATTACK, BUTTON_USE_HOLDABLE, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove,
 };
 use ioq3_game::bg_public::{
     ANIM_TOGGLEBIT, CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEAD_HEIGHT,
-    DEFAULT_GRAVITY, EF_DEAD, EF_NODRAW, ET_EVENTS, ET_INVISIBLE, ET_ITEM, ET_MOVER, ET_PLAYER,
-    ET_PORTAL, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_DEATH1,
-    EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE, EV_MISSILE_HIT,
-    EV_MISSILE_MISS, EV_POWERUP_REGEN, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC,
-    GIB_HEALTH, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON,
-    MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT, PERS_CAPTURES,
-    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
+    DEFAULT_GRAVITY, EF_DEAD, EF_NODRAW, ET_EVENTS, ET_INVISIBLE, ET_ITEM, ET_MISSILE, ET_MOVER,
+    ET_PLAYER, ET_PORTAL, ET_TEAM, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
+    EV_DEATH1, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE,
+    EV_INVUL_IMPACT, EV_JUICED, EV_KAMIKAZE, EV_MISSILE_HIT, EV_MISSILE_MISS, EV_OBELISKEXPLODE,
+    EV_OBELISKPAIN, EV_POWERUP_REGEN, EV_PROXIMITY_MINE_STICK, EV_PROXIMITY_MINE_TRIGGER,
+    EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC, GIB_HEALTH, GT_CTF,
+    HI_INVULNERABILITY, HI_KAMIKAZE, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM,
+    IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT,
+    PERS_CAPTURES, PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
     PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
     PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS,
-    PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG,
-    WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN,
-    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    PW_INVULNERABILITY, PW_NEUTRALFLAG, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH,
+    STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
+    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
@@ -82,6 +85,14 @@ use ioq3_game::g_team::{
     CtfMapEntities, CtfSpawnPoint, CtfTouchOutcome, FlagCarryState, FlagStatus, FragBonusContext,
     FragBonusKind, PlayerTeamState, Team, TeamGameState, extract_ctf_map_entities, on_same_team,
     pick_team, team_check_hurt_carrier, team_frag_bonuses, touch_flag,
+};
+use ioq3_game::g_team_arena::{
+    CombatantLife, CombatantSnapshot, FireAim, HarvesterEvent, HasteState, MOD_JUICED, MOD_NAIL,
+    MOD_PROXIMITY_MINE, NAILGUN_LIFETIME_MS, OBELISK_MAXS, OBELISK_MINS, OneFlagEvent,
+    OneFlagState, OverloadDamageOutcome, PROX_LAUNCHER_SPEED, PROX_MINE_SPLASH_DAMAGE,
+    ProxMineEvent, QuadState, ShieldDamageOutcome, TeamArenaHoldable, TeamArenaModeState,
+    TeamArenaObjectiveEvent, TeamArenaState, TeamRune, WP_CHAINGUN, WP_NAILGUN, WP_PROX_LAUNCHER,
+    is_team_arena_gametype,
 };
 use ioq3_game::g_trigger::{
     CONTENTS_TRIGGER, JumpPadEventStatus, TRIGGER_TELEPORT_SPECTATOR, TeleportEffects,
@@ -501,6 +512,16 @@ fn game_cheat_policy(policy: CheatPolicy) -> GameCheatPolicy {
     match policy {
         CheatPolicy::Disabled => GameCheatPolicy::Disabled,
         CheatPolicy::Enabled => GameCheatPolicy::Enabled,
+    }
+}
+
+const fn resolve_game_type(raw: i32) -> (GameType, i32) {
+    if is_team_arena_gametype(raw) {
+        (GameType::Ctf, raw)
+    } else if let Some(gt) = GameType::from_i32(raw) {
+        (gt, gt.as_i32())
+    } else {
+        (GameType::Ffa, GT_FFA)
     }
 }
 
@@ -952,6 +973,7 @@ pub struct NativeGameBackend {
     ctf_entities: CtfMapEntities,
     ctf_flags: CtfFlagsPresence,
     team_game: TeamGameState,
+    team_arena: TeamArenaState,
     world_entities: Vec<GEntity>,
     jump_pad_indices: Vec<usize>,
     teleporter_indices: Vec<usize>,
@@ -1003,9 +1025,9 @@ impl NativeGameBackend {
     #[must_use]
     pub fn from_clip_map(clip_map: ClipMap, config: NativeGameConfig) -> Self {
         let map_name = config.map_name.clone();
-        let config = config.normalized(&map_name);
-        let gametype = GameType::from_i32(config.gametype).unwrap_or(GameType::Ffa);
-        let gametype_id = gametype.as_i32();
+        let mut config = config.normalized(&map_name);
+        let (gametype, gametype_id) = resolve_game_type(config.gametype);
+        config.gametype = gametype_id;
         let mut prng_seed = DEFAULT_NATIVE_SEED;
 
         let raw_vars: Vec<SpawnVars> = parse_entity_lump(&clip_map.entity_string)
@@ -1021,6 +1043,7 @@ impl NativeGameBackend {
             .collect();
         let intermission_point = all_spawns.iter().find(|s| s.is_intermission()).cloned();
         let ctf_entities = extract_ctf_map_entities(&raw_vars);
+        let team_arena = TeamArenaState::from_map(gametype_id, &raw_vars, &ctf_entities);
 
         let (ctf_flags, team_game) =
             match (ctf_entities.red_flag_origin, ctf_entities.blue_flag_origin) {
@@ -1053,7 +1076,7 @@ impl NativeGameBackend {
         );
 
         let item_rules = ItemRules {
-            gametype: gametype.as_i32(),
+            gametype: gametype_id,
             ..ItemRules::default()
         };
 
@@ -1068,6 +1091,7 @@ impl NativeGameBackend {
             ctf_entities,
             ctf_flags,
             team_game,
+            team_arena,
             world_entities: triggers.entities,
             jump_pad_indices: triggers.jump_pad_indices,
             teleporter_indices: triggers.teleporter_indices,
@@ -1161,8 +1185,7 @@ impl NativeGameBackend {
     /// Re-filter and re-spawn map entities, triggers, items, and CTF flags for `gametype`
     /// (called on `map_restart` when `g_gametype` changes).
     pub fn reload_entities_for_gametype(&mut self, gametype_raw: i32) {
-        let gametype = GameType::from_i32(gametype_raw).unwrap_or(GameType::Ffa);
-        let gametype_id = gametype.as_i32();
+        let (gametype, gametype_id) = resolve_game_type(gametype_raw);
         self.config.gametype = gametype_id;
         self.gametype = gametype;
         self.item_rules.gametype = gametype_id;
@@ -1181,6 +1204,7 @@ impl NativeGameBackend {
             .collect();
         self.intermission_point = all_spawns.iter().find(|s| s.is_intermission()).cloned();
         self.ctf_entities = extract_ctf_map_entities(&raw_vars);
+        self.team_arena = TeamArenaState::from_map(gametype_id, &raw_vars, &self.ctf_entities);
 
         let (ctf_flags, team_game) = match (
             self.ctf_entities.red_flag_origin,
@@ -1324,6 +1348,7 @@ impl NativeGameBackend {
         self.temp_events.clear();
         self.team_game.red_score = 0;
         self.team_game.blue_score = 0;
+        self.team_arena.reset();
         for item in &mut self.items {
             if item.inuse {
                 let _ = respawn_item(item);
@@ -1420,6 +1445,45 @@ impl NativeGameBackend {
     #[must_use]
     pub const fn team_game(&self) -> &TeamGameState {
         &self.team_game
+    }
+
+    /// Borrow the active [`TeamArenaState`] for Team Arena (`missionpack`) inspection.
+    #[must_use]
+    pub const fn team_arena(&self) -> &TeamArenaState {
+        &self.team_arena
+    }
+
+    /// Grant a persistent Team Arena rune (`PW_SCOUT`, `PW_GUARD`, `PW_DOUBLER`, `PW_AMMOREGEN`)
+    /// to `client_num`, updating `PlayerState` immediately.
+    pub fn grant_team_rune(&mut self, client_num: usize, rune: TeamRune) {
+        if let Some(Some(client)) = self.slots.get_mut(client_num) {
+            let base_max = client.userinfo.handicap.clamp(1, DEFAULT_HANDICAP);
+            let _ = self
+                .team_arena
+                .grant_rune(client_num, &mut client.ps, rune, base_max);
+        }
+    }
+
+    /// Grant a Team Arena weapon (`WP_NAILGUN`, `WP_PROX_LAUNCHER`, `WP_CHAINGUN`) and ammo
+    /// to `client_num`.
+    pub fn grant_team_arena_weapon(&mut self, client_num: usize, weapon: usize, ammo: i32) {
+        if let Some(Some(client)) = self.slots.get_mut(client_num)
+            && weapon < client.ps.ammo.len()
+        {
+            client.ps.stats[STAT_WEAPONS] |= 1_i32 << weapon;
+            client.ps.ammo[weapon] = client.ps.ammo[weapon].saturating_add(ammo).min(200);
+        }
+    }
+
+    /// Grant a Team Arena holdable (`HI_KAMIKAZE`, `HI_INVULNERABILITY`) to `client_num`.
+    pub fn grant_team_arena_holdable(&mut self, client_num: usize, holdable: TeamArenaHoldable) {
+        if let Some(Some(client)) = self.slots.get_mut(client_num) {
+            holdable.grant_to_player_state(&mut client.ps);
+        }
+    }
+
+    const fn is_classic_ctf(&self) -> bool {
+        self.config.gametype == GT_CTF
     }
 
     fn count_team_players(&self, team: Team) -> usize {
@@ -1751,6 +1815,25 @@ impl NativeGameBackend {
         }
     }
 
+    fn refresh_client_physics_and_runes(
+        team_arena: &TeamArenaState,
+        level_time_ms: i32,
+        slot: usize,
+        client: &mut NativeClient,
+    ) {
+        client.ps.gravity = DEFAULT_GRAVITY_INT;
+        let haste = if client.ps.powerups[PW_HASTE] > level_time_ms {
+            HasteState::Active
+        } else {
+            HasteState::Inactive
+        };
+        client.ps.speed = team_arena.effective_speed(slot, DEFAULT_PLAYER_SPEED, haste);
+        team_arena.sync_rune_powerup(slot, &mut client.ps);
+        client.ps.powerups[PW_INVULNERABILITY] = team_arena
+            .active_invuln_shield(slot, level_time_ms)
+            .map_or(0, |s| s.expires_at_ms);
+    }
+
     fn execute_client_think_inner(
         &mut self,
         slot: usize,
@@ -1804,12 +1887,12 @@ impl NativeGameBackend {
                 apply_noclip_to_player_state(&cheat_flags, &mut client.ps);
             }
             // Refresh authoritative physics constants every think (`ClientThink_real`).
-            client.ps.gravity = DEFAULT_GRAVITY_INT;
-            client.ps.speed = if client.ps.powerups[PW_HASTE] > self.level_time_ms {
-                (DEFAULT_PLAYER_SPEED * 13) / 10
-            } else {
-                DEFAULT_PLAYER_SPEED
-            };
+            Self::refresh_client_physics_and_runes(
+                &self.team_arena,
+                self.level_time_ms,
+                slot,
+                client,
+            );
             let old_seq = client.ps.event_sequence;
             let tracemask = if client.ps.pm_type == PM_DEAD {
                 MASK_DEADSOLID
@@ -1854,10 +1937,11 @@ impl NativeGameBackend {
             effects,
         );
 
-        // Evaluate triggers, item pickups, and CTF flags for this player.
+        // Evaluate triggers, item pickups, CTF flags, and Team Arena objectives for this player.
         self.process_triggers_for_slot(slot, effects);
         self.process_item_pickups_for_slot(slot);
         self.process_ctf_flags_for_slot(slot, effects);
+        self.process_team_arena_for_slot(slot, effects);
 
         // Execute weapon fire emitted by `bg_pmove`.
         for weapon in fired_weapons {
@@ -1897,6 +1981,16 @@ impl NativeGameBackend {
             {
                 let cap = client.ps.stats[STAT_MAX_HEALTH].saturating_add(25);
                 client.ps.stats[STAT_HEALTH] = cap;
+            } else if event == EV_USE_ITEM0 + i32::try_from(HI_KAMIKAZE).unwrap_or(3) {
+                self.activate_kamikaze_for_slot(slot, effects);
+            } else if event == EV_USE_ITEM0 + i32::try_from(HI_INVULNERABILITY).unwrap_or(5)
+                && let Some(Some(client)) = self.slots.get_mut(slot)
+            {
+                let _ = self.team_arena.activate_invulnerability(
+                    slot,
+                    &mut client.ps,
+                    self.level_time_ms,
+                );
             }
         }
 
@@ -2177,6 +2271,18 @@ impl NativeGameBackend {
                 continue;
             }
 
+            if item_for_entity(item).is_some_and(|(_, def)| def.gi_type == IT_ARMOR)
+                && let Some(client) = self.slots.get(slot).and_then(Option::as_ref)
+            {
+                let base_max = client.userinfo.handicap.clamp(1, DEFAULT_HANDICAP);
+                if !self
+                    .team_arena
+                    .can_pickup_armor(slot, client.ps.stats[STAT_ARMOR], base_max)
+                {
+                    continue;
+                }
+            }
+
             let item_origin = item.s.origin;
             let mut prng = self.prng_seed;
             let picked = if let Some(Some(client)) = self.slots.get_mut(slot) {
@@ -2233,7 +2339,7 @@ impl NativeGameBackend {
     }
 
     fn process_ctf_flags_for_slot(&mut self, slot: usize, effects: &mut NativeGameSideEffects) {
-        if !self.gametype.is_ctf() || self.ctf_flags != CtfFlagsPresence::Present {
+        if !self.is_classic_ctf() || self.ctf_flags != CtfFlagsPresence::Present {
             return;
         }
 
@@ -2389,7 +2495,12 @@ impl NativeGameBackend {
 
         let (forward, right, up) = angle_vectors(&viewangles);
         let muzzle = calc_muzzle_point(origin, viewheight, forward, right, up);
-        let quad_mult = if quad_active { 3 } else { 1 };
+        let quad = if quad_active {
+            QuadState::Active
+        } else {
+            QuadState::Inactive
+        };
+        let quad_mult = self.team_arena.effective_damage_multiplier(attacker, quad);
         let ctx = ShotContext {
             attacker,
             attacker_i32: i32::try_from(attacker).unwrap_or(0),
@@ -2410,6 +2521,9 @@ impl NativeGameBackend {
             WP_ROCKET_LAUNCHER => self.spawn_projectile(ctx, MissileSpec::ROCKET),
             WP_PLASMAGUN => self.spawn_projectile(ctx, MissileSpec::PLASMA),
             WP_BFG => self.spawn_projectile(ctx, MissileSpec::BFG),
+            WP_NAILGUN => self.fire_nailgun_attack(ctx, quad),
+            WP_PROX_LAUNCHER => self.fire_prox_launcher_attack(ctx),
+            WP_CHAINGUN => self.fire_chaingun_attack(ctx, quad, effects),
             _ => {}
         }
     }
@@ -2596,6 +2710,18 @@ impl NativeGameBackend {
                     state.other_entity_num = ctx.attacker_i32;
                     state.origin2 = ctx.muzzle;
                 });
+                let base_dmg = if self.gametype == GameType::Team {
+                    MACHINEGUN_TEAM_DAMAGE
+                } else {
+                    MACHINEGUN_DAMAGE
+                };
+                self.try_damage_overload_obelisk_ray(
+                    ctx.attacker,
+                    ctx.muzzle,
+                    endpos,
+                    base_dmg.saturating_mul(ctx.quad_mult),
+                    effects,
+                );
             }
         }
     }
@@ -2716,6 +2842,7 @@ impl NativeGameBackend {
             state.event_parm = event_parm;
             state.weapon = rail_weapon;
         });
+        self.try_damage_overload_obelisk_ray(ctx.attacker, ctx.muzzle, rail.end, dmg, effects);
     }
 
     fn spawn_projectile(&mut self, ctx: ShotContext, spec: MissileSpec) {
@@ -2810,10 +2937,24 @@ impl NativeGameBackend {
         if victim_god && !no_protection {
             return;
         }
+        if !no_protection
+            && self
+                .team_arena
+                .filter_incoming_damage(req.victim, req.damage, 0, self.level_time_ms)
+                == ShieldDamageOutcome::Blocked
+        {
+            if let Some(victim_cl) = self.slots.get(req.victim).and_then(Option::as_ref) {
+                let normal_byte = dir_to_byte(Some(&req.dir));
+                self.emit_temp_event(victim_cl.ps.origin, EV_INVUL_IMPACT, |state| {
+                    state.event_parm = normal_byte;
+                });
+            }
+            return;
+        }
         if let Some(att_idx) = req.attacker
             && att_idx != req.victim
             && let Some(att) = self.slots.get(att_idx).and_then(Option::as_ref)
-            && on_same_team(self.gametype.as_i32(), att.team, victim_team)
+            && on_same_team(self.config.gametype, att.team, victim_team)
             && !no_protection
         {
             return;
@@ -2857,6 +2998,7 @@ impl NativeGameBackend {
 
         self.record_ctf_carrier_hurt_and_drop(req, victim_team, result.dropped_flag, effects);
         if kill_transition == KillTransition::Killed {
+            self.handle_team_arena_player_killed(req.victim, victim_team, result.origin, effects);
             let victim_carry = if result.dropped_flag.is_some() {
                 FlagCarryState::CarryingEnemyFlag
             } else {
@@ -2872,7 +3014,7 @@ impl NativeGameBackend {
             && let Some(Some(att)) = self.slots.get_mut(att_idx)
         {
             att.accuracy_hits = att.accuracy_hits.saturating_add(1);
-            if on_same_team(self.gametype.as_i32(), att.team, victim_team) {
+            if on_same_team(self.config.gametype, att.team, victim_team) {
                 att.ps.persistant[PERS_HITS] = att.ps.persistant[PERS_HITS].wrapping_sub(1);
             } else {
                 att.ps.persistant[PERS_HITS] = att.ps.persistant[PERS_HITS].wrapping_add(1);
@@ -2966,7 +3108,7 @@ impl NativeGameBackend {
     ) {
         if let Some(att_idx) = req.attacker
             && att_idx != req.victim
-            && self.gametype.is_ctf()
+            && self.is_classic_ctf()
             && self
                 .slots
                 .get(req.victim)
@@ -3006,7 +3148,7 @@ impl NativeGameBackend {
         match req.attacker {
             Some(killer) if killer != req.victim => {
                 let mut bonus_points = 1_i32;
-                if self.gametype.is_ctf() {
+                if self.is_classic_ctf() {
                     let (killer_team, killer_origin, killer_carrying) = self
                         .slots
                         .get(killer)
@@ -3207,10 +3349,18 @@ impl NativeGameBackend {
 
     fn detonate_missile(&mut self, det: &MissileDetonation, effects: &mut NativeGameSideEffects) {
         let weapon = usize::try_from(det.missile.spec.weapon).unwrap_or(WP_NONE);
+        if weapon == WP_PROX_LAUNCHER {
+            self.handle_prox_missile_impact(det, effects);
+            return;
+        }
         let mut direct_victim = None;
         if let Some(ent_num) = det.hit_entity
             && let Some(victim) = self.valid_victim_slot(ent_num, det.missile.owner)
         {
+            if let Some(refl) = self.try_reflect_missile_off_invuln(det, victim) {
+                self.missiles.push(refl);
+                return;
+            }
             let dmg = det
                 .missile
                 .spec
@@ -3245,6 +3395,21 @@ impl NativeGameBackend {
                 state.weapon = det.missile.spec.weapon;
             });
         }
+
+        let obelisk_dmg = det
+            .missile
+            .spec
+            .damage
+            .max(det.missile.spec.splash_damage)
+            .saturating_mul(det.missile.quad_mult);
+        let obelisk_radius = i32_to_f32(det.missile.spec.splash_radius.max(48));
+        self.try_damage_overload_obelisk_radius(
+            det.missile.owner,
+            det.pos,
+            obelisk_radius,
+            obelisk_dmg,
+            effects,
+        );
 
         self.apply_splash_damage(
             det.pos,
@@ -3339,7 +3504,7 @@ impl NativeGameBackend {
                 }
             }
         }
-        if self.gametype.is_ctf() && self.ctf_flags == CtfFlagsPresence::Present {
+        if self.is_classic_ctf() && self.ctf_flags == CtfFlagsPresence::Present {
             let returned = self
                 .team_game
                 .check_dropped_flag_timeouts(self.level_time_ms);
@@ -3376,12 +3541,26 @@ impl NativeGameBackend {
                 continue;
             }
 
+            let slot_idx = client.slot;
+            let rune = self.team_arena.player_rune(slot_idx);
+            let rune_tick = self
+                .team_arena
+                .step_player_runes(slot_idx, &mut client.ps, msec);
+            if rune_tick.emit_regen_event {
+                bg_add_predictable_event_to_playerstate(EV_POWERUP_REGEN, 0, &mut client.ps);
+            }
+
             client.time_residual_ms = client.time_residual_ms.saturating_add(msec);
             while client.time_residual_ms >= 1_000 {
                 client.time_residual_ms -= 1_000;
 
                 let max_health = client.ps.stats[STAT_MAX_HEALTH].max(1);
                 let has_regen = client.ps.powerups.get(PW_REGEN).copied().unwrap_or(0) > now_ms;
+
+                if rune == TeamRune::Guard {
+                    // Guard rune handles passive health/armor regen up to 200 without decay.
+                    continue;
+                }
 
                 if has_regen {
                     let health = client.ps.stats[STAT_HEALTH];
@@ -3636,7 +3815,7 @@ impl NativeGameBackend {
             {
                 continue;
             }
-            if on_same_team(self.gametype.as_i32(), bot_team, other.team) {
+            if on_same_team(self.config.gametype, bot_team, other.team) {
                 continue;
             }
             let dist = distance_3d(bot_origin, other.ps.origin);
@@ -3701,7 +3880,7 @@ impl NativeGameBackend {
             }
         }
 
-        if self.gametype.is_ctf()
+        if self.is_classic_ctf()
             && self.ctf_flags == CtfFlagsPresence::Present
             && team.is_playing_team()
         {
@@ -4067,6 +4246,17 @@ impl NativeGameBackend {
                                 .drop_flag(carried, client.ps.origin, self.level_time_ms);
                         effects.set_cs(CS_FLAGSTATUS, self.team_game.flag_status_configstring());
                     }
+                    let leave_origin = client.ps.origin;
+                    let leave = self.team_arena.on_player_leave_or_switch(
+                        slot,
+                        leave_origin,
+                        self.level_time_ms,
+                    );
+                    if leave.dropped_white_flag.is_some()
+                        && let Some(cs) = self.team_arena.flag_status_configstring()
+                    {
+                        effects.set_cs(CS_FLAGSTATUS, cs);
+                    }
                 }
                 if let Some(cs) = self.build_player_cs(slot) {
                     effects.set_cs(CS_PLAYERS + slot, cs);
@@ -4119,6 +4309,19 @@ impl NativeGameBackend {
                     .drop_flag(flag_team, drop_origin, self.level_time_ms);
                 effects.set_cs(CS_FLAGSTATUS, self.team_game.flag_status_configstring());
             }
+            if let Some((victim_team, death_origin)) = self
+                .slots
+                .get(client_num)
+                .and_then(Option::as_ref)
+                .map(|c| (c.team, c.ps.origin))
+            {
+                self.handle_team_arena_player_killed(
+                    client_num,
+                    victim_team,
+                    death_origin,
+                    effects,
+                );
+            }
             self.events.push(NativeGameEvent::Suicide {
                 victim: client_num,
                 weapon: WP_NONE,
@@ -4165,14 +4368,18 @@ impl NativeGameBackend {
                 effects.send_cmd(client_num, format!("print \"{msg}\""));
             }
         } else if verb.eq_ignore_ascii_case("give") {
-            let target = parse_give_target(rest_args);
-            let msg = if let Some(Some(client)) = self.slots.get_mut(client_num) {
-                match apply_give_command(&target, &mut client.ps, game_cheats) {
-                    Ok(ok) => ok,
-                    Err(err) => err.to_owned(),
-                }
-            } else {
+            let msg = if self.try_apply_team_arena_give(client_num, rest_args, game_cheats) {
                 String::new()
+            } else {
+                let target = parse_give_target(rest_args);
+                if let Some(Some(client)) = self.slots.get_mut(client_num) {
+                    match apply_give_command(&target, &mut client.ps, game_cheats) {
+                        Ok(ok) => ok,
+                        Err(err) => err.to_owned(),
+                    }
+                } else {
+                    String::new()
+                }
             };
             if !msg.is_empty() {
                 effects.send_cmd(client_num, format!("print \"{msg}\""));
@@ -4196,6 +4403,792 @@ impl NativeGameBackend {
             }
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Team Arena (`missionpack`) Live Gameplay Integration
+    // ------------------------------------------------------------------------
+
+    fn try_apply_team_arena_give(
+        &mut self,
+        client_num: usize,
+        rest_args: &str,
+        cheats: GameCheatPolicy,
+    ) -> bool {
+        if cheats != GameCheatPolicy::Enabled {
+            return false;
+        }
+        match rest_args.trim().to_ascii_lowercase().as_str() {
+            "nailgun" => self.grant_team_arena_weapon(client_num, WP_NAILGUN, 10),
+            "prox" | "proxlauncher" | "prox launcher" | "prox_launcher" => {
+                self.grant_team_arena_weapon(client_num, WP_PROX_LAUNCHER, 5);
+            }
+            "chaingun" => self.grant_team_arena_weapon(client_num, WP_CHAINGUN, 80),
+            "scout" => self.grant_team_rune(client_num, TeamRune::Scout),
+            "guard" => self.grant_team_rune(client_num, TeamRune::Guard),
+            "doubler" => self.grant_team_rune(client_num, TeamRune::Doubler),
+            "ammoregen" | "ammo regen" => self.grant_team_rune(client_num, TeamRune::AmmoRegen),
+            "kamikaze" => self.grant_team_arena_holdable(client_num, TeamArenaHoldable::Kamikaze),
+            "invulnerability" | "invuln" => {
+                self.grant_team_arena_holdable(client_num, TeamArenaHoldable::Invulnerability);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn fire_nailgun_attack(&mut self, ctx: ShotContext, quad: QuadState) {
+        let aim = FireAim::new(ctx.muzzle, ctx.forward, ctx.right, ctx.up);
+        let mut seed = self.prng_seed;
+        let nails = self.team_arena.fire_nailgun_burst(
+            ctx.attacker,
+            aim,
+            self.level_time_ms,
+            quad,
+            &mut seed,
+        );
+        self.prng_seed = seed;
+        let nail_weapon = i32::try_from(WP_NAILGUN).unwrap_or(11);
+        for nail in nails {
+            let spec = MissileSpec {
+                classname: "nail",
+                weapon: nail_weapon,
+                tr_type: TR_LINEAR,
+                e_flags: 0,
+                speed: nail.speed,
+                lifetime_ms: NAILGUN_LIFETIME_MS,
+                damage: nail.damage,
+                splash_damage: 0,
+                splash_radius: 0,
+                method_of_death: MOD_NAIL,
+                splash_method_of_death: MOD_NAIL,
+                clipmask: MASK_SHOT,
+            };
+            let ent = spec.spawn(
+                ctx.attacker_i32,
+                nail.origin,
+                nail.direction,
+                self.level_time_ms,
+            );
+            // Damage is already scaled by Doubler/Quad in `fire_nailgun_burst`.
+            self.missiles.push(ActiveMissile {
+                ent,
+                owner: ctx.attacker,
+                spec,
+                quad_mult: 1,
+            });
+        }
+    }
+
+    fn fire_prox_launcher_attack(&mut self, ctx: ShotContext) {
+        let mut dir = ctx.forward;
+        dir[2] += 0.2;
+        let prox_weapon = i32::try_from(WP_PROX_LAUNCHER).unwrap_or(12);
+        let spec = MissileSpec {
+            classname: "prox mine",
+            weapon: prox_weapon,
+            tr_type: TR_GRAVITY,
+            e_flags: 0,
+            speed: PROX_LAUNCHER_SPEED,
+            lifetime_ms: 15_000,
+            damage: 0,
+            splash_damage: PROX_MINE_SPLASH_DAMAGE,
+            splash_radius: 150,
+            method_of_death: MOD_PROXIMITY_MINE,
+            splash_method_of_death: MOD_PROXIMITY_MINE,
+            clipmask: MASK_SHOT,
+        };
+        let ent = spec.spawn(ctx.attacker_i32, ctx.muzzle, dir, self.level_time_ms);
+        self.missiles.push(ActiveMissile {
+            ent,
+            owner: ctx.attacker,
+            spec,
+            quad_mult: ctx.quad_mult,
+        });
+    }
+
+    fn fire_chaingun_attack(
+        &mut self,
+        ctx: ShotContext,
+        quad: QuadState,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        let aim = FireAim::new(ctx.muzzle, ctx.forward, ctx.right, ctx.up);
+        let mut seed = self.prng_seed;
+        let shot = self
+            .team_arena
+            .fire_chaingun_round(ctx.attacker, aim, quad, &mut seed);
+        self.prng_seed = seed;
+
+        let colliders = self.build_player_colliders(ColliderScope::LivingAndIntactCorpses);
+        let mut host =
+            NativeCollisionHost::new(&self.clip_map, &colliders, TraceBehavior::WeaponTrace);
+        let (tr, hit_ent) = host.trace(
+            shot.start,
+            shot.end,
+            [0.0; 3],
+            [0.0; 3],
+            ctx.attacker_i32,
+            MASK_SHOT,
+        );
+        if (tr.surface_flags & SURF_NOIMPACT) != 0 {
+            return;
+        }
+        if tr.fraction < 1.0 {
+            let mut endpos = tr.endpos;
+            snap_vector_towards(&mut endpos, shot.start);
+            if let Some(victim) = self.valid_victim_slot(hit_ent, ctx.attacker) {
+                let victim_i32 = i32::try_from(victim).unwrap_or(0);
+                self.emit_temp_event(endpos, EV_BULLET_HIT_FLESH, |state| {
+                    state.event_parm = victim_i32;
+                    state.other_entity_num = ctx.attacker_i32;
+                    state.origin2 = shot.start;
+                });
+                self.apply_damage(
+                    DamageRequest {
+                        attacker: Some(ctx.attacker),
+                        victim,
+                        damage: shot.damage,
+                        knockback: shot.damage,
+                        dir: shot.direction,
+                        dflags: 0,
+                        weapon: WP_CHAINGUN,
+                    },
+                    effects,
+                );
+            } else {
+                let normal_byte = dir_to_byte(Some(&tr.plane.normal));
+                self.emit_temp_event(endpos, EV_BULLET_HIT_WALL, |state| {
+                    state.event_parm = normal_byte;
+                    state.other_entity_num = ctx.attacker_i32;
+                    state.origin2 = shot.start;
+                });
+                self.try_damage_overload_obelisk_ray(
+                    ctx.attacker,
+                    shot.start,
+                    endpos,
+                    shot.damage,
+                    effects,
+                );
+            }
+        }
+    }
+
+    fn handle_prox_missile_impact(
+        &mut self,
+        det: &MissileDetonation,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        if let Some(ent_num) = det.hit_entity
+            && let Some(victim) = self.valid_victim_slot(ent_num, det.missile.owner)
+        {
+            if self.team_arena.is_invulnerable(victim, self.level_time_ms) {
+                let outcome = self.team_arena.filter_incoming_damage(
+                    victim,
+                    1_000,
+                    MOD_JUICED,
+                    self.level_time_ms,
+                );
+                if let ShieldDamageOutcome::Juiced { damage } = outcome {
+                    if let Some(Some(victim_cl)) = self.slots.get_mut(victim) {
+                        victim_cl.ps.powerups[PW_INVULNERABILITY] = 0;
+                    }
+                    self.emit_temp_event(det.pos, EV_JUICED, |_| {});
+                    self.apply_damage(
+                        DamageRequest {
+                            attacker: Some(det.missile.owner),
+                            victim,
+                            damage,
+                            knockback: 0,
+                            dir: det.dir,
+                            dflags: DAMAGE_NO_KNOCKBACK | DAMAGE_NO_PROTECTION,
+                            weapon: WP_PROX_LAUNCHER,
+                        },
+                        effects,
+                    );
+                }
+                return;
+            }
+            let dmg = det
+                .missile
+                .spec
+                .splash_damage
+                .saturating_mul(det.missile.quad_mult);
+            self.apply_damage(
+                DamageRequest {
+                    attacker: Some(det.missile.owner),
+                    victim,
+                    damage: dmg,
+                    knockback: dmg,
+                    dir: det.dir,
+                    dflags: DAMAGE_RADIUS,
+                    weapon: WP_PROX_LAUNCHER,
+                },
+                effects,
+            );
+            return;
+        }
+
+        let owner_team = self
+            .slots
+            .get(det.missile.owner)
+            .and_then(Option::as_ref)
+            .map_or(Team::Free, |c| c.team);
+        let _ = self.team_arena.plant_prox_mine(
+            det.missile.owner,
+            owner_team,
+            det.pos,
+            self.level_time_ms,
+        );
+        self.emit_temp_event(det.pos, EV_PROXIMITY_MINE_STICK, |_| {});
+    }
+
+    fn try_reflect_missile_off_invuln(
+        &mut self,
+        det: &MissileDetonation,
+        victim: usize,
+    ) -> Option<ActiveMissile> {
+        let (shield_slot, refl) = self.team_arena.reflect_projectile_off_shields(
+            det.pos,
+            det.dir,
+            det.missile.owner,
+            self.level_time_ms,
+        )?;
+        if shield_slot != victim {
+            return None;
+        }
+        let normal_byte = dir_to_byte(Some(&refl.surface_normal));
+        self.emit_temp_event(refl.impact_point, EV_INVUL_IMPACT, |state| {
+            state.event_parm = normal_byte;
+        });
+        let mut bounced = det.missile.clone();
+        bounced.owner = victim;
+        bounced.ent.s.pos.tr_time = self.level_time_ms;
+        bounced.ent.s.pos.tr_base = vector_ma(&refl.impact_point, 8.0, &refl.surface_normal);
+        bounced.ent.s.pos.tr_delta = refl.reflected_velocity;
+        bounced.ent.current_origin = bounced.ent.s.pos.tr_base;
+        Some(bounced)
+    }
+
+    fn activate_kamikaze_for_slot(&mut self, slot: usize, effects: &mut NativeGameSideEffects) {
+        let Some(origin) = self
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|c| c.ps.origin)
+        else {
+            return;
+        };
+        let combatants = self.build_combatant_snapshots();
+        let explosion = TeamArenaState::activate_kamikaze(slot, origin, &combatants);
+        self.emit_temp_event_with_flags(origin, EV_KAMIKAZE, SVF_BROADCAST, |_| {});
+        self.try_damage_overload_obelisk_radius(
+            slot,
+            origin,
+            explosion.max_radius,
+            ioq3_game::g_team_arena::KAMIKAZE_INNER_DAMAGE,
+            effects,
+        );
+
+        for hit in explosion.hits {
+            let Ok(victim) = usize::try_from(hit.target_id) else {
+                continue;
+            };
+            let is_self = victim == slot;
+            let dflags = if is_self {
+                DAMAGE_NO_ARMOR | DAMAGE_NO_KNOCKBACK | DAMAGE_NO_PROTECTION
+            } else {
+                DAMAGE_RADIUS
+            };
+            if !is_self && let Some(Some(v)) = self.slots.get_mut(victim) {
+                v.ps.velocity = vector_add(&v.ps.velocity, &hit.knockback_velocity);
+            }
+            self.apply_damage(
+                DamageRequest {
+                    attacker: Some(slot),
+                    victim,
+                    damage: hit.damage,
+                    knockback: 0,
+                    dir: [0.0, 0.0, 1.0],
+                    dflags,
+                    weapon: WP_NONE,
+                },
+                effects,
+            );
+        }
+    }
+
+    fn process_team_arena_for_slot(&mut self, slot: usize, effects: &mut NativeGameSideEffects) {
+        let Some((in_world, team, health, pm_type, origin, base_max)) =
+            self.slots.get(slot).and_then(Option::as_ref).map(|c| {
+                (
+                    c.in_world,
+                    c.team,
+                    c.ps.stats[STAT_HEALTH],
+                    c.ps.pm_type,
+                    c.ps.origin,
+                    c.userinfo.handicap.clamp(1, DEFAULT_HANDICAP),
+                )
+            })
+        else {
+            return;
+        };
+        if !in_world || team == Team::Spectator || health <= 0 || pm_type != PM_NORMAL {
+            return;
+        }
+
+        if let Some(Some(client)) = self.slots.get_mut(slot) {
+            let picked = self.team_arena.touch_world_pickups(
+                slot,
+                &mut client.ps,
+                origin,
+                base_max,
+                self.level_time_ms,
+            );
+            for classname in picked {
+                self.total_pickups = self.total_pickups.saturating_add(1);
+                self.events.push(NativeGameEvent::ItemPickup {
+                    client_num: slot,
+                    classname,
+                });
+            }
+        }
+
+        if !self.team_arena.is_active_mode() {
+            return;
+        }
+
+        let objective_events = self.team_arena.check_player_objectives(slot, team, origin);
+        for ev in objective_events {
+            self.apply_team_arena_objective_event(slot, ev, effects);
+        }
+        self.sync_team_arena_scores();
+    }
+
+    fn apply_team_arena_objective_event(
+        &mut self,
+        slot: usize,
+        event: TeamArenaObjectiveEvent,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        match event {
+            TeamArenaObjectiveEvent::OneFlag(OneFlagEvent::PickedUp { team, .. }) => {
+                if let Some(Some(client)) = self.slots.get_mut(slot) {
+                    client.ps.powerups[PW_NEUTRALFLAG] = i32::MAX;
+                }
+                if let Some(cs) = self.team_arena.flag_status_configstring() {
+                    effects.set_cs(CS_FLAGSTATUS, cs);
+                }
+                self.events.push(NativeGameEvent::FlagEvent {
+                    client_num: slot,
+                    team,
+                    action: NativeFlagAction::PickedUp,
+                });
+            }
+            TeamArenaObjectiveEvent::OneFlag(OneFlagEvent::Captured {
+                scoring_team,
+                player_bonus,
+                ..
+            }) => {
+                if let Some(Some(client)) = self.slots.get_mut(slot) {
+                    client.ps.powerups[PW_NEUTRALFLAG] = 0;
+                    client.frags = client.frags.saturating_add(player_bonus);
+                    client.ps.persistant[PERS_SCORE] = client.frags;
+                    client.ps.persistant[PERS_CAPTURES] =
+                        client.ps.persistant[PERS_CAPTURES].saturating_add(1);
+                }
+                if let Some(cs) = self.team_arena.flag_status_configstring() {
+                    effects.set_cs(CS_FLAGSTATUS, cs);
+                }
+                self.events.push(NativeGameEvent::FlagEvent {
+                    client_num: slot,
+                    team: scoring_team,
+                    action: NativeFlagAction::Captured,
+                });
+            }
+            TeamArenaObjectiveEvent::Harvester(HarvesterEvent::SkullCollected {
+                carried_total,
+                ..
+            }) => {
+                if let Some(Some(client)) = self.slots.get_mut(slot) {
+                    client.ps.generic1 = i32::try_from(carried_total).unwrap_or(0);
+                }
+            }
+            TeamArenaObjectiveEvent::Harvester(HarvesterEvent::SkullsCaptured {
+                skulls_scored,
+                player_bonus,
+                ..
+            }) => {
+                let scored_i32 = i32::try_from(skulls_scored).unwrap_or(0);
+                if let Some(Some(client)) = self.slots.get_mut(slot) {
+                    client.ps.generic1 = 0;
+                    client.frags = client.frags.saturating_add(player_bonus);
+                    client.ps.persistant[PERS_SCORE] = client.frags;
+                    client.ps.persistant[PERS_CAPTURES] =
+                        client.ps.persistant[PERS_CAPTURES].saturating_add(scored_i32);
+                }
+            }
+            TeamArenaObjectiveEvent::OneFlag(_) | TeamArenaObjectiveEvent::Harvester(_) => {}
+        }
+    }
+
+    fn handle_team_arena_player_killed(
+        &mut self,
+        victim_slot: usize,
+        victim_team: Team,
+        origin: [f32; 3],
+        effects: &mut NativeGameSideEffects,
+    ) {
+        let death =
+            self.team_arena
+                .on_player_killed(victim_slot, victim_team, origin, self.level_time_ms);
+        if let Some(Some(victim)) = self.slots.get_mut(victim_slot) {
+            victim.ps.powerups[PW_NEUTRALFLAG] = 0;
+            victim.ps.powerups[PW_INVULNERABILITY] = 0;
+            victim.ps.generic1 = 0;
+        }
+        if let Some(OneFlagEvent::Dropped { team, .. }) = death.dropped_white_flag {
+            if let Some(cs) = self.team_arena.flag_status_configstring() {
+                effects.set_cs(CS_FLAGSTATUS, cs);
+            }
+            self.events.push(NativeGameEvent::FlagEvent {
+                client_num: victim_slot,
+                team,
+                action: NativeFlagAction::Dropped,
+            });
+        }
+    }
+
+    fn try_damage_overload_obelisk_ray(
+        &mut self,
+        attacker: usize,
+        start: [f32; 3],
+        end: [f32; 3],
+        damage: i32,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        let Some(attacker_team) = self
+            .slots
+            .get(attacker)
+            .and_then(Option::as_ref)
+            .map(|c| c.team)
+        else {
+            return;
+        };
+        if let Some(outcome) = self.team_arena.damage_obelisk_ray(
+            attacker,
+            attacker_team,
+            start,
+            end,
+            damage,
+            self.level_time_ms,
+        ) {
+            self.apply_overload_damage_outcome(attacker, outcome, effects);
+        }
+    }
+
+    fn try_damage_overload_obelisk_radius(
+        &mut self,
+        attacker: usize,
+        blast_origin: [f32; 3],
+        radius: f32,
+        max_damage: i32,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        let Some(attacker_team) = self
+            .slots
+            .get(attacker)
+            .and_then(Option::as_ref)
+            .map(|c| c.team)
+        else {
+            return;
+        };
+        if let Some(outcome) = self.team_arena.damage_obelisk_radius(
+            attacker,
+            attacker_team,
+            blast_origin,
+            radius,
+            max_damage,
+            self.level_time_ms,
+        ) {
+            self.apply_overload_damage_outcome(attacker, outcome, effects);
+        }
+    }
+
+    fn apply_overload_damage_outcome(
+        &mut self,
+        attacker: usize,
+        outcome: OverloadDamageOutcome,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        match outcome {
+            OverloadDamageOutcome::Damaged {
+                target_team,
+                attacker_score_bonus,
+                ..
+            } => {
+                if let Some(Some(att)) = self.slots.get_mut(attacker) {
+                    att.frags = att.frags.saturating_add(attacker_score_bonus);
+                    att.ps.persistant[PERS_SCORE] = att.frags;
+                }
+                let origin = match target_team {
+                    Team::Red => self.team_arena.red_base_origin(),
+                    _ => self.team_arena.blue_base_origin(),
+                };
+                self.emit_temp_event(origin, EV_OBELISKPAIN, |_| {});
+            }
+            OverloadDamageOutcome::Destroyed {
+                capture_bonus,
+                shockwave,
+                ..
+            } => {
+                if let Some(Some(att)) = self.slots.get_mut(attacker) {
+                    att.frags = att.frags.saturating_add(capture_bonus);
+                    att.ps.persistant[PERS_SCORE] = att.frags;
+                    att.ps.persistant[PERS_CAPTURES] =
+                        att.ps.persistant[PERS_CAPTURES].saturating_add(1);
+                }
+                self.sync_team_arena_scores();
+                self.emit_temp_event_with_flags(
+                    shockwave.origin,
+                    EV_OBELISKEXPLODE,
+                    SVF_BROADCAST,
+                    |_| {},
+                );
+                let shock_spec = MissileSpec {
+                    classname: "obelisk_shockwave",
+                    weapon: 0,
+                    tr_type: TR_STATIONARY,
+                    e_flags: 0,
+                    speed: 0.0,
+                    lifetime_ms: 0,
+                    damage: 0,
+                    splash_damage: shockwave.damage,
+                    splash_radius: f64_to_i32_trunc(f64::from(shockwave.radius)),
+                    method_of_death: 0,
+                    splash_method_of_death: 0,
+                    clipmask: MASK_SHOT,
+                };
+                self.apply_splash_damage(shockwave.origin, attacker, shock_spec, 1, None, effects);
+            }
+            OverloadDamageOutcome::Ignored | OverloadDamageOutcome::AlreadyDestroyed => {}
+        }
+    }
+
+    fn build_combatant_snapshots(&self) -> Vec<CombatantSnapshot> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|c| c.in_world && c.team != Team::Spectator)
+            .map(|c| CombatantSnapshot {
+                id: i32::try_from(c.slot).unwrap_or(0),
+                team: c.team,
+                origin: c.ps.origin,
+                life: if c.ps.stats[STAT_HEALTH] > 0 && c.ps.pm_type == PM_NORMAL {
+                    CombatantLife::Alive
+                } else {
+                    CombatantLife::Dead
+                },
+            })
+            .collect()
+    }
+
+    fn step_team_arena_frame(&mut self, effects: &mut NativeGameSideEffects) {
+        if !self.team_arena.prox_mines().is_empty() {
+            let mine_owners: Vec<(u64, i32)> = self
+                .team_arena
+                .prox_mines()
+                .iter()
+                .map(|m| (m.id, m.owner_id))
+                .collect();
+            let combatants = self.build_combatant_snapshots();
+            let mine_events = self
+                .team_arena
+                .step_prox_mines(&combatants, self.level_time_ms);
+            for ev in mine_events {
+                match ev {
+                    ProxMineEvent::Triggered { .. } => {
+                        self.emit_temp_event([0.0; 3], EV_PROXIMITY_MINE_TRIGGER, |_| {});
+                    }
+                    ProxMineEvent::Detonated {
+                        mine_id,
+                        origin,
+                        hits,
+                        ..
+                    } => {
+                        let owner = mine_owners
+                            .iter()
+                            .find_map(|&(id, oid)| (id == mine_id).then_some(oid))
+                            .and_then(|oid| usize::try_from(oid).ok());
+                        self.emit_temp_event(origin, EV_MISSILE_MISS, |state| {
+                            state.weapon = i32::try_from(WP_PROX_LAUNCHER).unwrap_or(12);
+                        });
+                        for hit in hits {
+                            let Ok(victim) = usize::try_from(hit.target_id) else {
+                                continue;
+                            };
+                            self.apply_damage(
+                                DamageRequest {
+                                    attacker: owner,
+                                    victim,
+                                    damage: hit.damage,
+                                    knockback: hit.damage,
+                                    dir: [0.0, 0.0, 1.0],
+                                    dflags: DAMAGE_RADIUS,
+                                    weapon: WP_PROX_LAUNCHER,
+                                },
+                                effects,
+                            );
+                        }
+                    }
+                    ProxMineEvent::Armed { .. } => {}
+                }
+            }
+        }
+
+        let tick = self.team_arena.tick_objectives(self.level_time_ms);
+        if tick.one_flag_returned.is_some()
+            && let Some(cs) = self.team_arena.flag_status_configstring()
+        {
+            effects.set_cs(CS_FLAGSTATUS, cs);
+        }
+        for expired_slot in tick.expired_invuln_slots {
+            if let Some(Some(client)) = self.slots.get_mut(expired_slot) {
+                client.ps.powerups[PW_INVULNERABILITY] = 0;
+            }
+        }
+        self.sync_team_arena_scores();
+    }
+
+    fn sync_team_arena_scores(&mut self) {
+        if self.team_arena.is_active_mode() {
+            let (red, blue) = self.team_arena.team_scores();
+            self.team_game.red_score = red;
+            self.team_game.blue_score = blue;
+        }
+    }
+
+    fn append_team_arena_snapshot_entities(
+        &self,
+        out: &mut Vec<NativeWorldEntity>,
+        max_ents: usize,
+        next_ent_num: &mut usize,
+    ) {
+        let prox_weapon = i32::try_from(WP_PROX_LAUNCHER).unwrap_or(12);
+        for mine in self.team_arena.prox_mines() {
+            if *next_ent_num >= max_ents {
+                break;
+            }
+            let ent_num = *next_ent_num;
+            *next_ent_num += 1;
+            let mut state = EntityState {
+                number: i32::try_from(ent_num).unwrap_or(0),
+                e_type: ET_MISSILE,
+                weapon: prox_weapon,
+                origin: mine.origin,
+                ..EntityState::default()
+            };
+            state.pos.tr_type = TR_STATIONARY;
+            state.pos.tr_base = mine.origin;
+            out.push(NativeWorldEntity {
+                number: ent_num,
+                state,
+                mins: [-4.0; 3],
+                maxs: [4.0; 3],
+                contents: 0,
+                sv_flags: 0,
+            });
+        }
+
+        self.append_team_arena_mode_entities(out, max_ents, next_ent_num);
+    }
+
+    fn append_team_arena_mode_entities(
+        &self,
+        out: &mut Vec<NativeWorldEntity>,
+        max_ents: usize,
+        next_ent_num: &mut usize,
+    ) {
+        match self.team_arena.mode() {
+            TeamArenaModeState::Overload(overload) => {
+                for obelisk in [&overload.red_obelisk, &overload.blue_obelisk] {
+                    if *next_ent_num >= max_ents {
+                        break;
+                    }
+                    let ent_num = *next_ent_num;
+                    *next_ent_num += 1;
+                    let state = EntityState {
+                        number: i32::try_from(ent_num).unwrap_or(0),
+                        e_type: ET_TEAM,
+                        origin: obelisk.origin,
+                        modelindex: obelisk.team.to_i32(),
+                        modelindex2: i32::from(obelisk.health_byte()),
+                        frame: if obelisk.destroyed { 2 } else { 0 },
+                        ..EntityState::default()
+                    };
+                    out.push(NativeWorldEntity {
+                        number: ent_num,
+                        state,
+                        mins: OBELISK_MINS,
+                        maxs: OBELISK_MAXS,
+                        contents: if obelisk.destroyed { 0 } else { CONTENTS_SOLID },
+                        sv_flags: 0,
+                    });
+                }
+            }
+            TeamArenaModeState::OneFlag(one_flag) => {
+                let flag_origin = match one_flag.state {
+                    OneFlagState::AtCenter => Some(one_flag.center_origin),
+                    OneFlagState::Dropped { origin, .. } => Some(origin),
+                    OneFlagState::Carried { .. } => None,
+                };
+                if let Some(origin) = flag_origin
+                    && *next_ent_num < max_ents
+                {
+                    let ent_num = *next_ent_num;
+                    *next_ent_num += 1;
+                    let state = EntityState {
+                        number: i32::try_from(ent_num).unwrap_or(0),
+                        e_type: ET_ITEM,
+                        origin,
+                        ..EntityState::default()
+                    };
+                    out.push(NativeWorldEntity {
+                        number: ent_num,
+                        state,
+                        mins: [-15.0, -15.0, -15.0],
+                        maxs: [15.0, 15.0, 15.0],
+                        contents: 0,
+                        sv_flags: 0,
+                    });
+                }
+            }
+            TeamArenaModeState::Harvester(harvester) => {
+                for skull in harvester.active_skulls() {
+                    if *next_ent_num >= max_ents {
+                        break;
+                    }
+                    let ent_num = *next_ent_num;
+                    *next_ent_num += 1;
+                    let state = EntityState {
+                        number: i32::try_from(ent_num).unwrap_or(0),
+                        e_type: ET_ITEM,
+                        origin: skull.origin,
+                        modelindex: skull.team.to_i32(),
+                        ..EntityState::default()
+                    };
+                    out.push(NativeWorldEntity {
+                        number: ent_num,
+                        state,
+                        mins: [-15.0, -15.0, -15.0],
+                        maxs: [15.0, 15.0, 15.0],
+                        contents: 0,
+                        sv_flags: 0,
+                    });
+                }
+            }
+            TeamArenaModeState::Inactive => {}
+        }
+    }
 }
 
 impl ServerGameBackend for NativeGameBackend {
@@ -4210,7 +5203,7 @@ impl ServerGameBackend for NativeGameBackend {
             return Err("Server is full.".to_owned());
         }
 
-        let mut parsed = parse_client_userinfo(userinfo, self.gametype.as_i32());
+        let mut parsed = parse_client_userinfo(userinfo, self.config.gametype);
         if client_type == ClientType::Bot {
             parsed.is_bot = true;
         }
@@ -4318,7 +5311,7 @@ impl ServerGameBackend for NativeGameBackend {
         userinfo: &str,
     ) -> NativeGameSideEffects {
         let mut effects = NativeGameSideEffects::default();
-        let mut parsed = parse_client_userinfo(userinfo, self.gametype.as_i32());
+        let mut parsed = parse_client_userinfo(userinfo, self.config.gametype);
         if let Some(Some(client)) = self.slots.get_mut(client_num) {
             if client.client_type == ClientType::Bot {
                 parsed.is_bot = true;
@@ -4464,6 +5457,17 @@ impl ServerGameBackend for NativeGameBackend {
             });
         }
 
+        let leave = self.team_arena.on_player_leave_or_switch(
+            client_num,
+            client.ps.origin,
+            self.level_time_ms,
+        );
+        if leave.dropped_white_flag.is_some()
+            && let Some(cs) = self.team_arena.flag_status_configstring()
+        {
+            effects.set_cs(CS_FLAGSTATUS, cs);
+        }
+
         effects.set_cs(CS_PLAYERS + client_num, String::new());
         effects.broadcast_cmd(format!(
             "print \"{}^7 disconnected\\n\"",
@@ -4489,6 +5493,7 @@ impl ServerGameBackend for NativeGameBackend {
         self.step_movers();
         self.step_ai_bots(&mut effects);
         self.step_missiles(&mut effects);
+        self.step_team_arena_frame(&mut effects);
         for client in self.slots.iter_mut().flatten() {
             if client.ps.external_event != 0 {
                 client.cached_event = client.ps.external_event;
@@ -4582,7 +5587,10 @@ impl ServerGameBackend for NativeGameBackend {
             });
         }
 
-        // 5. Active transient event entities (`G_TempEntity` / `ET_EVENTS + event`).
+        // 5b. Active Team Arena entities (prox mines, obelisks, skulls, white flag).
+        self.append_team_arena_snapshot_entities(&mut out, max_ents, &mut next_ent_num);
+
+        // 6. Active transient event entities (`G_TempEntity` / `ET_EVENTS + event`).
         self.append_temp_event_snapshot_entities(max_ents, &mut out);
         out
     }
@@ -4596,8 +5604,10 @@ impl ServerGameBackend for NativeGameBackend {
             (CS_SCORES2, SCORE_NOT_PRESENT.to_string()),
             (CS_ITEMS, self.items_configstring.clone()),
         ];
-        if self.gametype.is_ctf() && self.ctf_flags == CtfFlagsPresence::Present {
+        if self.is_classic_ctf() && self.ctf_flags == CtfFlagsPresence::Present {
             entries.push((CS_FLAGSTATUS, self.team_game.flag_status_configstring()));
+        } else if let Some(cs) = self.team_arena.flag_status_configstring() {
+            entries.push((CS_FLAGSTATUS, cs));
         }
         for (slot, client) in self.slots.iter().enumerate() {
             if client.is_some()

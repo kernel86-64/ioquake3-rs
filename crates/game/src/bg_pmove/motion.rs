@@ -2,7 +2,7 @@ use super::{ENTITYNUM_NONE, Frame, PmoveHost, Vec3, clip_velocity};
 use crate::bg_public::{
     CONTENTS_BODY, CONTENTS_PLAYERCLIP, CONTENTS_SOLID, EV_JUMP, PM_DEAD, PM_NOCLIP, PM_NORMAL,
     PM_SPECTATOR, PMF_ALL_TIMES, PMF_BACKWARDS_JUMP, PMF_DUCKED, PMF_GRAPPLE_PULL, PMF_JUMP_HELD,
-    PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PMF_TIME_WATERJUMP, PW_FLIGHT,
+    PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PMF_TIME_WATERJUMP, PW_FLIGHT, PW_INVULNERABILITY,
 };
 use crate::bg_slidemove::Gravity;
 
@@ -176,7 +176,9 @@ impl<H: PmoveHost> Frame<'_, H> {
         if self.pm.ps.pm_type != PM_NORMAL && self.pm.ps.pm_type != PM_DEAD {
             return;
         }
-        if self.pm.ps.powerups[PW_FLIGHT] != 0 {
+        if self.pm.ps.powerups[PW_INVULNERABILITY] != 0 {
+            self.invulnerability_move();
+        } else if self.pm.ps.powerups[PW_FLIGHT] != 0 {
             self.fly_move();
         } else if self.pm.ps.pm_flags & PMF_GRAPPLE_PULL != 0 {
             self.grapple_move();
@@ -190,6 +192,12 @@ impl<H: PmoveHost> Frame<'_, H> {
         } else {
             self.air_move();
         }
+    }
+    fn invulnerability_move(&mut self) {
+        self.pm.cmd.forward_move = 0;
+        self.pm.cmd.right_move = 0;
+        self.pm.cmd.up_move = 0;
+        self.pm.ps.velocity = [0.0; 3];
     }
     fn fly_move(&mut self) {
         self.friction();
