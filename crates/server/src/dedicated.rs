@@ -11,10 +11,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::path::PathBuf;
 
+use ioq3_qcommon::msg::UserCmd;
 use ioq3_qcommon::net::{MAX_MSGLEN, NetAdr, NetAdrType};
 use ioq3_qcommon::pak::PakSet;
+use ioq3_qcommon::player_state::PlayerState;
 
 use crate::sv_ccmds::{GT_FFA, MAX_CLIENTS, MapCommandMode, parse_map_command};
+use crate::sv_game::{ClientType, ConnectTiming, RestartMode};
 use crate::sv_init::ServerLifecycleState;
 use crate::sv_loopback::{
     CheatPolicy, DEFAULT_HOSTNAME, LocalServer, LocalServerConfig, LocalServerError,
@@ -26,6 +29,11 @@ use crate::sv_main::{
     OOB_ADDR_RATE_PERIOD_MS, OobRequest, RateBucket, RateDecision, format_heartbeat_packet,
     format_oob_packet, is_oob_packet, parse_oob_packet,
 };
+use crate::sv_native_game::{
+    NativeGameBackend, NativeGameConfig, NativeGameSideEffects, NativeWorldEntity,
+    ServerGameBackend,
+};
+use crate::sv_qvm_game::{QvmGameConfig, QvmGameServer, pak_set_has_qagame_qvm};
 
 /// Default Quake III dedicated server UDP port (`PORT_SERVER` in `qcommon.h`).
 pub const DEFAULT_SERVER_PORT: u16 = 27960;
@@ -172,6 +180,42 @@ impl From<LocalServerError> for DedicatedError {
 // CLI Startup Argument Parsing (`DedicatedLaunchArgs`)
 // ============================================================================
 
+/// Server game backend selection controlled by `--vm-game` / `sv_vm_game`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum VmGameMode {
+    /// Default native 100%-Rust server game backend (`sv_vm_game 0`).
+    #[default]
+    Native,
+    /// Load and run `vm/qagame.qvm` from the active [`PakSet`] (`--vm-game` / `sv_vm_game 1`).
+    Qvm,
+}
+
+impl VmGameMode {
+    /// Integer representation (`0` for native, `1` for QVM) for `sv_vm_game`.
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Native => 0,
+            Self::Qvm => 1,
+        }
+    }
+
+    /// String representation (`"0"` or `"1"`) for the `sv_vm_game` cvar.
+    #[must_use]
+    pub const fn as_cvar_str(self) -> &'static str {
+        match self {
+            Self::Native => "0",
+            Self::Qvm => "1",
+        }
+    }
+
+    /// Whether the QVM game backend is selected.
+    #[must_use]
+    pub const fn is_qvm(self) -> bool {
+        matches!(self, Self::Qvm)
+    }
+}
+
 /// Parsed Quake III dedicated server startup arguments combining classic
 /// `+set` / `+map` / `+exec` console prefixes with modern `--flag` options.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -200,6 +244,10 @@ pub struct DedicatedLaunchArgs {
     pub cheats: CheatPolicy,
     /// Whether `sv_pure` is enabled (`+set sv_pure`).
     pub pure_mode: PureMode,
+    /// Game backend selection (`--vm-game` / `+set sv_vm_game`, defaults to [`VmGameMode::Native`]).
+    pub vm_game: VmGameMode,
+    /// Optional active mod directory (`+set fs_game <mod>`; `None` for vanilla `baseq3`).
+    pub fs_game: Option<String>,
     /// Config scripts requested via `+exec <cfg>` in CLI order.
     pub exec_configs: Vec<String>,
     /// All `+set` / `+seta` / `+sets` / `+setu` key/value pairs in CLI order.
@@ -225,6 +273,8 @@ impl Default for DedicatedLaunchArgs {
             gametype: GT_FFA,
             cheats: CheatPolicy::Disabled,
             pure_mode: PureMode::Disabled,
+            vm_game: VmGameMode::Native,
+            fs_game: None,
             exec_configs: Vec::new(),
             cvars: Vec::new(),
             startup_commands: Vec::new(),
@@ -324,12 +374,61 @@ impl DedicatedLaunchArgs {
         }
     }
 
+    /// Build a [`NativeGameConfig`] reflecting the parsed CLI arguments.
+    #[must_use]
+    pub fn to_native_game_config(&self) -> NativeGameConfig {
+        NativeGameConfig {
+            map_name: self.map.clone().unwrap_or_default(),
+            gametype: self.gametype,
+            max_clients: self.max_clients,
+            ..NativeGameConfig::default()
+        }
+    }
+
+    /// Build a [`QvmGameConfig`] reflecting the parsed CLI arguments.
+    #[must_use]
+    pub fn to_qvm_game_config(&self) -> QvmGameConfig {
+        QvmGameConfig {
+            map_name: self.map.clone().unwrap_or_default(),
+            gametype: self.gametype,
+            max_clients: self.max_clients,
+            sv_fps: self.sv_fps,
+            hostname: self.hostname.clone(),
+            allow_cheats: self.cheats,
+            password: self.password.clone(),
+            fs_game: self.fs_game.clone().unwrap_or_default(),
+            ..QvmGameConfig::default()
+        }
+    }
+
+    /// Return whether these launch arguments should run the `vm/qagame.qvm`
+    /// backend against `paks`.
+    ///
+    /// Returns `true` when `--vm-game` / `+set sv_vm_game 1` is active, or
+    /// when a custom `fs_game` mod is configured and `paks` provides
+    /// `vm/qagame.qvm` (unless `sv_vm_game 0` was explicitly set). Defaults to
+    /// `false` so standard launches use the native Rust backend.
+    #[must_use]
+    pub fn should_use_qvm_game(&self, paks: &PakSet) -> bool {
+        if self.vm_game.is_qvm() {
+            return true;
+        }
+        if self.cvar("sv_vm_game").is_some() {
+            return false;
+        }
+        self.fs_game.is_some() && pak_set_has_qagame_qvm(paks)
+    }
+
     fn parse_long_flag(&mut self, tokens: &[String], idx: usize) -> Result<usize, DedicatedError> {
         let token = &tokens[idx];
         let (flag, inline_val) = match token.split_once('=') {
             Some((name, val)) => (name, Some(val)),
             None => (token.as_str(), None),
         };
+
+        if flag == "--vm-game" {
+            return self.parse_vm_game_flag(tokens, idx, inline_val);
+        }
 
         let (value, next_idx) = if let Some(val) = inline_val {
             (val.to_owned(), idx + 1)
@@ -390,6 +489,27 @@ impl DedicatedLaunchArgs {
         }
 
         Ok(next_idx)
+    }
+
+    fn parse_vm_game_flag(
+        &mut self,
+        tokens: &[String],
+        idx: usize,
+        inline_val: Option<&str>,
+    ) -> Result<usize, DedicatedError> {
+        if let Some(val) = inline_val {
+            self.vm_game = parse_vm_game_mode(val, "--vm-game")?;
+            return Ok(idx + 1);
+        }
+        if let Some(next) = tokens.get(idx + 1)
+            && !is_directive_token(next)
+            && let Ok(mode) = parse_vm_game_mode(next, "--vm-game")
+        {
+            self.vm_game = mode;
+            return Ok(idx + 2);
+        }
+        self.vm_game = VmGameMode::Qvm;
+        Ok(idx + 1)
     }
 
     fn parse_plus_command(
@@ -576,6 +696,13 @@ impl DedicatedLaunchArgs {
                     CheatPolicy::Enabled
                 };
             }
+            "sv_vm_game" => {
+                self.vm_game = parse_vm_game_mode(value, "sv_vm_game")?;
+            }
+            "fs_game" => {
+                let is_mod = !value.is_empty() && !value.eq_ignore_ascii_case("baseq3");
+                self.fs_game = is_mod.then(|| value.to_owned());
+            }
             "sv_master1" | "sv_master2" | "sv_master3" | "sv_master4" | "sv_master5"
                 if !value.is_empty() =>
             {
@@ -595,6 +722,23 @@ fn parse_port(value: &str, label: &str) -> Result<u16, DedicatedError> {
     value
         .parse::<u16>()
         .map_err(|err| DedicatedError::InvalidArgs(format!("invalid {label} {value:?}: {err}")))
+}
+
+fn parse_vm_game_mode(value: &str, label: &str) -> Result<VmGameMode, DedicatedError> {
+    if value.eq_ignore_ascii_case("true") {
+        return Ok(VmGameMode::Qvm);
+    }
+    if value.eq_ignore_ascii_case("false") {
+        return Ok(VmGameMode::Native);
+    }
+    let raw = value
+        .parse::<i32>()
+        .map_err(|err| DedicatedError::InvalidArgs(format!("invalid {label} {value:?}: {err}")))?;
+    Ok(if raw == 0 {
+        VmGameMode::Native
+    } else {
+        VmGameMode::Qvm
+    })
 }
 
 fn parse_ip_addr(value: &str, label: &str) -> Result<IpAddr, DedicatedError> {
@@ -1313,4 +1457,191 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+// ============================================================================
+// Server Game Backend Selector (`sv_vm_game` 0 = Native, 1 = QVM)
+// ============================================================================
+
+/// Selected [`ServerGameBackend`] resolved from [`DedicatedLaunchArgs`] and a
+/// [`PakSet`]: defaults to [`NativeGameBackend`] when `sv_vm_game 0` and loads
+/// [`QvmGameServer`] (`vm/qagame.qvm`) when `--vm-game` / `sv_vm_game 1` (or a
+/// custom `fs_game` mod providing `vm/qagame.qvm`) is active.
+#[derive(Debug)]
+pub enum DedicatedGameBackend {
+    /// 100%-Rust native Quake III Arena game backend (`sv_vm_game 0`).
+    Native(Box<NativeGameBackend>),
+    /// Live `vm/qagame.qvm` game backend (`sv_vm_game 1` / `--vm-game`).
+    Qvm(Box<QvmGameServer>),
+}
+
+impl DedicatedGameBackend {
+    /// Spawn either [`NativeGameBackend`] or [`QvmGameServer`] from `paks`
+    /// according to `args.should_use_qvm_game(paks)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError::InvalidArgs`] if `args.map` is missing, or
+    /// [`DedicatedError::ServerError`] if BSP or `vm/qagame.qvm` loading fails.
+    pub fn spawn_from_args_with_paks(
+        args: &DedicatedLaunchArgs,
+        paks: &PakSet,
+    ) -> Result<Self, DedicatedError> {
+        let map_name = args.map.as_deref().ok_or_else(|| {
+            DedicatedError::InvalidArgs("missing +map <mapname> argument".to_owned())
+        })?;
+        if args.should_use_qvm_game(paks) {
+            let qvm = QvmGameServer::spawn_from_pak_set(map_name, paks, args.to_qvm_game_config())
+                .map_err(|err| DedicatedError::ServerError(err.into()))?;
+            return Ok(Self::Qvm(Box::new(qvm)));
+        }
+        let bsp_bytes = paks
+            .load_bsp(map_name)
+            .map_err(|err| DedicatedError::ServerError(err.into()))?;
+        let native = NativeGameBackend::from_bsp_bytes(&bsp_bytes, args.to_native_game_config())?;
+        Ok(Self::Native(Box::new(native)))
+    }
+
+    /// Return `true` if this backend is running `vm/qagame.qvm`.
+    #[must_use]
+    pub const fn is_qvm(&self) -> bool {
+        matches!(self, Self::Qvm(_))
+    }
+
+    /// Borrow the underlying [`NativeGameBackend`], if running natively.
+    #[must_use]
+    pub fn as_native(&self) -> Option<&NativeGameBackend> {
+        match self {
+            Self::Native(native) => Some(native),
+            Self::Qvm(_) => None,
+        }
+    }
+
+    /// Borrow the underlying [`QvmGameServer`], if running `vm/qagame.qvm`.
+    #[must_use]
+    pub fn as_qvm(&self) -> Option<&QvmGameServer> {
+        match self {
+            Self::Qvm(qvm) => Some(qvm),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Mutably borrow the underlying [`QvmGameServer`], if running `vm/qagame.qvm`.
+    #[must_use]
+    pub fn as_qvm_mut(&mut self) -> Option<&mut QvmGameServer> {
+        match self {
+            Self::Qvm(qvm) => Some(qvm),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Gracefully shut down the backend (invoking `GAME_SHUTDOWN` for QVM mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DedicatedError::ServerError`] if `GAME_SHUTDOWN` fails.
+    pub fn shutdown(&mut self) -> Result<NativeGameSideEffects, DedicatedError> {
+        match self {
+            Self::Native(_) => Ok(NativeGameSideEffects::default()),
+            Self::Qvm(qvm) => qvm
+                .shutdown(RestartMode::Full)
+                .map_err(|err| DedicatedError::ServerError(err.into())),
+        }
+    }
+}
+
+impl ServerGameBackend for DedicatedGameBackend {
+    fn client_connect(
+        &mut self,
+        client_num: usize,
+        userinfo: &str,
+        timing: ConnectTiming,
+        client_type: ClientType,
+    ) -> Result<NativeGameSideEffects, String> {
+        match self {
+            Self::Native(native) => {
+                native.client_connect(client_num, userinfo, timing, client_type)
+            }
+            Self::Qvm(qvm) => qvm.client_connect(client_num, userinfo, timing, client_type),
+        }
+    }
+
+    fn client_begin(&mut self, client_num: usize) -> NativeGameSideEffects {
+        match self {
+            Self::Native(native) => native.client_begin(client_num),
+            Self::Qvm(qvm) => qvm.client_begin(client_num),
+        }
+    }
+
+    fn client_userinfo_changed(
+        &mut self,
+        client_num: usize,
+        userinfo: &str,
+    ) -> NativeGameSideEffects {
+        match self {
+            Self::Native(native) => native.client_userinfo_changed(client_num, userinfo),
+            Self::Qvm(qvm) => qvm.client_userinfo_changed(client_num, userinfo),
+        }
+    }
+
+    fn client_think(&mut self, client_num: usize, cmd: UserCmd) -> NativeGameSideEffects {
+        match self {
+            Self::Native(native) => native.client_think(client_num, cmd),
+            Self::Qvm(qvm) => qvm.client_think(client_num, cmd),
+        }
+    }
+
+    fn client_command(
+        &mut self,
+        client_num: usize,
+        command_line: &str,
+        cheats: CheatPolicy,
+    ) -> NativeGameSideEffects {
+        match self {
+            Self::Native(native) => native.client_command(client_num, command_line, cheats),
+            Self::Qvm(qvm) => qvm.client_command(client_num, command_line, cheats),
+        }
+    }
+
+    fn client_disconnect(&mut self, client_num: usize) -> NativeGameSideEffects {
+        match self {
+            Self::Native(native) => native.client_disconnect(client_num),
+            Self::Qvm(qvm) => qvm.client_disconnect(client_num),
+        }
+    }
+
+    fn run_frame(&mut self, level_time_ms: i32) -> NativeGameSideEffects {
+        match self {
+            Self::Native(native) => native.run_frame(level_time_ms),
+            Self::Qvm(qvm) => qvm.run_frame(level_time_ms),
+        }
+    }
+
+    fn player_state(&self, client_num: usize) -> Option<&PlayerState> {
+        match self {
+            Self::Native(native) => native.player_state(client_num),
+            Self::Qvm(qvm) => qvm.player_state(client_num),
+        }
+    }
+
+    fn snapshot_entities(&self) -> Vec<NativeWorldEntity> {
+        match self {
+            Self::Native(native) => native.snapshot_entities(),
+            Self::Qvm(qvm) => qvm.snapshot_entities(),
+        }
+    }
+
+    fn initial_configstrings(&self) -> Vec<(usize, String)> {
+        match self {
+            Self::Native(native) => native.initial_configstrings(),
+            Self::Qvm(qvm) => qvm.initial_configstrings(),
+        }
+    }
+
+    fn client_score(&self, client_num: usize) -> i32 {
+        match self {
+            Self::Native(native) => native.client_score(client_num),
+            Self::Qvm(qvm) => qvm.client_score(client_num),
+        }
+    }
 }

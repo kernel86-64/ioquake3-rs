@@ -6,12 +6,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ioq3_qcommon::pak::{PakSet, discover_game_basedir};
-use ioq3_server::dedicated::{DedicatedLaunchArgs, DedicatedServerRunner, PORT_FALLBACK_ATTEMPTS};
+use ioq3_server::dedicated::{
+    DedicatedLaunchArgs, DedicatedServerRunner, PORT_FALLBACK_ATTEMPTS, VmGameMode,
+};
 use ioq3_server::sv_client::ProtocolCompat;
 use ioq3_server::sv_loopback::LocalServer;
 use ioq3_server::sv_native_game::{NativeDedicatedRunner, NativeGameConfig};
 
-const USAGE: &str = "usage: ioq3ded [+map NAME] [+set CVAR VAL] [--basedir DIR] [--bind IP] [--port PORT] [--maxclients N] [--hostname NAME] [--sv-fps N] [--rcon-password PASS] [--protocol 68|71] [--native-game] [--bots N] [--ticks N]";
+const USAGE: &str = "usage: ioq3ded [+map NAME] [+set CVAR VAL] [--basedir DIR] [--bind IP] [--port PORT] [--maxclients N] [--hostname NAME] [--sv-fps N] [--rcon-password PASS] [--protocol 68|71] [--native-game] [--vm-game] [--bots N] [--ticks N]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GameBackendMode {
@@ -86,6 +88,9 @@ fn parse_bin_args(raw_args: &[String]) -> Result<BinOptions, String> {
     }
 
     let mut launch = DedicatedLaunchArgs::parse_args(&forwarded).map_err(|e| e.to_string())?;
+    if launch.vm_game == VmGameMode::Qvm {
+        backend = GameBackendMode::Qvm;
+    }
     if launch.map.is_none() {
         launch.map = Some("q3dm1".to_owned());
     }
