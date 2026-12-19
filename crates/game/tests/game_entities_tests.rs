@@ -3,14 +3,16 @@
 use std::path::Path;
 
 use ioq3_game::bg_misc::{TR_LINEAR, TR_LINEAR_STOP, TR_SINE, TR_STATIONARY};
-use ioq3_game::bg_public::{ET_ITEM, ET_MOVER, ET_PUSH_TRIGGER};
+use ioq3_game::bg_public::{
+    ET_ITEM, ET_MOVER, ET_PUSH_TRIGGER, GT_CTF, GT_FFA, GT_SINGLE_PLAYER, GT_TEAM, GT_TOURNAMENT,
+};
 use ioq3_game::g_mover::{
     MoverState, init_func_bobbing, init_func_door, init_func_plat, init_func_rotating,
     run_mover_step, set_mover_state,
 };
 use ioq3_game::g_spawn::{
-    SpawnVars, parse_entity_lump, spawn_float, spawn_int, spawn_map_entities, spawn_string,
-    spawn_vector,
+    SpawnVars, parse_entity_lump, should_spawn_entity_for_gametype, spawn_float, spawn_int,
+    spawn_map_entities, spawn_map_entities_for_gametype, spawn_string, spawn_vector,
 };
 use ioq3_game::g_utils::{GEntity, find_by_targetname, pick_target, set_movedir, set_origin, vtos};
 use ioq3_qcommon::cm_load::ClipMap;
@@ -347,5 +349,217 @@ fn asset_bsp_entity_lumps_spawn_and_step_movers() {
         if map_name == "q3dm7" {
             assert!(mover_count > 0, "q3dm7 should have movers");
         }
+    }
+}
+
+#[test]
+fn gametype_spawn_filter_matches_q3a_g_spawn_rules() {
+    let make_vars = |pairs: &[(&str, &str)]| -> SpawnVars {
+        let mut vars = SpawnVars::new();
+        for &(k, v) in pairs {
+            vars.insert(k.to_owned(), v.to_owned());
+        }
+        vars
+    };
+
+    // worldspawn always spawns regardless of flags/gametype
+    let world = make_vars(&[("classname", "worldspawn"), ("notfree", "1")]);
+    for gt in [GT_FFA, GT_TOURNAMENT, GT_SINGLE_PLAYER, GT_TEAM, GT_CTF] {
+        assert!(should_spawn_entity_for_gametype(&world, gt));
+    }
+
+    // notfree: skipped in FFA, Tournament, Single Player; spawned in TDM and CTF
+    let notfree = make_vars(&[("classname", "ammo_bullets"), ("notfree", "1")]);
+    assert!(!should_spawn_entity_for_gametype(&notfree, GT_FFA));
+    assert!(!should_spawn_entity_for_gametype(&notfree, GT_TOURNAMENT));
+    assert!(!should_spawn_entity_for_gametype(
+        &notfree,
+        GT_SINGLE_PLAYER
+    ));
+    assert!(should_spawn_entity_for_gametype(&notfree, GT_TEAM));
+    assert!(should_spawn_entity_for_gametype(&notfree, GT_CTF));
+
+    // notteam: skipped in TDM and CTF; spawned in FFA, Tournament, Single Player
+    let notteam = make_vars(&[("classname", "holdable_teleporter"), ("notteam", "1")]);
+    assert!(should_spawn_entity_for_gametype(&notteam, GT_FFA));
+    assert!(should_spawn_entity_for_gametype(&notteam, GT_TOURNAMENT));
+    assert!(should_spawn_entity_for_gametype(&notteam, GT_SINGLE_PLAYER));
+    assert!(!should_spawn_entity_for_gametype(&notteam, GT_TEAM));
+    assert!(!should_spawn_entity_for_gametype(&notteam, GT_CTF));
+
+    // notsingle: skipped only in GT_SINGLE_PLAYER
+    let notsingle = make_vars(&[("classname", "item_flight"), ("notsingle", "1")]);
+    assert!(should_spawn_entity_for_gametype(&notsingle, GT_FFA));
+    assert!(should_spawn_entity_for_gametype(&notsingle, GT_TOURNAMENT));
+    assert!(!should_spawn_entity_for_gametype(
+        &notsingle,
+        GT_SINGLE_PLAYER
+    ));
+    assert!(should_spawn_entity_for_gametype(&notsingle, GT_TEAM));
+    assert!(should_spawn_entity_for_gametype(&notsingle, GT_CTF));
+
+    // notq3a: skipped in all base Q3A gametypes
+    let notq3a = make_vars(&[("classname", "item_health"), ("notq3a", "1")]);
+    for gt in [GT_FFA, GT_TOURNAMENT, GT_SINGLE_PLAYER, GT_TEAM, GT_CTF] {
+        assert!(!should_spawn_entity_for_gametype(&notq3a, gt));
+    }
+
+    // "gametype" allowlist (space-delimited Q3A `strstr` match)
+    let ffa_team = make_vars(&[("classname", "item_quad"), ("gametype", "ffa team")]);
+    assert!(should_spawn_entity_for_gametype(&ffa_team, GT_FFA));
+    assert!(!should_spawn_entity_for_gametype(&ffa_team, GT_TOURNAMENT));
+    assert!(!should_spawn_entity_for_gametype(
+        &ffa_team,
+        GT_SINGLE_PLAYER
+    ));
+    assert!(should_spawn_entity_for_gametype(&ffa_team, GT_TEAM));
+    assert!(!should_spawn_entity_for_gametype(&ffa_team, GT_CTF));
+
+    let tourney_single = make_vars(&[
+        ("classname", "item_armor_body"),
+        ("gametype", "tournament single"),
+    ]);
+    assert!(!should_spawn_entity_for_gametype(&tourney_single, GT_FFA));
+    assert!(should_spawn_entity_for_gametype(
+        &tourney_single,
+        GT_TOURNAMENT
+    ));
+    assert!(should_spawn_entity_for_gametype(
+        &tourney_single,
+        GT_SINGLE_PLAYER
+    ));
+    assert!(!should_spawn_entity_for_gametype(&tourney_single, GT_TEAM));
+    assert!(!should_spawn_entity_for_gametype(&tourney_single, GT_CTF));
+
+    let ctf_only = make_vars(&[("classname", "weapon_railgun"), ("gametype", "ctf")]);
+    assert!(!should_spawn_entity_for_gametype(&ctf_only, GT_FFA));
+    assert!(!should_spawn_entity_for_gametype(&ctf_only, GT_TEAM));
+    assert!(should_spawn_entity_for_gametype(&ctf_only, GT_CTF));
+
+    // Empty "gametype" key is ignored (entity still spawns).
+    let empty_gt = make_vars(&[("classname", "item_health"), ("gametype", "  ")]);
+    assert!(should_spawn_entity_for_gametype(&empty_gt, GT_FFA));
+    assert!(should_spawn_entity_for_gametype(&empty_gt, GT_TEAM));
+
+    // CTF flags only spawn in GT_CTF, never in FFA, Tournament, Single Player, or TDM.
+    for flag_class in ["team_CTF_redflag", "team_CTF_blueflag"] {
+        let flag = make_vars(&[("classname", flag_class)]);
+        assert!(!should_spawn_entity_for_gametype(&flag, GT_FFA));
+        assert!(!should_spawn_entity_for_gametype(&flag, GT_TOURNAMENT));
+        assert!(!should_spawn_entity_for_gametype(&flag, GT_SINGLE_PLAYER));
+        assert!(!should_spawn_entity_for_gametype(&flag, GT_TEAM));
+        assert!(should_spawn_entity_for_gametype(&flag, GT_CTF));
+    }
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn assert_no_overlapping_items(items: &[GEntity], label: &str) {
+    for (i, a) in items.iter().enumerate() {
+        for b in items.iter().skip(i + 1) {
+            let d = dist3(a.origin, b.origin);
+            assert!(
+                d > 8.0,
+                "{label}: overlapping items {} at {:?} and {} at {:?} (distance={d:.2})",
+                a.classname,
+                a.origin,
+                b.classname,
+                b.origin
+            );
+        }
+    }
+}
+
+fn has_item_near(items: &[GEntity], classname: &str, pos: [f32; 3]) -> bool {
+    items
+        .iter()
+        .any(|e| e.classname == classname && dist3(e.origin, pos) <= 8.0)
+}
+
+#[test]
+fn asset_q3dm6_gametype_item_filtering_and_zero_overlaps() {
+    let basedir = Path::new(DEFAULT_BASEDIR);
+    if !basedir.is_dir() {
+        return;
+    }
+    let Ok(paks) = PakSet::open(basedir) else {
+        return;
+    };
+    let Ok(bytes) = paks.load_bsp("q3dm6") else {
+        return;
+    };
+    let cm = ClipMap::load(&bytes).expect("parse maps/q3dm6.bsp");
+
+    let spawn_items = |gt: i32| -> Vec<GEntity> {
+        spawn_map_entities_for_gametype(&cm.entity_string, gt)
+            .into_iter()
+            .filter(|e| e.s.e_type == ET_ITEM)
+            .collect()
+    };
+    let ffa_items = spawn_items(GT_FFA);
+    let sp_items = spawn_items(GT_SINGLE_PLAYER);
+    let tdm_items = spawn_items(GT_TEAM);
+
+    // Each overlapping q3dm6 coordinate pair: (ffa_class, tdm_class, origin).
+    let exclusive_pairs = [
+        (
+            "holdable_teleporter",
+            "ammo_bullets",
+            [-1600.0, -192.0, 529.0],
+        ),
+        ("item_health_large", "item_health", [-192.0, -576.0, 272.0]),
+        (
+            "item_armor_combat",
+            "item_armor_body",
+            [256.0, -1344.0, 208.0],
+        ),
+        ("item_health_mega", "ammo_rockets", [-1216.0, 64.0, 529.0]),
+    ];
+
+    for (ffa_cls, tdm_cls, pos) in exclusive_pairs {
+        assert!(
+            has_item_near(&ffa_items, ffa_cls, pos),
+            "q3dm6 FFA must spawn {ffa_cls} at {pos:?}"
+        );
+        assert!(
+            !has_item_near(&ffa_items, tdm_cls, pos),
+            "q3dm6 FFA must NOT spawn notfree {tdm_cls} at {pos:?}"
+        );
+        assert!(
+            has_item_near(&tdm_items, tdm_cls, pos),
+            "q3dm6 TDM must spawn notfree {tdm_cls} at {pos:?}"
+        );
+        assert!(
+            !has_item_near(&tdm_items, ffa_cls, pos),
+            "q3dm6 TDM must NOT spawn notteam {ffa_cls} at {pos:?}"
+        );
+    }
+
+    assert_no_overlapping_items(&ffa_items, "q3dm6 FFA");
+    assert_no_overlapping_items(&sp_items, "q3dm6 Single Player");
+    assert_no_overlapping_items(&tdm_items, "q3dm6 TDM");
+    assert_eq!(
+        ffa_items.len(),
+        sp_items.len(),
+        "q3dm6 has no notsingle keys so FFA and Single Player spawn the exact same item set"
+    );
+
+    // Verify CTF flags on real `maps/q3ctf1.bsp` only spawn in GT_CTF.
+    if let Ok(ctf_bytes) = paks.load_bsp("q3ctf1") {
+        let ctf_cm = ClipMap::load(&ctf_bytes).expect("parse maps/q3ctf1.bsp");
+        let count_flags = |gt: i32| -> usize {
+            spawn_map_entities_for_gametype(&ctf_cm.entity_string, gt)
+                .into_iter()
+                .filter(|e| e.classname == "team_CTF_redflag" || e.classname == "team_CTF_blueflag")
+                .count()
+        };
+        assert_eq!(count_flags(GT_FFA), 0, "q3ctf1 FFA must spawn 0 CTF flags");
+        assert_eq!(count_flags(GT_TEAM), 0, "q3ctf1 TDM must spawn 0 CTF flags");
+        assert_eq!(count_flags(GT_CTF), 2, "q3ctf1 CTF must spawn both flags");
     }
 }

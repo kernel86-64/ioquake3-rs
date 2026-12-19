@@ -1,12 +1,28 @@
 //! Entity lump parser and spawner ported from `code/game/g_spawn.c`.
 
 use crate::bg_misc::bg_itemlist;
-use crate::bg_public::{ET_ITEM, ET_PUSH_TRIGGER, IT_POWERUP};
+use crate::bg_public::{
+    ET_ITEM, ET_PUSH_TRIGGER, GT_CTF, GT_FFA, GT_MAX_GAME_TYPE, GT_SINGLE_PLAYER, GT_TEAM,
+    IT_POWERUP,
+};
 use crate::g_mover::{init_func_bobbing, init_func_door, init_func_plat, init_func_rotating};
 use crate::g_utils::{GEntity, set_origin};
 
 const FL_NO_BOTS: i32 = 0x0000_2000;
 const FL_NO_HUMANS: i32 = 0x0000_4000;
+
+/// Authentic Quake III Arena gametype names indexed by `GT_*`
+/// (`gametypeNames[]` in `G_SpawnGEntityFromSpawnVars`, `code/game/g_spawn.c`).
+const GAMETYPE_NAMES: [&str; 8] = [
+    "ffa",
+    "tournament",
+    "single",
+    "team",
+    "ctf",
+    "oneflag",
+    "obelisk",
+    "harvester",
+];
 
 /// Key-value map of spawn variables for a single map entity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -325,16 +341,91 @@ fn call_spawn(ent: &mut GEntity, vars: &SpawnVars) -> bool {
     }
 }
 
-/// Parses `entity_string` and spawns all recognized entities (`worldspawn`,
-/// `info_player_*`, `trigger_push`, `target_position`, `misc_teleporter_dest`,
-/// `func_plat`, `func_door`, `func_bobbing`, `func_rotating`, and
-/// `bg_misc::bg_itemlist()` items).
+/// Returns `true` if the entity described by `vars` should spawn in `gametype`,
+/// matching `G_SpawnGEntityFromSpawnVars` (`code/game/g_spawn.c`) and CTF flag
+/// item filtering (`team_CTF_redflag` / `team_CTF_blueflag` only in `GT_CTF`).
+///
+/// Filtering rules:
+/// 1. `worldspawn` always spawns (`SP_worldspawn` runs before `G_SpawnGEntityFromSpawnVars`).
+/// 2. CTF flag items (`team_CTF_redflag`, `team_CTF_blueflag`, `team_CTF_neutralflag`)
+///    only spawn in `GT_CTF` (`gametype == 4`), not in FFA, tournament, single-player, or TDM.
+/// 3. In `GT_SINGLE_PLAYER`, skip if `"notsingle"` is non-zero.
+/// 4. In team gametypes (`gametype >= GT_TEAM`), skip if `"notteam"` is non-zero;
+///    otherwise (`GT_FFA`, `GT_TOURNAMENT`, `GT_SINGLE_PLAYER`), skip if `"notfree"` is non-zero.
+/// 5. In base Q3A, skip if `"notq3a"` is non-zero.
+/// 6. If `"gametype"` is present and non-empty and `gametype` is in `GT_FFA..GT_MAX_GAME_TYPE`,
+///    skip unless the current gametype name appears as a substring (`strstr(value, gametypeName)`).
 #[must_use]
-pub fn spawn_map_entities(entity_string: &str) -> Vec<GEntity> {
+pub fn should_spawn_entity_for_gametype(vars: &SpawnVars, gametype: i32) -> bool {
+    if let Some(classname) = vars.get("classname") {
+        if classname.eq_ignore_ascii_case("worldspawn") {
+            return true;
+        }
+        if (classname.eq_ignore_ascii_case("team_CTF_redflag")
+            || classname.eq_ignore_ascii_case("team_CTF_blueflag")
+            || classname.eq_ignore_ascii_case("team_CTF_neutralflag"))
+            && gametype != GT_CTF
+        {
+            return false;
+        }
+    }
+
+    // check for "notsingle" flag
+    if gametype == GT_SINGLE_PLAYER {
+        let (not_single, _) = spawn_int(vars, "notsingle", "0");
+        if not_single != 0 {
+            return false;
+        }
+    }
+
+    // check for "notteam" / "notfree" flag
+    if gametype >= GT_TEAM {
+        let (not_team, _) = spawn_int(vars, "notteam", "0");
+        if not_team != 0 {
+            return false;
+        }
+    } else {
+        let (not_free, _) = spawn_int(vars, "notfree", "0");
+        if not_free != 0 {
+            return false;
+        }
+    }
+
+    // base Q3A (non-missionpack): check for "notq3a" flag
+    let (not_q3a, _) = spawn_int(vars, "notq3a", "0");
+    if not_q3a != 0 {
+        return false;
+    }
+
+    // check for explicit "gametype" allowlist (space-delimited list; Q3A uses `strstr`)
+    if let Some(value) = vars.get("gametype") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty()
+            && (GT_FFA..GT_MAX_GAME_TYPE).contains(&gametype)
+            && let Ok(idx) = usize::try_from(gametype)
+            && let Some(&gametype_name) = GAMETYPE_NAMES.get(idx)
+            && !trimmed.to_ascii_lowercase().contains(gametype_name)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Parses `entity_string` and spawns all recognized entities allowed for `gametype`
+/// (`worldspawn`, `info_player_*`, `trigger_push`, `target_position`,
+/// `misc_teleporter_dest`, `func_plat`, `func_door`, `func_bobbing`,
+/// `func_rotating`, and `bg_misc::bg_itemlist()` items).
+#[must_use]
+pub fn spawn_map_entities_for_gametype(entity_string: &str, gametype: i32) -> Vec<GEntity> {
     let parsed = parse_entity_lump(entity_string);
     let mut entities = Vec::new();
 
     for vars in parsed {
+        if !should_spawn_entity_for_gametype(&vars, gametype) {
+            continue;
+        }
         let mut ent = GEntity {
             inuse: true,
             ..GEntity::default()
@@ -347,4 +438,11 @@ pub fn spawn_map_entities(entity_string: &str) -> Vec<GEntity> {
     }
 
     entities
+}
+
+/// Parses `entity_string` and spawns all recognized entities for the default
+/// Free-For-All (`GT_FFA`) gametype.
+#[must_use]
+pub fn spawn_map_entities(entity_string: &str) -> Vec<GEntity> {
+    spawn_map_entities_for_gametype(entity_string, GT_FFA)
 }

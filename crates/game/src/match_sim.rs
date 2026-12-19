@@ -53,7 +53,9 @@ use crate::g_main::{
 use crate::g_missile::{
     MissileSpec, MissileStepOutcome, fire_bfg, fire_grenade, fire_plasma, fire_rocket, step_missile,
 };
-use crate::g_spawn::{parse_entity_lump, spawn_map_entities};
+use crate::g_spawn::{
+    parse_entity_lump, should_spawn_entity_for_gametype, spawn_map_entities_for_gametype,
+};
 use crate::g_team::{
     CtfMapEntities, CtfSpawnKind, CtfSpawnPoint, CtfTouchOutcome, FlagCarryState, FlagStatus,
     FragBonusContext, FragBonusKind, PlayerTeamState, Team, TeamGameState,
@@ -692,8 +694,12 @@ impl NativeMatchSim {
             config.seed
         };
 
-        let raw_vars = parse_entity_lump(&clip_map.entity_string);
-        let spawned = spawn_map_entities(&clip_map.entity_string);
+        let gametype_id = config.gametype.as_i32();
+        let raw_vars: Vec<_> = parse_entity_lump(&clip_map.entity_string)
+            .into_iter()
+            .filter(|vars| should_spawn_entity_for_gametype(vars, gametype_id))
+            .collect();
+        let spawned = spawn_map_entities_for_gametype(&clip_map.entity_string, gametype_id);
         let dm_spawns: Vec<SpawnPoint> = collect_spawn_points(&spawned)
             .into_iter()
             .filter(SpawnPoint::is_deathmatch)

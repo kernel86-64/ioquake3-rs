@@ -21,7 +21,7 @@ use ioq3_game::ai_main::{
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, pmove};
 use ioq3_game::bg_public::{
     ANIM_TOGGLEBIT, CONTENTS_PLAYERCLIP, CONTENTS_SOLID, DEFAULT_HEIGHT, DEFAULT_VIEWHEIGHT,
-    MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_NORMAL, PW_BATTLESUIT, PW_QUAD, Pmove, STAT_ARMOR,
+    GT_FFA, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_NORMAL, PW_BATTLESUIT, PW_QUAD, Pmove, STAT_ARMOR,
     STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET,
     WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
     WP_ROCKET_LAUNCHER, WP_SHOTGUN,
@@ -30,7 +30,9 @@ use ioq3_game::g_bot::{BotInfo, BotRoster};
 use ioq3_game::g_combat::{
     DAMAGE_RADIUS, DEFAULT_PLAYER_MASS, can_damage, compute_damage, radius_damage_points,
 };
-use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_vector};
+use ioq3_game::g_spawn::{
+    parse_entity_lump, should_spawn_entity_for_gametype, spawn_float, spawn_vector,
+};
 use ioq3_game::g_weapon::{
     ClipMapHost, DEFAULT_SHOTGUN_DAMAGE, GAUNTLET_DAMAGE, LIGHTNING_DAMAGE, MACHINEGUN_DAMAGE,
     MUZZLE_FORWARD_OFFSET, SURF_NOIMPACT,
@@ -832,18 +834,20 @@ impl BotArena {
     /// Extracts `info_player_deathmatch` spawns (falling back to `info_player_start`) and
     /// places `bot_count` classic Q3A bots at distinct spawn points.
     pub(crate) fn from_map(entity_string: &str, bot_count: usize, skill: f32, now_ms: i32) -> Self {
-        Self::from_map_with_roster(
+        Self::from_map_with_roster_for_gametype(
             entity_string,
             Arc::new(BotRoster::new()),
             bot_count,
             skill,
+            GT_FFA,
             now_ms,
         )
     }
 
     /// Extracts `info_player_deathmatch` spawns (falling back to `info_player_start`), binds
     /// `roster` loaded from `scripts/bots.txt` + `scripts/*.bot`, and optionally spawns
-    /// `bot_count` initial bots (for CLI `--bots N`).
+    /// `bot_count` initial bots (for CLI `--bots N`) using default `GT_FFA` entity filtering.
+    #[cfg(test)]
     pub(crate) fn from_map_with_roster(
         entity_string: &str,
         roster: Arc<BotRoster>,
@@ -851,7 +855,28 @@ impl BotArena {
         skill: f32,
         now_ms: i32,
     ) -> Self {
-        let (spawns, waypoints) = extract_map_spawns_and_waypoints(entity_string);
+        Self::from_map_with_roster_for_gametype(
+            entity_string,
+            roster,
+            bot_count,
+            skill,
+            GT_FFA,
+            now_ms,
+        )
+    }
+
+    /// Extracts gametype-filtered `info_player_deathmatch` spawns and item waypoints, binds
+    /// `roster` loaded from `scripts/bots.txt` + `scripts/*.bot`, and optionally spawns
+    /// `bot_count` initial bots.
+    pub(crate) fn from_map_with_roster_for_gametype(
+        entity_string: &str,
+        roster: Arc<BotRoster>,
+        bot_count: usize,
+        skill: f32,
+        gametype: i32,
+        now_ms: i32,
+    ) -> Self {
+        let (spawns, waypoints) = extract_map_spawns_and_waypoints(entity_string, gametype);
         let mut arena = Self {
             bots: Vec::with_capacity(bot_count),
             roster,
@@ -1443,13 +1468,19 @@ impl BotArena {
     }
 }
 
-fn extract_map_spawns_and_waypoints(entity_string: &str) -> (Vec<SpawnPoint>, Vec<[f32; 3]>) {
+fn extract_map_spawns_and_waypoints(
+    entity_string: &str,
+    gametype: i32,
+) -> (Vec<SpawnPoint>, Vec<[f32; 3]>) {
     let entities = parse_entity_lump(entity_string);
     let mut dm_spawns = Vec::new();
     let mut fallback_spawns = Vec::new();
     let mut waypoints = Vec::new();
 
     for vars in &entities {
+        if !should_spawn_entity_for_gametype(vars, gametype) {
+            continue;
+        }
         let Some(classname) = vars.get("classname") else {
             continue;
         };

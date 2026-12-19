@@ -15,7 +15,8 @@ use ioq3_game::g_items::{
     finish_spawning_item, respawn_item, touch_item,
 };
 use ioq3_game::g_spawn::{
-    SpawnVars, parse_entity_lump, spawn_float, spawn_int, spawn_string, spawn_vector,
+    SpawnVars, parse_entity_lump, should_spawn_entity_for_gametype, spawn_float, spawn_int,
+    spawn_string, spawn_vector,
 };
 use ioq3_game::g_trigger::{
     JumpPadEventStatus, TriggerHurtState, TriggerPushOutcome, aim_at_target, entity_abs_bounds,
@@ -1029,6 +1030,31 @@ fn spawn_item_entity(vars: &SpawnVars, item_index: usize, entity_num: i32) -> GE
     ent
 }
 
+fn spawn_world_item(
+    vars: &SpawnVars,
+    item_index: usize,
+    entity_num: i32,
+    floor_clip: Option<&ClipMap>,
+    prng_seed: &mut i32,
+) -> Option<WorldItem> {
+    let mut ent = spawn_item_entity(vars, item_index, entity_num);
+    match finish_spawning_item(&mut ent, floor_clip, 0, prng_seed) {
+        FinishSpawnOutcome::Active { .. } | FinishSpawnOutcome::HiddenUntilTriggered => {
+            Some(WorldItem {
+                entity: ent,
+                item_index,
+                respawn_at_ms: None,
+            })
+        }
+        FinishSpawnOutcome::DelayedPowerup { spawn_time } => Some(WorldItem {
+            entity: ent,
+            item_index,
+            respawn_at_ms: Some(spawn_time),
+        }),
+        FinishSpawnOutcome::InvalidItem | FinishSpawnOutcome::StartSolidFreed => None,
+    }
+}
+
 fn spawn_target_entity(vars: &SpawnVars, classname: &str, entity_num: i32) -> GEntity {
     let (origin, _) = spawn_vector(vars, "origin", "0 0 0");
     let angles = parse_angles(vars);
@@ -1108,14 +1134,27 @@ fn resolve_teleporters(
 }
 
 impl WorldTriggerSim {
-    /// Builds a [`WorldTriggerSim`] from a BSP entity lump and loaded [`ClipMap`].
+    /// Builds a [`WorldTriggerSim`] from a BSP entity lump and loaded [`ClipMap`]
+    /// using the default Free-For-All (`GT_FFA`) gametype filter.
+    #[cfg(test)]
+    pub(crate) fn from_map(entity_string: &str, clip: &ClipMap) -> Self {
+        Self::from_map_for_gametype(entity_string, clip, ioq3_game::bg_public::GT_FFA)
+    }
+
+    /// Builds a [`WorldTriggerSim`] from a BSP entity lump and loaded [`ClipMap`],
+    /// filtering entities with authentic Quake III Arena gametype spawn rules
+    /// (`should_spawn_entity_for_gametype`).
     ///
     /// Resolves:
     /// - Every `trigger_push` jump pad (`model = "*N"` AABB + `aim_at_target` ballistic velocity),
     /// - Every `trigger_teleport` (`model = "*N"` AABB + `misc_teleporter_dest` origin & yaw),
     /// - Every `trigger_hurt` (`model = "*N"` AABB + damage & spawnflags),
     /// - Every `bg_misc::bg_itemlist` pickup item (floor-planted or suspended via `finish_spawning_item`).
-    pub(crate) fn from_map(entity_string: &str, clip: &ClipMap) -> Self {
+    pub(crate) fn from_map_for_gametype(
+        entity_string: &str,
+        clip: &ClipMap,
+        gametype: i32,
+    ) -> Self {
         let parsed = parse_entity_lump(entity_string);
         let mut world_entities: Vec<GEntity> = Vec::new();
         let mut pending_push: Vec<usize> = Vec::new();
@@ -1135,6 +1174,9 @@ impl WorldTriggerSim {
         };
 
         for vars in &parsed {
+            if !should_spawn_entity_for_gametype(vars, gametype) {
+                continue;
+            }
             let (classname, present) = spawn_string(vars, "classname", "");
             if !present || classname.is_empty() {
                 continue;
@@ -1177,24 +1219,10 @@ impl WorldTriggerSim {
             if let Some(item_index) = find_item_index(classname) {
                 let entity_num = next_entity_num;
                 next_entity_num = next_entity_num.saturating_add(1);
-                let mut ent = spawn_item_entity(vars, item_index, entity_num);
-                match finish_spawning_item(&mut ent, floor_clip, 0, &mut prng_seed) {
-                    FinishSpawnOutcome::Active { .. }
-                    | FinishSpawnOutcome::HiddenUntilTriggered => {
-                        items.push(WorldItem {
-                            entity: ent,
-                            item_index,
-                            respawn_at_ms: None,
-                        });
-                    }
-                    FinishSpawnOutcome::DelayedPowerup { spawn_time } => {
-                        items.push(WorldItem {
-                            entity: ent,
-                            item_index,
-                            respawn_at_ms: Some(spawn_time),
-                        });
-                    }
-                    FinishSpawnOutcome::InvalidItem | FinishSpawnOutcome::StartSolidFreed => {}
+                if let Some(item) =
+                    spawn_world_item(vars, item_index, entity_num, floor_clip, &mut prng_seed)
+                {
+                    items.push(item);
                 }
                 continue;
             }
@@ -1227,7 +1255,10 @@ impl WorldTriggerSim {
             hurt_triggers,
             items,
             speakers,
-            item_rules: ItemRules::default(),
+            item_rules: ItemRules {
+                gametype,
+                ..ItemRules::default()
+            },
             prng_seed,
         }
     }
@@ -2394,5 +2425,143 @@ mod tests {
             "Battle Suit halves trigger_hurt damage"
         );
         assert_eq!(shielded.stats[STAT_HEALTH], 80);
+    }
+
+    #[test]
+    fn world_trigger_sim_filters_gametype_flags_and_ctf_flags() {
+        use ioq3_game::bg_public::{GT_CTF, GT_FFA, GT_SINGLE_PLAYER, GT_TEAM, GT_TOURNAMENT};
+
+        let clip = make_synthetic_clip(&[]);
+        let lump = r#"
+            { "classname" "worldspawn" }
+            { "classname" "holdable_teleporter" "origin" "-1600 -192 530" "notteam" "1" }
+            { "classname" "ammo_bullets" "origin" "-1600 -192 528" "notfree" "1" }
+            { "classname" "item_flight" "origin" "0 0 64" "notsingle" "1" }
+            { "classname" "item_quad" "origin" "100 0 64" "gametype" "ffa team" }
+            { "classname" "weapon_railgun" "origin" "200 0 64" "gametype" "tournament" }
+            { "classname" "team_CTF_redflag" "origin" "300 0 64" }
+            { "classname" "team_CTF_blueflag" "origin" "-300 0 64" }
+        "#;
+
+        let classes = |gt: i32| -> Vec<&'static str> {
+            WorldTriggerSim::from_map_for_gametype(lump, &clip, gt)
+                .items()
+                .iter()
+                .map(super::WorldItem::classname)
+                .collect()
+        };
+
+        let ffa = classes(GT_FFA);
+        assert!(ffa.contains(&"holdable_teleporter"));
+        assert!(!ffa.contains(&"ammo_bullets"));
+        assert!(ffa.contains(&"item_flight"));
+        assert!(ffa.contains(&"item_quad"));
+        assert!(!ffa.contains(&"weapon_railgun"));
+        assert!(!ffa.contains(&"team_CTF_redflag"));
+        assert!(!ffa.contains(&"team_CTF_blueflag"));
+
+        let tourney = classes(GT_TOURNAMENT);
+        assert!(tourney.contains(&"holdable_teleporter"));
+        assert!(!tourney.contains(&"ammo_bullets"));
+        assert!(!tourney.contains(&"item_quad"));
+        assert!(tourney.contains(&"weapon_railgun"));
+        assert!(!tourney.contains(&"team_CTF_redflag"));
+
+        let single = classes(GT_SINGLE_PLAYER);
+        assert!(single.contains(&"holdable_teleporter"));
+        assert!(!single.contains(&"ammo_bullets"));
+        assert!(!single.contains(&"item_flight"));
+        assert!(!single.contains(&"item_quad"));
+        assert!(!single.contains(&"team_CTF_redflag"));
+
+        let tdm = classes(GT_TEAM);
+        assert!(!tdm.contains(&"holdable_teleporter"));
+        assert!(tdm.contains(&"ammo_bullets"));
+        assert!(tdm.contains(&"item_flight"));
+        assert!(tdm.contains(&"item_quad"));
+        assert!(!tdm.contains(&"team_CTF_redflag"));
+        assert!(!tdm.contains(&"team_CTF_blueflag"));
+
+        let ctf = classes(GT_CTF);
+        assert!(!ctf.contains(&"holdable_teleporter"));
+        assert!(ctf.contains(&"ammo_bullets"));
+        assert!(!ctf.contains(&"item_quad"));
+        assert!(ctf.contains(&"team_CTF_redflag"));
+        assert!(ctf.contains(&"team_CTF_blueflag"));
+    }
+
+    #[test]
+    fn real_q3dm6_world_trigger_sim_filters_overlapping_ffa_and_tdm_items() {
+        use ioq3_game::bg_public::{GT_FFA, GT_SINGLE_PLAYER, GT_TEAM};
+
+        if !Path::new(DEFAULT_BASEDIR).exists() {
+            eprintln!("skipping q3dm6 gametype filter test: assets directory missing");
+            return;
+        }
+        let paks = PakSet::open(Path::new(DEFAULT_BASEDIR)).expect("open pak set");
+        let Ok(bytes) = paks.load_bsp("q3dm6") else {
+            return;
+        };
+        let clip = ClipMap::load(&bytes).expect("parse maps/q3dm6.bsp");
+
+        let ffa = WorldTriggerSim::from_map_for_gametype(&clip.entity_string, &clip, GT_FFA);
+        let single =
+            WorldTriggerSim::from_map_for_gametype(&clip.entity_string, &clip, GT_SINGLE_PLAYER);
+        let tdm = WorldTriggerSim::from_map_for_gametype(&clip.entity_string, &clip, GT_TEAM);
+
+        // `finish_spawning_item` drops items vertically onto the floor; XY stays exact while
+        // Z drops slightly from the map entity origin.
+        let has_at_xy = |sim: &WorldTriggerSim, classname: &str, x: f32, y: f32| -> bool {
+            sim.items().iter().any(|item| {
+                let o = item.origin();
+                item.classname() == classname && (o[0] - x).abs() <= 4.0 && (o[1] - y).abs() <= 4.0
+            })
+        };
+
+        // FFA spots on q3dm6
+        assert!(has_at_xy(&ffa, "holdable_teleporter", -1600.0, -192.0));
+        assert!(!has_at_xy(&ffa, "ammo_bullets", -1600.0, -192.0));
+        assert!(has_at_xy(&ffa, "item_health_large", -192.0, -576.0));
+        assert!(!has_at_xy(&ffa, "item_health", -192.0, -576.0));
+        assert!(has_at_xy(&ffa, "item_armor_combat", 256.0, -1344.0));
+        assert!(!has_at_xy(&ffa, "item_armor_body", 256.0, -1344.0));
+        assert!(has_at_xy(&ffa, "item_health_mega", -1216.0, 64.0));
+        assert!(!has_at_xy(&ffa, "ammo_rockets", -1216.0, 64.0));
+
+        // TDM spots on q3dm6
+        assert!(has_at_xy(&tdm, "ammo_bullets", -1600.0, -192.0));
+        assert!(!has_at_xy(&tdm, "holdable_teleporter", -1600.0, -192.0));
+        assert!(has_at_xy(&tdm, "item_health", -192.0, -576.0));
+        assert!(!has_at_xy(&tdm, "item_health_large", -192.0, -576.0));
+        assert!(has_at_xy(&tdm, "item_armor_body", 256.0, -1344.0));
+        assert!(!has_at_xy(&tdm, "item_armor_combat", 256.0, -1344.0));
+        assert!(has_at_xy(&tdm, "ammo_rockets", -1216.0, 64.0));
+        assert!(!has_at_xy(&tdm, "item_health_mega", -1216.0, 64.0));
+
+        // Zero overlapping items (within 8 units) in FFA, Single Player, and TDM
+        for (label, sim) in [
+            ("q3dm6 FFA", &ffa),
+            ("q3dm6 Single Player", &single),
+            ("q3dm6 TDM", &tdm),
+        ] {
+            let items = sim.items();
+            assert!(!items.is_empty(), "{label} must spawn map items");
+            for (i, a) in items.iter().enumerate() {
+                for b in items.iter().skip(i + 1) {
+                    let ao = a.origin();
+                    let bo = b.origin();
+                    let dist = ((ao[0] - bo[0]).powi(2)
+                        + (ao[1] - bo[1]).powi(2)
+                        + (ao[2] - bo[2]).powi(2))
+                    .sqrt();
+                    assert!(
+                        dist > 8.0,
+                        "{label}: overlapping items {} at {ao:?} and {} at {bo:?} (dist={dist:.2})",
+                        a.classname(),
+                        b.classname()
+                    );
+                }
+            }
+        }
     }
 }

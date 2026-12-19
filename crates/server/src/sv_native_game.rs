@@ -57,7 +57,9 @@ use ioq3_game::g_main::{
 use ioq3_game::g_missile::{
     MissileSpec, MissileStepOutcome, fire_bfg, fire_grenade, fire_plasma, fire_rocket, step_missile,
 };
-use ioq3_game::g_spawn::{SpawnVars, parse_entity_lump, spawn_map_entities};
+use ioq3_game::g_spawn::{
+    SpawnVars, parse_entity_lump, should_spawn_entity_for_gametype, spawn_map_entities_for_gametype,
+};
 use ioq3_game::g_team::{
     CtfMapEntities, CtfSpawnPoint, CtfTouchOutcome, FlagCarryState, FlagStatus, FragBonusContext,
     FragBonusKind, PlayerTeamState, Team, TeamGameState, extract_ctf_map_entities, on_same_team,
@@ -847,10 +849,14 @@ impl NativeGameBackend {
         let map_name = config.map_name.clone();
         let config = config.normalized(&map_name);
         let gametype = GameType::from_i32(config.gametype).unwrap_or(GameType::Ffa);
+        let gametype_id = gametype.as_i32();
         let mut prng_seed = DEFAULT_NATIVE_SEED;
 
-        let raw_vars = parse_entity_lump(&clip_map.entity_string);
-        let spawned = spawn_map_entities(&clip_map.entity_string);
+        let raw_vars: Vec<SpawnVars> = parse_entity_lump(&clip_map.entity_string)
+            .into_iter()
+            .filter(|vars| should_spawn_entity_for_gametype(vars, gametype_id))
+            .collect();
+        let spawned = spawn_map_entities_for_gametype(&clip_map.entity_string, gametype_id);
         let all_spawns = collect_spawn_points(&spawned);
         let dm_spawns: Vec<SpawnPoint> = all_spawns
             .iter()
@@ -961,6 +967,64 @@ impl NativeGameBackend {
     #[must_use]
     pub fn items(&self) -> &[GEntity] {
         &self.items
+    }
+
+    /// Re-filter and re-spawn map entities, triggers, items, and CTF flags for `gametype`
+    /// (called on `map_restart` when `g_gametype` changes).
+    pub fn reload_entities_for_gametype(&mut self, gametype_raw: i32) {
+        let gametype = GameType::from_i32(gametype_raw).unwrap_or(GameType::Ffa);
+        let gametype_id = gametype.as_i32();
+        self.config.gametype = gametype_id;
+        self.gametype = gametype;
+        self.item_rules.gametype = gametype_id;
+
+        let mut prng_seed = DEFAULT_NATIVE_SEED;
+        let raw_vars: Vec<SpawnVars> = parse_entity_lump(&self.clip_map.entity_string)
+            .into_iter()
+            .filter(|vars| should_spawn_entity_for_gametype(vars, gametype_id))
+            .collect();
+        let spawned = spawn_map_entities_for_gametype(&self.clip_map.entity_string, gametype_id);
+        let all_spawns = collect_spawn_points(&spawned);
+        self.dm_spawns = all_spawns
+            .iter()
+            .filter(|s| s.is_deathmatch())
+            .cloned()
+            .collect();
+        self.intermission_point = all_spawns.iter().find(|s| s.is_intermission()).cloned();
+        self.ctf_entities = extract_ctf_map_entities(&raw_vars);
+
+        let (ctf_flags, team_game) = match (
+            self.ctf_entities.red_flag_origin,
+            self.ctf_entities.blue_flag_origin,
+        ) {
+            (Some(red_origin), Some(blue_origin)) => (
+                CtfFlagsPresence::Present,
+                TeamGameState::new(red_origin, blue_origin, DEFAULT_CAPTURE_LIMIT),
+            ),
+            _ => (
+                CtfFlagsPresence::Absent,
+                TeamGameState::new([0.0; 3], [0.0; 3], DEFAULT_CAPTURE_LIMIT),
+            ),
+        };
+        self.ctf_flags = ctf_flags;
+        self.team_game = team_game;
+
+        let triggers = build_world_triggers(&self.clip_map, &raw_vars, &spawned, &mut prng_seed);
+        self.items = build_map_items(&self.clip_map, &spawned, &mut prng_seed);
+        self.items_configstring = build_items_configstring(&self.items);
+        self.nav_nodes = build_navigation_graph(
+            &self.clip_map,
+            &self.dm_spawns,
+            &self.ctf_entities,
+            self.ctf_flags,
+            &triggers,
+            &self.items,
+        );
+        self.world_entities = triggers.entities;
+        self.jump_pad_indices = triggers.jump_pad_indices;
+        self.teleporter_indices = triggers.teleporter_indices;
+        self.hurt_triggers = triggers.hurt_triggers;
+        self.prng_seed = prng_seed;
     }
 
     /// Number of loaded `trigger_push` jump pads.
@@ -5071,6 +5135,10 @@ impl NativeLocalServer {
         if delay_seconds == 0 {
             self.timer.reset_map_time();
             self.time_ms = 0;
+            self.game.reload_entities_for_gametype(self.config.gametype);
+            let _ = self
+                .configstrings
+                .set(CS_ITEMS, &self.game.items_configstring);
             self.snapshot_entities.clear();
             for extra in &mut self.client_extras {
                 extra.snapshot_history.clear();

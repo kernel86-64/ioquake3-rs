@@ -21,15 +21,18 @@ use ioq3_game::bg_pmove::{
     pmove,
 };
 use ioq3_game::bg_public::{
-    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, MINS_Z, PERS_TEAM, PLAYER_WIDTH,
-    PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED, PMF_RESPAWNED,
-    PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR,
-    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR,
+    CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, GT_FFA, GT_SINGLE_PLAYER, MINS_Z,
+    PERS_TEAM, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION,
+    PMF_DUCKED, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN,
+    Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR,
 };
 use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
 use ioq3_game::g_client::SPAWN_HEALTH_BONUS;
-use ioq3_game::g_spawn::{parse_entity_lump, spawn_float, spawn_map_entities, spawn_vector};
+use ioq3_game::g_spawn::{
+    parse_entity_lump, should_spawn_entity_for_gametype, spawn_float,
+    spawn_map_entities_for_gametype, spawn_vector,
+};
 use ioq3_game::g_utils::GEntity;
 use ioq3_q3ui::server_browser::ServerBrowserState;
 use ioq3_q3ui::ui_vm::{
@@ -103,7 +106,7 @@ use crate::weapons::{
 use crate::world_sim::{
     ClientConnState, ConnTransition, ConsoleVisibility, DEFAULT_MAX_HEALTH, EscMenuAction,
     ItemCategory, KEYCATCH_UI, MapSpeaker, MenuReconcile, PickedUpItem, UIMENU_INGAME, UIMENU_MAIN,
-    UIMENU_NONE, UiCatcherState, UiFullscreenState, UiStartupMode, WorldTriggerSim,
+    UIMENU_NONE, UiCatcherState, UiFullscreenState, UiStartupMode, WorldItem, WorldTriggerSim,
     check_powerup_wearoff_warning, expire_player_powerups, has_active_powerup,
     parse_ui_or_console_command, quad_damage_factor, scale_quad_damage, tick_player_regen,
 };
@@ -1888,9 +1891,16 @@ fn record_bot_hit(
     }
 }
 
-fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> SceneEntities {
-    let raw_vars = parse_entity_lump(entity_string);
-    let spawned = spawn_map_entities(entity_string);
+fn build_scene_entities<R: RefExport>(
+    entity_string: &str,
+    gametype: i32,
+    renderer: &mut R,
+) -> SceneEntities {
+    let raw_vars: Vec<_> = parse_entity_lump(entity_string)
+        .into_iter()
+        .filter(|vars| should_spawn_entity_for_gametype(vars, gametype))
+        .collect();
+    let spawned = spawn_map_entities_for_gametype(entity_string, gametype);
 
     let mut spawn: Option<SpawnPose> = None;
     let mut brushes: Vec<BrushEntity> = Vec::new();
@@ -1980,32 +1990,11 @@ fn build_scene_entities<R: RefExport>(entity_string: &str, renderer: &mut R) -> 
     }
 }
 
-fn load_map_world(
-    map_name: &str,
-    bsp_bytes: &[u8],
-    collision: ClipMap,
-    renderer: &mut Q3Renderer<SystemGl>,
-) -> Result<ActiveMapWorld, PlatformError> {
-    renderer
-        .load_world_bytes(bsp_bytes)
-        .map_err(|e| PlatformError(format!("load BSP {map_name}: {e}")))?;
-
-    let (map_center, map_radius) = world_center_and_radius(renderer);
-    let (surf_count, lm_count, fog_count, bmodel_count, entity_string) =
-        renderer.world().map_or((0, 0, 0, 0, String::new()), |w| {
-            (
-                w.surfaces().len(),
-                w.lightmaps().len(),
-                w.fogs().len().saturating_sub(1),
-                w.models().len().saturating_sub(1),
-                w.entity_string().to_owned(),
-            )
-        });
-
-    let scene = build_scene_entities(&entity_string, renderer);
-    let world_sim = WorldTriggerSim::from_map(&entity_string, &collision);
-    let item_models: Vec<ItemRenderHandles> = world_sim
-        .items()
+fn register_item_render_handles<R: RefExport>(
+    items: &[WorldItem],
+    renderer: &mut R,
+) -> Vec<ItemRenderHandles> {
+    items
         .iter()
         .map(|item| {
             let model = item
@@ -2026,8 +2015,14 @@ fn load_map_world(
                 icon_shader,
             }
         })
-        .collect();
+        .collect()
+}
 
+fn resolve_spawn_pose(
+    scene: &SceneEntities,
+    map_center: [f32; 3],
+    map_radius: f32,
+) -> ([f32; 3], f32) {
     let spawn_feet = scene.spawn.map_or(
         [
             map_center[0] - map_radius * 0.5_f32,
@@ -2037,6 +2032,60 @@ fn load_map_world(
         |spawn| [spawn.origin[0], spawn.origin[1], spawn.origin[2] - 24.0_f32],
     );
     let spawn_yaw = scene.spawn.map_or(0.0_f32, |spawn| spawn.yaw);
+    (spawn_feet, spawn_yaw)
+}
+
+/// Re-spawn and re-filter map scene entities, `WorldTriggerSim`, and visual
+/// `item_models` in lockstep for `gametype` (used on `map_restart` when
+/// `g_gametype` changes).
+fn reload_map_world_entities<R: RefExport>(
+    map_world: &mut ActiveMapWorld,
+    gametype: i32,
+    renderer: &mut R,
+) {
+    let scene = build_scene_entities(&map_world.entity_string, gametype, renderer);
+    let world_sim = WorldTriggerSim::from_map_for_gametype(
+        &map_world.entity_string,
+        map_world.collider.map(),
+        gametype,
+    );
+    let item_models = register_item_render_handles(world_sim.items(), renderer);
+    let (spawn_feet, spawn_yaw) =
+        resolve_spawn_pose(&scene, map_world.map_center, map_world.map_radius);
+    map_world.scene = scene;
+    map_world.world_sim = world_sim;
+    map_world.item_models = item_models;
+    map_world.spawn_feet = spawn_feet;
+    map_world.spawn_yaw = spawn_yaw;
+}
+
+fn load_map_world(
+    map_name: &str,
+    bsp_bytes: &[u8],
+    collision: ClipMap,
+    gametype: i32,
+    renderer: &mut Q3Renderer<SystemGl>,
+) -> Result<ActiveMapWorld, PlatformError> {
+    renderer
+        .load_world_bytes(bsp_bytes)
+        .map_err(|e| PlatformError(format!("load BSP {map_name}: {e}")))?;
+
+    let (map_center, map_radius) = world_center_and_radius(renderer);
+    let (surf_count, lm_count, fog_count, bmodel_count, entity_string) =
+        renderer.world().map_or((0, 0, 0, 0, String::new()), |w| {
+            (
+                w.surfaces().len(),
+                w.lightmaps().len(),
+                w.fogs().len().saturating_sub(1),
+                w.models().len().saturating_sub(1),
+                w.entity_string().to_owned(),
+            )
+        });
+
+    let scene = build_scene_entities(&entity_string, gametype, renderer);
+    let world_sim = WorldTriggerSim::from_map_for_gametype(&entity_string, &collision, gametype);
+    let item_models = register_item_render_handles(world_sim.items(), renderer);
+    let (spawn_feet, spawn_yaw) = resolve_spawn_pose(&scene, map_center, map_radius);
     let collider = Collider::new(collision);
 
     eprintln!(
@@ -2247,11 +2296,12 @@ fn create_gameplay_session(
     } else {
         WeaponSlot::Machinegun.index()
     };
-    let bots = BotArena::from_map_with_roster(
+    let bots = BotArena::from_map_with_roster_for_gametype(
         &map.entity_string,
         bot_roster,
         bot_count,
         bot_skill,
+        gametype,
         now_i32,
     );
 
@@ -5531,9 +5581,7 @@ fn apply_extended_host_command(
             let bot_count = session.bots.bots().len();
             let noclip = session.noclip;
             let gametype = console.cvar_int("g_gametype");
-            map_world.world_sim =
-                WorldTriggerSim::from_map(&map_world.entity_string, map_world.collider.map());
-            map_world.world_sim.set_gametype(gametype);
+            reload_map_world_entities(map_world, gametype, renderer);
             *session = create_gameplay_session(
                 map_world,
                 Arc::clone(bot_ctx.roster),
@@ -5729,8 +5777,9 @@ fn finalize_mp_gamestate_load(
             .load_bsp(&gs.map_name)
             .map_err(|err| format!("Map maps/{}.bsp not found locally ({err})", gs.map_name))?;
         let clip = ClipMap::load(&bsp).map_err(|e| format!("ClipMap {}: {e}", gs.map_name))?;
-        let new_world =
-            load_map_world(&gs.map_name, &bsp, clip, renderer).map_err(|e| e.to_string())?;
+        let gametype = mp.cgame_mut().server_info.gametype;
+        let new_world = load_map_world(&gs.map_name, &bsp, clip, gametype, renderer)
+            .map_err(|e| e.to_string())?;
         *map_world = new_world;
         *map_speakers =
             MapSpeakerAudio::from_speakers(map_world.world_sim.speakers(), paks, audio, now_i32);
@@ -6070,18 +6119,28 @@ fn apply_start_map_command(
     sub.disconnect_all_and_sync(console);
     let noclip = session.noclip;
     let sp_campaign = is_single_player_map_command(raw_cmd);
+    let gametype = if sp_campaign {
+        console.set_cvar_external("g_gametype", &GT_SINGLE_PLAYER.to_string());
+        GT_SINGLE_PLAYER
+    } else {
+        let current = console.cvar_int("g_gametype");
+        if current == GT_SINGLE_PLAYER {
+            console.set_cvar_external("g_gametype", &GT_FFA.to_string());
+            GT_FFA
+        } else {
+            current
+        }
+    };
     let load_result = paks
         .load_bsp(map_name)
         .map_err(|e| format!("load_bsp {map_name}: {e}"))
         .and_then(|bsp| {
             let clip = ClipMap::load(&bsp).map_err(|e| format!("ClipMap {map_name}: {e}"))?;
-            load_map_world(map_name, &bsp, clip, renderer).map_err(|e| e.to_string())
+            load_map_world(map_name, &bsp, clip, gametype, renderer).map_err(|e| e.to_string())
         });
     match load_result {
         Ok(new_world) => {
             *map_world = new_world;
-            let gametype = console.cvar_int("g_gametype");
-            map_world.world_sim.set_gametype(gametype);
             console.set_cvar_external("mapname", &map_world.map_name);
             // Never auto-spawn default sarge/visor bots on `map` / Skirmish loads:
             // `ui.qvm` follows `map <name>` with explicit `addbot <name> <skill>` commands,
@@ -6404,9 +6463,15 @@ pub(crate) fn run_window(
     let initial_live = sync_live_cvars(&console, &mut renderer, &mut audio);
     video.apply_gamma(initial_live.gamma);
 
+    let initial_gametype = console.cvar_int("g_gametype");
     let _gl_cfg = renderer.begin_registration();
-    let mut map_world =
-        load_map_world(config.map_name, config.bsp_bytes, collision, &mut renderer)?;
+    let mut map_world = load_map_world(
+        config.map_name,
+        config.bsp_bytes,
+        collision,
+        initial_gametype,
+        &mut renderer,
+    )?;
     let white_shader = renderer.register_shader_no_mip("white");
     let console_shader = renderer.register_shader_no_mip("console");
     let font_shader = renderer.register_shader_no_mip("gfx/2d/bigchars");
@@ -6468,8 +6533,6 @@ pub(crate) fn run_window(
         &mut audio,
         initial_now_i32,
     );
-    let initial_gametype = console.cvar_int("g_gametype");
-    map_world.world_sim.set_gametype(initial_gametype);
     let mut session = create_gameplay_session(
         &map_world,
         Arc::clone(&bot_roster),
@@ -8915,6 +8978,7 @@ mod tests {
             { "classname" "trigger_push" "model" "*2" }
             { "classname" "misc_portal_surface" "origin" "0 0 0" }
             "#,
+            GT_FFA,
             &mut renderer,
         );
         let spawn = entities.spawn.expect("spawn found");
@@ -12045,5 +12109,101 @@ mod tests {
         );
         assert_ne!(talk_cmd.buttons & BUTTON_TALK, 0);
         assert_eq!(talk_cmd.forward_move, 0);
+    }
+
+    #[test]
+    fn reload_map_world_entities_resyncs_items_and_visual_models_across_gametype_changes() {
+        use ioq3_game::bg_public::GT_TEAM;
+
+        let basedir = Path::new(ioq3_qcommon::pak::DEFAULT_BASEDIR);
+        if !basedir.is_dir() {
+            return;
+        }
+        let Ok(paks) = PakSet::open(basedir) else {
+            return;
+        };
+        let Ok(bytes) = paks.load_bsp("q3dm6") else {
+            return;
+        };
+        let clip = ClipMap::load(&bytes).expect("parse maps/q3dm6.bsp");
+        let entity_string = clip.entity_string.clone();
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+
+        let initial_scene = build_scene_entities(&entity_string, GT_FFA, &mut renderer);
+        let initial_sim = WorldTriggerSim::from_map_for_gametype(&entity_string, &clip, GT_FFA);
+        let initial_models = register_item_render_handles(initial_sim.items(), &mut renderer);
+        let (spawn_feet, spawn_yaw) = resolve_spawn_pose(&initial_scene, [0.0; 3], 1024.0);
+
+        let mut map_world = ActiveMapWorld {
+            map_name: "q3dm6".to_owned(),
+            bsp_bytes: Vec::new(),
+            entity_string,
+            collider: Collider::new(clip),
+            world_sim: initial_sim,
+            item_models: initial_models,
+            scene: initial_scene,
+            map_center: [0.0; 3],
+            map_radius: 1024.0,
+            spawn_feet,
+            spawn_yaw,
+            surf_count: 0,
+            lm_count: 0,
+            fog_count: 0,
+        };
+
+        assert_eq!(
+            map_world.world_sim.items().len(),
+            map_world.item_models.len(),
+            "FFA item_models must match world_sim.items() length"
+        );
+        assert!(
+            map_world
+                .world_sim
+                .items()
+                .iter()
+                .any(|item| item.classname() == "holdable_teleporter"),
+            "q3dm6 FFA must include holdable_teleporter"
+        );
+
+        // Simulate `g_gametype 3; map_restart` -> TDM item set and visual models re-filtered in lockstep.
+        reload_map_world_entities(&mut map_world, GT_TEAM, &mut renderer);
+        assert_eq!(
+            map_world.world_sim.items().len(),
+            map_world.item_models.len(),
+            "TDM item_models must match world_sim.items() length after map_restart"
+        );
+        assert!(
+            !map_world
+                .world_sim
+                .items()
+                .iter()
+                .any(|item| item.classname() == "holdable_teleporter"),
+            "q3dm6 TDM must exclude notteam holdable_teleporter after map_restart"
+        );
+        assert!(
+            map_world.world_sim.items().iter().any(|item| {
+                let o = item.origin();
+                item.classname() == "item_armor_body"
+                    && (o[0] - 256.0).abs() <= 4.0
+                    && (o[1] + 1344.0).abs() <= 4.0
+            }),
+            "q3dm6 TDM must spawn item_armor_body at (256, -1344) after map_restart"
+        );
+
+        // Switch back to FFA (`g_gametype 0; map_restart`).
+        reload_map_world_entities(&mut map_world, GT_FFA, &mut renderer);
+        assert_eq!(
+            map_world.world_sim.items().len(),
+            map_world.item_models.len(),
+            "reloaded FFA item_models must match world_sim.items() length"
+        );
+        assert!(
+            map_world
+                .world_sim
+                .items()
+                .iter()
+                .any(|item| item.classname() == "holdable_teleporter"),
+            "q3dm6 FFA must restore holdable_teleporter after switching back from TDM"
+        );
     }
 }

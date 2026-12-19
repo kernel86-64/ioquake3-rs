@@ -2174,3 +2174,127 @@ fn native_runner_port_fallback_local_host_info_and_single_player_suppression() {
     );
     drop(blocker);
 }
+
+fn assert_no_overlapping_native_items(backend: &NativeGameBackend, label: &str) {
+    let items = backend.items();
+    assert!(!items.is_empty(), "q3dm6 {label} must spawn items");
+    for (i, a) in items.iter().enumerate() {
+        for b in items.iter().skip(i + 1) {
+            let dist = ((a.origin[0] - b.origin[0]).powi(2)
+                + (a.origin[1] - b.origin[1]).powi(2)
+                + (a.origin[2] - b.origin[2]).powi(2))
+            .sqrt();
+            assert!(
+                dist > 8.0,
+                "q3dm6 {label}: overlapping items {} at {:?} and {} at {:?} (dist={dist:.2})",
+                a.classname,
+                a.origin,
+                b.classname,
+                b.origin
+            );
+        }
+    }
+}
+
+#[test]
+fn asset_q3dm6_native_game_server_filters_items_by_gametype_and_map_restart() {
+    let basedir = Path::new(DEFAULT_BASEDIR);
+    if !basedir.is_dir() {
+        return;
+    }
+    let Ok(paks) = PakSet::open(basedir) else {
+        return;
+    };
+    let Ok(bsp) = paks.load_bsp("q3dm6") else {
+        return;
+    };
+
+    let ffa_backend = NativeGameBackend::from_bsp_bytes(
+        &bsp,
+        NativeGameConfig {
+            map_name: "q3dm6".to_owned(),
+            gametype: GT_FFA,
+            ..NativeGameConfig::default()
+        },
+    )
+    .expect("load q3dm6 FFA backend");
+
+    let tdm_backend = NativeGameBackend::from_bsp_bytes(
+        &bsp,
+        NativeGameConfig {
+            map_name: "q3dm6".to_owned(),
+            gametype: GT_TEAM,
+            ..NativeGameConfig::default()
+        },
+    )
+    .expect("load q3dm6 TDM backend");
+
+    let has_at_xy = |backend: &NativeGameBackend, classname: &str, x: f32, y: f32| -> bool {
+        backend.items().iter().any(|ent| {
+            ent.classname == classname
+                && (ent.origin[0] - x).abs() <= 4.0
+                && (ent.origin[1] - y).abs() <= 4.0
+        })
+    };
+
+    assert!(has_at_xy(
+        &ffa_backend,
+        "holdable_teleporter",
+        -1600.0,
+        -192.0
+    ));
+    assert!(!has_at_xy(&ffa_backend, "ammo_bullets", -1600.0, -192.0));
+    assert!(has_at_xy(&ffa_backend, "item_armor_combat", 256.0, -1344.0));
+    assert!(!has_at_xy(&ffa_backend, "item_armor_body", 256.0, -1344.0));
+
+    assert!(has_at_xy(&tdm_backend, "ammo_bullets", -1600.0, -192.0));
+    assert!(!has_at_xy(
+        &tdm_backend,
+        "holdable_teleporter",
+        -1600.0,
+        -192.0
+    ));
+    assert!(has_at_xy(&tdm_backend, "item_armor_body", 256.0, -1344.0));
+    assert!(!has_at_xy(
+        &tdm_backend,
+        "item_armor_combat",
+        256.0,
+        -1344.0
+    ));
+
+    // Zero overlapping items (within 8 units) in FFA and TDM on NativeGameBackend.
+    assert_no_overlapping_native_items(&ffa_backend, "FFA");
+    assert_no_overlapping_native_items(&tdm_backend, "TDM");
+
+    // Live NativeLocalServer gametype switch + `map_restart 0` must re-filter items cleanly.
+    let mut server = spawn_native_local_server(
+        "q3dm6",
+        &bsp,
+        LocalServerConfig::default(),
+        NativeGameConfig {
+            map_name: "q3dm6".to_owned(),
+            gametype: GT_FFA,
+            ..NativeGameConfig::default()
+        },
+    )
+    .expect("spawn q3dm6 NativeLocalServer");
+    assert!(has_at_xy(
+        server.game(),
+        "holdable_teleporter",
+        -1600.0,
+        -192.0
+    ));
+
+    server.set_gametype(GT_TEAM);
+    let _ = server
+        .execute_console_command("map_restart 0", 100)
+        .expect("map_restart 0");
+    assert!(
+        !has_at_xy(server.game(), "holdable_teleporter", -1600.0, -192.0),
+        "map_restart 0 after set_gametype(GT_TEAM) must remove notteam holdable_teleporter"
+    );
+    assert!(
+        has_at_xy(server.game(), "ammo_bullets", -1600.0, -192.0),
+        "map_restart 0 after set_gametype(GT_TEAM) must spawn notfree ammo_bullets"
+    );
+}
