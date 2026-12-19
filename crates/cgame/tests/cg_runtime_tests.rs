@@ -2606,4 +2606,231 @@ mod world_entities_fx_tests {
             "GibsMode::Disabled (cg_gibs 0) must suppress spawning gib fragments"
         );
     }
+
+    fn step_remote_player_legs(
+        runtime: &mut CgRuntime,
+        renderer: &mut RecordingRefExport,
+        local_ps: &PlayerState,
+        t: i32,
+        legs_anim: i32,
+        movement_dir: f32,
+        vel: [f32; 3],
+    ) -> RefEntity {
+        use ioq3_cgame::cg_weapons::PlayerAnim;
+
+        let mut remote = make_interpolated_player_entity(1, [200.0, 0.0, 24.0]);
+        remote.angles = [0.0, 0.0, 0.0];
+        remote.angles2 = [0.0, movement_dir, 0.0];
+        remote.legs_anim = legs_anim;
+        remote.torso_anim = PlayerAnim::TorsoStand.as_i32();
+        remote.pos.tr_delta = vel;
+
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: t,
+            ps: *local_ps,
+            entities: vec![remote],
+            ..CgameSnapshot::default()
+        });
+        renderer.entities.clear();
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(t, &[], None, &mut predictor, renderer);
+
+        let Some(legs) = renderer.entities.iter().find(|e| {
+            e.skin_num == 1
+                && renderer
+                    .asset_name(e.h_model)
+                    .is_some_and(|n| n.ends_with("/lower.md3"))
+        }) else {
+            panic!("remote player lower.md3");
+        };
+        *legs
+    }
+
+    #[test]
+    fn et_player_animates_smoothly_with_backlerp_distinct_back_anim_and_strafe_leg_angles() {
+        use ioq3_cgame::cg_weapons::PlayerAnim;
+
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        runtime.ingest_gamestate(&build_synthetic_gamestate());
+        let local_ps = make_player_state(0, 1000, [0.0, 0.0, 24.0], 100, 50);
+
+        // 1. Run forward (`LEGS_RUN`) across 10ms steps: smooth fractional backlerp in [110..=120].
+        let mut saw_fractional_backlerp = false;
+        let mut run_frames = Vec::new();
+        for step in 0..12_i32 {
+            let legs = step_remote_player_legs(
+                &mut runtime,
+                &mut renderer,
+                &local_ps,
+                1000 + step * 10,
+                PlayerAnim::LegsRun.as_i32(),
+                0.0,
+                [320.0, 0.0, 0.0],
+            );
+            run_frames.push(legs.frame);
+            if legs.oldframe != legs.frame && legs.backlerp > 0.01 && legs.backlerp < 0.99 {
+                saw_fractional_backlerp = true;
+            }
+        }
+        assert!(
+            saw_fractional_backlerp,
+            "remote player legs must smoothly interpolate frames with fractional backlerp"
+        );
+        assert!(
+            run_frames.iter().all(|&f| (110..=120).contains(&f)),
+            "LEGS_RUN frames must stay in Sarge's run range [110..=120], got {run_frames:?}"
+        );
+
+        // 2. Run backward (`LEGS_BACK`): must play Sarge's distinct backwards sequence [121..=130].
+        let back_frames: Vec<i32> = (0..8_i32)
+            .map(|step| {
+                step_remote_player_legs(
+                    &mut runtime,
+                    &mut renderer,
+                    &local_ps,
+                    1200 + step * 50,
+                    PlayerAnim::LegsBack.as_i32(),
+                    4.0,
+                    [-320.0, 0.0, 0.0],
+                )
+                .frame
+            })
+            .collect();
+        assert!(
+            back_frames.iter().any(|&f| (121..=130).contains(&f)),
+            "LEGS_BACK must play Sarge's distinct backwards range [121..=130], got {back_frames:?}"
+        );
+
+        // 3. Strafe left (`movement_dir = 2`, +45 deg) vs strafe right (`movement_dir = 6`, -45 deg).
+        let mut legs_forward_y_left = 0.0_f32;
+        for step in 0..20_i32 {
+            let legs = step_remote_player_legs(
+                &mut runtime,
+                &mut renderer,
+                &local_ps,
+                1700 + step * 20,
+                PlayerAnim::LegsRun.as_i32(),
+                2.0,
+                [0.0, 320.0, 0.0],
+            );
+            legs_forward_y_left = legs.axis[0][1];
+        }
+        assert!(
+            legs_forward_y_left > 0.65,
+            "strafing left (movement_dir=2) must rotate legs toward +45 deg (+Y), got {legs_forward_y_left:.3}"
+        );
+
+        let mut legs_forward_y_right = 0.0_f32;
+        for step in 0..30_i32 {
+            let legs = step_remote_player_legs(
+                &mut runtime,
+                &mut renderer,
+                &local_ps,
+                2200 + step * 20,
+                PlayerAnim::LegsRun.as_i32(),
+                6.0,
+                [0.0, -320.0, 0.0],
+            );
+            legs_forward_y_right = legs.axis[0][1];
+        }
+        assert!(
+            legs_forward_y_right < -0.65,
+            "strafing right (movement_dir=6) must rotate legs toward -45 deg (-Y), got {legs_forward_y_right:.3}"
+        );
+    }
+
+    #[test]
+    fn ev_global_item_pickup_plays_quaddamage_globally_and_both_death1_animates_smoothly() {
+        use ioq3_cgame::cg_ents::EF_DEAD;
+        use ioq3_cgame::cg_weapons::{CgameEffect, EV_GLOBAL_ITEM_PICKUP, PlayerAnim};
+
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+
+        let local_ps = PlayerState {
+            client_num: 0,
+            origin: [0.0, 0.0, 48.0],
+            stats: {
+                let mut s = [0_i32; 16];
+                s[0] = 100;
+                s
+            },
+            ..PlayerState::default()
+        };
+
+        // 1. Remote player (client 1) picks up item_quad (index 28) via temp entity 768.
+        let mut global_quad = make_event_entity(
+            768,
+            EV_GLOBAL_ITEM_PICKUP,
+            28,
+            [900.0, 0.0, 48.0],
+            [0.0; 3],
+            0,
+        );
+        global_quad.client_num = 1;
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1000,
+            ps: local_ps,
+            entities: vec![global_quad],
+            ..CgameSnapshot::default()
+        });
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(1000, &[], None, &mut predictor, &mut renderer);
+
+        assert!(
+            runtime.last_effects.iter().any(|eff| matches!(
+                eff,
+                CgameEffect::PlaySound {
+                    path: "sound/items/quaddamage.wav",
+                    entity_num: 0,
+                    ..
+                }
+            )),
+            "EV_GLOBAL_ITEM_PICKUP for item_quad must route quaddamage.wav to local client 0 for full-volume global playback, got {:?}",
+            runtime.last_effects
+        );
+        assert!(
+            runtime.pickup_banner.is_none(),
+            "remote player's EV_GLOBAL_ITEM_PICKUP must not overwrite local HUD pickup banner"
+        );
+
+        // 2. Dead remote player with `legs_anim = 0` (`BOTH_DEATH1`, togglebit 0) must play the
+        //    multi-frame death animation [0..=29] instead of snapping straight to `BOTH_DEAD1`.
+        let mut frames = Vec::new();
+        for step in 0..8_i32 {
+            let t = 1100 + step * 60;
+            let mut dead_player = EntityState {
+                number: 1,
+                e_type: ET_PLAYER,
+                e_flags: EF_DEAD,
+                client_num: 1,
+                origin: [180.0, 0.0, 48.0],
+                legs_anim: PlayerAnim::BothDeath1.as_i32(),
+                torso_anim: PlayerAnim::BothDeath1.as_i32(),
+                ..EntityState::default()
+            };
+            dead_player.pos.tr_base = [180.0, 0.0, 48.0];
+            runtime.ingest_parsed_snapshot(CgameSnapshot {
+                server_time: t,
+                ps: local_ps,
+                entities: vec![dead_player],
+                ..CgameSnapshot::default()
+            });
+            renderer.entities.clear();
+            let _ = runtime.draw_active_frame(t, &[], None, &mut predictor, &mut renderer);
+            let Some(legs) = renderer
+                .entities
+                .iter()
+                .find(|e| e.re_type == RefEntityType::Model && e.skin_num == 1)
+            else {
+                panic!("dead player legs entity");
+            };
+            frames.push(legs.frame);
+        }
+        assert!(
+            frames.windows(2).any(|w| w[1] > w[0]),
+            "BOTH_DEATH1 (anim 0) must animate smoothly across frames instead of snapping flat, got {frames:?}"
+        );
+    }
 }

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use ioq3_game::bg_misc::{BG_NUM_ITEMS, bg_itemlist};
 use ioq3_game::bg_public::{
     DEFAULT_SHOTGUN_COUNT, DEFAULT_SHOTGUN_SPREAD, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM,
-    IT_WEAPON, LIGHTNING_RANGE, MASK_SHOT,
+    IT_WEAPON, LIGHTNING_RANGE, MASK_SHOT, PW_HASTE,
 };
 use ioq3_game::g_weapon::SURF_NOIMPACT;
 use ioq3_qcommon::cm_load::ClipMap;
@@ -74,11 +74,13 @@ use crate::cg_view::{
     calc_view_values, effective_camera_mode,
 };
 use crate::cg_weapons::{
-    ANIM_TOGGLEBIT, CgameEffect, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_EVENT_BITS,
-    EV_FIRE_WEAPON, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL, EV_FOOTWADE, EV_SHOTGUN,
-    EV_SWIM, PlayerAnim, ViewWeaponTransform, WEAPON_VISUAL_TABLE, WP_BFG, WP_GAUNTLET,
-    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER,
-    WP_SHOTGUN, apply_view_weapon_offset, calculate_weapon_position, dispatch_entity_event,
+    ANIM_TOGGLEBIT, CgameEffect, DEFAULT_SWING_SPEED, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
+    EV_EVENT_BITS, EV_FIRE_WEAPON, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL, EV_FOOTWADE,
+    EV_GLOBAL_ITEM_PICKUP, EV_SHOTGUN, EV_SWIM, LerpFrame, PlayerAnglesInput, PlayerAnim,
+    PlayerAnimationConfig, PlayerLifeState, SwingState, ViewWeaponTransform, WEAPON_VISUAL_TABLE,
+    WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_PLASMAGUN,
+    WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN, apply_view_weapon_offset,
+    calculate_weapon_position, compute_player_angles, dispatch_entity_event, parse_animation_cfg,
 };
 use crate::cl_parse::{ClientMessageParser, ParseOutcome};
 
@@ -893,11 +895,15 @@ pub struct CgRuntime {
     /// Timestamp when damage from the most recent attacker was observed.
     pub attacker_time_ms: i32,
     client_infos: Vec<ClientPlayerInfo>,
+    player_anim_states: Vec<PlayerAnimRuntimeState>,
+    player_anim_configs: HashMap<String, PlayerAnimationConfig>,
+    default_anim_config: PlayerAnimationConfig,
     registered_items: Vec<Option<RegisteredItemHandles>>,
     player_rig_cache: HashMap<(String, String), PlayerRigAssets>,
     active_tracers: Vec<ActiveBulletTracer>,
     ps_transitions: PlayerFeedbackState,
     footstep_seed: i32,
+    weapon_fire_seed: i32,
     fx_rng_seed: i32,
     world_loaded_path: Option<String>,
     pending_model_registrations: Vec<usize>,
@@ -916,25 +922,7 @@ impl CgRuntime {
     pub fn init(config: CgRuntimeConfig, renderer: &mut impl RefExport) -> Self {
         let hud_media = CgHudMedia::register(renderer);
         let effect_media = CgEffectMedia::register(renderer);
-        let fallback_hand = renderer.register_model(FALLBACK_HAND_MODEL);
-        let mut view_weapons = [ViewWeaponHandles::default(); NUM_VIEW_WEAPONS];
-        for spec in WEAPON_VISUAL_TABLE {
-            if let Ok(wp_idx) = usize::try_from(spec.weapon_id)
-                && let Some(slot) = view_weapons.get_mut(wp_idx)
-            {
-                let hand = renderer.register_model(spec.hand_model);
-                slot.hand = if hand.is_valid() { hand } else { fallback_hand };
-                slot.weapon = renderer.register_model(spec.weapon_model);
-                slot.barrel = spec
-                    .barrel_model
-                    .map_or(QHandle::INVALID, |path| renderer.register_model(path));
-                slot.flash = renderer.register_model(spec.flash_model);
-                slot.flash_dlight_color = spec.flash_dlight_color;
-                slot.missile = spec
-                    .missile_model
-                    .map_or(QHandle::INVALID, |path| renderer.register_model(path));
-            }
-        }
+        let view_weapons = register_view_weapon_handles(renderer);
 
         let mut local_entities = LocalEntityPool::new();
         local_entities.set_number_shaders(hud_media.numbers);
@@ -1005,11 +993,15 @@ impl CgRuntime {
             attacker_name: String::new(),
             attacker_time_ms: 0,
             client_infos: vec![ClientPlayerInfo::default(); MAX_CLIENTS],
+            player_anim_states: vec![PlayerAnimRuntimeState::default(); MAX_CLIENTS],
+            player_anim_configs: HashMap::new(),
+            default_anim_config: default_sarge_animation_config(),
             registered_items: vec![None; BG_NUM_ITEMS],
             player_rig_cache: HashMap::new(),
             active_tracers: Vec::new(),
             ps_transitions: PlayerFeedbackState::new(),
             footstep_seed: 0,
+            weapon_fire_seed: 0,
             fx_rng_seed: 0x51a7_3c1d,
             world_loaded_path: None,
             pending_model_registrations: Vec::new(),
@@ -1097,6 +1089,43 @@ impl CgRuntime {
         self.predict.set_pmove_params(pmove_fixed, pmove_msec);
     }
 
+    /// Return `true` if a parsed `animation.cfg` is already cached for `model_name`.
+    #[must_use]
+    pub fn has_player_animation_config(&self, model_name: &str) -> bool {
+        let key = model_name.trim().to_ascii_lowercase();
+        !key.is_empty() && self.player_anim_configs.contains_key(&key)
+    }
+
+    /// Parse and cache a model's `models/players/<model>/animation.cfg` for smooth
+    /// [`LerpFrame`] playback and hierarchical leg/torso/head orientation.
+    pub fn register_player_animation_cfg(&mut self, model_name: &str, cfg_text: &str) -> bool {
+        let key = model_name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        if let Ok(parsed) = parse_animation_cfg(cfg_text) {
+            self.player_anim_configs.insert(key, parsed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Collect all distinct normalized player model names currently referenced by `CS_PLAYERS`
+    /// (always including `"sarge"` as the fallback rig).
+    #[must_use]
+    pub fn active_player_model_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(self.client_infos.len() + 1);
+        names.push("sarge".to_owned());
+        for info in &self.client_infos {
+            let normalized = info.model.trim().to_ascii_lowercase();
+            if !normalized.is_empty() && !names.contains(&normalized) {
+                names.push(normalized);
+            }
+        }
+        names
+    }
+
     /// Select whether pickup items render as spinning 3D models or 2D sprites (`cg_simpleItems`).
     pub const fn set_item_render_mode(&mut self, mode: ItemRenderMode) {
         self.item_render_mode = mode;
@@ -1133,6 +1162,9 @@ impl CgRuntime {
         self.configstrings = ConfigStringTable::from_game_state(gamestate);
         self.ps_transitions = PlayerFeedbackState::new();
         self.view_weapon_anim = ViewWeaponAnimState::default();
+        for state in &mut self.player_anim_states {
+            *state = PlayerAnimRuntimeState::default();
+        }
         self.last_predicted_ps = None;
         self.refresh_from_configstrings();
     }
@@ -1583,6 +1615,9 @@ impl CgRuntime {
         self.last_local_events.clear();
         self.ps_transitions = PlayerFeedbackState::new();
         self.view_weapon_anim = ViewWeaponAnimState::default();
+        for state in &mut self.player_anim_states {
+            *state = PlayerAnimRuntimeState::default();
+        }
         self.last_predicted_ps = None;
         self.initialized = false;
     }
@@ -1849,28 +1884,43 @@ impl CgRuntime {
             .as_ref()
             .map_or(effective_time, |s| s.server_time);
         let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
-        let (origin, old_origin, weapon, ent_powerups, other_entity_num) = entity_idx
-            .and_then(|idx| self.snapshots.entity(idx))
-            .map_or(([0.0; 3], [0.0; 3], 0, 0, -1), |cent| {
-                let pos = evaluate_entity_origin(
-                    cent,
-                    snap_time,
-                    next_snap_time,
-                    self.snapshots.frame_interpolation,
-                    effective_time,
-                );
-                (
-                    pos,
-                    cent.current_state.origin2,
-                    cent.current_state.weapon,
-                    cent.current_state.powerups,
-                    cent.current_state.other_entity_num,
-                )
-            });
+        let (origin, old_origin, weapon, ent_powerups, other_entity_num, ent_client_num) =
+            entity_idx
+                .and_then(|idx| self.snapshots.entity(idx))
+                .map_or(([0.0; 3], [0.0; 3], 0, 0, -1, entity_num), |cent| {
+                    let pos = evaluate_entity_origin(
+                        cent,
+                        snap_time,
+                        next_snap_time,
+                        self.snapshots.frame_interpolation,
+                        effective_time,
+                    );
+                    (
+                        pos,
+                        cent.current_state.origin2,
+                        cent.current_state.weapon,
+                        cent.current_state.powerups,
+                        cent.current_state.other_entity_num,
+                        cent.current_state.client_num,
+                    )
+                });
 
         let base_event = event & !EV_EVENT_BITS;
         let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
-        let effective_parm = self.footstep_variant_parm(event, event_parm);
+        let effective_parm = self.event_variant_parm(event, event_parm);
+        // Per `CG_EntityEvent` (`cg_event.c:772-794`), `EV_GLOBAL_ITEM_PICKUP` plays its
+        // announcement sound globally on the local client (`cg.snap->ps.clientNum`) while
+        // only showing the HUD pickup banner to the picking-up client.
+        let sound_entity_num = if base_event == EV_GLOBAL_ITEM_PICKUP {
+            local_client_num.unwrap_or(entity_num)
+        } else {
+            entity_num
+        };
+        let effect_owner_num = if base_event == EV_GLOBAL_ITEM_PICKUP {
+            ent_client_num
+        } else {
+            entity_num
+        };
         let effects = dispatch_entity_event(
             event,
             effective_parm,
@@ -1878,7 +1928,7 @@ impl CgRuntime {
             old_origin,
             dir_byte,
             weapon,
-            entity_num,
+            sound_entity_num,
         );
 
         if base_event == EV_FIRE_WEAPON {
@@ -1921,7 +1971,7 @@ impl CgRuntime {
         for effect in effects {
             self.apply_cgame_effect(
                 &effect,
-                entity_num,
+                effect_owner_num,
                 effective_time,
                 local_client_num,
                 renderer,
@@ -1986,7 +2036,7 @@ impl CgRuntime {
         let entity_num = predicted_ps.client_num;
         let origin = predicted_ps.origin;
         let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
-        let effective_parm = self.footstep_variant_parm(event, event_parm);
+        let effective_parm = self.event_variant_parm(event, event_parm);
         let effects = dispatch_entity_event(
             event,
             effective_parm,
@@ -2023,7 +2073,7 @@ impl CgRuntime {
         }
     }
 
-    fn footstep_variant_parm(&mut self, event: i32, event_parm: i32) -> i32 {
+    fn event_variant_parm(&mut self, event: i32, event_parm: i32) -> i32 {
         let base_event = event & !EV_EVENT_BITS;
         if event_parm == 0
             && matches!(
@@ -2033,6 +2083,10 @@ impl CgRuntime {
         {
             let seed = self.footstep_seed;
             self.footstep_seed = self.footstep_seed.wrapping_add(1);
+            seed
+        } else if event_parm == 0 && base_event == EV_FIRE_WEAPON {
+            let seed = self.weapon_fire_seed;
+            self.weapon_fire_seed = self.weapon_fire_seed.wrapping_add(1);
             seed
         } else {
             event_parm
@@ -2971,6 +3025,123 @@ impl CgRuntime {
         rig
     }
 
+    fn advance_player_animation(
+        &mut self,
+        model_name: &str,
+        es: &EntityState,
+        origin: [f32; 3],
+        angles: [f32; 3],
+        time_ms: i32,
+    ) -> EvaluatedPlayerPose {
+        let model_key = model_name.trim().to_ascii_lowercase();
+        let config = *self
+            .player_anim_configs
+            .get(&model_key)
+            .or_else(|| self.player_anim_configs.get("sarge"))
+            .unwrap_or(&self.default_anim_config);
+
+        let (legs_anim, torso_anim, life_state) = resolve_player_anim_numbers(es);
+        let speed_scale = if (es.powerups & (1_i32 << PW_HASTE)) != 0 {
+            1.5_f32
+        } else {
+            1.0_f32
+        };
+
+        let slot = usize::try_from(es.client_num)
+            .ok()
+            .filter(|&i| i < self.player_anim_states.len());
+        let mut scratch = PlayerAnimRuntimeState::default();
+        let state = slot
+            .and_then(|idx| self.player_anim_states.get_mut(idx))
+            .unwrap_or(&mut scratch);
+
+        let needs_reset = !state.initialized
+            || state
+                .last_time_ms
+                .is_none_or(|prev| time_ms < prev || time_ms.saturating_sub(prev) > 500);
+        let frametime_s = if needs_reset {
+            state.legs.clear(&config, legs_anim, time_ms);
+            state.torso.clear(&config, torso_anim, time_ms);
+            state.legs.yaw_angle = angle_mod(angles[1]);
+            state.torso.yaw_angle = angle_mod(angles[1]);
+            state.legs.yawing = SwingState::Idle;
+            state.torso.yawing = SwingState::Idle;
+            state.legs.pitch_angle = 0.0;
+            state.torso.pitch_angle = 0.0;
+            state.legs.pitching = SwingState::Idle;
+            state.torso.pitching = SwingState::Idle;
+            state.initialized = true;
+            0.016_f32
+        } else {
+            let dt_ms = time_ms
+                .saturating_sub(state.last_time_ms.unwrap_or(time_ms))
+                .clamp(0, 200);
+            i32_to_f32(dt_ms) * 0.001_f32
+        };
+
+        let velocity = if vector_length_squared(&es.pos.tr_delta) > 1.0 {
+            es.pos.tr_delta
+        } else if let Some(prev_org) = state.last_origin
+            && frametime_s > 0.0001
+        {
+            [
+                (origin[0] - prev_org[0]) / frametime_s,
+                (origin[1] - prev_org[1]) / frametime_s,
+                (origin[2] - prev_org[2]) / frametime_s,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        state.last_time_ms = Some(time_ms);
+        state.last_origin = Some(origin);
+
+        let movement_dir = f32_to_i32_clamped(es.angles2[1].round()) & 7;
+        let angle_out = compute_player_angles(
+            &PlayerAnglesInput {
+                lerp_angles: angles,
+                legs_anim,
+                torso_anim,
+                movement_dir,
+                velocity,
+                life_state,
+                swing_speed: DEFAULT_SWING_SPEED,
+                frametime_s,
+                pain: None,
+            },
+            &config,
+            &mut state.legs,
+            &mut state.torso,
+        );
+
+        // Authentic `CG_PlayerAnimation` (`code/cgame/cg_players.c:579`): shuffle feet
+        // (`LEGS_TURN`) when standing in `LEGS_IDLE` while rotating in place.
+        let effective_legs_anim = if state.legs.yawing == SwingState::Swinging
+            && (legs_anim & !ANIM_TOGGLEBIT) == PlayerAnim::LegsIdle.as_i32()
+        {
+            PlayerAnim::LegsTurn.as_i32()
+        } else {
+            legs_anim
+        };
+        state
+            .legs
+            .run_lerp_frame(&config, effective_legs_anim, time_ms, speed_scale);
+        state
+            .torso
+            .run_lerp_frame(&config, torso_anim, time_ms, speed_scale);
+
+        EvaluatedPlayerPose {
+            legs_frame: state.legs.frame,
+            legs_old_frame: state.legs.old_frame,
+            legs_backlerp: state.legs.backlerp,
+            torso_frame: state.torso.frame,
+            torso_old_frame: state.torso.old_frame,
+            torso_backlerp: state.torso.backlerp,
+            legs_axis: angle_out.legs_axis,
+            torso_axis: angle_out.torso_axis,
+            head_axis: angle_out.head_axis,
+        }
+    }
+
     fn resolve_player_model_and_skin(&self, client_num: i32) -> (String, String) {
         let info = usize::try_from(client_num)
             .ok()
@@ -3029,7 +3200,7 @@ impl CgRuntime {
             } else {
                 0
             };
-        let (legs_frame, torso_frame) = select_player_frames(&model_name, es, time_ms);
+        let pose = self.advance_player_animation(&model_name, es, origin, angles, time_ms);
 
         let legs = RefEntity {
             re_type: RefEntityType::Model,
@@ -3038,9 +3209,10 @@ impl CgRuntime {
             origin,
             oldorigin: origin,
             lighting_origin: origin,
-            axis: angles_to_axis(&[0.0, angles[1], 0.0]),
-            frame: legs_frame,
-            oldframe: legs_frame,
+            axis: pose.legs_axis,
+            frame: pose.legs_frame,
+            oldframe: pose.legs_old_frame,
+            backlerp: pose.legs_backlerp,
             renderfx,
             skin_num: es.client_num,
             shader_rgba: [255, 255, 255, 255],
@@ -3054,15 +3226,15 @@ impl CgRuntime {
             return;
         }
 
-        let half_pitch_axis = angles_to_axis(&[angles[0].clamp(-45.0, 45.0) * 0.5, 0.0, 0.0]);
         let mut torso = RefEntity {
             re_type: RefEntityType::Model,
             h_model: rig.torso_model,
             custom_skin: rig.torso_skin,
             lighting_origin: origin,
-            axis: half_pitch_axis,
-            frame: torso_frame,
-            oldframe: torso_frame,
+            axis: pose.torso_axis,
+            frame: pose.torso_frame,
+            oldframe: pose.torso_old_frame,
+            backlerp: pose.torso_backlerp,
             renderfx,
             shader_rgba: [255, 255, 255, 255],
             ..RefEntity::default()
@@ -3083,7 +3255,7 @@ impl CgRuntime {
                 h_model: rig.head_model,
                 custom_skin: rig.head_skin,
                 lighting_origin: origin,
-                axis: half_pitch_axis,
+                axis: pose.head_axis,
                 renderfx,
                 shader_rgba: [255, 255, 255, 255],
                 ..RefEntity::default()
@@ -4494,112 +4666,135 @@ fn parse_player_model_and_skin(raw: &str) -> (&str, &str) {
     }
 }
 
-struct PlayerAnimFrames {
-    torso_stand: i32,
-    torso_attack_start: i32,
-    torso_attack_len: i32,
-    legs_idle_start: i32,
-    legs_idle_len: i32,
-    legs_run_start: i32,
-    legs_run_len: i32,
-    legs_jump_start: i32,
+/// Per-client persistent animation and orientation-swing state (`cent->pe`).
+#[derive(Clone, Copy, Debug, Default)]
+struct PlayerAnimRuntimeState {
+    legs: LerpFrame,
+    torso: LerpFrame,
+    last_time_ms: Option<i32>,
+    last_origin: Option<[f32; 3]>,
+    initialized: bool,
 }
 
-fn player_anim_frames_for_model(model_name: &str) -> PlayerAnimFrames {
-    match model_name.to_ascii_lowercase().as_str() {
-        "visor" => PlayerAnimFrames {
-            torso_stand: 151,
-            torso_attack_start: 130,
-            torso_attack_len: 6,
-            legs_idle_start: 157,
-            legs_idle_len: 10,
-            legs_run_start: 110,
-            legs_run_len: 9,
-            legs_jump_start: 139,
-        },
-        "anarki" => PlayerAnimFrames {
-            torso_stand: 144,
-            torso_attack_start: 123,
-            torso_attack_len: 6,
-            legs_idle_start: 202,
-            legs_idle_len: 14,
-            legs_run_start: 112,
-            legs_run_len: 26,
-            legs_jump_start: 161,
-        },
-        "major" => PlayerAnimFrames {
-            torso_stand: 153,
-            torso_attack_start: 132,
-            torso_attack_len: 6,
-            legs_idle_start: 185,
-            legs_idle_len: 10,
-            legs_run_start: 128,
-            legs_run_len: 10,
-            legs_jump_start: 158,
-        },
-        "crash" => PlayerAnimFrames {
-            torso_stand: 131,
-            torso_attack_start: 110,
-            torso_attack_len: 6,
-            legs_idle_start: 168,
-            legs_idle_len: 13,
-            legs_run_start: 103,
-            legs_run_len: 10,
-            legs_jump_start: 133,
-        },
-        _ => PlayerAnimFrames {
-            torso_stand: 151,
-            torso_attack_start: 130,
-            torso_attack_len: 6,
-            legs_idle_start: 166,
-            legs_idle_len: 10,
-            legs_run_start: 110,
-            legs_run_len: 11,
-            legs_jump_start: 141,
-        },
-    }
+#[derive(Clone, Copy, Debug)]
+struct EvaluatedPlayerPose {
+    legs_frame: i32,
+    legs_old_frame: i32,
+    legs_backlerp: f32,
+    torso_frame: i32,
+    torso_old_frame: i32,
+    torso_backlerp: f32,
+    legs_axis: [[f32; 3]; 3],
+    torso_axis: [[f32; 3]; 3],
+    head_axis: [[f32; 3]; 3],
 }
 
-fn select_player_frames(model_name: &str, es: &EntityState, time_ms: i32) -> (i32, i32) {
-    let legs_anim = PlayerAnim::from_raw(es.legs_anim);
-    let torso_anim = PlayerAnim::from_raw(es.torso_anim);
-    let is_dead = (es.e_flags & EF_DEAD) != 0
-        || matches!(
-            legs_anim,
-            Some(
-                PlayerAnim::BothDeath1
-                    | PlayerAnim::BothDead1
-                    | PlayerAnim::BothDeath2
-                    | PlayerAnim::BothDead2
-                    | PlayerAnim::BothDeath3
-                    | PlayerAnim::BothDead3
-            )
-        );
-    if is_dead {
-        return (29, 29);
+const DEFAULT_SARGE_ANIMATION_CFG: &str = "\
+sex m\n\
+0 30 0 20\n\
+29 1 0 20\n\
+30 30 0 20\n\
+59 1 0 20\n\
+60 30 0 20\n\
+89 1 0 20\n\
+90 40 0 18\n\
+130 6 0 15\n\
+136 6 0 15\n\
+142 5 0 20\n\
+147 4 0 20\n\
+151 1 0 15\n\
+152 1 0 15\n\
+153 8 8 20\n\
+161 12 12 20\n\
+173 11 11 21\n\
+184 10 10 20\n\
+194 10 10 15\n\
+204 10 0 18\n\
+214 6 0 20\n\
+220 8 0 15\n\
+228 1 0 15\n\
+229 10 10 15\n\
+239 8 8 15\n\
+247 7 7 15\n";
+
+fn register_view_weapon_handles(
+    renderer: &mut impl RefExport,
+) -> [ViewWeaponHandles; NUM_VIEW_WEAPONS] {
+    let fallback_hand = renderer.register_model(FALLBACK_HAND_MODEL);
+    let mut view_weapons = [ViewWeaponHandles::default(); NUM_VIEW_WEAPONS];
+    for spec in WEAPON_VISUAL_TABLE {
+        if let Ok(wp_idx) = usize::try_from(spec.weapon_id)
+            && let Some(slot) = view_weapons.get_mut(wp_idx)
+        {
+            let hand = renderer.register_model(spec.hand_model);
+            slot.hand = if hand.is_valid() { hand } else { fallback_hand };
+            slot.weapon = renderer.register_model(spec.weapon_model);
+            slot.barrel = spec
+                .barrel_model
+                .map_or(QHandle::INVALID, |path| renderer.register_model(path));
+            slot.flash = renderer.register_model(spec.flash_model);
+            slot.flash_dlight_color = spec.flash_dlight_color;
+            slot.missile = spec
+                .missile_model
+                .map_or(QHandle::INVALID, |path| renderer.register_model(path));
+        }
     }
-    let frames = player_anim_frames_for_model(model_name);
-    let legs_frame = match legs_anim {
-        Some(PlayerAnim::LegsJump | PlayerAnim::LegsJumpB) => frames.legs_jump_start,
+    view_weapons
+}
+
+fn default_sarge_animation_config() -> PlayerAnimationConfig {
+    parse_animation_cfg(DEFAULT_SARGE_ANIMATION_CFG).unwrap_or_default()
+}
+
+fn is_death_anim(raw_anim: i32) -> bool {
+    matches!(
+        PlayerAnim::from_raw(raw_anim),
         Some(
-            PlayerAnim::LegsRun
-            | PlayerAnim::LegsBack
-            | PlayerAnim::LegsWalk
-            | PlayerAnim::LegsWalkCr
-            | PlayerAnim::LegsSwim,
-        ) => frames.legs_run_start + ((time_ms.max(0) / 50) % frames.legs_run_len.max(1)),
-        _ => frames.legs_idle_start + ((time_ms.max(0) / 70) % frames.legs_idle_len.max(1)),
-    };
-    let torso_frame = if (es.e_flags & EF_FIRING) != 0
-        || matches!(
-            torso_anim,
-            Some(PlayerAnim::TorsoAttack | PlayerAnim::TorsoAttack2)
-        ) {
-        frames.torso_attack_start + ((time_ms.max(0) / 40) % frames.torso_attack_len.max(1))
+            PlayerAnim::BothDeath1
+                | PlayerAnim::BothDead1
+                | PlayerAnim::BothDeath2
+                | PlayerAnim::BothDead2
+                | PlayerAnim::BothDeath3
+                | PlayerAnim::BothDead3
+        )
+    )
+}
+
+fn resolve_player_anim_numbers(es: &EntityState) -> (i32, i32, PlayerLifeState) {
+    let raw_legs = es.legs_anim & !ANIM_TOGGLEBIT;
+    let raw_torso = es.torso_anim & !ANIM_TOGGLEBIT;
+    let legs_is_death = is_death_anim(raw_legs);
+    let is_dead = (es.e_flags & EF_DEAD) != 0 || (es.legs_anim != 0 && legs_is_death);
+
+    if is_dead {
+        let dead_legs = if legs_is_death {
+            es.legs_anim
+        } else {
+            PlayerAnim::BothDeath1.as_i32()
+        };
+        let dead_torso = if is_death_anim(raw_torso) {
+            es.torso_anim
+        } else {
+            dead_legs
+        };
+        return (dead_legs, dead_torso, PlayerLifeState::Dead);
+    }
+
+    let legs_anim = if raw_legs == 0 {
+        PlayerAnim::LegsIdle.as_i32()
     } else {
-        frames.torso_stand
+        es.legs_anim
     };
-    (legs_frame, torso_frame)
+    let torso_anim = if raw_torso == 0 {
+        if (es.e_flags & EF_FIRING) != 0 {
+            PlayerAnim::TorsoAttack.as_i32()
+        } else {
+            PlayerAnim::TorsoStand.as_i32()
+        }
+    } else {
+        es.torso_anim
+    };
+    (legs_anim, torso_anim, PlayerLifeState::Alive)
 }
 
 fn player_state_to_render_entity_state(ps: &PlayerState, now_ms: i32) -> EntityState {
@@ -4609,17 +4804,21 @@ fn player_state_to_render_entity_state(ps: &PlayerState, now_ms: i32) -> EntityS
             powerups |= 1_i32 << idx;
         }
     }
-    EntityState {
+    let mut state = EntityState {
         number: ps.client_num,
         e_type: ET_PLAYER,
         e_flags: ps.e_flags,
         origin: ps.origin,
         angles: ps.viewangles,
+        angles2: [0.0, i32_to_f32(ps.movement_dir), 0.0],
         client_num: ps.client_num,
         weapon: ps.weapon,
         legs_anim: ps.legs_anim,
         torso_anim: ps.torso_anim,
         powerups,
         ..EntityState::default()
-    }
+    };
+    state.pos.tr_base = ps.origin;
+    state.pos.tr_delta = ps.velocity;
+    state
 }
