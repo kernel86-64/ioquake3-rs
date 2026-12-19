@@ -50,6 +50,108 @@ fn dir_has_any_pk3(dir: &Path) -> bool {
     })
 }
 
+fn dir_has_pk3_or_pk3dir(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str());
+            (path.is_file() && ext.is_some_and(|e| e.eq_ignore_ascii_case("pk3")))
+                || (path.is_dir() && ext.is_some_and(|e| e.eq_ignore_ascii_case("pk3dir")))
+        })
+    })
+}
+
+/// Infer the parent Quake III install root from `basedir`.
+///
+/// When `basedir` ends in `baseq3` (case-insensitive), returns its parent directory
+/// (normalized to `.` for relative `"baseq3"`). Otherwise returns `basedir` itself,
+/// matching [`resolve_writable_gamedir_with_home`].
+fn infer_root_dir(basedir: &Path) -> PathBuf {
+    if basedir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("baseq3"))
+    {
+        match basedir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    } else {
+        basedir.to_path_buf()
+    }
+}
+
+/// Validate and normalize an `fs_game` mod directory name, matching authentic
+/// ioquake3 `FS_InvalidGameDir` / `FS_Startup` (`code/qcommon/files.c`).
+///
+/// - `None`, empty strings, and `"baseq3"` (case-insensitive) normalize to `Ok(None)`.
+/// - Rejects `.`, `..`, leading `.`, path separators (`/`, `\`, `:`), and NUL bytes.
+///
+/// # Errors
+///
+/// Returns [`AssetError`] if `fs_game` contains invalid path components or separators.
+pub fn normalize_fs_game(fs_game: Option<&str>) -> Result<Option<String>, AssetError> {
+    let Some(raw) = fs_game else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("baseq3") {
+        return Ok(None);
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.contains(['/', '\\', ':', '\0'])
+    {
+        return err(format!("invalid fs_game '{trimmed}'"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn resolve_mod_dir(root_dir: &Path, mod_name: &str) -> Option<PathBuf> {
+    let exact = root_dir.join(mod_name);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let entries = fs::read_dir(root_dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(mod_name))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_mod_description(mod_dir: &Path, fallback: &str) -> String {
+    let Some(desc_path) = resolve_loose_path(mod_dir, "description.txt") else {
+        return fallback.to_owned();
+    };
+    let Ok(bytes) = fs::read(desc_path) else {
+        return fallback.to_owned();
+    };
+    let before_nul = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    let raw = String::from_utf8_lossy(before_nul);
+    let cleaned = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if cleaned.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut end = cleaned.len().min(255);
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
+}
+
 /// Resolve a candidate game directory so passing either the Quake III install root
 /// (`/path/to/q3a`) or its `baseq3` subfolder (`/path/to/q3a/baseq3`) opens the base
 /// game archives and loose `baseq3/` assets cleanly.
@@ -899,10 +1001,136 @@ fn resolve_loose_path(basedir: &Path, entry_name: &str) -> Option<PathBuf> {
     current.is_file().then_some(current)
 }
 
-/// Collection of `.pk3` archives in a base directory (plus optional downloaded archives).
+fn resolve_loose_dir(basedir: &Path, dir: &str) -> Option<PathBuf> {
+    let normalized = normalize_name(dir);
+    let rel = normalized.trim_matches('/');
+    if rel.is_empty() {
+        return basedir.is_dir().then(|| basedir.to_path_buf());
+    }
+    let mut segments = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+    let mut current = basedir.to_path_buf();
+    for seg in segments {
+        let direct = current.join(seg);
+        if direct.is_dir() {
+            current = direct;
+            continue;
+        }
+        let entries = fs::read_dir(&current).ok()?;
+        let mut matched = None;
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(seg))
+            {
+                matched = Some(path);
+                break;
+            }
+        }
+        current = matched?;
+    }
+    current.is_dir().then_some(current)
+}
+
+fn loose_file_list(basedir: &Path, dir: &str, ext: &str) -> Vec<String> {
+    let Some(target_dir) = resolve_loose_dir(basedir, dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return Vec::new();
+    };
+    let ext_bytes = ext.as_bytes();
+    let mut names = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_ext(name.as_bytes(), ext_bytes, name.len()) {
+            continue;
+        }
+        names.push(name);
+    }
+    names
+}
+
+fn collect_loose_filtered_files(
+    root: &Path,
+    rel_prefix: &str,
+    filter_bytes: &[u8],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if file_type.is_dir() {
+            collect_loose_filtered_files(&entry.path(), &rel, filter_bytes, seen, out);
+        } else if file_type.is_file() {
+            let entry_norm = normalize_name(&rel);
+            if com_filter_path(filter_bytes, entry_norm.as_bytes(), false)
+                && seen.insert(entry_norm)
+            {
+                out.push(rel);
+            }
+        }
+    }
+}
+
+fn append_extra_pk3s(set: &mut PakSet, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let _ = set.add_pk3_file(&path);
+    }
+}
+
+/// Collection of `.pk3` archives in a base directory (plus optional `fs_game` mod overlay
+/// and downloaded archives).
 #[derive(Clone, Debug)]
 pub struct PakSet {
     basedir: Option<PathBuf>,
+    root_dir: Option<PathBuf>,
+    mod_dir: Option<PathBuf>,
+    fs_game: String,
+    base_archive_count: usize,
     archives: Vec<PakArchive>,
 }
 
@@ -917,10 +1145,29 @@ impl PakSet {
         if archives.is_empty() {
             return err(format!("no .pk3 files found in {}", basedir.display()));
         }
+        let base_archive_count = archives.len();
         Ok(Self {
             basedir: Some(basedir.to_path_buf()),
+            root_dir: Some(infer_root_dir(basedir)),
+            mod_dir: None,
+            fs_game: String::new(),
+            base_archive_count,
             archives,
         })
+    }
+
+    /// Open `baseq3_dir` and mount an optional `fs_game` mod directory (`<root>/<fs_game>`)
+    /// at higher search priority over `baseq3` (both its `.pk3` archives and loose files).
+    ///
+    /// Passing `None`, `Some("")`, or `Some("baseq3")` mounts `baseq3` alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `baseq3_dir` cannot be opened, if `fs_game` is invalid
+    /// (path traversal or separators), if the requested mod directory does not exist,
+    /// or if reading a mod `.pk3` archive fails.
+    pub fn open_with_fs_game(baseq3_dir: &Path, fs_game: Option<&str>) -> Result<Self, AssetError> {
+        Self::open_with_extra_dirs_and_fs_game(baseq3_dir, &[], fs_game)
     }
 
     /// Open all `*.pk3` files in `basedir` plus any previously downloaded `*.pk3`
@@ -932,33 +1179,130 @@ impl PakSet {
     ///
     /// Returns an error if `basedir` itself cannot be opened or contains no valid `.pk3` archives.
     pub fn open_with_extra_dirs(basedir: &Path, extra_dirs: &[&Path]) -> Result<Self, AssetError> {
-        let mut set = Self::open(basedir)?;
+        Self::open_with_extra_dirs_and_fs_game(basedir, extra_dirs, None)
+    }
+
+    /// Open `baseq3_dir`, mount any downloaded `.pk3` archives from `extra_dirs`, and
+    /// overlay an optional `fs_game` mod directory (`<root>/<fs_game>` plus any
+    /// `<extra_dir>/<fs_game>` archives) at higher priority over `baseq3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `baseq3_dir` cannot be opened, if `fs_game` is invalid,
+    /// if the requested mod directory does not exist, or if opening a mod `.pk3` fails.
+    pub fn open_with_extra_dirs_and_fs_game(
+        baseq3_dir: &Path,
+        extra_dirs: &[&Path],
+        fs_game: Option<&str>,
+    ) -> Result<Self, AssetError> {
+        let normalized_mod = normalize_fs_game(fs_game)?;
+        let resolved_base = resolve_game_basedir(baseq3_dir);
+        let mut set = Self::open(&resolved_base)?;
         for extra_dir in extra_dirs {
-            let candidates = [(*extra_dir).to_path_buf(), extra_dir.join("baseq3")];
-            for dir in candidates {
-                if !dir.is_dir() {
-                    continue;
-                }
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                let mut paths: Vec<PathBuf> = entries
-                    .filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
-                    })
-                    .collect();
-                paths.sort();
-                for path in paths {
-                    let _ = set.add_pk3_file(&path);
-                }
+            append_extra_pk3s(&mut set, extra_dir);
+            append_extra_pk3s(&mut set, &extra_dir.join("baseq3"));
+        }
+        set.base_archive_count = set.archives.len();
+
+        let Some(mod_name) = normalized_mod else {
+            return Ok(set);
+        };
+        let Some(root_dir) = set.root_dir.clone() else {
+            return err(format!(
+                "cannot resolve install root for mod '{mod_name}' from {}",
+                resolved_base.display()
+            ));
+        };
+        let mod_path = resolve_mod_dir(&root_dir, &mod_name).or_else(|| {
+            extra_dirs
+                .iter()
+                .find_map(|extra| resolve_mod_dir(extra, &mod_name))
+        });
+        let Some(mod_path) = mod_path else {
+            return err(format!(
+                "mod directory '{mod_name}' not found under {}",
+                root_dir.display()
+            ));
+        };
+
+        let mut mod_archives = open_directory_archives(&mod_path)?;
+        set.archives.append(&mut mod_archives);
+        set.mod_dir = Some(mod_path);
+        set.fs_game.clone_from(&mod_name);
+        for extra_dir in extra_dirs {
+            if let Some(extra_mod) = resolve_mod_dir(extra_dir, &mod_name) {
+                append_extra_pk3s(&mut set, &extra_mod);
             }
         }
         Ok(set)
+    }
+
+    /// Active `fs_game` mod name (empty string for vanilla `baseq3`).
+    #[must_use]
+    pub fn fs_game(&self) -> &str {
+        &self.fs_game
+    }
+
+    /// Parent Quake III Arena install directory containing `baseq3/` and sibling mod
+    /// directories (e.g. `missionpack/`, `cpma/`, `osp/`, `defrag/`), if known.
+    #[must_use]
+    pub fn root_dir(&self) -> Option<&Path> {
+        self.root_dir.as_deref()
+    }
+
+    /// Mounted `fs_game` mod directory on disk, if a mod is active.
+    #[must_use]
+    pub fn mod_dir(&self) -> Option<&Path> {
+        self.mod_dir.as_deref()
+    }
+
+    /// Discover installed sibling mod directories under [`Self::root_dir`], returning
+    /// sorted `(dir_name, description)` pairs matching authentic ioquake3 `FS_GetModList`
+    /// (`code/qcommon/files.c`).
+    ///
+    /// Excludes `baseq3` and hidden directories starting with `.`. A sibling directory
+    /// qualifies as a mod when it contains at least one `.pk3` file or `.pk3dir`
+    /// subdirectory. Reads an optional `description.txt` inside each mod directory,
+    /// falling back to `dir_name` when absent or empty.
+    #[must_use]
+    pub fn discover_mods(&self) -> Vec<(String, String)> {
+        let Some(root_dir) = self.root_dir.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(root_dir) else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || name.eq_ignore_ascii_case("baseq3") {
+                continue;
+            }
+            if !dir_has_pk3_or_pk3dir(&path) {
+                continue;
+            }
+            candidates.push((name, path));
+        }
+        candidates.sort_by(|(a, _), (b, _)| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        let mut seen = HashSet::new();
+        let mut mods = Vec::with_capacity(candidates.len());
+        for (name, path) in candidates {
+            if seen.insert(name.to_ascii_lowercase()) {
+                let description = read_mod_description(&path, &name);
+                mods.push((name, description));
+            }
+        }
+        mods
     }
 
     /// Open and hot-add a single `.pk3` archive to this [`PakSet`] at highest
@@ -990,6 +1334,9 @@ impl PakSet {
         });
         if !already_loaded {
             self.archives.push(archive);
+            if self.fs_game.is_empty() {
+                self.base_archive_count = self.archives.len();
+            }
         }
         Ok(checksum)
     }
@@ -1055,6 +1402,10 @@ impl PakSet {
     pub(crate) fn empty() -> Self {
         Self {
             basedir: None,
+            root_dir: None,
+            mod_dir: None,
+            fs_game: String::new(),
+            base_archive_count: 0,
             archives: Vec::new(),
         }
     }
@@ -1072,6 +1423,9 @@ impl PakSet {
         let start = self.archives.len();
         let count = archives.len();
         self.archives.append(&mut archives);
+        if self.fs_game.is_empty() {
+            self.base_archive_count = self.archives.len();
+        }
         Ok(start..start + count)
     }
 
@@ -1088,13 +1442,32 @@ impl PakSet {
             .collect()
     }
 
-    /// Read a loose file from [`Self::basedir`], if present (case- and
-    /// separator-insensitive, rejecting path traversal).
+    /// Read a loose file from the active mod directory (if any), falling back to
+    /// [`Self::basedir`] (case- and separator-insensitive, rejecting path traversal).
     ///
     /// # Errors
     ///
     /// Returns an error if the loose file exists but cannot be read.
     pub fn read_loose_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        if let Some(bytes) = self.read_mod_loose_file(entry_name)? {
+            return Ok(Some(bytes));
+        }
+        self.read_base_loose_file(entry_name)
+    }
+
+    fn read_mod_loose_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let Some(mod_dir) = self.mod_dir.as_deref() else {
+            return Ok(None);
+        };
+        let Some(path) = resolve_loose_path(mod_dir, entry_name) else {
+            return Ok(None);
+        };
+        let bytes =
+            fs::read(&path).map_err(|e| AssetError(format!("read {}: {e}", path.display())))?;
+        Ok(Some(bytes))
+    }
+
+    fn read_base_loose_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
         let Some(basedir) = self.basedir.as_deref() else {
             return Ok(None);
         };
@@ -1106,29 +1479,58 @@ impl PakSet {
         Ok(Some(bytes))
     }
 
-    /// Read one file from the base directory (loose file) first, falling back to
-    /// the highest-priority `.pk3` archive, matching authentic ioquake3
-    /// `FS_FOpenFileRead` precedence.
+    /// Read one file following authentic ioquake3 `FS_FOpenFileRead` precedence:
+    ///
+    /// 1. Loose files in the active `fs_game` mod directory (if mounted)
+    /// 2. `.pk3` archives in the active `fs_game` mod directory
+    /// 3. Loose files in `baseq3`
+    /// 4. `.pk3` archives in `baseq3`
     ///
     /// # Errors
     ///
     /// Returns an error on loose-file I/O or archive decompression errors.
     pub fn read_file_with_loose(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
-        if let Some(bytes) = self.read_loose_file(entry_name)? {
+        if let Some(bytes) = self.read_mod_loose_file(entry_name)? {
             return Ok(Some(bytes));
         }
-        self.read_file(entry_name)
+        let base_end = self.base_archive_count.min(self.archives.len());
+        if base_end < self.archives.len()
+            && let Some(bytes) =
+                self.read_file_in_range(base_end..self.archives.len(), entry_name)?
+        {
+            return Ok(Some(bytes));
+        }
+        if let Some(bytes) = self.read_base_loose_file(entry_name)? {
+            return Ok(Some(bytes));
+        }
+        self.read_file_in_range(0..base_end, entry_name)
     }
 
-    /// Read one file from the highest-priority (latest) archive containing it.
+    /// Read one file from the highest-priority active mod loose file or `.pk3` archive
+    /// containing it.
     ///
-    /// Later `.pk3` files override earlier ones, matching Quake search-path order.
+    /// Active `fs_game` loose files and `.pk3` archives override `baseq3` archives, and
+    /// later `.pk3` files override earlier ones, matching Quake search-path order.
     ///
     /// # Errors
     ///
     /// Returns an error on I/O or decompression errors.
     pub fn read_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        if let Some(bytes) = self.read_mod_loose_file(entry_name)? {
+            return Ok(Some(bytes));
+        }
         self.read_file_in_range(0..self.archives.len(), entry_name)
+    }
+
+    /// Read one file strictly from the base `baseq3` `.pk3` archives (bypassing any
+    /// mounted `fs_game` mod overlay), useful as a safe fallback for `vm/ui.qvm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on archive decompression errors.
+    pub fn read_base_file(&self, entry_name: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let base_end = self.base_archive_count.min(self.archives.len());
+        self.read_file_in_range(0..base_end, entry_name)
     }
 
     pub(crate) fn read_file_in_range(
@@ -1147,9 +1549,16 @@ impl PakSet {
         Ok(None)
     }
 
-    /// Whether any loaded archive contains `entry_name` (case- and
-    /// separator-insensitive).
+    /// Whether the active mod directory (loose files) or any loaded archive contains
+    /// `entry_name` (case- and separator-insensitive).
     pub fn contains_file(&self, entry_name: &str) -> bool {
+        if self
+            .mod_dir
+            .as_deref()
+            .is_some_and(|dir| resolve_loose_path(dir, entry_name).is_some())
+        {
+            return true;
+        }
         self.contains_file_in_range(0..self.archives.len(), entry_name)
     }
 
@@ -1159,23 +1568,44 @@ impl PakSet {
             .is_some_and(|slice| slice.iter().any(|archive| archive.contains(entry_name)))
     }
 
-    /// List files in archive directory `dir` matching `ext`.
+    /// List files in archive directory `dir` (and loose files in the active `fs_game`
+    /// mod directory, if any) matching `ext`.
     ///
     /// Results mirror `FS_GetFileList`: names are relative to `dir` (basenames),
     /// directory entries are skipped, extension matching is case-insensitive
-    /// (empty matches all), duplicates are removed keeping the latest archive
+    /// (empty matches all), duplicates are removed keeping the highest-priority
     /// occurrence, and the result is sorted with [`path_cmp`].
     pub fn file_list(&self, dir: &str, ext: &str) -> Vec<String> {
-        file_list_from_archives(&self.archives, dir, ext)
+        let mut names = file_list_from_archives(&self.archives, dir, ext);
+        if let Some(mod_dir) = self.mod_dir.as_deref() {
+            let loose = loose_file_list(mod_dir, dir, ext);
+            if !loose.is_empty() {
+                let mut seen: HashSet<String> =
+                    names.iter().map(|n| n.to_ascii_lowercase()).collect();
+                for name in loose {
+                    if seen.insert(name.to_ascii_lowercase()) {
+                        names.push(name);
+                    }
+                }
+                names.sort_by(|a, b| {
+                    let order = path_cmp(a.as_bytes(), b.as_bytes());
+                    if order == 0 { a.cmp(b) } else { order.cmp(&0) }
+                });
+            }
+        }
+        names
     }
 
-    /// List all unique files across loaded archives whose normalized path
-    /// matches `filter` using Quake III `Com_FilterPath` wildcards (`fdir`).
+    /// List all unique files across the active mod directory and loaded archives whose
+    /// normalized path matches `filter` using Quake III `Com_FilterPath` wildcards (`fdir`).
     #[must_use]
     pub fn filtered_file_list(&self, filter: &str) -> Vec<String> {
         let filter_bytes = filter.as_bytes();
         let mut seen: HashSet<String> = HashSet::new();
         let mut names: Vec<String> = Vec::new();
+        if let Some(mod_dir) = self.mod_dir.as_deref() {
+            collect_loose_filtered_files(mod_dir, "", filter_bytes, &mut seen, &mut names);
+        }
         for archive in self.archives.iter().rev() {
             for entry_name in archive.entries_lower.values() {
                 let entry_norm = normalize_name(entry_name);
@@ -1252,6 +1682,19 @@ impl PakSet {
                 .collect();
             for name in script_names {
                 if let Some(bytes) = archive.read(&name)? {
+                    parse_shader_scripts(&bytes, &mut out);
+                }
+            }
+        }
+        if let Some(mod_dir) = self.mod_dir.as_deref() {
+            let mut loose_shaders = loose_file_list(mod_dir, "scripts", ".shader");
+            loose_shaders.sort_by(|a, b| {
+                let order = path_cmp(a.as_bytes(), b.as_bytes());
+                if order == 0 { a.cmp(b) } else { order.cmp(&0) }
+            });
+            for name in loose_shaders {
+                let rel = format!("scripts/{name}");
+                if let Some(bytes) = self.read_mod_loose_file(&rel)? {
                     parse_shader_scripts(&bytes, &mut out);
                 }
             }
@@ -2374,5 +2817,200 @@ textures/test/culled
             None,
             "Linux without HOME must return None"
         );
+    }
+
+    fn build_fs_game_overlay_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ioq3_fs_game_overlay_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let base_dir = root.join("baseq3");
+        let mod_dir = root.join("cpma");
+        fs::create_dir_all(base_dir.join("textures")).expect("create baseq3/textures");
+        fs::create_dir_all(mod_dir.join("textures")).expect("create cpma/textures");
+        fs::create_dir_all(mod_dir.join("scripts")).expect("create cpma/scripts");
+
+        let base_pak = super::test_zip::make_stored_zip(&[
+            ("textures/shared.tga", b"BASE_PK3_SHARED"),
+            ("textures/base_only.tga", b"BASE_ONLY"),
+            ("textures/loose_override.tga", b"BASE_PK3_LOOSE"),
+            ("textures/mod_pk3_vs_base_loose.tga", b"BASE_PK3"),
+            (
+                "scripts/common.shader",
+                b"textures/shared\n{\n\t{\n\t\tmap textures/base.tga\n\t}\n}\n",
+            ),
+            ("vm/ui.qvm", b"BASE_UI_QVM"),
+        ]);
+        fs::write(base_dir.join("pak0.pk3"), &base_pak).expect("write base pak0");
+        fs::write(
+            base_dir.join("textures").join("mod_pk3_vs_base_loose.tga"),
+            b"BASE_LOOSE",
+        )
+        .expect("write base loose");
+
+        let mod_pak = super::test_zip::make_stored_zip(&[
+            ("textures/shared.tga", b"MOD_PK3_SHARED"),
+            ("textures/loose_override.tga", b"MOD_PK3_LOOSE"),
+            ("textures/mod_pk3_vs_base_loose.tga", b"MOD_PK3_WINS"),
+            ("textures/mod_only.tga", b"MOD_ONLY"),
+            ("vm/ui.qvm", b"MOD_UI_QVM"),
+        ]);
+        fs::write(mod_dir.join("z-cpma.pk3"), &mod_pak).expect("write mod pk3");
+        fs::write(
+            mod_dir.join("textures").join("loose_override.tga"),
+            b"MOD_LOOSE_WINS",
+        )
+        .expect("write mod loose");
+        fs::write(
+            mod_dir.join("scripts").join("cpma_loose.shader"),
+            b"textures/shared\n{\n\t{\n\t\tmap textures/mod_loose.tga\n\t}\n}\n",
+        )
+        .expect("write mod loose shader");
+
+        (root, base_dir, mod_dir)
+    }
+
+    #[test]
+    fn fs_game_overlay_prioritizes_mod_loose_and_pk3_over_baseq3() {
+        let (root, base_dir, mod_dir) = build_fs_game_overlay_fixture("precedence");
+
+        let vanilla = PakSet::open_with_fs_game(&base_dir, Some("baseq3")).expect("open vanilla");
+        assert_eq!(vanilla.fs_game(), "");
+        assert_eq!(vanilla.root_dir(), Some(root.as_path()));
+        assert_eq!(
+            vanilla.read_file("textures/shared.tga").expect("read base"),
+            Some(b"BASE_PK3_SHARED".to_vec())
+        );
+
+        let modded = PakSet::open_with_fs_game(&base_dir, Some("cpma")).expect("open cpma");
+        assert_eq!(modded.fs_game(), "cpma");
+        assert_eq!(modded.root_dir(), Some(root.as_path()));
+        assert_eq!(modded.mod_dir(), Some(mod_dir.as_path()));
+
+        // Precedence: mod loose > mod pk3 > baseq3 loose > baseq3 pk3.
+        assert_eq!(
+            modded
+                .read_file("textures/loose_override.tga")
+                .expect("mod loose"),
+            Some(b"MOD_LOOSE_WINS".to_vec())
+        );
+        assert_eq!(
+            modded
+                .read_file_with_loose("textures/mod_pk3_vs_base_loose.tga")
+                .expect("mod pk3 vs base loose"),
+            Some(b"MOD_PK3_WINS".to_vec())
+        );
+        assert_eq!(
+            modded.read_file("textures/shared.tga").expect("mod pk3"),
+            Some(b"MOD_PK3_SHARED".to_vec())
+        );
+        assert_eq!(
+            modded
+                .read_file("textures/base_only.tga")
+                .expect("base fallback"),
+            Some(b"BASE_ONLY".to_vec())
+        );
+        assert_eq!(
+            modded.read_file("textures/mod_only.tga").expect("mod only"),
+            Some(b"MOD_ONLY".to_vec())
+        );
+        assert_eq!(
+            modded.read_file("vm/ui.qvm").expect("mod qvm"),
+            Some(b"MOD_UI_QVM".to_vec())
+        );
+        assert_eq!(
+            modded.read_base_file("vm/ui.qvm").expect("base qvm"),
+            Some(b"BASE_UI_QVM".to_vec())
+        );
+        assert!(modded.contains_file("textures/loose_override.tga"));
+        let scripts = modded.file_list("scripts", ".shader");
+        assert!(scripts.iter().any(|s| s == "common.shader"));
+        assert!(scripts.iter().any(|s| s == "cpma_loose.shader"));
+        let shaders = modded.shader_info().expect("parse shaders");
+        assert_eq!(
+            shaders
+                .get("textures/shared")
+                .and_then(|s| s.map_image.as_deref()),
+            Some("textures/mod_loose.tga")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_game_rejects_invalid_and_missing_mod_names() {
+        let (root, base_dir, _) = build_fs_game_overlay_fixture("invalid");
+        for bad in [
+            "..",
+            ".",
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "missing_mod",
+        ] {
+            assert!(
+                PakSet::open_with_fs_game(&base_dir, Some(bad)).is_err(),
+                "fs_game '{bad}' must be rejected"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_mods_lists_sibling_pk3_and_pk3dir_mods_with_descriptions() {
+        let root = std::env::temp_dir().join(format!(
+            "ioq3_discover_mods_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let base_dir = root.join("baseq3");
+        let missionpack = root.join("missionpack");
+        let cpma = root.join("cpma");
+        let defrag = root.join("defrag");
+        let docs = root.join("docs");
+        let hidden = root.join(".hidden_mod");
+
+        for dir in [&base_dir, &missionpack, &cpma, &defrag, &docs, &hidden] {
+            fs::create_dir_all(dir).expect("create dir");
+        }
+        let empty_pak = super::test_zip::make_stored_zip(&[("readme.txt", b"ok")]);
+        fs::write(base_dir.join("pak0.pk3"), &empty_pak).expect("write base pak0");
+        fs::write(missionpack.join("pak0.pk3"), &empty_pak).expect("write missionpack pak0");
+        fs::write(
+            missionpack.join("description.txt"),
+            b"Quake III: Team Arena\r\n",
+        )
+        .expect("write missionpack description");
+        fs::write(cpma.join("z-cpma.pk3"), &empty_pak).expect("write cpma pk3");
+        fs::create_dir_all(defrag.join("maps.pk3dir")).expect("create defrag pk3dir");
+        fs::write(
+            defrag.join("description.txt"),
+            b"DeFRaG Trickjumping\nExtra line ignored\n",
+        )
+        .expect("write defrag description");
+        fs::write(docs.join("manual.txt"), b"not a mod").expect("write docs");
+        fs::write(hidden.join("pak0.pk3"), &empty_pak).expect("write hidden pak0");
+
+        let paks = PakSet::open(&base_dir).expect("open baseq3");
+        let mods = paks.discover_mods();
+        assert_eq!(
+            mods,
+            vec![
+                ("cpma".to_owned(), "cpma".to_owned()),
+                ("defrag".to_owned(), "DeFRaG Trickjumping".to_owned()),
+                ("missionpack".to_owned(), "Quake III: Team Arena".to_owned(),),
+            ],
+            "discover_mods must exclude baseq3, hidden dirs, and non-mod dirs"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -109,6 +109,10 @@ use crate::keybinds::{
 use crate::listen_server::{
     ListenServer, ListenServerConfig, is_devmap_command, should_start_listen_server,
 };
+use crate::mod_loader::{
+    ModReloadTargets, PendingFsGameChange, active_gamedir_name, apply_mod_switch,
+    open_ui_runtime_with_fallback, parse_game_restart_arg, pending_fs_game_change, switch_mod_paks,
+};
 use crate::mp_world::{
     MpFrameEvent, MpFreelook, MpGamestateReady, MpNetCvars, MpWeaponCycleDir, MpWorldClient,
     MpWorldConfig, MpZoomState,
@@ -3752,27 +3756,15 @@ fn open_ui_runtime_shared(
     console: Option<&ConsoleState>,
     initial_menu: i32,
 ) -> Option<UiVmRuntime<'static>> {
-    let qvm = match paks.read_file("vm/ui.qvm") {
-        Ok(Some(qvm)) => qvm,
-        Ok(None) => {
-            eprintln!("ioquake3-rs: vm/ui.qvm not found; UI disabled");
-            return None;
-        }
-        Err(error) => {
-            eprintln!("ioquake3-rs: vm/ui.qvm: {error}");
-            return None;
-        }
-    };
-    let runtime = match UiVmRuntime::with_shared_paks(&qvm, paks) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("ioquake3-rs: load vm/ui.qvm: {error}");
-            return None;
-        }
-    };
-    initialize_ui_runtime(runtime, gl_config, console, initial_menu)
+    let (runtime, used_fallback) =
+        open_ui_runtime_with_fallback(paks, gl_config, console, initial_menu)?;
+    if used_fallback {
+        eprintln!("ioquake3-rs: active mod vm/ui.qvm unavailable; using baseq3 vm/ui.qvm");
+    }
+    Some(runtime)
 }
 
+#[cfg(test)]
 fn initialize_ui_runtime<'a>(
     mut runtime: UiVmRuntime<'a>,
     gl_config: UiGlConfig,
@@ -6363,14 +6355,94 @@ fn sync_video_size_to_subsystems(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "reloads PakSet, write_gamedir, renderer, UI VM, audio, and session on game_restart"
+)]
+fn apply_game_restart_command(
+    rest: &str,
+    conn_state: &mut ClientConnState,
+    paks: &mut Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &mut ActiveMapWorld,
+    session: &mut GameplaySession,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
+    ui_shaders: &mut Vec<Option<QHandle>>,
+    ui_fullscreen: &mut bool,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+    video: &mut VideoHostState,
+    now_i32: i32,
+) {
+    let requested = parse_game_restart_arg(rest);
+    let download_fallback_root = crate::pak_downloader::default_download_fallback_root();
+    let mut targets = ModReloadTargets {
+        paks,
+        write_gamedir: &mut sub.write_gamedir,
+        renderer,
+        ui_runtime,
+        ui_shaders,
+        ui_fullscreen,
+        gl_config: &sub.gl_config,
+        console,
+    };
+    let outcome = match apply_mod_switch(
+        requested,
+        &[download_fallback_root.as_path()],
+        UIMENU_MAIN,
+        &mut targets,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            console.print(&format!("^1game_restart failed: {err}\n"));
+            return;
+        }
+    };
+
+    sub.disconnect_all_and_sync(console);
+    *conn_state = ClientConnState::Disconnected;
+    *map_world = ActiveMapWorld::empty();
+    session.scoreboard.reset();
+    session.reset_alive_state();
+    audio.stop_all();
+    video.ui_cursor.reset_centered(video.width, video.height);
+    if let Some(runtime) = ui_runtime.as_mut() {
+        runtime.host.client_state = UiClientState::default();
+        runtime.host.clear_configstrings();
+        sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+        runtime.set_time_ms(now_i32);
+        let _ = runtime.refresh(now_i32);
+        video.ui_cursor.observe_vm_draws(runtime);
+        drain_ui_sounds(runtime, audio, paks);
+        *ui_fullscreen = runtime.is_fullscreen().is_ok_and(|v| v != 0);
+        drain_ui_music_commands(runtime, paks, audio, console);
+    }
+    let mod_label = if outcome.fs_game.is_empty() {
+        "baseq3"
+    } else {
+        outcome.fs_game.as_str()
+    };
+    let fallback_note = if outcome.ui_used_base_fallback {
+        " (UI fallback: baseq3)"
+    } else {
+        ""
+    };
+    console.print(&format!(
+        "game_restart: active fs_game '{mod_label}' ({} pk3 archives, gamedir {}){fallback_note}\n",
+        outcome.archive_count,
+        outcome.write_gamedir.display(),
+    ));
+}
+
+#[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "applies full vid_restart across SDL2 window, renderer, world BSP, audio, UI VM, and console"
 )]
 fn apply_vid_restart(
     video: &mut VideoHostState,
-    sub_gl_config: &mut UiGlConfig,
+    sub: &mut ClientSubsystems,
     conn_state: ClientConnState,
-    paks: &Arc<PakSet>,
+    paks: &mut Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &ActiveMapWorld,
     ui_runtime: &mut Option<UiVmRuntime<'static>>,
@@ -6379,6 +6451,40 @@ fn apply_vid_restart(
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
 ) {
+    // Match authentic ioquake3 `CL_Vid_Restart_f` -> `FS_ConditionalRestart`:
+    // clicking LOAD in `vm/ui.qvm` MODS menu sets `fs_game` then runs `vid_restart`.
+    let pending_mod = pending_fs_game_change(paks, console);
+    if pending_mod != PendingFsGameChange::Unchanged {
+        let download_fallback_root = crate::pak_downloader::default_download_fallback_root();
+        match switch_mod_paks(
+            paks,
+            &[download_fallback_root.as_path()],
+            pending_mod.requested_mod(),
+            console,
+        ) {
+            Ok(switched) => {
+                let label = if switched.fs_game.is_empty() {
+                    "baseq3".to_owned()
+                } else {
+                    switched.fs_game
+                };
+                *paks = switched.paks;
+                sub.write_gamedir = switched.write_gamedir;
+                if let Err(err) = renderer.set_assets(Arc::clone(paks)) {
+                    console.print(&format!("^3Renderer shader reload warning: {err}\n"));
+                }
+                console.print(&format!(
+                    "fs_game: mounted '{label}' ({} pk3 archives, gamedir {})\n",
+                    paks.archive_count(),
+                    sub.write_gamedir.display(),
+                ));
+            }
+            Err(err) => {
+                console.set_cvar_external("fs_game", paks.fs_game());
+                console.print(&format!("^1fs_game switch failed: {err}\n"));
+            }
+        }
+    }
     let prev_picmip = renderer.picmip();
     let live = sync_live_cvars(console, renderer, audio);
     if renderer.picmip() == prev_picmip {
@@ -6466,7 +6572,7 @@ fn apply_vid_restart(
         fullscreen,
         video,
         renderer,
-        sub_gl_config,
+        &mut sub.gl_config,
         ui_runtime,
         ui_shaders,
         ui_fullscreen,
@@ -6708,7 +6814,7 @@ fn dispatch_ingame_keybind_outcome(
 fn apply_extended_host_command(
     raw_cmd: &str,
     conn_state: &mut ClientConnState,
-    paks: &Arc<PakSet>,
+    paks: &mut Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
@@ -6971,10 +7077,28 @@ fn apply_extended_host_command(
             );
             console.print(&format!("Map restarted: {}\n", map_world.map_name));
         }
+        "game_restart" => {
+            apply_game_restart_command(
+                rest,
+                conn_state,
+                paks,
+                renderer,
+                map_world,
+                session,
+                sub,
+                ui_runtime,
+                ui_shaders,
+                ui_fullscreen,
+                console,
+                audio,
+                video,
+                now_i32,
+            );
+        }
         "vid_restart" => {
             apply_vid_restart(
                 video,
-                &mut sub.gl_config,
+                sub,
                 *conn_state,
                 paks,
                 renderer,
@@ -7643,7 +7767,7 @@ fn apply_start_map_command(
 fn apply_host_command(
     raw_cmd: &str,
     conn_state: &mut ClientConnState,
-    paks: &Arc<PakSet>,
+    paks: &mut Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
@@ -7744,7 +7868,7 @@ pub(crate) fn run_window(
     initial_paks: &Arc<PakSet>,
 ) -> Result<(), PlatformError> {
     let mut paks = Arc::clone(initial_paks);
-    let write_gamedir = resolve_writable_gamedir(paks.basedir(), "baseq3");
+    let write_gamedir = resolve_writable_gamedir(paks.basedir(), active_gamedir_name(&paks));
     let mut console = ConsoleState::new();
     console.set_write_dir(write_gamedir.clone());
     let mut sub = ClientSubsystems::with_write_gamedir(write_gamedir.clone());
@@ -7782,6 +7906,7 @@ pub(crate) fn run_window(
     }
     console.set_cvar_external("cl_protocol", &config.protocol_version.to_string());
     console.set_cvar_external("protocol", &config.protocol_version.to_string());
+    console.set_cvar_external("fs_game", paks.fs_game());
 
     let title = CString::new("ioquake3-rs").map_err(|e| PlatformError(e.to_string()))?;
 
@@ -7992,7 +8117,7 @@ pub(crate) fn run_window(
         ));
     }
     console.print(
-        "Press ~ or ` to open console. Commands: map, demo, connect, localservers, bind, addbot, god, noclip, give, r_picmip, cg_fov, vid_restart, writeconfig, exec\n",
+        "Press ~ or ` to open console. Commands: map, demo, connect, localservers, bind, addbot, god, noclip, give, r_picmip, cg_fov, vid_restart, game_restart, writeconfig, exec\n",
     );
 
     // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
@@ -8104,7 +8229,7 @@ pub(crate) fn run_window(
         if apply_host_command(
             &host_cmd,
             &mut conn_state,
-            &paks,
+            &mut paks,
             &mut renderer,
             &mut map_world,
             &mut session,
@@ -8626,7 +8751,7 @@ pub(crate) fn run_window(
             if apply_host_command(
                 &cmd,
                 &mut conn_state,
-                &paks,
+                &mut paks,
                 &mut renderer,
                 &mut map_world,
                 &mut session,
@@ -8718,7 +8843,7 @@ pub(crate) fn run_window(
             if apply_host_command(
                 &cmd,
                 &mut conn_state,
-                &paks,
+                &mut paks,
                 &mut renderer,
                 &mut map_world,
                 &mut session,
@@ -8761,9 +8886,9 @@ pub(crate) fn run_window(
             } else {
                 apply_vid_restart(
                     &mut video,
-                    &mut sub.gl_config,
+                    &mut sub,
                     conn_state,
-                    &paks,
+                    &mut paks,
                     &mut renderer,
                     &map_world,
                     &mut ui_runtime,

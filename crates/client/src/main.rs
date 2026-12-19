@@ -19,6 +19,7 @@ mod hud;
 mod item_models;
 mod keybinds;
 mod listen_server;
+mod mod_loader;
 mod mp_world;
 mod net_client;
 mod oob_admin;
@@ -33,7 +34,6 @@ mod world_sim;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use ioq3_qcommon::pak::discover_game_basedir;
 
@@ -44,6 +44,7 @@ struct Options {
     size_override: platform::CliOverride,
     frames: Option<u32>,
     basedir: Option<PathBuf>,
+    fs_game: Option<String>,
     map: Option<String>,
     pos: Option<[f32; 3]>,
     yaw: Option<f32>,
@@ -83,6 +84,7 @@ where
         size_override: platform::CliOverride::Default,
         frames: None,
         basedir: None,
+        fs_game: None,
         map: None,
         pos: None,
         yaw: None,
@@ -133,11 +135,16 @@ where
             "--basedir" => {
                 options.basedir = Some(PathBuf::from(value("--basedir")?));
             }
+            "--fs-game" => {
+                options.fs_game = Some(value("--fs-game")?);
+            }
             "+set" => {
                 let cvar = value("+set")?;
                 let val = value(&format!("+set {cvar}"))?;
                 if cvar.eq_ignore_ascii_case("fs_basepath") {
                     options.basedir = Some(PathBuf::from(val));
+                } else if cvar.eq_ignore_ascii_case("fs_game") {
+                    options.fs_game = Some(val);
                 } else {
                     let cmd = format!("set {cvar} \"{val}\"");
                     match options.console_cmd.as_mut() {
@@ -257,7 +264,7 @@ where
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: ioquake3-rs [--basedir DIR] [+set fs_basepath DIR] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
+                    "usage: ioquake3-rs [--basedir DIR] [+set fs_basepath DIR] [+set fs_game MOD] [--fs-game MOD] [--map NAME] [--width N] [--height N] [--frames N] [--pos X Y Z] [--yaw DEG] [--pitch DEG] [--fov DEG] [--sens FACTOR] [--noclip] [--console] [--console-cmd CMD] [--no-ui] [--weapon 1..9] [--bots N] [--bot-skill 1..5] [--connect HOST[:PORT]] [--protocol 68|71] [--screenshot PATH]"
                         .to_string(),
                 );
             }
@@ -283,10 +290,18 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let resolved_basedir = discover_game_basedir(options.basedir.as_deref())?;
     eprintln!("ioquake3-rs: using basedir {}", resolved_basedir.display());
     let download_fallback_root = pak_downloader::default_download_fallback_root();
-    let paks = Arc::new(ioq3_qcommon::pak::PakSet::open_with_extra_dirs(
+    let paks = mod_loader::open_startup_paks(
         &resolved_basedir,
         &[download_fallback_root.as_path()],
-    )?);
+        options.fs_game.as_deref(),
+    )?;
+    if !paks.fs_game().is_empty() {
+        eprintln!(
+            "ioquake3-rs: active fs_game '{}' ({} pk3 archives)",
+            paks.fs_game(),
+            paks.archive_count()
+        );
+    }
     let startup_map = options
         .map
         .as_deref()
@@ -400,11 +415,24 @@ mod tests {
         assert_eq!(map_opts.map.as_deref(), Some("q3dm6"));
 
         let set_opts = parse_args_from(
-            ["+set", "fs_basepath", "/games/q3a"]
-                .into_iter()
-                .map(str::to_owned),
+            [
+                "+set",
+                "fs_basepath",
+                "/games/q3a",
+                "+set",
+                "fs_game",
+                "cpma",
+            ]
+            .into_iter()
+            .map(str::to_owned),
         )
-        .expect("+set fs_basepath");
+        .expect("+set fs_basepath +set fs_game");
         assert_eq!(set_opts.basedir, Some(PathBuf::from("/games/q3a")));
+        assert_eq!(set_opts.fs_game.as_deref(), Some("cpma"));
+
+        let flag_opts =
+            parse_args_from(["--fs-game", "missionpack"].into_iter().map(str::to_owned))
+                .expect("--fs-game missionpack");
+        assert_eq!(flag_opts.fs_game.as_deref(), Some("missionpack"));
     }
 }

@@ -708,6 +708,52 @@ fn write_client_state(image: &mut [u8], ptr: i32, mask: u32, state: &UiClientSta
     );
 }
 
+/// Serialize discovered sibling mods into `listbuf` as `dir_name\0description\0`
+/// pairs and return the mod count, matching authentic ioquake3 `FS_GetModList`
+/// (`code/qcommon/files.c`) called by `UI_Mods_LoadMods` (`code/q3_ui/ui_mods.c`).
+fn write_ui_mod_list(
+    image: &mut [u8],
+    listbuf: i32,
+    bufsize: usize,
+    mask: u32,
+    paks: &PakSet,
+) -> i32 {
+    let base = masked(listbuf, mask);
+    if let Some(first) = image.get_mut(base) {
+        *first = 0;
+    } else {
+        return 0;
+    }
+    let mods = paks.discover_mods();
+    let mut written = 0_usize;
+    let mut count = 0_i32;
+    for (dir_name, description) in mods {
+        let dir_bytes = dir_name.as_bytes().split(|&b| b == 0).next().unwrap_or(&[]);
+        let desc_bytes = description
+            .as_bytes()
+            .split(|&b| b == 0)
+            .next()
+            .unwrap_or(&[]);
+        let dir_len = dir_bytes.len().saturating_add(1);
+        let desc_len = desc_bytes.len().saturating_add(1);
+        let pair_len = dir_len.saturating_add(desc_len);
+        if written.saturating_add(pair_len) > bufsize {
+            break;
+        }
+        let Some(slot) = image.get_mut(base + written..base + written + pair_len) else {
+            break;
+        };
+        slot[..dir_bytes.len()].copy_from_slice(dir_bytes);
+        slot[dir_bytes.len()] = 0;
+        let desc_off = dir_len;
+        slot[desc_off..desc_off + desc_bytes.len()].copy_from_slice(desc_bytes);
+        slot[desc_off + desc_bytes.len()] = 0;
+        written += pair_len;
+        count = count.saturating_add(1);
+    }
+    count
+}
+
 fn collect_ui_file_list(paks: &PakSet, dir: &str, ext: &str) -> Vec<String> {
     let ext_trim = ext.trim();
     if ext_trim == "/" {
@@ -1387,7 +1433,8 @@ impl UiVmHost {
                 0
             }
             28 | 56 | 71 | 72 | 87 | 88 => 0,
-            // UI_FS_GETFILELIST (17): list files in `dir` matching `extension` into NUL-separated `listbuf`.
+            // UI_FS_GETFILELIST (17): list files in `dir` matching `extension` into NUL-separated
+            // `listbuf`, or `$modlist` pairs (`dir\0description\0`) matching `FS_GetModList`.
             17 => {
                 let dir = read_cstr(image, parms[1], mask);
                 let ext = read_cstr(image, parms[2], mask);
@@ -1399,6 +1446,9 @@ impl UiVmHost {
                 let Some(set) = paks else {
                     return 0;
                 };
+                if dir.eq_ignore_ascii_case("$modlist") {
+                    return write_ui_mod_list(image, listbuf, bufsize, mask, set);
+                }
                 let entries = collect_ui_file_list(set, &dir, &ext);
                 let mut written = 0_usize;
                 let mut count = 0_i32;
@@ -4381,5 +4431,85 @@ mod tests {
             1,
             "UI_PC_FREE_SOURCE frees ui/menus.txt handle"
         );
+    }
+
+    #[test]
+    fn ui_fs_getfilelist_modlist_writes_dir_and_description_pairs() {
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let root = std::env::temp_dir().join(format!(
+            "ioq3_ui_modlist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let baseq3 = root.join("baseq3");
+        let cpma = root.join("cpma");
+        let osp = root.join("osp");
+        let docs = root.join("docs");
+        for dir in [&baseq3, &cpma, &osp, &docs] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+        std::fs::write(baseq3.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write baseq3 pak0");
+        std::fs::write(cpma.join("z-cpma.pk3"), EMPTY_ZIP_EOCD).expect("write cpma pk3");
+        std::fs::write(cpma.join("description.txt"), b"Challenge ProMode Arena\n")
+            .expect("write cpma description");
+        std::fs::write(osp.join("z-osp.pk3"), EMPTY_ZIP_EOCD).expect("write osp pk3");
+        std::fs::write(docs.join("readme.txt"), b"ignored").expect("write docs readme");
+
+        let paks = PakSet::open(&baseq3).expect("open baseq3 pak set");
+        let mut host = UiVmHost::new();
+        let mut image = vec![0_u8; 4096];
+        let mask = u32::try_from(image.len() - 1).expect("mask");
+
+        let write_input = |buf: &mut [u8], offset: usize, text: &str| {
+            let bytes = text.as_bytes();
+            buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+            buf[offset + bytes.len()] = 0;
+        };
+        write_input(&mut image, 64, "$modlist");
+        write_input(&mut image, 128, "");
+
+        let mut parms = [0_i32; 16];
+        parms[0] = 17; // UI_FS_GETFILELIST
+        parms[1] = 64; // dir = "$modlist"
+        parms[2] = 128; // ext = ""
+        parms[3] = 256; // listbuf
+        parms[4] = 512; // bufsize
+        let count = host.syscall(&mut parms, &mut image, mask, Some(&paks));
+        assert_eq!(count, 2, "must return count of sibling mods (cpma, osp)");
+
+        // Parse pairs exactly like `UI_Mods_LoadMods` (`code/q3_ui/ui_mods.c`).
+        let mut cursor = 256_i32;
+        let mut pairs = Vec::new();
+        for _ in 0..count {
+            let dir_name = read_cstr(&image, cursor, mask);
+            cursor += i32::try_from(dir_name.len() + 1).expect("dir len");
+            let desc = read_cstr(&image, cursor, mask);
+            cursor += i32::try_from(desc.len() + 1).expect("desc len");
+            pairs.push((dir_name, desc));
+        }
+        assert_eq!(
+            pairs,
+            vec![
+                ("cpma".to_owned(), "Challenge ProMode Arena".to_owned()),
+                ("osp".to_owned(), "osp".to_owned()),
+            ]
+        );
+
+        // Tight buffer only fitting the first pair must return 1 without truncating mid-pair.
+        let first_pair_bytes = "cpma\0Challenge ProMode Arena\0".len();
+        write_input(&mut image, 64, "$MODLIST");
+        parms[3] = 1024;
+        parms[4] = i32::try_from(first_pair_bytes + 3).expect("tight cap");
+        let tight_count = host.syscall(&mut parms, &mut image, mask, Some(&paks));
+        assert_eq!(tight_count, 1, "tight buffer must fit only complete pairs");
+        assert_eq!(read_cstr(&image, 1024, mask), "cpma");
+        assert_eq!(read_cstr(&image, 1024 + 5, mask), "Challenge ProMode Arena");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
