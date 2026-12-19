@@ -485,6 +485,80 @@ fn write_client_state(image: &mut [u8], ptr: i32, mask: u32, state: &UiClientSta
     );
 }
 
+fn collect_ui_file_list(paks: &PakSet, dir: &str, ext: &str) -> Vec<String> {
+    let ext_trim = ext.trim();
+    if ext_trim == "/" {
+        let mut seen = std::collections::BTreeSet::new();
+        let dir_norm = dir.replace('\\', "/");
+        let dir_norm = dir_norm.trim_matches('/');
+        let prefix = if dir_norm.is_empty() {
+            String::new()
+        } else {
+            format!("{dir_norm}/")
+        };
+        let filter = if prefix.is_empty() {
+            "*".to_owned()
+        } else {
+            format!("{prefix}*")
+        };
+        for entry in paks.filtered_file_list(&filter) {
+            let norm = entry.replace('\\', "/");
+            if let Some(rest) = norm.get(prefix.len()..)
+                && let Some((subdir, _)) = rest.split_once('/')
+                && !subdir.is_empty()
+            {
+                seen.insert(subdir.to_owned());
+            }
+        }
+        return seen.into_iter().collect();
+    }
+
+    let mut seen_lower = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for name in paks.file_list(dir, ext_trim) {
+        if seen_lower.insert(name.to_ascii_lowercase()) {
+            results.push(name);
+        }
+    }
+
+    // Also scan loose files under `<basedir>/<dir>` (e.g., locally recorded demos).
+    let dir_clean = dir.replace('\\', "/");
+    let dir_clean = dir_clean.trim_matches('/');
+    if let Some(basedir) = paks.basedir() {
+        let loose_dir = if dir_clean.is_empty() {
+            basedir.to_path_buf()
+        } else {
+            basedir.join(dir_clean)
+        };
+        if let Ok(read_dir) = std::fs::read_dir(loose_dir) {
+            let ext_lower = ext_trim.to_ascii_lowercase();
+            let dot_ext_lower = if ext_lower.is_empty() || ext_lower.starts_with('.') {
+                ext_lower.clone()
+            } else {
+                format!(".{ext_lower}")
+            };
+            for entry in read_dir.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                let matches_ext = ext_lower.is_empty()
+                    || lower.ends_with(&dot_ext_lower)
+                    || lower.ends_with(&ext_lower);
+                if matches_ext && seen_lower.insert(lower) {
+                    results.push(name);
+                }
+            }
+        }
+    }
+
+    results.sort_by_key(|name| name.to_ascii_lowercase());
+    results
+}
+
 fn key_to_string(key: i32) -> String {
     match key {
         9 => "TAB".to_string(),
@@ -784,7 +858,44 @@ impl UiVmHost {
                 }
                 0
             }
-            17 | 23 | 24 | 28 | 35 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
+            23 | 24 | 28 | 35 | 56 | 64 | 71 | 72 | 76..=80 | 87 | 88 => 0,
+            // UI_FS_GETFILELIST (17): list files in `dir` matching `extension` into NUL-separated `listbuf`.
+            17 => {
+                let dir = read_cstr(image, parms[1], mask);
+                let ext = read_cstr(image, parms[2], mask);
+                let listbuf = parms[3];
+                let bufsize = usize::try_from(parms[4].max(0)).unwrap_or(0);
+                if listbuf == 0 || bufsize == 0 {
+                    return 0;
+                }
+                let Some(set) = paks else {
+                    return 0;
+                };
+                let entries = collect_ui_file_list(set, &dir, &ext);
+                let mut written = 0_usize;
+                let mut count = 0_i32;
+                let base = masked(listbuf, mask);
+                for name in entries {
+                    let bytes = name.as_bytes();
+                    let needed = bytes.len().saturating_add(1);
+                    if written.saturating_add(needed) > bufsize {
+                        break;
+                    }
+                    if let Some(dst) = image.get_mut(base + written..base + written + bytes.len()) {
+                        dst.copy_from_slice(bytes);
+                    } else {
+                        break;
+                    }
+                    if let Some(nul) = image.get_mut(base + written + bytes.len()) {
+                        *nul = 0;
+                    } else {
+                        break;
+                    }
+                    written += needed;
+                    count = count.saturating_add(1);
+                }
+                count
+            }
             // UI_LAN_GETPINGQUEUECOUNT
             46 => self.server_browser.get_ping_queue_count(),
             // UI_LAN_CLEARPING
@@ -1434,6 +1545,22 @@ impl<'a> UiVmRuntime<'a> {
         let mut args = [0_i32; 12];
         args[0] = menu;
         self.call(7, &args)
+    }
+
+    /// `UI_CONSOLE_COMMAND` (export 8) — dispatch a tokenized console command
+    /// (such as `["ui_cinematics", "0"]`) to `vm/ui.qvm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] from QVM execution.
+    pub fn console_command(&mut self, realtime: i32, tokens: &[&str]) -> Result<bool, VmError> {
+        self.host.argv = tokens.iter().map(|tok| tok.as_bytes().to_vec()).collect();
+        self.host.time_ms = realtime;
+        let mut args = [0_i32; 12];
+        args[0] = realtime;
+        let result = self.call(8, &args);
+        self.host.argv.clear();
+        result.map(|handled| handled != 0)
     }
 
     /// `UI_KEY_EVENT`.
@@ -2843,6 +2970,46 @@ mod tests {
             runtime.host.unhandled.is_empty(),
             "no unhandled syscalls across download/overlay connect screen states: {:?}",
             runtime.host.unhandled
+        );
+    }
+
+    #[test]
+    fn real_ui_qvm_lists_pak8_four_dm68_demo_and_handles_ui_cinematics_command() {
+        let Some(mut runtime) = open_real_ui_qvm_for_connect_test() else {
+            return;
+        };
+
+        // 1. `collect_ui_file_list` (backing syscall 17 `UI_FS_GETFILELIST`) must expose
+        //    `four.dm_68` from pak8.pk3 for both `"dm_68"` and `".dm_68"` extension queries.
+        let paks = runtime.paks.as_pak_set();
+        let demos_no_dot = collect_ui_file_list(paks, "demos", "dm_68");
+        let demos_with_dot = collect_ui_file_list(paks, "demos", ".dm_68");
+        assert!(
+            demos_no_dot
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("four.dm_68")),
+            "UI_FS_GETFILELIST(demos, dm_68) must find four.dm_68, got {demos_no_dot:?}"
+        );
+        assert!(
+            demos_with_dot
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("four.dm_68")),
+            "UI_FS_GETFILELIST(demos, .dm_68) must find four.dm_68, got {demos_with_dot:?}"
+        );
+
+        // 2. `UI_CONSOLE_COMMAND` with `["ui_cinematics", "0"]` opens the fullscreen
+        //    Cinematics menu (used by `nextmap` after playing a cinematic from the menu).
+        assert_eq!(
+            runtime.console_command(1_000, &["ui_cinematics", "0"]),
+            Ok(true),
+            "ui.qvm must handle ui_cinematics console command"
+        );
+        assert_eq!(runtime.is_fullscreen(), Ok(1));
+        assert_eq!(runtime.refresh(1_050), Ok(0));
+        let text = decode_prop_font_text(&runtime.host);
+        assert!(
+            text.contains("ID LOGO") && text.contains("INTRO") && text.contains("END"),
+            "ui_cinematics 0 must render CINEMATICS menu; decoded:\n{text}"
         );
     }
 }
