@@ -1782,6 +1782,27 @@ fn start_map_music(
     }
 }
 
+/// Reconcile background music after loading a multiplayer server's BSP map:
+/// - If `CS_MUSIC` was non-empty in `SVC_GAMESTATE` and playback is still stopped
+///   (for example because its `.pk3` was just mounted via auto-download or local cache),
+///   start/retry the server's `CS_MUSIC` track now against the updated `paks`.
+/// - If the server left `CS_MUSIC` empty, fall back to the loaded BSP's `worldspawn`
+///   `"music"` key (stopping playback if the map specifies none).
+fn apply_mp_gamestate_music(
+    gamestate_music: &str,
+    entity_string: &str,
+    paks: &PakSet,
+    audio: &mut ClientAudio,
+    console: &mut ConsoleState,
+) {
+    let trimmed = gamestate_music.trim();
+    if trimmed.is_empty() {
+        start_map_music(entity_string, paks, audio, console);
+    } else if audio.music_phase() == ioq3_sound::music::MusicPhase::Stopped {
+        apply_music_configstring(trimmed, paks, audio, console);
+    }
+}
+
 /// Atomically transition audio onto a newly loaded map: stop previous map audio/loops
 /// first, then start the new map's `worldspawn` music track and register its
 /// `target_speaker` ambient sounds so `stop_all()` never silences the new map's music.
@@ -5523,13 +5544,20 @@ fn hot_load_downloaded_paks(
     ));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "finalizes multiplayer gamestate across pure checksums, BSP world, map speakers, and music"
+)]
 fn finalize_mp_gamestate_load(
     gs: &MpGamestateReady,
     paks: &PakSet,
     mp: &mut MpWorldClient,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
+    map_speakers: &mut MapSpeakerAudio,
+    audio: &mut ClientAudio,
     console: &mut ConsoleState,
+    now_i32: i32,
 ) -> Result<(), String> {
     if gs.sv_pure
         && let Some(cp_cmd) = paks.pure_cp_command(gs.server_id, gs.checksum_feed, &gs.sv_paks)
@@ -5545,6 +5573,9 @@ fn finalize_mp_gamestate_load(
         let new_world =
             load_map_world(&gs.map_name, &bsp, clip, renderer).map_err(|e| e.to_string())?;
         *map_world = new_world;
+        *map_speakers =
+            MapSpeakerAudio::from_speakers(map_world.world_sim.speakers(), paks, audio, now_i32);
+        apply_mp_gamestate_music(&gs.music, &map_world.entity_string, paks, audio, console);
     }
     Ok(())
 }
@@ -5610,18 +5641,34 @@ fn step_multiplayer_network(
                 .evaluate_and_start(&gs, paks, cl_allow_dl, mp, now_i32)
             {
                 DownloadStartResult::NoDownloadsNeeded => {
-                    if let Err(err) =
-                        finalize_mp_gamestate_load(&gs, paks, mp, renderer, map_world, console)
-                    {
+                    if let Err(err) = finalize_mp_gamestate_load(
+                        &gs,
+                        paks,
+                        mp,
+                        renderer,
+                        map_world,
+                        &mut sub.map_speakers,
+                        audio,
+                        console,
+                        now_i32,
+                    ) {
                         console.print(&format!("^1{err}\n"));
                         should_disconnect = true;
                     }
                 }
                 DownloadStartResult::LocalCacheHits(cached_paths) => {
                     hot_load_downloaded_paks(&cached_paths, paks, renderer, ui_runtime, console);
-                    if let Err(err) =
-                        finalize_mp_gamestate_load(&gs, paks, mp, renderer, map_world, console)
-                    {
+                    if let Err(err) = finalize_mp_gamestate_load(
+                        &gs,
+                        paks,
+                        mp,
+                        renderer,
+                        map_world,
+                        &mut sub.map_speakers,
+                        audio,
+                        console,
+                        now_i32,
+                    ) {
                         console.print(&format!("^1{err}\n"));
                         should_disconnect = true;
                     }
@@ -5661,9 +5708,17 @@ fn step_multiplayer_network(
                             "^3WARNING: Missing server paks ({}) — {reason}\n",
                             missing_list.join(", ")
                         ));
-                        if let Err(err) =
-                            finalize_mp_gamestate_load(&gs, paks, mp, renderer, map_world, console)
-                        {
+                        if let Err(err) = finalize_mp_gamestate_load(
+                            &gs,
+                            paks,
+                            mp,
+                            renderer,
+                            map_world,
+                            &mut sub.map_speakers,
+                            audio,
+                            console,
+                            now_i32,
+                        ) {
                             console.print(&format!("^1{err}\n"));
                             should_disconnect = true;
                         }
@@ -5728,7 +5783,15 @@ fn step_multiplayer_network(
             DownloadStepEvent::PostDownloadGamestateFallback(saved_gs) => {
                 if let Some(mp) = sub.mp_client.as_mut()
                     && let Err(err) = finalize_mp_gamestate_load(
-                        &saved_gs, paks, mp, renderer, map_world, console,
+                        &saved_gs,
+                        paks,
+                        mp,
+                        renderer,
+                        map_world,
+                        &mut sub.map_speakers,
+                        audio,
+                        console,
+                        now_i32,
                     )
                 {
                     console.print(&format!("^1{err}\n"));
@@ -5750,7 +5813,10 @@ fn step_multiplayer_network(
                         mp,
                         renderer,
                         map_world,
+                        &mut sub.map_speakers,
+                        audio,
                         console,
+                        now_i32,
                     ) {
                         console.print(&format!("^1{err}\n"));
                         should_disconnect = true;
@@ -9481,6 +9547,256 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&music_dir);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end q3dm6/q3dm1/q3dm17 UI, console, and speaker/music transition test"
+    )]
+    fn q3dm6_ui_spmap_skirmish_console_and_map_transitions_music() {
+        use ioq3_sound::music::MusicPhase;
+
+        use crate::world_sim::parse_target_speakers;
+
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let basedir = std::env::temp_dir().join(format!(
+            "ioq3_q3dm6_music_ui_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(basedir.join("music")).expect("create music dir");
+        std::fs::create_dir_all(basedir.join("sound").join("world")).expect("create sound dir");
+        std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+
+        let fla_wav = build_test_stereo_wav(&[[14_000, -14_000]; 1024], 22_050);
+        let sonic_wav = build_test_stereo_wav(&[[11_000, -11_000]; 1024], 22_050);
+        let amb_wav = build_test_stereo_wav(&[[6_000, 6_000]; 512], 22_050);
+        std::fs::write(basedir.join("music").join("fla22k_02.wav"), &fla_wav)
+            .expect("write music/fla22k_02.wav");
+        std::fs::write(basedir.join("music").join("sonic5.wav"), &sonic_wav)
+            .expect("write music/sonic5.wav");
+        std::fs::write(
+            basedir.join("sound").join("world").join("wind1.wav"),
+            &amb_wav,
+        )
+        .expect("write wind1.wav");
+        std::fs::write(
+            basedir.join("sound").join("world").join("fire1.wav"),
+            &amb_wav,
+        )
+        .expect("write fire1.wav");
+
+        let paks = PakSet::open(&basedir).expect("open temp pakset");
+        let mut audio = ClientAudio::open_headless(None);
+        let mut console = ConsoleState::new();
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        let camping_lump = r#"
+        { "classname" "worldspawn" "music" "music/fla22k_02.wav" }
+        { "classname" "target_speaker" "origin" "0 0 0" "spawnflags" "1" "noise" "sound/world/wind1.wav" }
+        "#;
+        let arena_gate_lump = r#"
+        { "classname" "worldspawn" "music" "music\sonic5.wav" }
+        { "classname" "target_speaker" "origin" "0 0 0" "spawnflags" "1" "noise" "sound/world/fire1.wav" }
+        { "classname" "target_speaker" "origin" "20 0 0" "spawnflags" "1" "noise" "sound/world/fire1.wav" }
+        "#;
+        let longest_yard_lump = r#"
+        { "classname" "worldspawn" "MUSIC" "music/sonic5.wav" }
+        { "classname" "target_speaker" "origin" "0 0 0" "spawnflags" "1" "noise" "sound/world/wind1.wav" }
+        "#;
+
+        // UI Single Player (`spmap`), Skirmish/MP Create (`wait ; wait ; map`), and Console (`map`).
+        for raw_batch in [
+            "spmap q3dm6\n",
+            "wait ; wait ; map q3dm6\nwait 3\naddbot Orbb 2\n",
+            "map q3dm6",
+        ] {
+            console.exec_ui_command(raw_batch);
+            let mut conn = ClientConnState::Disconnected;
+            let mut started_q3dm6 = false;
+            for cmd in console.drain_host_commands() {
+                if let ConnTransition::StartMap { map_name } =
+                    conn.apply_command(parse_ui_or_console_command(&cmd))
+                {
+                    assert_eq!(map_name, "q3dm6");
+                    started_q3dm6 = true;
+                }
+            }
+            assert!(started_q3dm6, "batch {raw_batch:?} must start q3dm6");
+            assert_eq!(conn, ClientConnState::Active);
+        }
+
+        // Single-track `music/fla22k_02.wav` must transition Intro -> Looping across 130 frames.
+        let camping_speakers = parse_target_speakers(camping_lump);
+        let mut map_speakers = transition_map_audio(
+            camping_lump,
+            &camping_speakers,
+            &paks,
+            &mut audio,
+            &mut console,
+            1000,
+        );
+        assert_eq!(map_speakers.looped_count(), 1);
+        assert_eq!(
+            audio.active_music_track(),
+            Some(("music/fla22k_02.wav", ""))
+        );
+        let mut saw_looping = false;
+        for frame in 0..130_i32 {
+            audio.clear_looping_sounds();
+            map_speakers.submit_frame(&mut audio, [0.0; 3], 1000 + frame * 16);
+            audio.update([0.0; 3], axis, 1.0 / 60.0);
+            saw_looping |= audio.music_phase() == MusicPhase::Looping;
+            assert!(
+                audio.last_mixed_pcm().iter().any(|&s| s != 0),
+                "q3dm6 frame {frame}: music/fla22k_02.wav must mix non-zero PCM"
+            );
+        }
+        assert!(saw_looping, "q3dm6 single-track music must loop");
+
+        // Map transitions `q3dm6` -> `q3dm1` -> `q3dm17` update both speakers and music.
+        let gate_speakers = parse_target_speakers(arena_gate_lump);
+        map_speakers = transition_map_audio(
+            arena_gate_lump,
+            &gate_speakers,
+            &paks,
+            &mut audio,
+            &mut console,
+            4000,
+        );
+        assert_eq!(map_speakers.looped_count(), 2);
+        assert_eq!(audio.active_music_track(), Some(("music/sonic5.wav", "")));
+
+        let yard_speakers = parse_target_speakers(longest_yard_lump);
+        map_speakers = transition_map_audio(
+            longest_yard_lump,
+            &yard_speakers,
+            &paks,
+            &mut audio,
+            &mut console,
+            5000,
+        );
+        assert_eq!(map_speakers.looped_count(), 1);
+        assert_eq!(audio.active_music_track(), Some(("music/sonic5.wav", "")));
+
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn q3dm6_mp_cs_music_fallback_and_ogg_vorbis_end_to_end() {
+        use ioq3_sound::music::MusicPhase;
+
+        use crate::world_sim::parse_target_speakers;
+
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let basedir = std::env::temp_dir().join(format!(
+            "ioq3_q3dm6_mp_ogg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(basedir.join("music")).expect("create music dir");
+        std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+
+        let fla_wav = build_test_stereo_wav(&[[14_000, -14_000]; 1024], 22_050);
+        let sonic_wav = build_test_stereo_wav(&[[11_000, -11_000]; 1024], 22_050);
+        std::fs::write(basedir.join("music").join("fla22k_02.wav"), &fla_wav)
+            .expect("write fla22k_02.wav");
+        std::fs::write(basedir.join("music").join("sonic5.wav"), &sonic_wav)
+            .expect("write sonic5.wav");
+
+        let paks = PakSet::open(&basedir).expect("open temp pakset");
+        let mut audio = ClientAudio::open_headless(None);
+        let mut console = ConsoleState::new();
+        let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let camping_lump = r#"{ "classname" "worldspawn" "music" "music/fla22k_02.wav" }"#;
+        let intro_empty_lump = r#"{ "classname" "worldspawn" }"#;
+
+        // 1. Empty MP CS_MUSIC falls back to loaded q3dm6 BSP worldspawn music.
+        apply_mp_gamestate_music("", camping_lump, &paks, &mut audio, &mut console);
+        assert_eq!(
+            audio.active_music_track(),
+            Some(("music/fla22k_02.wav", ""))
+        );
+        for frame in 0..120_usize {
+            audio.update([0.0; 3], axis, 1.0 / 60.0);
+            assert!(
+                audio.last_mixed_pcm().iter().any(|&s| s != 0),
+                "MP fallback frame {frame}: q3dm6 music must mix continuously"
+            );
+        }
+
+        // 2. Empty CS_MUSIC on a map with no worldspawn music stops playback cleanly,
+        //    and non-empty CS_MUSIC retried after pak hot-load starts cleanly.
+        apply_mp_gamestate_music("", intro_empty_lump, &paks, &mut audio, &mut console);
+        assert_eq!(audio.music_phase(), MusicPhase::Stopped);
+        apply_mp_gamestate_music(
+            "music/sonic5.wav",
+            intro_empty_lump,
+            &paks,
+            &mut audio,
+            &mut console,
+        );
+        assert_eq!(audio.active_music_track(), Some(("music/sonic5.wav", "")));
+
+        // 3. Real Ogg Vorbis `.wav` -> `.ogg` fallback for `q3dm6`.
+        if ioq3_sound::vorbis::is_vorbis_decoder_available() {
+            let audible_ogg = include_bytes!("../../sound/tests/fixtures/tone_440hz.ogg");
+            let ogg_dir = std::env::temp_dir().join(format!(
+                "ioq3_q3dm6_ogg_e2e_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(ogg_dir.join("music")).expect("create ogg music dir");
+            std::fs::write(ogg_dir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+            std::fs::write(ogg_dir.join("music").join("fla22k_02.ogg"), audible_ogg)
+                .expect("write music/fla22k_02.ogg");
+            let ogg_paks = PakSet::open(&ogg_dir).expect("open ogg pakset");
+
+            let mut ogg_audio = ClientAudio::open_headless(None);
+            let speakers = parse_target_speakers(camping_lump);
+            let _ = transition_map_audio(
+                camping_lump,
+                &speakers,
+                &ogg_paks,
+                &mut ogg_audio,
+                &mut console,
+                6000,
+            );
+            assert_ne!(
+                ogg_audio.music_phase(),
+                MusicPhase::Stopped,
+                "q3dm6 music/fla22k_02.wav must play via music/fla22k_02.ogg fallback"
+            );
+            let mut saw_ogg_looping = false;
+            for frame in 0..120_usize {
+                ogg_audio.update([0.0; 3], axis, 1.0 / 60.0);
+                saw_ogg_looping |= ogg_audio.music_phase() == MusicPhase::Looping;
+                assert!(
+                    ogg_audio.last_mixed_pcm().iter().any(|&s| s != 0),
+                    "q3dm6 Ogg fallback frame {frame}: must produce non-zero stereo PCM"
+                );
+            }
+            assert!(
+                saw_ogg_looping,
+                "q3dm6 Ogg Vorbis fallback must loop continuously across 120 frames"
+            );
+            let _ = std::fs::remove_dir_all(&ogg_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&basedir);
     }
 
     #[test]

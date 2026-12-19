@@ -2826,6 +2826,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end localhost HTTP chunked download and cl_allowDownload policy test"
+    )]
     fn localhost_http_chunked_encoding_and_policy_blocks() {
         let base_dir = unique_temp_dir("chunked_base");
         let dl_dir = unique_temp_dir("chunked_dl");
@@ -2908,6 +2912,7 @@ mod tests {
             remote_addr: dummy_sock.local_addr().expect("dummy addr"),
             protocol: 71,
             map_name: "missing_map".to_owned(),
+            music: String::new(),
             server_id: 1,
             checksum_feed: 0,
             sv_pure: false,

@@ -155,6 +155,8 @@ pub(crate) struct MpGamestateReady {
     pub(crate) protocol: i32,
     /// Server map name from `CS_SERVERINFO` (`mapname`).
     pub(crate) map_name: String,
+    /// Initial `CS_MUSIC` configstring from `SVC_GAMESTATE` (empty if unset by server).
+    pub(crate) music: String,
     /// Server instance ID from `CS_SYSTEMINFO` (`sv_serverid`).
     pub(crate) server_id: i32,
     /// Pure checksum feed from `SVC_GAMESTATE`.
@@ -215,6 +217,15 @@ enum SnapshotSyncMode {
     Normal,
     /// A delta snapshot was dropped due to a missing base; request a full snapshot.
     NeedsFullSnapshot,
+}
+
+/// Origin of a `CS_MUSIC` configstring observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MusicChangeOrigin {
+    /// Initial `CS_MUSIC` observed in `SVC_GAMESTATE`.
+    Gamestate,
+    /// Explicit `cs 2` server command received after gamestate.
+    ServerCommand,
 }
 
 /// Tracks whether the client has transmitted at least one packet after entering `Active`.
@@ -652,8 +663,9 @@ impl MpWorldClient {
                 .configstrings
                 .get(CS_MUSIC)
                 .unwrap_or_default()
+                .trim()
                 .to_owned();
-            self.record_music_if_changed(&gamestate_music, events);
+            self.record_music_if_changed(&gamestate_music, MusicChangeOrigin::Gamestate, events);
 
             let (sv_pure, sv_paks) = self.extract_pure_server_info();
             let download_meta = self.extract_download_meta();
@@ -661,6 +673,7 @@ impl MpWorldClient {
                 remote_addr: self.session.remote_addr(),
                 protocol: self.session.protocol(),
                 map_name: gamestate_map,
+                music: gamestate_music,
                 server_id: self.server_id,
                 checksum_feed: self.parser.checksum_feed,
                 sv_pure,
@@ -715,7 +728,7 @@ impl MpWorldClient {
                         self.record_map_if_changed(&new_map, events);
                     }
                 } else if index == CS_MUSIC {
-                    self.record_music_if_changed(&value, events);
+                    self.record_music_if_changed(&value, MusicChangeOrigin::ServerCommand, events);
                 } else if index == CS_SYSTEMINFO
                     && let Some(id_str) = extract_info_key(&value, b"sv_serverid")
                     && let Ok(parsed_id) = id_str.trim().parse::<i32>()
@@ -740,12 +753,20 @@ impl MpWorldClient {
         }
     }
 
-    fn record_music_if_changed(&mut self, music: &str, events: &mut Vec<MpFrameEvent>) {
+    fn record_music_if_changed(
+        &mut self,
+        music: &str,
+        origin: MusicChangeOrigin,
+        events: &mut Vec<MpFrameEvent>,
+    ) {
         let trimmed = music.trim();
         if self.current_music.as_deref() == Some(trimmed) {
             return;
         }
-        if self.current_music.is_none() && trimmed.is_empty() {
+        if origin == MusicChangeOrigin::Gamestate
+            && self.current_music.is_none()
+            && trimmed.is_empty()
+        {
             return;
         }
         self.current_music = Some(trimmed.to_owned());
@@ -1976,5 +1997,40 @@ mod tests {
             "client must enter active MP rendering after first snapshot"
         );
         client.disconnect();
+    }
+
+    #[test]
+    fn explicit_cs_music_clear_emits_event_even_after_empty_gamestate_music() {
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let dummy_sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind dummy");
+        let session = UdpClientSession::connect_addr(
+            dummy_sock.local_addr().expect("dummy addr"),
+            ClientUserInfo::default(),
+            BindScope::LoopbackOnly,
+            100,
+        )
+        .expect("dummy session");
+        let mut client = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+
+        let mut events = Vec::new();
+        // Empty CS_MUSIC in initial gamestate does not emit a stop event so BSP fallback can run.
+        client.record_music_if_changed("", super::MusicChangeOrigin::Gamestate, &mut events);
+        assert_eq!(
+            events,
+            Vec::new(),
+            "empty initial CS_MUSIC must not emit stop event"
+        );
+
+        // An explicit `cs 2 ""` server command MUST emit MusicChanged("") to silence fallback music.
+        client.inspect_server_command_for_events("cs 2 \"\"", &mut events);
+        assert_eq!(events, vec![MpFrameEvent::MusicChanged(String::new())]);
+
+        // Subsequent `cs 2 "music/fla22k_02.wav"` emits the new track cleanly.
+        events.clear();
+        client.inspect_server_command_for_events("cs 2 \"music/fla22k_02.wav\"", &mut events);
+        assert_eq!(
+            events,
+            vec![MpFrameEvent::MusicChanged("music/fla22k_02.wav".to_owned())]
+        );
     }
 }

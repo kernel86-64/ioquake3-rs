@@ -19,6 +19,7 @@ use ioq3_sound::dma::{
 #[cfg(test)]
 use ioq3_sound::music::DEFAULT_MUSIC_VOLUME;
 use ioq3_sound::music::{MusicPhase, MusicTrackPlayer};
+use ioq3_sound::vorbis::{AudioDecodeError, DecodedPcm, decode_audio_bytes};
 #[cfg(test)]
 use ioq3_sound::wav::SoundError;
 
@@ -860,8 +861,9 @@ impl ClientAudio {
     ///
     /// - Empty `intro` stops any active background music track.
     /// - Empty `loop_track` (or one matching `intro`) loops `intro` indefinitely.
-    /// - Backslashes are normalized to `/`, leading `/` is stripped, and extension-less
-    ///   names (such as `"music/win"`) automatically probe `.wav` via [`resolve_codec_candidates`].
+    /// - Backslashes are normalized to `/`, leading `/` is stripped, and filenames
+    ///   automatically probe `.wav` then `.ogg` (or `.ogg` then `.wav` when `.ogg` is
+    ///   requested) via [`resolve_codec_candidates`], matching `S_CodecGetSound`.
     /// - Searches loose files in `<basedir>/`, `<basedir>/baseq3/`, `<basedir>/../`,
     ///   `./baseq3/`, `./`, and `.pk3` archives (case-insensitively).
     ///
@@ -895,27 +897,31 @@ impl ClientAudio {
         // Mirror `S_OpenBackgroundStream`: stop any previous stream before opening the new one.
         self.stop_background_track();
 
-        let Some(intro_bytes) = read_music_wav_with_search_roots(paks, intro, extra_roots) else {
-            return Err(missing_music_diagnostic(paks, intro, extra_roots));
-        };
+        let intro_pcm = load_music_audio_with_search_roots(paks, intro, extra_roots)?;
 
         let mut loop_warning: Option<String> = None;
-        let loop_bytes = if loop_track.is_empty() || same_music_path(intro, loop_track) {
+        let loop_pcm = if loop_track.is_empty() || same_music_path(intro, loop_track) {
             None
-        } else if let Some(bytes) = read_music_wav_with_search_roots(paks, loop_track, extra_roots)
-        {
-            Some(bytes)
         } else {
-            loop_warning = Some(missing_music_diagnostic(paks, loop_track, extra_roots));
-            None
+            match load_music_audio_with_search_roots(paks, loop_track, extra_roots) {
+                Ok(pcm) => Some(pcm),
+                Err(warning) => {
+                    loop_warning = Some(warning);
+                    None
+                }
+            }
         };
 
         self.music
-            .start_from_wav_bytes(&intro_bytes, loop_bytes.as_deref())
-            .map_err(|err| format!("WARNING: couldn't decode music file {intro}: {err}"))?;
+            .start_from_decoded_pcm(&intro_pcm, loop_pcm.as_ref());
+        if self.music.phase() == MusicPhase::Stopped {
+            return Err(format!(
+                "WARNING: couldn't decode music file {intro}: track contained zero PCM frames"
+            ));
+        }
         self.active_music_spec = Some((
             normalize_music_path(intro),
-            if loop_bytes.is_some() {
+            if loop_pcm.is_some() {
                 normalize_music_path(loop_track)
             } else {
                 String::new()
@@ -1175,12 +1181,29 @@ impl MapSpeakerAudio {
     }
 }
 
+/// Supported audio codec extensions in authentic `S_CodecInit` probe order
+/// (`.wav` tried first, then automatic `.ogg` fallback).
+const SUPPORTED_AUDIO_CODEC_EXTS: &[&str] = &["wav", "ogg"];
+
 fn register_from_pak(sound: &mut SoundSystem, paks: &PakSet, path: &str) -> SfxHandle {
     if let Some(existing) = sound.lookup_sound(path) {
         return existing;
     }
-    let wav_bytes = paks.read_file_with_loose(path).ok().flatten();
-    sound.register_sound_wav_or_default(path, wav_bytes.as_deref())
+    let normalized = normalize_music_path(path);
+    for candidate in resolve_codec_candidates(&normalized, SUPPORTED_AUDIO_CODEC_EXTS) {
+        let Some(bytes) = paks.read_file_with_loose(&candidate).ok().flatten() else {
+            continue;
+        };
+        if let Ok(decoded) = decode_audio_bytes(&bytes) {
+            return sound.register_sound_pcm(
+                path,
+                &decoded.samples,
+                decoded.sample_rate,
+                decoded.channels,
+            );
+        }
+    }
+    sound.register_missing_sound(path)
 }
 
 fn normalize_music_path(path: &str) -> String {
@@ -1263,48 +1286,73 @@ fn default_music_search_roots(paks: &PakSet) -> Vec<PathBuf> {
     roots
 }
 
-fn read_music_wav_with_search_roots(
+fn read_asset_candidate_with_roots(
     paks: &PakSet,
-    path: &str,
+    candidate: &str,
     extra_roots: &[PathBuf],
 ) -> Option<Vec<u8>> {
-    let normalized = normalize_music_path(path);
-    let candidates = resolve_codec_candidates(&normalized, &["wav"]);
-
     // 1. Loose files directly inside `paks.basedir()` (`<basedir>/music/...`).
-    for candidate in &candidates {
-        if let Ok(Some(bytes)) = paks.read_loose_file(candidate) {
-            return Some(bytes);
-        }
+    if let Ok(Some(bytes)) = paks.read_loose_file(candidate) {
+        return Some(bytes);
     }
 
     // 2. Loose files in auxiliary roots (`<basedir>/baseq3/`, `<basedir>/../`, `./baseq3/`, `./`).
     for root in extra_roots {
-        for candidate in &candidates {
-            if let Some(found) = resolve_loose_under(root, candidate)
-                && let Ok(bytes) = std::fs::read(&found)
-            {
-                return Some(bytes);
-            }
+        if let Some(found) = resolve_loose_under(root, candidate)
+            && let Ok(bytes) = std::fs::read(&found)
+        {
+            return Some(bytes);
         }
     }
 
     // 3. `.pk3` archives in `paks` (highest priority first).
-    for candidate in &candidates {
-        if let Ok(Some(bytes)) = paks.read_file(candidate) {
-            return Some(bytes);
-        }
+    if let Ok(Some(bytes)) = paks.read_file(candidate) {
+        return Some(bytes);
     }
 
     None
 }
 
-fn has_unsupported_ogg_music(paks: &PakSet, path: &str, extra_roots: &[PathBuf]) -> Option<String> {
+fn load_music_audio_with_search_roots(
+    paks: &PakSet,
+    path: &str,
+    extra_roots: &[PathBuf],
+) -> Result<DecodedPcm, String> {
+    let normalized = normalize_music_path(path);
+    let candidates = resolve_codec_candidates(&normalized, SUPPORTED_AUDIO_CODEC_EXTS);
+    let mut last_decode_error: Option<(String, AudioDecodeError)> = None;
+
+    for candidate in candidates {
+        let Some(bytes) = read_asset_candidate_with_roots(paks, &candidate, extra_roots) else {
+            continue;
+        };
+        match decode_audio_bytes(&bytes) {
+            Ok(decoded) => return Ok(decoded),
+            Err(err) => {
+                last_decode_error = Some((candidate, err));
+            }
+        }
+    }
+
+    if let Some((found_path, err)) = last_decode_error {
+        return Err(format!(
+            "WARNING: couldn't decode music file {path} ({found_path}: {err})"
+        ));
+    }
+
+    Err(missing_music_diagnostic(paks, path, extra_roots))
+}
+
+fn has_unsupported_opus_music(
+    paks: &PakSet,
+    path: &str,
+    extra_roots: &[PathBuf],
+) -> Option<String> {
     let normalized = normalize_music_path(path);
     for candidate in resolve_codec_candidates(&normalized, &["wav", "ogg", "opus"]) {
-        if candidate
+        if !candidate
             .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wav"))
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("opus"))
         {
             continue;
         }
@@ -1321,21 +1369,22 @@ fn has_unsupported_ogg_music(paks: &PakSet, path: &str, extra_roots: &[PathBuf])
 }
 
 fn missing_music_diagnostic(paks: &PakSet, requested: &str, extra_roots: &[PathBuf]) -> String {
-    if let Some(ogg_path) = has_unsupported_ogg_music(paks, requested, extra_roots) {
+    if let Some(opus_path) = has_unsupported_opus_music(paks, requested, extra_roots) {
         return format!(
-            "WARNING: couldn't open music file {requested} (found {ogg_path}, but only uncompressed PCM .wav music playback is supported)"
+            "WARNING: couldn't open music file {requested} (found {opus_path}, but only .wav and Ogg Vorbis .ogg music playback is supported)"
         );
     }
     let normalized = normalize_music_path(requested);
     if normalized.to_ascii_lowercase().starts_with("music/")
-        && paks.file_list("music", "").is_empty()
+        && paks.file_list("music", ".wav").is_empty()
+        && paks.file_list("music", ".ogg").is_empty()
     {
         let basedir_hint = paks.basedir().map_or_else(
             || "./baseq3/music/".to_owned(),
             |dir| format!("{}/music/ or ./baseq3/music/", dir.display()),
         );
         return format!(
-            "WARNING: couldn't open music file {requested} (loaded .pk3 archives contain no music/*.wav entries; install a full retail pak0.pk3 or place loose WAV files in {basedir_hint})"
+            "WARNING: couldn't open music file {requested} (loaded .pk3 archives contain no music/*.wav or music/*.ogg entries; install a full retail pak0.pk3 or place loose WAV/OGG files in {basedir_hint})"
         );
     }
     format!("WARNING: couldn't open music file {requested}")
@@ -2769,19 +2818,21 @@ mod tests {
 
         let wav = build_stereo_wav(&[[12_000, -12_000]; 512], 22_050);
         std::fs::write(aux_music.join("SONIC5.WAV"), &wav).expect("write aux SONIC5.WAV");
-        std::fs::write(aux_music.join("ogg_only.ogg"), b"OggSfake").expect("write fake ogg");
+        std::fs::write(aux_music.join("ogg_corrupt.ogg"), b"OggSfake").expect("write corrupt ogg");
+        std::fs::write(aux_music.join("opus_only.opus"), b"OggSOpusHead")
+            .expect("write opus placeholder");
 
         let paks = PakSet::open(&basedir).expect("open empty pakset");
         let mut audio = ClientAudio::open_headless(None);
 
-        // 1. Without aux root, missing music/*.wav reports actionable stripped-pak diagnostic.
+        // 1. Without aux root, missing music/*.wav/.ogg reports actionable stripped-pak diagnostic.
         let stripped_err = audio
             .start_background_track_with_roots(&paks, "music/sonic5.wav", "", &[])
             .expect_err("missing music track must return diagnostic");
         assert!(
             stripped_err.contains("couldn't open music file")
-                && stripped_err.contains("no music/*.wav entries"),
-            "stripped pak diagnostic should explain missing music/*.wav: {stripped_err}"
+                && stripped_err.contains("no music/*.wav or music/*.ogg entries"),
+            "stripped pak diagnostic should explain missing music entries: {stripped_err}"
         );
 
         // 2. With aux root (e.g. ./baseq3/ or <basedir>/../), loose case-insensitive WAV loads.
@@ -2798,21 +2849,201 @@ mod tests {
             assert_nonzero_stereo(&audio, &format!("aux root music frame {frame}"));
         }
 
-        // 3. When only an .ogg file exists, report explicit Ogg-unsupported diagnostic.
+        // 3. A corrupt `.ogg` fallback file must fail cleanly with a decode diagnostic.
         let ogg_err = audio
             .start_background_track_with_roots(
                 &paks,
-                "music/ogg_only.wav",
+                "music/ogg_corrupt.wav",
                 "",
                 std::slice::from_ref(&aux_root),
             )
-            .expect_err("ogg-only music file must return clear diagnostic");
+            .expect_err("corrupt ogg music file must return clear diagnostic");
         assert!(
-            ogg_err.contains("ogg_only.ogg") && ogg_err.contains(".wav"),
-            "ogg diagnostic should explain WAV requirement: {ogg_err}"
+            ogg_err.contains("ogg_corrupt.ogg") && ogg_err.contains("couldn't decode"),
+            "corrupt ogg diagnostic should identify candidate file and decode error: {ogg_err}"
+        );
+
+        // 4. An `.opus`-only file must report a clear unsupported-Opus diagnostic.
+        let opus_err = audio
+            .start_background_track_with_roots(
+                &paks,
+                "music/opus_only.wav",
+                "",
+                std::slice::from_ref(&aux_root),
+            )
+            .expect_err("opus-only music file must return clear diagnostic");
+        assert!(
+            opus_err.contains("opus_only.opus") && opus_err.contains(".ogg"),
+            "opus diagnostic should identify candidate file and supported formats: {opus_err}"
         );
 
         let _ = std::fs::remove_dir_all(&basedir);
         let _ = std::fs::remove_dir_all(&aux_root);
+    }
+
+    /// Build a minimal valid uncompressed (STORE) `.pk3`/ZIP archive containing `entries`.
+    fn build_store_pk3(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffff_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = 0_u32.wrapping_sub(crc & 1);
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        let mut count = 0_u16;
+
+        for &(name, data) in entries {
+            let offset = u32::try_from(zip.len()).expect("zip offset fits u32");
+            let crc = crc32(data);
+            let len = u32::try_from(data.len()).expect("entry len fits u32");
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).expect("name len fits u16");
+
+            // Local file header
+            zip.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            zip.extend_from_slice(&20_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes()); // method = STORE
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&len.to_le_bytes());
+            zip.extend_from_slice(&len.to_le_bytes());
+            zip.extend_from_slice(&name_len.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes());
+            zip.extend_from_slice(name_bytes);
+            zip.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes()); // method = STORE
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+            count = count.checked_add(1).expect("entry count fits u16");
+        }
+
+        let cd_offset = u32::try_from(zip.len()).expect("cd offset fits u32");
+        let cd_size = u32::try_from(central.len()).expect("cd size fits u32");
+        zip.extend_from_slice(&central);
+
+        // End of central directory
+        zip.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn ogg_vorbis_music_and_sfx_fallback_from_pk3_and_loose_files() {
+        if !ioq3_sound::vorbis::is_vorbis_decoder_available() {
+            eprintln!("skipping Ogg Vorbis audio test: libvorbisfile not available");
+            return;
+        }
+        let audible_ogg = include_bytes!("../../sound/tests/fixtures/tone_440hz.ogg");
+
+        // 1. Direct playback of real `music/jukebox/end.ogg` from `~a51~+ui~002.pk3` if present
+        //    on disk (note: `end.ogg` is a jukebox end-of-playlist silence clip, so verify clean
+        //    decode, startup, and continuous looping phase without errors).
+        let real_basedir = Path::new(DEFAULT_BASEDIR);
+        if real_basedir.is_dir()
+            && let Ok(real_paks) = PakSet::open(real_basedir)
+            && real_paks.contains_file("music/jukebox/end.ogg")
+        {
+            let mut jukebox_audio = ClientAudio::open_headless(None);
+            jukebox_audio
+                .start_background_track(&real_paks, "music/jukebox/end.ogg", "")
+                .expect("real music/jukebox/end.ogg from ~a51~+ui~002.pk3 must start");
+            assert_ne!(jukebox_audio.music_phase(), MusicPhase::Stopped);
+            for _ in 0..120_usize {
+                jukebox_audio.update([0.0; 3], IDENTITY_AXIS, 1.0 / 60.0);
+            }
+            assert_eq!(
+                jukebox_audio.music_phase(),
+                MusicPhase::Looping,
+                "real music/jukebox/end.ogg must loop cleanly across 120 frames"
+            );
+        }
+
+        // 2. Automatic `.wav` -> `.ogg` fallback inside a `.pk3` archive (`S_CodecGetSound`)
+        //    for BOTH background music (`music/fla22k_02.wav` -> `music/fla22k_02.ogg`)
+        //    and sound effects (`sound/world/custom.wav` -> `sound/world/custom.ogg`).
+        let pk3_dir = make_temp_basedir("ogg_pk3_fallback");
+        let pk3_bytes = build_store_pk3(&[
+            ("music/fla22k_02.ogg", audible_ogg),
+            ("sound/world/custom.ogg", audible_ogg),
+        ]);
+        std::fs::write(pk3_dir.join("pak1_ogg_music.pk3"), &pk3_bytes)
+            .expect("write ogg music pk3");
+        let pk3_paks = PakSet::open(&pk3_dir).expect("open ogg pk3 basedir");
+
+        let mut pk3_audio = ClientAudio::open_headless(None);
+        pk3_audio
+            .start_background_track_with_roots(&pk3_paks, "music/fla22k_02.wav", "", &[])
+            .expect("requesting music/fla22k_02.wav must automatically fall back to music/fla22k_02.ogg inside pk3");
+        assert_ne!(pk3_audio.music_phase(), MusicPhase::Stopped);
+        let mut saw_looping = false;
+        for frame in 0..120_usize {
+            pk3_audio.update([0.0; 3], IDENTITY_AXIS, 1.0 / 60.0);
+            saw_looping |= pk3_audio.music_phase() == MusicPhase::Looping;
+            assert_nonzero_stereo(&pk3_audio, &format!("pk3 .wav -> .ogg frame {frame}"));
+        }
+        assert!(
+            saw_looping,
+            "pk3 Ogg Vorbis fallback track must transition Intro -> Looping"
+        );
+
+        let ogg_sfx = pk3_audio.register_sound(&pk3_paks, "sound/world/custom.wav");
+        assert!(
+            !pk3_audio.is_default_sound(ogg_sfx),
+            "register_sound must automatically fall back from .wav to .ogg"
+        );
+        pk3_audio.stop_background_track();
+        pk3_audio.play_local(ogg_sfx);
+        pk3_audio.update([0.0; 3], IDENTITY_AXIS, 0.04);
+        assert_nonzero_stereo(&pk3_audio, "ogg sound effect fallback playback");
+
+        // 3. Loose `.ogg` fallback in `<basedir>/music/` when extensionless name is requested.
+        let loose_dir = make_temp_basedir("ogg_loose_fallback");
+        std::fs::create_dir_all(loose_dir.join("music")).expect("create loose music dir");
+        std::fs::write(loose_dir.join("music").join("fla22k_02.ogg"), audible_ogg)
+            .expect("write loose fla22k_02.ogg");
+        let loose_paks = PakSet::open(&loose_dir).expect("open loose ogg basedir");
+        let mut loose_audio = ClientAudio::open_headless(None);
+        loose_audio
+            .start_background_track_with_roots(&loose_paks, "music/fla22k_02", "", &[])
+            .expect("extensionless music/fla22k_02 must resolve loose music/fla22k_02.ogg");
+        for frame in 0..120_usize {
+            loose_audio.update([0.0; 3], IDENTITY_AXIS, 1.0 / 60.0);
+            assert_nonzero_stereo(&loose_audio, &format!("loose .ogg frame {frame}"));
+        }
+
+        let _ = std::fs::remove_dir_all(&pk3_dir);
+        let _ = std::fs::remove_dir_all(&loose_dir);
     }
 }

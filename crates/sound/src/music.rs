@@ -21,6 +21,7 @@ pub use crate::wav::SoundError;
 
 use crate::dma::LoopChannel;
 use crate::mixer::SoundSystem as Mixer;
+use crate::vorbis::{AudioDecodeError, DecodedPcm, decode_audio_bytes};
 use crate::wav::parse_wav;
 
 /// Default background music volume multiplier (`s_musicvolume` default `"0.25"` in `snd_main.c`).
@@ -235,6 +236,45 @@ impl MusicTrackPlayer {
         Ok(())
     }
 
+    /// Decode and start streaming an `(intro_bytes, loop_bytes)` WAV or Ogg Vorbis track pair
+    /// via [`crate::vorbis::decode_audio_bytes`].
+    ///
+    /// Both mono and stereo RIFF/WAVE and Ogg Vorbis streams (including mixed WAV/OGG pairs)
+    /// are supported. When `loop_bytes` is `None` or `Some(&[])`, the decoded intro track
+    /// loops indefinitely. If decoding fails, existing playback state is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioDecodeError`] if `intro_bytes` or a non-empty `loop_bytes` fails decoding.
+    pub fn start_from_audio_bytes(
+        &mut self,
+        intro_bytes: &[u8],
+        loop_bytes: Option<&[u8]>,
+    ) -> Result<(), AudioDecodeError> {
+        let intro_decoded = decode_audio_bytes(intro_bytes)?;
+        let loop_decoded = match loop_bytes {
+            Some(bytes) if !bytes.is_empty() => Some(decode_audio_bytes(bytes)?),
+            _ => None,
+        };
+        self.start_from_decoded_pcm(&intro_decoded, loop_decoded.as_ref());
+        Ok(())
+    }
+
+    /// Start streaming from pre-decoded [`DecodedPcm`] intro and optional loop segments.
+    ///
+    /// When `loop_pcm` is `None` or empty, `intro_pcm` loops indefinitely.
+    pub fn start_from_decoded_pcm(
+        &mut self,
+        intro_pcm: &DecodedPcm,
+        loop_pcm: Option<&DecodedPcm>,
+    ) {
+        let intro_seg = decoded_pcm_to_segment(intro_pcm);
+        let loop_seg = loop_pcm
+            .map(decoded_pcm_to_segment)
+            .filter(|seg| !seg.frames.is_empty());
+        self.install_segments(intro_seg, loop_seg);
+    }
+
     /// Stop background music playback and release loaded track buffers (`S_StopBackgroundTrack`).
     pub fn stop(&mut self) {
         self.active = None;
@@ -364,6 +404,18 @@ fn decode_wav_segment(wav_bytes: &[u8]) -> Result<StereoSegment, SoundError> {
         frames,
         sample_rate: info.rate,
     })
+}
+
+fn decoded_pcm_to_segment(decoded: &DecodedPcm) -> StereoSegment {
+    let frames = if decoded.channels == 2 {
+        interleaved_stereo_to_frames(&decoded.samples)
+    } else {
+        mono_to_stereo_frames(&decoded.samples)
+    };
+    StereoSegment {
+        frames,
+        sample_rate: decoded.sample_rate,
+    }
 }
 
 fn interleaved_stereo_to_frames(samples: &[i16]) -> Vec<[i16; 2]> {
