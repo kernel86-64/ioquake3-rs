@@ -4765,6 +4765,7 @@ fn start_cinematic_playback(
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
+                runtime.host.entity_model = None;
                 discard_ui_sounds(runtime);
                 *ui_fullscreen = false;
             }
@@ -6960,6 +6961,7 @@ fn apply_start_map_command(
             console.close();
             if let Some(runtime) = ui_runtime.as_mut() {
                 let _ = runtime.set_active_menu(UIMENU_NONE);
+                runtime.host.entity_model = None;
                 discard_ui_sounds(runtime);
                 *ui_fullscreen = false;
             }
@@ -9265,24 +9267,24 @@ pub(crate) fn run_window(
                 &video.ui_cursor,
                 &mut renderer,
             );
-        }
-        if ui_fullscreen && let Some(runtime) = ui_runtime.as_ref() {
-            let entity_is_banner = runtime
-                .host
-                .entity_model
-                .and_then(|handle| {
-                    let index = usize::try_from(handle).ok()?.checked_sub(1)?;
-                    runtime.host.models.get(index)
-                })
-                .is_some_and(|name| name.contains("banner5"));
-            if entity_is_banner {
-                draw_ui_banner_3d(
-                    banner_model,
-                    video.width,
-                    video.height,
-                    now_i32,
-                    &mut renderer,
-                );
+            if ui_fullscreen {
+                let entity_is_banner = runtime
+                    .host
+                    .entity_model
+                    .and_then(|handle| {
+                        let index = usize::try_from(handle).ok()?.checked_sub(1)?;
+                        runtime.host.models.get(index)
+                    })
+                    .is_some_and(|name| name.contains("banner5"));
+                if entity_is_banner {
+                    draw_ui_banner_3d(
+                        banner_model,
+                        video.width,
+                        video.height,
+                        now_i32,
+                        &mut renderer,
+                    );
+                }
             }
         }
 
