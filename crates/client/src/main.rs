@@ -12,6 +12,7 @@ mod item_models;
 mod keybinds;
 mod mp_world;
 mod net_client;
+mod pak_downloader;
 mod platform;
 mod scoreboard;
 mod server_browser;
@@ -283,7 +284,12 @@ fn resolve_game_basedir(basedir: &Path) -> PathBuf {
 
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let resolved_basedir = resolve_game_basedir(&options.basedir);
-    let paks = Arc::new(ioq3_qcommon::pak::PakSet::open(&resolved_basedir)?);
+    let paks = Arc::new(ioq3_qcommon::pak::PakSet::open_with_extra_dirs(
+        &resolved_basedir,
+        &[std::path::Path::new(
+            pak_downloader::DEFAULT_DOWNLOAD_FALLBACK_DIR,
+        )],
+    )?);
     let bsp_bytes = paks.load_bsp(&options.map)?;
     let collision = ioq3_qcommon::cm_load::ClipMap::load(&bsp_bytes)?;
     let config = platform::WindowConfig {

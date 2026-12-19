@@ -25,6 +25,7 @@ use ioq3_cgame::cg_view::{CameraMode, DEFAULT_FOV, PmovePredictor};
 use ioq3_cgame::cl_parse::{ClientMessageParser, MAX_RELIABLE_COMMANDS};
 use ioq3_qcommon::cm_load::ClipMap;
 use ioq3_qcommon::msg::{MAX_STRING_CHARS, UserCmd};
+use ioq3_qcommon::paks_download::DownloadBlock;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::RefExport;
@@ -115,8 +116,37 @@ pub(crate) enum MpFrameEvent {
     Disconnected(String),
 }
 
-/// Metadata captured when `SVC_GAMESTATE` arrives so the host can send pure checksums
-/// (`cp <serverId> <pakChecksums>`) and load the server's actual BSP map.
+/// Interval between reliable-command retransmissions when no `UserCmd`s are being sent
+/// (e.g., while waiting for server download blocks or `donedl` gamestate).
+const RELIABLE_RETRANSMIT_MS: i32 = 150;
+
+/// Download metadata parsed from `CS_SERVERINFO` and `CS_SYSTEMINFO` on `SVC_GAMESTATE`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ServerDownloadMeta {
+    /// Active mod/game directory (`fs_game` from `CS_SYSTEMINFO`, empty for `baseq3`).
+    pub(crate) fs_game: String,
+    /// Space-separated checksums of all server-loaded paks (`sv_paks`).
+    pub(crate) sv_paks: String,
+    /// Space-separated `<gamedir>/<pakstem>` names of all server-loaded paks (`sv_pakNames`).
+    pub(crate) sv_pak_names: String,
+    /// Space-separated checksums of server-referenced paks (`sv_referencedPaks`).
+    pub(crate) sv_referenced_paks: String,
+    /// Space-separated `<gamedir>/<pakstem>` names of server-referenced paks (`sv_referencedPakNames`).
+    pub(crate) sv_referenced_pak_names: String,
+    /// Server `sv_allowDownload` bitmask (`DLF_*`).
+    pub(crate) sv_allow_download: i32,
+    /// Server `sv_dlURL` HTTP/HTTPS redirect base URL (ioquake3 standard).
+    pub(crate) sv_dl_url: String,
+    /// Server `sv_wwwDownload` flag (`!= 0` enables HTTP/HTTPS redirect).
+    pub(crate) sv_www_download: i32,
+    /// Server `sv_wwwBaseURL` HTTP/HTTPS redirect base URL.
+    pub(crate) sv_www_base_url: String,
+    /// Server `sv_wwwDlDisconnected` flag (`!= 0` disconnects during HTTP download).
+    pub(crate) sv_www_dl_disconnected: i32,
+}
+
+/// Metadata captured when `SVC_GAMESTATE` arrives so the host can check missing paks,
+/// send pure checksums (`cp <serverId> <pakChecksums>`), and load the server's BSP map.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MpGamestateReady {
     /// Remote server socket address.
@@ -133,6 +163,8 @@ pub(crate) struct MpGamestateReady {
     pub(crate) sv_pure: bool,
     /// Space-separated server pak checksums from `CS_SYSTEMINFO` (`sv_paks`).
     pub(crate) sv_paks: String,
+    /// Full download/redirect and referenced-pak metadata from `CS_SERVERINFO` + `CS_SYSTEMINFO`.
+    pub(crate) download_meta: ServerDownloadMeta,
 }
 
 /// Result of polling UDP multiplayer packets and advancing handshake/snapshot state
@@ -145,6 +177,8 @@ pub(crate) struct MpPollOutcome {
     pub(crate) events: Vec<MpFrameEvent>,
     /// Populated on the frame a new `SVC_GAMESTATE` is ingested.
     pub(crate) gamestate_ready: Option<MpGamestateReady>,
+    /// `SVC_DOWNLOAD` blocks decoded during this poll while a UDP download is active.
+    pub(crate) download_blocks: Vec<DownloadBlock>,
     /// True if the session ended (rejection, server disconnect, or timeout).
     pub(crate) disconnected: bool,
 }
@@ -215,7 +249,10 @@ pub(crate) struct MpWorldClient {
     last_frame_report: Option<CgFrameReport>,
     last_logged_phase: Option<(NetSessionState, u32)>,
     last_connected_probe_ms: Option<i32>,
+    last_reliable_tx_ms: Option<i32>,
+    reliable_dirty: bool,
     pending_gamestate: Option<MpGamestateReady>,
+    pending_download_blocks: Vec<DownloadBlock>,
 }
 
 impl MpWorldClient {
@@ -249,8 +286,23 @@ impl MpWorldClient {
             last_frame_report: None,
             last_logged_phase: None,
             last_connected_probe_ms: None,
+            last_reliable_tx_ms: None,
+            reliable_dirty: false,
             pending_gamestate: None,
+            pending_download_blocks: Vec::new(),
         }
+    }
+
+    /// Enable or disable `SVC_DOWNLOAD` parsing for active UDP file transfers.
+    pub(crate) fn set_download_expected_block(&mut self, expected_block: Option<i32>) {
+        self.parser.set_download_expected_block(expected_block);
+    }
+
+    /// Immediately transmit any queued reliable client commands (such as `download`,
+    /// `nextdl`, `stopdl`, or `donedl`) without sending a `CLC_MOVE` usercmd.
+    pub(crate) fn flush_reliable_commands(&mut self, now_ms: i32) {
+        self.reliable_dirty = true;
+        self.transmit_active_packet(now_ms, &[]);
     }
 
     /// Keep the embedded `CgRuntime` viewport dimensions synced with live window resizes
@@ -310,6 +362,7 @@ impl MpWorldClient {
             snapshots_received,
             events,
             gamestate_ready: self.pending_gamestate.take(),
+            download_blocks: std::mem::take(&mut self.pending_download_blocks),
             disconnected,
         }
     }
@@ -482,6 +535,7 @@ impl MpWorldClient {
         }
         self.pending_reliable_commands
             .push_back((self.reliable_sequence, bounded.to_owned()));
+        self.reliable_dirty = true;
     }
 
     /// Disconnect from the server (transmitting a `"disconnect"` burst when connected),
@@ -592,6 +646,7 @@ impl MpWorldClient {
             self.record_music_if_changed(&gamestate_music, events);
 
             let (sv_pure, sv_paks) = self.extract_pure_server_info();
+            let download_meta = self.extract_download_meta();
             self.pending_gamestate = Some(MpGamestateReady {
                 remote_addr: self.session.remote_addr(),
                 protocol: self.session.protocol(),
@@ -600,7 +655,12 @@ impl MpWorldClient {
                 checksum_feed: self.parser.checksum_feed,
                 sv_pure,
                 sv_paks,
+                download_meta,
             });
+        }
+
+        if !outcome.download_blocks.is_empty() {
+            self.pending_download_blocks.extend(outcome.download_blocks);
         }
 
         let mut cmd_strings = Vec::with_capacity(outcome.server_commands.len());
@@ -710,6 +770,48 @@ impl MpWorldClient {
         )
     }
 
+    fn extract_download_meta(&self) -> ServerDownloadMeta {
+        let server_info = self
+            .cgame
+            .configstrings
+            .get(CS_SERVERINFO)
+            .unwrap_or_default();
+        let sys_info = self
+            .cgame
+            .configstrings
+            .get(CS_SYSTEMINFO)
+            .unwrap_or_default();
+        let info_str = |primary: &str, secondary: &str, key: &[u8]| -> String {
+            extract_info_key(primary, key)
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| extract_info_key(secondary, key))
+                .unwrap_or_default()
+        };
+        let info_i32 = |primary: &str, secondary: &str, key: &[u8]| -> i32 {
+            extract_info_key(primary, key)
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .or_else(|| {
+                    extract_info_key(secondary, key).and_then(|v| v.trim().parse::<i32>().ok())
+                })
+                .unwrap_or(0)
+        };
+        ServerDownloadMeta {
+            fs_game: extract_info_key(sys_info, b"fs_game").unwrap_or_default(),
+            sv_paks: extract_info_key(sys_info, b"sv_paks")
+                .unwrap_or_else(|| self.session.gamestate_sv_paks().to_owned()),
+            sv_pak_names: extract_info_key(sys_info, b"sv_pakNames").unwrap_or_default(),
+            sv_referenced_paks: extract_info_key(sys_info, b"sv_referencedPaks")
+                .unwrap_or_default(),
+            sv_referenced_pak_names: extract_info_key(sys_info, b"sv_referencedPakNames")
+                .unwrap_or_default(),
+            sv_allow_download: info_i32(server_info, sys_info, b"sv_allowDownload"),
+            sv_dl_url: info_str(server_info, sys_info, b"sv_dlURL"),
+            sv_www_download: info_i32(sys_info, server_info, b"sv_wwwDownload"),
+            sv_www_base_url: info_str(sys_info, server_info, b"sv_wwwBaseURL"),
+            sv_www_dl_disconnected: info_i32(sys_info, server_info, b"sv_wwwDlDisconnected"),
+        }
+    }
+
     fn prune_acknowledged_reliable_commands(&mut self, reliable_ack: i32) {
         let session_ack = self.session.reliable_acknowledge();
         let effective_ack = if session_ack.wrapping_sub(reliable_ack) > 0 {
@@ -745,8 +847,13 @@ impl MpWorldClient {
         }
 
         let msg_ack = self.session.incoming_sequence();
+        let reliable_retransmit_due = !self.pending_reliable_commands.is_empty()
+            && (self.reliable_dirty
+                || self
+                    .last_reliable_tx_ms
+                    .is_none_or(|prev| now_ms.wrapping_sub(prev) >= RELIABLE_RETRANSMIT_MS));
         let should_send = !usercmds.is_empty()
-            || !self.pending_reliable_commands.is_empty()
+            || reliable_retransmit_due
             || msg_ack != self.last_acked_sequence
             || self.active_packet_state == ActivePacketState::AwaitingInitialAck
             || self.snapshot_sync == SnapshotSyncMode::NeedsFullSnapshot;
@@ -784,6 +891,10 @@ impl MpWorldClient {
         if send_result.is_ok() {
             self.last_acked_sequence = msg_ack;
             self.active_packet_state = ActivePacketState::Transmitted;
+            self.reliable_dirty = false;
+            if !self.pending_reliable_commands.is_empty() {
+                self.last_reliable_tx_ms = Some(now_ms);
+            }
         }
     }
 
@@ -844,7 +955,11 @@ impl MpWorldClient {
         self.snapshot_sync = SnapshotSyncMode::Normal;
         self.last_logged_phase = None;
         self.last_connected_probe_ms = None;
+        self.last_reliable_tx_ms = None;
+        self.reliable_dirty = false;
         self.pending_gamestate = None;
+        self.pending_download_blocks.clear();
+        self.parser.set_download_expected_block(None);
     }
 }
 

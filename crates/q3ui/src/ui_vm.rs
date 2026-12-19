@@ -6,6 +6,7 @@
 //! native Rust `q3_ui` port.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::vm::{Vm, VmError};
@@ -1111,12 +1112,50 @@ impl UiVmHost {
     }
 }
 
+#[derive(Debug)]
+enum UiPakSource<'a> {
+    Borrowed(&'a PakSet),
+    Shared(Arc<PakSet>),
+}
+
+impl UiPakSource<'_> {
+    fn as_pak_set(&self) -> &PakSet {
+        match self {
+            Self::Borrowed(paks) => paks,
+            Self::Shared(paks) => paks.as_ref(),
+        }
+    }
+}
+
 /// Owns the UI QVM interpreter plus syscall host state.
 #[derive(Debug)]
 pub struct UiVmRuntime<'a> {
     pub vm: Vm,
     pub host: UiVmHost,
-    paks: &'a PakSet,
+    paks: UiPakSource<'a>,
+}
+
+impl UiVmRuntime<'static> {
+    /// Load and prepare a UI QVM (`vm/ui.qvm`) backed by a shared [`Arc<PakSet>`]
+    /// that can be hot-swapped after downloading new `.pk3` archives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the QVM header/bytecode is invalid.
+    pub fn with_shared_paks(qvm: &[u8], paks: Arc<PakSet>) -> Result<Self, VmError> {
+        let vm = Vm::from_qvm(qvm)?;
+        Ok(Self {
+            vm,
+            host: UiVmHost::new(),
+            paks: UiPakSource::Shared(paks),
+        })
+    }
+
+    /// Replace the shared [`Arc<PakSet>`] backing this UI runtime (for example
+    /// after auto-downloading new `.pk3` archives).
+    pub fn set_shared_paks(&mut self, paks: Arc<PakSet>) {
+        self.paks = UiPakSource::Shared(paks);
+    }
 }
 
 impl<'a> UiVmRuntime<'a> {
@@ -1130,14 +1169,14 @@ impl<'a> UiVmRuntime<'a> {
         Ok(Self {
             vm,
             host: UiVmHost::new(),
-            paks,
+            paks: UiPakSource::Borrowed(paks),
         })
     }
 
     /// Borrow the asset archive set used by the UI host.
     #[must_use]
-    pub fn paks(&self) -> &'a PakSet {
-        self.paks
+    pub fn paks(&self) -> &PakSet {
+        self.paks.as_pak_set()
     }
 
     /// Call `vmMain(command, args...)` with 12 argument words.
@@ -1148,8 +1187,9 @@ impl<'a> UiVmRuntime<'a> {
     pub fn call(&mut self, command: i32, args: &[i32; 12]) -> Result<i32, VmError> {
         let mask = self.vm.data_mask;
         let Self { vm, host, paks } = self;
+        let pak_ref = paks.as_pak_set();
         vm.call_mem(command, args, |parms, image| {
-            host.syscall(parms, image, mask, Some(paks))
+            host.syscall(parms, image, mask, Some(pak_ref))
         })
     }
 

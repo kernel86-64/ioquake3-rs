@@ -58,8 +58,11 @@ use crate::item_models::{
     SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
 };
 use crate::keybinds::{ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier};
-use crate::mp_world::{MpFrameEvent, MpWorldClient, MpWorldConfig};
+use crate::mp_world::{MpFrameEvent, MpGamestateReady, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
+use crate::pak_downloader::{
+    DownloadStartResult, DownloadStepEvent, DownloadUiProgress, PakDownloadManager,
+};
 use crate::scoreboard::{
     ScoreboardAssets, ScoreboardForce, ScoreboardState, ScoreboardTrigger, build_mp_snapshot,
     build_offline_snapshot, draw_scoreboard,
@@ -1328,6 +1331,7 @@ impl GameplaySession {
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     mp_target_display: Option<String>,
+    pak_downloader: PakDownloadManager,
     demo_player: Option<ClientDemoPlayer>,
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
@@ -1344,6 +1348,7 @@ impl ClientSubsystems {
         Self {
             mp_client: None,
             mp_target_display: None,
+            pak_downloader: PakDownloadManager::default(),
             demo_player: None,
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
@@ -1357,6 +1362,7 @@ impl ClientSubsystems {
     }
 
     fn disconnect_all(&mut self) {
+        self.pak_downloader.cancel(self.mp_client.as_mut());
         if let Some(mut mp) = self.mp_client.take() {
             mp.disconnect();
         }
@@ -2739,6 +2745,7 @@ fn open_ui_runtime(paks: &PakSet, gl_config: UiGlConfig) -> Option<UiVmRuntime<'
     open_ui_runtime_with_console(paks, gl_config, None, UIMENU_MAIN)
 }
 
+#[cfg(test)]
 fn open_ui_runtime_with_console<'a>(
     paks: &'a PakSet,
     gl_config: UiGlConfig,
@@ -2756,13 +2763,49 @@ fn open_ui_runtime_with_console<'a>(
             return None;
         }
     };
-    let mut runtime = match UiVmRuntime::new(&qvm, paks) {
+    let runtime = match UiVmRuntime::new(&qvm, paks) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("ioquake3: load vm/ui.qvm: {error}");
             return None;
         }
     };
+    initialize_ui_runtime(runtime, gl_config, console, initial_menu)
+}
+
+fn open_ui_runtime_shared(
+    paks: Arc<PakSet>,
+    gl_config: UiGlConfig,
+    console: Option<&ConsoleState>,
+    initial_menu: i32,
+) -> Option<UiVmRuntime<'static>> {
+    let qvm = match paks.read_file("vm/ui.qvm") {
+        Ok(Some(qvm)) => qvm,
+        Ok(None) => {
+            eprintln!("ioquake3: vm/ui.qvm not found; UI disabled");
+            return None;
+        }
+        Err(error) => {
+            eprintln!("ioquake3: vm/ui.qvm: {error}");
+            return None;
+        }
+    };
+    let runtime = match UiVmRuntime::with_shared_paks(&qvm, paks) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("ioquake3: load vm/ui.qvm: {error}");
+            return None;
+        }
+    };
+    initialize_ui_runtime(runtime, gl_config, console, initial_menu)
+}
+
+fn initialize_ui_runtime<'a>(
+    mut runtime: UiVmRuntime<'a>,
+    gl_config: UiGlConfig,
+    console: Option<&ConsoleState>,
+    initial_menu: i32,
+) -> Option<UiVmRuntime<'a>> {
     runtime.set_gl_config(gl_config);
     runtime.set_time_ms(1000);
     if let Some(con) = console {
@@ -3190,13 +3233,15 @@ fn draw_centered_colored_line<R: RefExport>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "renders authentic black connecting screen overlay with target, phase, server message, and controls hint"
+    clippy::too_many_lines,
+    reason = "renders authentic black connecting screen overlay with target, phase, download progress bar, server message, and controls hint"
 )]
 fn draw_connecting_screen<R: RefExport>(
     renderer: &mut R,
     target_label: &str,
     phase_status: &str,
     server_message: Option<&str>,
+    download_progress: Option<&DownloadUiProgress>,
     font_shader: QHandle,
     white_shader: QHandle,
     width: i32,
@@ -3226,7 +3271,11 @@ fn draw_connecting_screen<R: RefExport>(
     let body_h = SMALLCHAR_HEIGHT * scale * 1.15;
 
     let box_w = (width_f * 0.72).clamp(360.0, 900.0);
-    let box_h = (height_f * 0.34).clamp(170.0, 320.0);
+    let box_h = if download_progress.is_some() {
+        (height_f * 0.42).clamp(210.0, 380.0)
+    } else {
+        (height_f * 0.34).clamp(170.0, 320.0)
+    };
     let box_x = (width_f - box_w) * 0.5;
     let box_y = (height_f - box_h) * 0.5;
     let center_x = width_f * 0.5;
@@ -3253,44 +3302,90 @@ fn draw_connecting_screen<R: RefExport>(
         renderer,
         &title,
         center_x,
-        box_y + box_h * 0.20,
+        box_y + box_h * 0.16,
         title_w,
         title_h,
         font_shader,
     );
 
-    let phase_line = format!("^7{phase_status}");
-    draw_centered_colored_line(
-        renderer,
-        &phase_line,
-        center_x,
-        box_y + box_h * 0.45,
-        body_w,
-        body_h,
-        font_shader,
-    );
-
-    if let Some(msg) = server_message
-        && !msg.trim().is_empty()
-    {
-        let first_line = msg.lines().next().unwrap_or(msg).trim();
-        let server_line = format!("^1{first_line}");
+    if let Some(dl) = download_progress {
+        let dl_headline = format!("^7{}", dl.headline);
         draw_centered_colored_line(
             renderer,
-            &server_line,
+            &dl_headline,
             center_x,
-            box_y + box_h * 0.62,
+            box_y + box_h * 0.36,
             body_w,
             body_h,
             font_shader,
         );
+
+        let bar_w = box_w * 0.78;
+        let bar_h = (12.0 * scale).clamp(10.0, 24.0);
+        let bar_x = center_x - bar_w * 0.5;
+        let bar_y = box_y + box_h * 0.50;
+        renderer.set_color(Some([0.16, 0.16, 0.20, 0.95]));
+        renderer.draw_stretch_pic(bar_x, bar_y, bar_w, bar_h, 0.0, 0.0, 1.0, 1.0, white_shader);
+        if let Some(frac) = dl.fraction {
+            let clamped = frac.clamp(0.0, 1.0);
+            renderer.set_color(Some([0.85, 0.45, 0.10, 0.98]));
+            renderer.draw_stretch_pic(
+                bar_x + 2.0,
+                bar_y + 2.0,
+                ((bar_w - 4.0) * clamped).max(0.0),
+                (bar_h - 4.0).max(2.0),
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                white_shader,
+            );
+        }
+
+        let dl_detail = format!("^2{}", dl.detail);
+        draw_centered_colored_line(
+            renderer,
+            &dl_detail,
+            center_x,
+            box_y + box_h * 0.63,
+            body_w,
+            body_h,
+            font_shader,
+        );
+    } else {
+        let phase_line = format!("^7{phase_status}");
+        draw_centered_colored_line(
+            renderer,
+            &phase_line,
+            center_x,
+            box_y + box_h * 0.45,
+            body_w,
+            body_h,
+            font_shader,
+        );
+
+        if let Some(msg) = server_message
+            && !msg.trim().is_empty()
+        {
+            let first_line = msg.lines().next().unwrap_or(msg).trim();
+            let server_line = format!("^1{first_line}");
+            draw_centered_colored_line(
+                renderer,
+                &server_line,
+                center_x,
+                box_y + box_h * 0.62,
+                body_w,
+                body_h,
+                font_shader,
+            );
+        }
     }
 
     draw_centered_colored_line(
         renderer,
         "^7Press ^3ESC^7 to cancel / ^3~^7 for console",
         center_x,
-        box_y + box_h * 0.78,
+        box_y + box_h * 0.80,
         body_w,
         body_h,
         font_shader,
@@ -4330,18 +4425,18 @@ fn apply_connect_command(
     clippy::too_many_arguments,
     reason = "synchronizes video dimensions across renderer, gl_config, console, and UI VM runtime"
 )]
-fn sync_video_size_to_subsystems<'a>(
+fn sync_video_size_to_subsystems(
     new_width: i32,
     new_height: i32,
     fullscreen: FullscreenMode,
     video: &mut VideoHostState,
     renderer: &mut Q3Renderer<SystemGl>,
     sub_gl_config: &mut UiGlConfig,
-    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
     conn_state: ClientConnState,
-    paks: &'a PakSet,
+    paks: &Arc<PakSet>,
     console: &mut ConsoleState,
 ) {
     let w = new_width.max(1);
@@ -4374,9 +4469,12 @@ fn sync_video_size_to_subsystems<'a>(
         updated_gl_config.vid_height = h;
         updated_gl_config.window_aspect = window_aspect_ratio(w, h);
         updated_gl_config.is_fullscreen = fullscreen.is_fullscreen();
-        if let Some(mut restarted) =
-            open_ui_runtime_with_console(paks, updated_gl_config, Some(console), target_menu)
-        {
+        if let Some(mut restarted) = open_ui_runtime_shared(
+            Arc::clone(paks),
+            updated_gl_config,
+            Some(console),
+            target_menu,
+        ) {
             restarted.host.server_browser = saved_browser;
             if conn_state != ClientConnState::Disconnected {
                 // Never allow a UI VM restart during `vid_restart` or window resize
@@ -4407,14 +4505,14 @@ fn sync_video_size_to_subsystems<'a>(
     clippy::too_many_arguments,
     reason = "applies full vid_restart across SDL2 window, renderer, world BSP, audio, UI VM, and console"
 )]
-fn apply_vid_restart<'a>(
+fn apply_vid_restart(
     video: &mut VideoHostState,
     sub_gl_config: &mut UiGlConfig,
     conn_state: ClientConnState,
-    paks: &'a PakSet,
+    paks: &Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &ActiveMapWorld,
-    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
@@ -4535,16 +4633,16 @@ fn save_q3config_on_exit(
     clippy::too_many_lines,
     reason = "handles extended console commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
-fn apply_extended_host_command<'a>(
+fn apply_extended_host_command(
     raw_cmd: &str,
     conn_state: &mut ClientConnState,
-    paks: &'a Arc<PakSet>,
+    paks: &Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
     bot_ctx: &mut BotHostContext<'_>,
     sub: &mut ClientSubsystems,
-    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
@@ -4763,73 +4861,318 @@ fn handle_mp_events(
     disconnected
 }
 
+fn hot_load_downloaded_paks(
+    paths: &[PathBuf],
+    paks: &mut Arc<PakSet>,
+    renderer: &mut Q3Renderer<SystemGl>,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
+    console: &mut ConsoleState,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut updated = (**paks).clone();
+    let mut added = 0_usize;
+    for path in paths {
+        match updated.add_pk3_file(path) {
+            Ok(_) => {
+                added = added.saturating_add(1);
+            }
+            Err(err) => {
+                console.print(&format!(
+                    "^3Failed to mount downloaded pk3 {}: {err}\n",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if added == 0 {
+        return;
+    }
+    *paks = Arc::new(updated);
+    if let Err(err) = renderer.set_assets(Arc::clone(paks)) {
+        console.print(&format!("^3Renderer shader reload warning: {err}\n"));
+    }
+    if let Some(runtime) = ui_runtime.as_mut() {
+        runtime.set_shared_paks(Arc::clone(paks));
+    }
+    console.print(&format!(
+        "^2Mounted {added} downloaded .pk3 archive(s) ({} total paks loaded).\n",
+        paks.archive_count()
+    ));
+}
+
+fn finalize_mp_gamestate_load(
+    gs: &MpGamestateReady,
+    paks: &PakSet,
+    mp: &mut MpWorldClient,
+    renderer: &mut Q3Renderer<SystemGl>,
+    map_world: &mut ActiveMapWorld,
+    console: &mut ConsoleState,
+) -> Result<(), String> {
+    if gs.sv_pure
+        && let Some(cp_cmd) = paks.pure_cp_command(gs.server_id, gs.checksum_feed, &gs.sv_paks)
+    {
+        mp.send_reliable_command(&cp_cmd);
+        console.print("Sent pure server checksums (cp).\n");
+    }
+    if !gs.map_name.is_empty() {
+        let bsp = paks
+            .load_bsp(&gs.map_name)
+            .map_err(|err| format!("Map maps/{}.bsp not found locally ({err})", gs.map_name))?;
+        let clip = ClipMap::load(&bsp).map_err(|e| format!("ClipMap {}: {e}", gs.map_name))?;
+        let new_world =
+            load_map_world(&gs.map_name, &bsp, clip, renderer).map_err(|e| e.to_string())?;
+        *map_world = new_world;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "pumps multiplayer network session, pure checksums, BSP map loading, and connection transitions"
+    clippy::too_many_lines,
+    reason = "pumps multiplayer network session, auto-downloads, pure checksums, BSP map loading, and connection transitions"
 )]
 fn step_multiplayer_network(
     conn_state: &mut ClientConnState,
-    paks: &PakSet,
+    paks: &mut Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
     sub: &mut ClientSubsystems,
-    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
     audio: &mut ClientAudio,
+    video_width: i32,
+    video_height: i32,
     now_i32: i32,
 ) {
-    let Some(mp) = sub.mp_client.as_mut() else {
-        return;
-    };
-    let usercmds: &[UserCmd] = if *conn_state == ClientConnState::Active {
-        std::slice::from_ref(&sub.last_usercmd)
-    } else {
-        &[]
-    };
-    let poll = mp.poll_network(now_i32, usercmds);
-    let mut should_disconnect =
-        handle_mp_events(mp, &poll.events, session, paks, audio, console, now_i32)
-            || poll.disconnected;
+    let mut should_disconnect = false;
+    let mut download_blocks = Vec::new();
+    let mut disconnected_for_http_now = false;
 
-    if let Some(gs) = poll.gamestate_ready {
-        console.print(&format!(
-            "^2Connected to {} (protocol {}, map {})\n",
-            gs.remote_addr, gs.protocol, gs.map_name
-        ));
-        if gs.sv_pure
-            && let Some(cp_cmd) = paks.pure_cp_command(gs.server_id, gs.checksum_feed, &gs.sv_paks)
-        {
-            mp.send_reliable_command(&cp_cmd);
-            console.print("Sent pure server checksums (cp).\n");
+    if let Some(mp) = sub.mp_client.as_mut() {
+        let usercmds: &[UserCmd] = if *conn_state == ClientConnState::Active {
+            std::slice::from_ref(&sub.last_usercmd)
+        } else {
+            &[]
+        };
+        let poll = mp.poll_network(now_i32, usercmds);
+        download_blocks = poll.download_blocks;
+        let mp_disconnected =
+            handle_mp_events(mp, &poll.events, session, paks, audio, console, now_i32)
+                || poll.disconnected;
+
+        if mp_disconnected {
+            if sub.pak_downloader.is_http_downloading() {
+                console.print(
+                    "^3Server connection closed during HTTP download; will reconnect automatically when download completes.\n",
+                );
+                sub.pak_downloader.mark_disconnected_during_http();
+                disconnected_for_http_now = true;
+            } else {
+                should_disconnect = true;
+            }
         }
-        if !gs.map_name.is_empty() {
-            let load_result = paks
-                .load_bsp(&gs.map_name)
-                .map_err(|err| format!("Map maps/{}.bsp not found locally ({err})", gs.map_name))
-                .and_then(|bsp| {
-                    let clip =
-                        ClipMap::load(&bsp).map_err(|e| format!("ClipMap {}: {e}", gs.map_name))?;
-                    load_map_world(&gs.map_name, &bsp, clip, renderer).map_err(|e| e.to_string())
-                });
-            match load_result {
-                Ok(new_world) => {
-                    *map_world = new_world;
+
+        if !mp_disconnected && let Some(gs) = poll.gamestate_ready {
+            sub.pak_downloader.notify_gamestate_received();
+            console.print(&format!(
+                "^2Connected to {} (protocol {}, map {})\n",
+                gs.remote_addr, gs.protocol, gs.map_name
+            ));
+
+            let cl_allow_dl = console.cvar_int("cl_allowDownload");
+            match sub
+                .pak_downloader
+                .evaluate_and_start(&gs, paks, cl_allow_dl, mp, now_i32)
+            {
+                DownloadStartResult::NoDownloadsNeeded => {
+                    if let Err(err) =
+                        finalize_mp_gamestate_load(&gs, paks, mp, renderer, map_world, console)
+                    {
+                        console.print(&format!("^1{err}\n"));
+                        should_disconnect = true;
+                    }
                 }
-                Err(err) => {
+                DownloadStartResult::LocalCacheHits(cached_paths) => {
+                    hot_load_downloaded_paks(&cached_paths, paks, renderer, ui_runtime, console);
+                    if let Err(err) =
+                        finalize_mp_gamestate_load(&gs, paks, mp, renderer, map_world, console)
+                    {
+                        console.print(&format!("^1{err}\n"));
+                        should_disconnect = true;
+                    }
+                }
+                DownloadStartResult::Started {
+                    logs,
+                    disconnect_for_http,
+                    already_cached,
+                } => {
+                    for line in logs {
+                        console.print(&format!("{line}\n"));
+                    }
+                    if !already_cached.is_empty() {
+                        hot_load_downloaded_paks(
+                            &already_cached,
+                            paks,
+                            renderer,
+                            ui_runtime,
+                            console,
+                        );
+                    }
+                    if disconnect_for_http {
+                        console.print(
+                            "Disconnecting from server during HTTP download (sv_wwwDlDisconnected=1)...\n",
+                        );
+                        disconnected_for_http_now = true;
+                    }
+                }
+                DownloadStartResult::Blocked {
+                    reason,
+                    missing_list,
+                } => {
+                    let map_present = !gs.map_name.is_empty()
+                        && paks.contains_file(&format!("maps/{}.bsp", gs.map_name));
+                    if map_present {
+                        console.print(&format!(
+                            "^3WARNING: Missing server paks ({}) — {reason}\n",
+                            missing_list.join(", ")
+                        ));
+                        if let Err(err) =
+                            finalize_mp_gamestate_load(&gs, paks, mp, renderer, map_world, console)
+                        {
+                            console.print(&format!("^1{err}\n"));
+                            should_disconnect = true;
+                        }
+                    } else {
+                        console.print(&format!("^1{reason}\n"));
+                        should_disconnect = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if disconnected_for_http_now && let Some(mut mp) = sub.mp_client.take() {
+        mp.disconnect();
+    }
+
+    let mut reconnect_after_download = false;
+    let dl_events = sub
+        .pak_downloader
+        .poll(&download_blocks, sub.mp_client.as_mut(), now_i32);
+
+    if let Some(progress) = sub.pak_downloader.progress_ui() {
+        console.set_cvar_external("cl_downloadName", &progress.remote_rel_path);
+        console.set_cvar_external("cl_downloadCount", &progress.bytes_downloaded.to_string());
+        console.set_cvar_external(
+            "cl_downloadSize",
+            &progress.total_bytes.unwrap_or(0).to_string(),
+        );
+    }
+
+    for ev in dl_events {
+        match ev {
+            DownloadStepEvent::Log(line) => {
+                console.print(&format!("{line}\n"));
+            }
+            DownloadStepEvent::PakCompleted(path) => {
+                hot_load_downloaded_paks(
+                    std::slice::from_ref(&path),
+                    paks,
+                    renderer,
+                    ui_runtime,
+                    console,
+                );
+            }
+            DownloadStepEvent::AllCompleted {
+                downloaded_paths,
+                saved_gamestate: _,
+                needs_reconnect,
+            } => {
+                hot_load_downloaded_paks(&downloaded_paths, paks, renderer, ui_runtime, console);
+                console.set_cvar_external("cl_downloadName", "");
+                if needs_reconnect {
+                    console.print("^2Downloads complete. Reconnecting to server...\n");
+                    reconnect_after_download = true;
+                } else {
+                    console.print(
+                        "^2Downloads complete. Reloading gamestate from server (donedl)...\n",
+                    );
+                }
+            }
+            DownloadStepEvent::PostDownloadGamestateFallback(saved_gs) => {
+                if let Some(mp) = sub.mp_client.as_mut()
+                    && let Err(err) = finalize_mp_gamestate_load(
+                        &saved_gs, paks, mp, renderer, map_world, console,
+                    )
+                {
                     console.print(&format!("^1{err}\n"));
+                    should_disconnect = true;
+                }
+            }
+            DownloadStepEvent::Failed {
+                reason,
+                saved_gamestate,
+            } => {
+                console.set_cvar_external("cl_downloadName", "");
+                console.print(&format!("^1Download failed: {reason}\n"));
+                let map_present = !saved_gamestate.map_name.is_empty()
+                    && paks.contains_file(&format!("maps/{}.bsp", saved_gamestate.map_name));
+                if map_present && let Some(mp) = sub.mp_client.as_mut() {
+                    if let Err(err) = finalize_mp_gamestate_load(
+                        &saved_gamestate,
+                        paks,
+                        mp,
+                        renderer,
+                        map_world,
+                        console,
+                    ) {
+                        console.print(&format!("^1{err}\n"));
+                        should_disconnect = true;
+                    }
+                } else {
                     should_disconnect = true;
                 }
             }
         }
     }
 
+    if reconnect_after_download && !should_disconnect {
+        if let Some(addr) = sub.last_connect_addr.clone() {
+            apply_connect_command(
+                &addr,
+                conn_state,
+                paks,
+                renderer,
+                sub,
+                ui_runtime,
+                ui_fullscreen,
+                console,
+                audio,
+                video_width,
+                video_height,
+                now_i32,
+            );
+            return;
+        }
+        should_disconnect = true;
+    }
+
     if should_disconnect {
         sub.disconnect_all();
+        console.set_cvar_external("cl_downloadName", "");
         return_to_main_menu(conn_state, ui_runtime, ui_fullscreen, audio, paks, console);
         console.open();
-    } else if *conn_state == ClientConnState::Connecting && mp.is_ready_to_render_world() {
+    } else if *conn_state == ClientConnState::Connecting
+        && !sub.pak_downloader.is_busy()
+        && sub
+            .mp_client
+            .as_ref()
+            .is_some_and(MpWorldClient::is_ready_to_render_world)
+    {
         *conn_state = ClientConnState::Active;
     }
 }
@@ -4931,16 +5274,16 @@ fn apply_start_map_command(
     clippy::too_many_arguments,
     reason = "applies host-level UI/console lifecycle commands across renderer, map world, session, subsystems, UI VM, and audio"
 )]
-fn apply_host_command<'a>(
+fn apply_host_command(
     raw_cmd: &str,
     conn_state: &mut ClientConnState,
-    paks: &'a Arc<PakSet>,
+    paks: &Arc<PakSet>,
     renderer: &mut Q3Renderer<SystemGl>,
     map_world: &mut ActiveMapWorld,
     session: &mut GameplaySession,
     bot_ctx: &mut BotHostContext<'_>,
     sub: &mut ClientSubsystems,
-    ui_runtime: &mut Option<UiVmRuntime<'a>>,
+    ui_runtime: &mut Option<UiVmRuntime<'static>>,
     ui_shaders: &mut Vec<Option<QHandle>>,
     ui_fullscreen: &mut bool,
     console: &mut ConsoleState,
@@ -5027,8 +5370,9 @@ fn apply_host_command<'a>(
 pub(crate) fn run_window(
     config: &WindowConfig<'_>,
     collision: ClipMap,
-    paks: &Arc<PakSet>,
+    initial_paks: &Arc<PakSet>,
 ) -> Result<(), PlatformError> {
+    let mut paks = Arc::clone(initial_paks);
     let mut console = ConsoleState::new();
     let mut sub = ClientSubsystems::new();
     let mut loaded_q3config = false;
@@ -5156,11 +5500,15 @@ pub(crate) fn run_window(
     video.render_size_policy = resolved_startup.policy;
     video.ui_cursor.reset_centered(video.width, video.height);
 
-    let mut renderer =
-        Q3Renderer::from_pak_set(SystemGl::new(), Arc::clone(paks), video.width, video.height)
-            .map_err(|e| PlatformError(format!("renderer init: {e}")))?;
+    let mut renderer = Q3Renderer::from_pak_set(
+        SystemGl::new(),
+        Arc::clone(&paks),
+        video.width,
+        video.height,
+    )
+    .map_err(|e| PlatformError(format!("renderer init: {e}")))?;
     renderer.set_fullscreen(video.fullscreen);
-    let mut audio = ClientAudio::open(paks);
+    let mut audio = ClientAudio::open(&paks);
     let initial_live = sync_live_cvars(&console, &mut renderer, &mut audio);
     video.apply_gamma(initial_live.gamma);
 
@@ -5175,9 +5523,9 @@ pub(crate) fn run_window(
     let hud_assets = HudAssets::register(&mut renderer);
     let scoreboard_assets = ScoreboardAssets::register(&mut renderer, &hud_assets);
     let weapon_assets = WeaponAssets::register(&mut renderer);
-    let bot_roster = Arc::new(BotRoster::load_from_pak_set(paks).unwrap_or_default());
-    let arena_roster = ArenaRoster::load_from_pak_set(paks).unwrap_or_default();
-    let mut bot_assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(paks));
+    let bot_roster = Arc::new(BotRoster::load_from_pak_set(&paks).unwrap_or_default());
+    let arena_roster = ArenaRoster::load_from_pak_set(&paks).unwrap_or_default();
+    let mut bot_assets = BotModelAssets::register_with_paks(&mut renderer, Arc::clone(&paks));
     renderer.end_registration();
 
     let mut sub = ClientSubsystems::new();
@@ -5186,7 +5534,7 @@ pub(crate) fn run_window(
     sub.gl_config = gl_config.clone();
 
     let mut ui_runtime = if config.ui_enabled {
-        open_ui_runtime_with_console(paks, gl_config, Some(&console), UIMENU_MAIN)
+        open_ui_runtime_shared(Arc::clone(&paks), gl_config, Some(&console), UIMENU_MAIN)
     } else {
         None
     };
@@ -5225,7 +5573,7 @@ pub(crate) fn run_window(
     let initial_now_i32 = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
     sub.map_speakers = MapSpeakerAudio::from_speakers(
         map_world.world_sim.speakers(),
-        paks,
+        &paks,
         &mut audio,
         initial_now_i32,
     );
@@ -5251,7 +5599,7 @@ pub(crate) fn run_window(
         for line in runtime.host.prints.drain(..) {
             console.print(&line);
         }
-        drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
+        drain_ui_music_commands(runtime, &paks, &mut audio, &mut console);
         let startup_cmds = std::mem::take(&mut runtime.host.commands);
         for command in &startup_cmds {
             console.exec_ui_command(command);
@@ -5259,7 +5607,7 @@ pub(crate) fn run_window(
         sync_console_cvars_to_host(&console, &mut runtime.host);
     }
     if conn_state == ClientConnState::Active {
-        start_map_music(&map_world.entity_string, paks, &mut audio, &mut console);
+        start_map_music(&map_world.entity_string, &paks, &mut audio, &mut console);
     }
     if config.console_open {
         console.open();
@@ -5283,7 +5631,7 @@ pub(crate) fn run_window(
         if apply_host_command(
             &host_cmd,
             &mut conn_state,
-            paks,
+            &paks,
             &mut renderer,
             &mut map_world,
             &mut session,
@@ -5313,7 +5661,7 @@ pub(crate) fn run_window(
         if conn_state == ClientConnState::Active {
             discard_ui_sounds(runtime);
         } else {
-            drain_ui_sounds(runtime, &mut audio, paks);
+            drain_ui_sounds(runtime, &mut audio, &paks);
         }
     }
 
@@ -5367,7 +5715,7 @@ pub(crate) fn run_window(
                                     &mut ui_shaders,
                                     &mut ui_fullscreen,
                                     conn_state,
-                                    paks,
+                                    &paks,
                                     &mut console,
                                 );
                             }
@@ -5405,7 +5753,7 @@ pub(crate) fn run_window(
                                         eprintln!("ioquake3: UI ESC event: {error}");
                                     }
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                                    drain_ui_sounds(runtime, &mut audio, paks);
+                                    drain_ui_sounds(runtime, &mut audio, &paks);
                                 }
                             }
                             EscMenuAction::OpenInGameMenu => {
@@ -5421,25 +5769,26 @@ pub(crate) fn run_window(
                                         );
                                     }
                                     sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                                    drain_ui_sounds(runtime, &mut audio, paks);
+                                    drain_ui_sounds(runtime, &mut audio, &paks);
                                 }
                             }
                             EscMenuAction::CancelConnect => {
                                 sub.disconnect_all();
+                                console.set_cvar_external("cl_downloadName", "");
                                 console.print("Disconnected.\n");
                                 return_to_main_menu(
                                     &mut conn_state,
                                     &mut ui_runtime,
                                     &mut ui_fullscreen,
                                     &mut audio,
-                                    paks,
+                                    &paks,
                                     &mut console,
                                 );
                             }
                             EscMenuAction::IgnoreStayInMainMenu => {
                                 if let Some(runtime) = ui_runtime.as_mut() {
                                     let _ = runtime.set_active_menu(UIMENU_MAIN);
-                                    drain_ui_sounds(runtime, &mut audio, paks);
+                                    drain_ui_sounds(runtime, &mut audio, &paks);
                                 }
                             }
                         }
@@ -5486,7 +5835,7 @@ pub(crate) fn run_window(
                                 eprintln!("ioquake3: UI key event: {error}");
                             }
                             sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                            drain_ui_sounds(runtime, &mut audio, paks);
+                            drain_ui_sounds(runtime, &mut audio, &paks);
                         }
                     } else if conn_state == ClientConnState::Active
                         && let Some(q3_key) = ClientKeyBinds::sdl_sym_to_q3_key(sym)
@@ -5537,7 +5886,7 @@ pub(crate) fn run_window(
                         if let Err(error) = video.ui_cursor.sync_to_vm(runtime) {
                             eprintln!("ioquake3: UI mouse event: {error}");
                         }
-                        drain_ui_sounds(runtime, &mut audio, paks);
+                        drain_ui_sounds(runtime, &mut audio, &paks);
                     }
                 }
                 SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
@@ -5559,7 +5908,7 @@ pub(crate) fn run_window(
                             eprintln!("ioquake3: UI mouse key: {error}");
                         }
                         sync_host_cvars_to_console(&mut runtime.host, &mut console);
-                        drain_ui_sounds(runtime, &mut audio, paks);
+                        drain_ui_sounds(runtime, &mut audio, &paks);
                     }
                 }
                 SDL_MOUSEWHEEL => {
@@ -5627,7 +5976,7 @@ pub(crate) fn run_window(
         // `globalservers` sets `numglobalservers = -1` before `ArenaServers_DoRefresh`,
         // and `vid_restart` always reads freshly written `r_mode`/`r_fullscreen`).
         if let Some(runtime) = ui_runtime.as_mut() {
-            drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
+            drain_ui_music_commands(runtime, &paks, &mut audio, &mut console);
             drain_ui_host_to_console(&mut runtime.host, &mut console);
         }
         for cmd in console.drain_host_commands() {
@@ -5640,7 +5989,7 @@ pub(crate) fn run_window(
             if apply_host_command(
                 &cmd,
                 &mut conn_state,
-                paks,
+                &paks,
                 &mut renderer,
                 &mut map_world,
                 &mut session,
@@ -5676,13 +6025,13 @@ pub(crate) fn run_window(
             match runtime.refresh(now_i32) {
                 Ok(_) => {
                     video.ui_cursor.observe_vm_draws(runtime);
-                    drain_ui_sounds(runtime, &mut audio, paks);
+                    drain_ui_sounds(runtime, &mut audio, &paks);
                     // Immediately transmit any `EXEC_NOW` ping / status probes queued
                     // during `UI_REFRESH`.
                     sub.server_browser
                         .flush_outbox(&mut runtime.host.server_browser);
                     ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
-                    drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
+                    drain_ui_music_commands(runtime, &paks, &mut audio, &mut console);
                     drain_ui_host_to_console(&mut runtime.host, &mut console);
                     sync_console_cvars_to_host(&console, &mut runtime.host);
                 }
@@ -5697,7 +6046,7 @@ pub(crate) fn run_window(
             ui_fullscreen = false;
             if conn_state != ClientConnState::Active {
                 conn_state = ClientConnState::Active;
-                start_map_music(&map_world.entity_string, paks, &mut audio, &mut console);
+                start_map_music(&map_world.entity_string, &paks, &mut audio, &mut console);
             }
         }
 
@@ -5711,7 +6060,7 @@ pub(crate) fn run_window(
             if apply_host_command(
                 &cmd,
                 &mut conn_state,
-                paks,
+                &paks,
                 &mut renderer,
                 &mut map_world,
                 &mut session,
@@ -5741,7 +6090,7 @@ pub(crate) fn run_window(
                 &mut video,
                 &mut sub.gl_config,
                 conn_state,
-                paks,
+                &paks,
                 &mut renderer,
                 &map_world,
                 &mut ui_runtime,
@@ -5771,9 +6120,9 @@ pub(crate) fn run_window(
             runtime.set_time_ms(now_i32);
             let _ = runtime.refresh(now_i32);
             video.ui_cursor.observe_vm_draws(runtime);
-            drain_ui_sounds(runtime, &mut audio, paks);
+            drain_ui_sounds(runtime, &mut audio, &paks);
             ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
-            drain_ui_music_commands(runtime, paks, &mut audio, &mut console);
+            drain_ui_music_commands(runtime, &paks, &mut audio, &mut console);
         }
 
         if console.should_quit() {
@@ -5867,7 +6216,7 @@ pub(crate) fn run_window(
                 enter_player_death(
                     &mut session,
                     &mut audio,
-                    paks,
+                    &paks,
                     now_i32,
                     respawn_input,
                     force_respawn_secs,
@@ -5934,7 +6283,7 @@ pub(crate) fn run_window(
                 if session.pm.ps.stats[STAT_HEALTH] > 0
                     && let Some(hurt_snd) = trig.hurt_sound
                 {
-                    audio.play_sound_path(paks, hurt_snd);
+                    audio.play_sound_path(&paks, hurt_snd);
                 }
             }
             for picked in &trig.picked_up {
@@ -5953,12 +6302,12 @@ pub(crate) fn run_window(
                 if picked.pickup_sound.is_empty() {
                     audio.play_pickup(picked.classname);
                 } else {
-                    audio.play_sound_path(paks, picked.pickup_sound);
+                    audio.play_sound_path(&paks, picked.pickup_sound);
                 }
             }
             for respawn_snd in &trig.respawn_sounds {
                 if !respawn_snd.is_empty() {
-                    audio.play_sound_path(paks, respawn_snd);
+                    audio.play_sound_path(&paks, respawn_snd);
                 }
             }
 
@@ -6046,7 +6395,7 @@ pub(crate) fn run_window(
                                 &hit,
                                 &mut session,
                                 &mut audio,
-                                paks,
+                                &paks,
                                 &mut console,
                                 now_i32,
                             );
@@ -6061,7 +6410,7 @@ pub(crate) fn run_window(
                                     &hit,
                                     &mut session,
                                     &mut audio,
-                                    paks,
+                                    &paks,
                                     &mut console,
                                     now_i32,
                                 );
@@ -6103,7 +6452,7 @@ pub(crate) fn run_window(
                         now_i32,
                     );
                     for hit in &bot_hits {
-                        record_bot_hit(hit, &mut session, &mut audio, paks, &mut console, now_i32);
+                        record_bot_hit(hit, &mut session, &mut audio, &paks, &mut console, now_i32);
                     }
                 }
             }
@@ -6150,7 +6499,7 @@ pub(crate) fn run_window(
                         }
                     }
                 } else {
-                    audio.play_sound_path_at(paks, shot.muzzle, shot.sound_path);
+                    audio.play_sound_path_at(&paks, shot.muzzle, shot.sound_path);
                 }
             }
             if !session.is_dead() && vector_length(&bot_step.player_knockback) > 0.01_f32 {
@@ -6165,7 +6514,7 @@ pub(crate) fn run_window(
                 apply_self_damage(&mut session.pm.ps, bot_step.player_damage_taken);
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
                 if session.pm.ps.stats[STAT_HEALTH] > 0 {
-                    audio.play_sound_path(paks, PLAYER_PAIN_SOUND_PATH);
+                    audio.play_sound_path(&paks, PLAYER_PAIN_SOUND_PATH);
                 }
             }
             sub.last_usercmd = command;
@@ -6176,7 +6525,7 @@ pub(crate) fn run_window(
                 enter_player_death(
                     &mut session,
                     &mut audio,
-                    paks,
+                    &paks,
                     now_i32,
                     respawn_input,
                     force_respawn_secs,
@@ -6192,13 +6541,13 @@ pub(crate) fn run_window(
             audio.reset_weapon_trigger_state();
         }
 
-        // Always pump live multiplayer UDP session in both `Connecting` and `Active` states
-        // so handshake retries, protocol auto-negotiation, rejections, timeouts, gamestate map
-        // loading, and pure checksums progress regardless of UI/console visibility.
-        if sub.mp_client.is_some() {
+        // Always pump live multiplayer UDP session and active pak downloads in both
+        // `Connecting` and `Active` states so handshake retries, HTTP/UDP downloads,
+        // gamestate map loading, and pure checksums progress regardless of UI/console visibility.
+        if sub.mp_client.is_some() || sub.pak_downloader.is_busy() {
             step_multiplayer_network(
                 &mut conn_state,
-                paks,
+                &mut paks,
                 &mut renderer,
                 &mut map_world,
                 &mut session,
@@ -6207,6 +6556,8 @@ pub(crate) fn run_window(
                 &mut ui_fullscreen,
                 &mut console,
                 &mut audio,
+                video.width,
+                video.height,
                 now_i32,
             );
         }
@@ -6265,7 +6616,7 @@ pub(crate) fn run_window(
                     &mut ui_shaders,
                     &mut ui_fullscreen,
                     conn_state,
-                    paks,
+                    &paks,
                     &mut console,
                 );
             }
@@ -6286,7 +6637,7 @@ pub(crate) fn run_window(
                 &mut ui_shaders,
                 &mut ui_fullscreen,
                 conn_state,
-                paks,
+                &paks,
                 &mut console,
             );
         }
@@ -6302,11 +6653,13 @@ pub(crate) fn run_window(
                 .mp_client
                 .as_ref()
                 .and_then(|mp| mp.session().last_server_message());
+            let dl_progress = sub.pak_downloader.progress_ui();
             draw_connecting_screen(
                 &mut renderer,
                 target_label,
                 &phase_status,
                 server_msg,
+                dl_progress.as_ref(),
                 font_shader,
                 white_shader,
                 video.width,
@@ -6323,7 +6676,7 @@ pub(crate) fn run_window(
                 match demo.step_and_render(dt_ms, &mut renderer) {
                     DemoStepOutcome::Playing { .. } => {
                         if let Some(music) = demo.take_music_change() {
-                            apply_music_configstring(&music, paks, &mut audio, &mut console);
+                            apply_music_configstring(&music, &paks, &mut audio, &mut console);
                         }
                         external_world_rendered = true;
                     }
@@ -8372,6 +8725,7 @@ mod tests {
             "45.32.237.139:9000",
             "Awaiting challenge... (attempt 2)",
             Some("Server uses protocol version 71"),
+            None,
             font,
             white,
             1280,
@@ -8388,6 +8742,39 @@ mod tests {
             stats.cmds_2d_drawn > 10,
             "connecting screen must draw black clear + panel + status text, got {}",
             stats.cmds_2d_drawn
+        );
+
+        // Also verify connecting overlay renders live download progress + progress bar.
+        let dl_ui = DownloadUiProgress {
+            headline: "Downloading baseq3/q3wcp9.pk3 (HTTP)".to_owned(),
+            detail: "42%  (1.25 MB / 3.00 MB)".to_owned(),
+            fraction: Some(0.42),
+            transport: crate::pak_downloader::DownloadTransport::Http,
+            remote_rel_path: "baseq3/q3wcp9.pk3".to_owned(),
+            bytes_downloaded: 1_310_720,
+            total_bytes: Some(3_145_728),
+        };
+        renderer.begin_frame(StereoFrame::Center);
+        draw_connecting_screen(
+            &mut renderer,
+            "45.32.237.139:9000",
+            "Downloading...",
+            None,
+            Some(&dl_ui),
+            font,
+            white,
+            1280,
+            720,
+        );
+        let _ = renderer.end_frame();
+        let dl_stats = renderer.last_frame_stats();
+        assert_eq!(
+            dl_stats.draw_surfs_rendered, 0,
+            "download overlay must not render 3D surfaces"
+        );
+        assert!(
+            dl_stats.cmds_2d_drawn > 20,
+            "download overlay must draw panel, progress bar, filename, and percentage"
         );
     }
 

@@ -4,6 +4,7 @@ use std::fmt;
 
 use ioq3_qcommon::entity_state::{ENTITYNUM_NONE, EntityState, GENTITYNUM_BITS, MAX_GENTITIES};
 use ioq3_qcommon::msg::Msg;
+use ioq3_qcommon::paks_download::DownloadBlock;
 use ioq3_qcommon::player_state::PlayerState;
 use ioq3_renderer::types::MAX_MAP_AREA_BYTES;
 
@@ -63,6 +64,8 @@ pub enum ParseError {
     InvalidAreaMaskLength(i32),
     /// `svc_download` was encountered without an active download session.
     UnsupportedDownload,
+    /// `svc_download` frame contained an invalid block or chunk length.
+    InvalidDownloadBlock(String),
 }
 
 impl fmt::Display for ParseError {
@@ -92,6 +95,9 @@ impl fmt::Display for ParseError {
             }
             Self::UnsupportedDownload => {
                 f.write_str("CL_ParseDownload: svc_download is not supported")
+            }
+            Self::InvalidDownloadBlock(detail) => {
+                write!(f, "CL_ParseDownload: {detail}")
             }
         }
     }
@@ -169,6 +175,8 @@ pub struct ParseOutcome {
     pub snapshot: Option<ParsedSnapshot>,
     /// Whether a snapshot was present in the message but discarded due to a missing/stale delta base.
     pub dropped_invalid_snapshot: bool,
+    /// `SVC_DOWNLOAD` blocks decoded from this message while a UDP download session is active.
+    pub download_blocks: Vec<DownloadBlock>,
 }
 
 /// Stateful Quake III server-message parser (`code/client/cl_parse.c`).
@@ -194,6 +202,7 @@ pub struct ClientMessageParser {
     pub server_commands: Vec<(i32, String)>,
     latest_snapshot_message_num: i32,
     has_snapshot: bool,
+    download_expected_block: Option<i32>,
 }
 
 impl Default for ClientMessageParser {
@@ -219,7 +228,21 @@ impl ClientMessageParser {
             server_commands: Vec::new(),
             latest_snapshot_message_num: 0,
             has_snapshot: false,
+            download_expected_block: None,
         }
+    }
+
+    /// Enable or disable `SVC_DOWNLOAD` wire parsing by supplying the next
+    /// expected block index (`clc.downloadBlock`). When `None`, encountering
+    /// `SVC_DOWNLOAD` returns [`ParseError::UnsupportedDownload`].
+    pub fn set_download_expected_block(&mut self, expected_block: Option<i32>) {
+        self.download_expected_block = expected_block;
+    }
+
+    /// Next expected `SVC_DOWNLOAD` block index, if a UDP download is active.
+    #[must_use]
+    pub const fn download_expected_block(&self) -> Option<i32> {
+        self.download_expected_block
     }
 
     /// Clear level-scoped client state (`CL_ClearState`).
@@ -289,6 +312,8 @@ impl ClientMessageParser {
             ..ParseOutcome::default()
         };
 
+        let mut active_dl_expected = self.download_expected_block;
+
         loop {
             if msg.readcount() > msg.cursize() {
                 return Err(ParseError::ReadPastEnd);
@@ -323,7 +348,15 @@ impl ClientMessageParser {
                     }
                 },
                 SVC_DOWNLOAD => {
-                    return Err(ParseError::UnsupportedDownload);
+                    let Some(expected_block) = active_dl_expected else {
+                        return Err(ParseError::UnsupportedDownload);
+                    };
+                    let block = DownloadBlock::read_from_msg_for_block(&mut msg, expected_block)
+                        .map_err(|err| ParseError::InvalidDownloadBlock(err.to_string()))?;
+                    if !block.is_error() && block.block == (expected_block & 0xFFFF) {
+                        active_dl_expected = Some(expected_block.wrapping_add(1));
+                    }
+                    outcome.download_blocks.push(block);
                 }
                 other => {
                     return Err(ParseError::BadServerCommand(other));

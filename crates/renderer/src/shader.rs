@@ -481,6 +481,18 @@ impl ShaderRegistry {
     /// Returns [`ShaderError`] if reading a `.shader` entry from the archive fails.
     pub fn from_pak_set(paks: &PakSet) -> Result<Self, ShaderError> {
         let mut registry = Self::new();
+        registry.reload_shader_texts_from_pak_set(paks)?;
+        Ok(registry)
+    }
+
+    /// Re-index `scripts/*.shader` definitions from an updated [`PakSet`] without
+    /// invalidating previously registered [`crate::QHandle`] shader indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShaderError`] if reading a `.shader` entry from the archive fails.
+    pub fn reload_shader_texts_from_pak_set(&mut self, paks: &PakSet) -> Result<(), ShaderError> {
+        self.shader_texts.clear();
         let files = paks.file_list("scripts", ".shader");
         // Match C `ScanAndLoadShaderFiles`: later files in the sorted list
         // are placed earlier in `s_shaderText`, taking precedence on collisions.
@@ -488,10 +500,10 @@ impl ShaderRegistry {
             let path = format!("scripts/{file}");
             if let Some(bytes) = paks.read_file(&path)? {
                 let text = String::from_utf8_lossy(&bytes);
-                registry.load_shader_text(&path, &text);
+                self.load_shader_text(&path, &text);
             }
         }
-        Ok(registry)
+        Ok(())
     }
 
     /// Load and index all `scripts/*.shader` files from a [`FileSystem`].

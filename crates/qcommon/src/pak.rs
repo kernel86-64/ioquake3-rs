@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::read::DeflateDecoder;
 
@@ -305,13 +306,13 @@ fn normalize_name(name: &str) -> String {
         .collect()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PakArchive {
     name: String,
-    data: Vec<u8>,
-    entries: HashMap<String, ZipEntry>,
-    entries_lower: HashMap<String, String>,
-    header_crcs: Vec<u32>,
+    data: Arc<[u8]>,
+    entries: Arc<HashMap<String, ZipEntry>>,
+    entries_lower: Arc<HashMap<String, String>>,
+    header_crcs: Arc<[u32]>,
 }
 
 impl PakArchive {
@@ -381,16 +382,16 @@ impl PakArchive {
         }
         Ok(Self {
             name,
-            data,
-            entries,
-            entries_lower,
-            header_crcs,
+            data: Arc::from(data),
+            entries: Arc::new(entries),
+            entries_lower: Arc::new(entries_lower),
+            header_crcs: Arc::from(header_crcs),
         })
     }
 
     fn checksum(&self) -> i32 {
         let mut bytes = Vec::with_capacity(self.header_crcs.len().saturating_mul(4));
-        for &crc in &self.header_crcs {
+        for &crc in self.header_crcs.iter() {
             bytes.extend_from_slice(&crc.to_le_bytes());
         }
         md4::block_checksum(&bytes).cast_signed()
@@ -399,7 +400,7 @@ impl PakArchive {
     fn pure_checksum(&self, checksum_feed: i32) -> i32 {
         let mut bytes = Vec::with_capacity((self.header_crcs.len() + 1).saturating_mul(4));
         bytes.extend_from_slice(&checksum_feed.to_le_bytes());
-        for &crc in &self.header_crcs {
+        for &crc in self.header_crcs.iter() {
             bytes.extend_from_slice(&crc.to_le_bytes());
         }
         md4::block_checksum(&bytes).cast_signed()
@@ -581,8 +582,8 @@ fn resolve_loose_path(basedir: &Path, entry_name: &str) -> Option<PathBuf> {
     current.is_file().then_some(current)
 }
 
-/// Collection of `.pk3` archives in a base directory.
-#[derive(Debug)]
+/// Collection of `.pk3` archives in a base directory (plus optional downloaded archives).
+#[derive(Clone, Debug)]
 pub struct PakSet {
     basedir: Option<PathBuf>,
     archives: Vec<PakArchive>,
@@ -603,6 +604,120 @@ impl PakSet {
             basedir: Some(basedir.to_path_buf()),
             archives,
         })
+    }
+
+    /// Open all `*.pk3` files in `basedir` plus any previously downloaded `*.pk3`
+    /// archives found in `extra_dirs` (scanning each existing extra directory and
+    /// its `baseq3/` subdirectory while ignoring missing directories or corrupt
+    /// partial files).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `basedir` itself cannot be opened or contains no valid `.pk3` archives.
+    pub fn open_with_extra_dirs(basedir: &Path, extra_dirs: &[&Path]) -> Result<Self, AssetError> {
+        let mut set = Self::open(basedir)?;
+        for extra_dir in extra_dirs {
+            let candidates = [(*extra_dir).to_path_buf(), extra_dir.join("baseq3")];
+            for dir in candidates {
+                if !dir.is_dir() {
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut paths: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
+                    })
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    let _ = set.add_pk3_file(&path);
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Open and hot-add a single `.pk3` archive to this [`PakSet`] at highest
+    /// search priority, returning its signed 32-bit ioquake3 pak checksum
+    /// (`pack->checksum` in `code/qcommon/files.c`).
+    ///
+    /// If an archive with the same filename (case-insensitive) and checksum is
+    /// already loaded, no duplicate entry is appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` does not have a `.pk3` extension or fails I/O /
+    /// ZIP central-directory parsing.
+    pub fn add_pk3_file(&mut self, path: &Path) -> Result<i32, AssetError> {
+        let is_pk3 = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"));
+        if !is_pk3 {
+            return err(format!(
+                "{}: expected a .pk3 archive extension",
+                path.display()
+            ));
+        }
+        let archive = PakArchive::open(path)?;
+        let checksum = archive.checksum();
+        let already_loaded = self.archives.iter().any(|existing| {
+            existing.checksum() == checksum && existing.name.eq_ignore_ascii_case(&archive.name)
+        });
+        if !already_loaded {
+            self.archives.push(archive);
+        }
+        Ok(checksum)
+    }
+
+    /// Compute the signed 32-bit ioquake3 ZIP checksum (`pack->checksum`) of an
+    /// on-disk `.pk3` file (`FS_CompareZipChecksum` in `code/qcommon/files.c`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be read or is not a valid ZIP/`.pk3` archive.
+    pub fn zip_file_checksum(path: &Path) -> Result<i32, AssetError> {
+        let archive = PakArchive::open(path)?;
+        Ok(archive.checksum())
+    }
+
+    /// Whether any loaded archive matches the signed 32-bit ioquake3 pak checksum.
+    #[must_use]
+    pub fn has_pak_checksum(&self, checksum: i32) -> bool {
+        self.archives
+            .iter()
+            .any(|archive| archive.checksum() == checksum)
+    }
+
+    /// Whether any loaded archive has the given `.pk3` stem (case-insensitive,
+    /// with or without `.pk3`).
+    #[must_use]
+    pub fn has_pak_stem(&self, stem: &str) -> bool {
+        let target = stem
+            .strip_suffix(".pk3")
+            .or_else(|| stem.strip_suffix(".PK3"))
+            .unwrap_or(stem);
+        self.archives.iter().any(|archive| {
+            let loaded_stem = Path::new(&archive.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(archive.name.as_str());
+            loaded_stem.eq_ignore_ascii_case(target)
+        })
+    }
+
+    /// Signed 32-bit ioquake3 pak checksums (`pack->checksum`) of all loaded
+    /// archives, in load order.
+    #[must_use]
+    pub fn archive_checksums(&self) -> Vec<i32> {
+        self.archives.iter().map(PakArchive::checksum).collect()
     }
 
     pub(crate) fn empty() -> Self {
@@ -1700,5 +1815,54 @@ textures/test/culled
             encoded_token, expected,
             "encoded checksum must satisfy SV_VerifyPaks_f XOR check"
         );
+    }
+
+    #[test]
+    fn hot_add_and_open_with_extra_dirs_mounts_downloaded_pk3() {
+        let root = std::env::temp_dir().join(format!("ioq3_pak_hot_add_{}", std::process::id()));
+        let base_dir = root.join("baseq3");
+        let dl_dir = root.join("downloads");
+        let dl_baseq3 = dl_dir.join("baseq3");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&base_dir).expect("create base dir");
+        fs::create_dir_all(&dl_baseq3).expect("create downloads/baseq3 dir");
+
+        let base_pak = super::test_zip::make_stored_zip(&[("maps/q3dm1.bsp", b"BASE")]);
+        let custom_pak = super::test_zip::make_stored_zip(&[("maps/custom1.bsp", b"CUSTOM_BSP")]);
+        fs::write(base_dir.join("pak0.pk3"), &base_pak).expect("write pak0");
+        let custom_path = dl_baseq3.join("custom1.pk3");
+        fs::write(&custom_path, &custom_pak).expect("write custom1");
+
+        let mut paks = PakSet::open(&base_dir).expect("open base dir");
+        assert!(
+            !paks.contains_file("maps/custom1.bsp"),
+            "custom map absent before hot-add"
+        );
+        let chk = paks.add_pk3_file(&custom_path).expect("hot-add custom1");
+        assert!(paks.has_pak_checksum(chk), "checksum indexed after hot-add");
+        assert!(paks.has_pak_stem("custom1"), "stem indexed after hot-add");
+        assert_eq!(
+            paks.load_bsp("custom1").expect("load hot-added bsp"),
+            b"CUSTOM_BSP",
+            "hot-added BSP readable"
+        );
+        // Adding same pak again is idempotent (no duplicate archive).
+        let count_before = paks.archive_count();
+        let _ = paks.add_pk3_file(&custom_path).expect("idempotent add");
+        assert_eq!(
+            paks.archive_count(),
+            count_before,
+            "duplicate add must not double-count archive"
+        );
+
+        let reopened =
+            PakSet::open_with_extra_dirs(&base_dir, &[dl_dir.as_path()]).expect("open extra");
+        assert_eq!(
+            reopened.load_bsp("custom1").expect("reopened bsp"),
+            b"CUSTOM_BSP",
+            "open_with_extra_dirs loads downloads/baseq3/*.pk3"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

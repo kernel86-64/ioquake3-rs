@@ -333,6 +333,19 @@ impl<G: GlApi> Q3Renderer<G> {
         ))
     }
 
+    /// Replace the backing [`PakSet`] and refresh `scripts/*.shader` definitions
+    /// after hot-loading newly downloaded `.pk3` archives, preserving all
+    /// previously issued shader/texture/model handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShaderError`] if reading `.shader` scripts from `paks` fails.
+    pub fn set_assets(&mut self, paks: Arc<PakSet>) -> Result<(), ShaderError> {
+        self.shaders.reload_shader_texts_from_pak_set(&paks)?;
+        self.assets = Box::new(paks);
+        Ok(())
+    }
+
     /// Construct a renderer with an explicit [`ShaderRegistry`] and [`AssetSource`].
     #[must_use]
     pub fn with_assets(
