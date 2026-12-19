@@ -130,6 +130,7 @@ const Q3_DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("`", "toggleconsole"),
     ("~", "toggleconsole"),
     ("t", "messagemode"),
+    ("y", "messagemode2"),
     ("F1", "vote yes"),
     ("F2", "vote no"),
     ("F11", "screenshot"),
@@ -921,6 +922,7 @@ mod tests {
         assert_eq!(keys.get_binding(i32::from(b'`')), Some("toggleconsole"));
         assert_eq!(keys.get_binding(i32::from(b'~')), Some("toggleconsole"));
         assert_eq!(keys.get_binding(i32::from(b't')), Some("messagemode"));
+        assert_eq!(keys.get_binding(i32::from(b'y')), Some("messagemode2"));
         assert_eq!(keys.get_binding(K_F1), Some("vote yes"));
         assert_eq!(keys.get_binding(K_F2), Some("vote no"));
         assert_eq!(keys.get_binding(K_F11), Some("screenshot"));
@@ -1160,6 +1162,8 @@ mod tests {
         assert_eq!(shot.console_commands, vec!["screenshot".to_owned()]);
         let chat = binds.handle_key_edge(i32::from(b't'), KeyEdge::Pressed);
         assert_eq!(chat.console_commands, vec!["messagemode".to_owned()]);
+        let team_chat = binds.handle_key_edge(i32::from(b'y'), KeyEdge::Pressed);
+        assert_eq!(team_chat.console_commands, vec!["messagemode2".to_owned()]);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
 use ioq3_cgame::cg_runtime::{CgRuntimeConfig, ScoreboardVisibility};
+use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
 use ioq3_cgame::cg_view::{CgViewState, DEFAULT_FOV, MAX_FOV, MIN_FOV};
 use ioq3_cgame::cl_keys::{K_SHIFT, K_TAB};
 use ioq3_game::bg_misc::bg_evaluate_trajectory;
@@ -47,7 +48,9 @@ use crate::bots::{
     AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
 };
 use crate::collision::{Collider, PLAYER_MASK};
-use crate::console::ConsoleState;
+use crate::console::{
+    ChatPromptAction, ChatPromptMode, ChatPromptState, ConsoleState, HostCommand,
+};
 use crate::console_font::{
     COLOR_TABLE, SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv, parse_colored,
 };
@@ -59,7 +62,9 @@ use crate::hud::{
 use crate::item_models::{
     SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
 };
-use crate::keybinds::{ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier};
+use crate::keybinds::{
+    BindDispatchOutcome, ClientKeyBinds, HeldAction, KeyEdge, MovementGait, RunMode, SpeedModifier,
+};
 use crate::mp_world::{MpFrameEvent, MpGamestateReady, MpWorldClient, MpWorldConfig};
 use crate::net_client::{ClientUserInfo, NetSessionState, UdpClientSession};
 use crate::pak_downloader::{
@@ -1372,6 +1377,9 @@ impl GameplaySession {
     }
 }
 
+/// Authentic Quake III Arena chat notification sound (`CG_ServerCommand` `"chat"` / `"tchat"`).
+const TALK_SOUND_PATH: &str = "sound/misc/talk.wav";
+
 struct ClientSubsystems {
     mp_client: Option<MpWorldClient>,
     mp_target_display: Option<String>,
@@ -1379,6 +1387,7 @@ struct ClientSubsystems {
     demo_player: Option<ClientDemoPlayer>,
     map_speakers: MapSpeakerAudio,
     keybinds: ClientKeyBinds,
+    chat_prompt: ChatPromptState,
     last_usercmd: UserCmd,
     server_browser: ServerBrowserNet,
     fallback_browser_state: ServerBrowserState,
@@ -1396,6 +1405,7 @@ impl ClientSubsystems {
             demo_player: None,
             map_speakers: MapSpeakerAudio::default(),
             keybinds: ClientKeyBinds::with_q3_defaults(),
+            chat_prompt: ChatPromptState::new(),
             last_usercmd: UserCmd::default(),
             server_browser: ServerBrowserNet::new(),
             fallback_browser_state: ServerBrowserState::new(),
@@ -1412,6 +1422,7 @@ impl ClientSubsystems {
         }
         self.mp_target_display = None;
         self.demo_player = None;
+        self.chat_prompt.cancel();
     }
 }
 
@@ -2508,7 +2519,7 @@ fn q3_key_from_sym(sym: i32) -> Option<i32> {
 fn console_key_from_sym(sym: i32) -> Option<i32> {
     match sym {
         8 => Some(127),
-        9 | 13 | 27 => Some(sym),
+        9 | 13 | 27 | 108 | 110 | 112 => Some(sym),
         127 | 0x4000_004C => Some(140),
         0x4000_004A => Some(143),
         0x4000_004B => Some(142),
@@ -3125,11 +3136,12 @@ fn draw_colored_glyphs<R: RefExport>(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "console overlay renderer draws solid console backdrop, separator, scrollback, prompt, cursor, and notify lines"
+    reason = "console overlay renderer draws solid console backdrop, separator, scrollback, prompt, cursor, notify lines, and chat prompt"
 )]
 fn draw_console_layer<R: RefExport>(
     renderer: &mut R,
     console: &ConsoleState,
+    chat_prompt: &ChatPromptState,
     console_shader: QHandle,
     font_shader: QHandle,
     white_shader: QHandle,
@@ -3268,6 +3280,67 @@ fn draw_console_layer<R: RefExport>(
                     char_w,
                     char_h,
                     font_shader,
+                );
+            }
+            renderer.set_color(None);
+        }
+        if let Some(mode) = chat_prompt.mode() {
+            let prompt_y = if notify.is_empty() {
+                4.0
+            } else {
+                8.0 + usize_to_f32(notify.len()) * char_h
+            };
+            let label = mode.prompt_label().as_bytes();
+            let label_color = match mode {
+                ChatPromptMode::Say => [1.0, 1.0, 1.0, 1.0],
+                ChatPromptMode::SayTeam => [0.0, 1.0, 1.0, 1.0],
+            };
+            renderer.set_color(Some([0.0, 0.0, 0.0, 0.55]));
+            renderer.draw_stretch_pic(
+                0.0,
+                prompt_y - 2.0,
+                width_f,
+                char_h + 6.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                white_shader,
+            );
+            draw_raw_glyphs(
+                renderer,
+                label,
+                char_w,
+                prompt_y,
+                char_w,
+                char_h,
+                font_shader,
+                label_color,
+            );
+            let input_x = char_w + usize_to_f32(label.len()) * char_w;
+            draw_raw_glyphs(
+                renderer,
+                chat_prompt.input(),
+                input_x,
+                prompt_y,
+                char_w,
+                char_h,
+                font_shader,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            if (now_ms / 400).is_multiple_of(2) {
+                let cursor_x = input_x + usize_to_f32(chat_prompt.cursor()) * char_w;
+                renderer.set_color(Some([1.0, 1.0, 1.0, 0.85]));
+                renderer.draw_stretch_pic(
+                    cursor_x,
+                    prompt_y,
+                    2.0,
+                    char_h,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    white_shader,
                 );
             }
             renderer.set_color(None);
@@ -4481,7 +4554,7 @@ fn apply_gameplay_or_misc_command(
             }
             true
         }
-        "say_team" | "tell" | "callvote" | "vote" | "team" | "follow" | "rcon" => {
+        "callvote" | "vote" | "team" | "follow" | "rcon" => {
             if let Some(mp) = sub.mp_client.as_mut() {
                 let full = if rest.is_empty() {
                     lowered.to_owned()
@@ -4795,6 +4868,150 @@ fn save_q3config_on_exit(
     }
 }
 
+fn sanitize_chat_wire_arg(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| ch != '\r' && ch != '\n')
+        .map(|ch| if ch == '"' { '\'' } else { ch })
+        .collect()
+}
+
+fn active_player_name(console: &ConsoleState) -> String {
+    let name = console.cvar_string("name");
+    if name.trim().is_empty() {
+        "UnnamedPlayer".to_owned()
+    } else {
+        name
+    }
+}
+
+fn apply_chat_host_command(
+    cmd: &HostCommand,
+    conn_state: ClientConnState,
+    paks: &PakSet,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+) -> bool {
+    match cmd {
+        HostCommand::Say(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            if let Some(mp) = sub
+                .mp_client
+                .as_mut()
+                .filter(|mp| mp.state() != NetSessionState::Disconnected)
+            {
+                let wire = sanitize_chat_wire_arg(trimmed);
+                mp.send_reliable_command(&format!("say \"{wire}\""));
+            } else {
+                let player_name = active_player_name(console);
+                console.print(&format!("{player_name}: ^2{trimmed}\n"));
+                let _ = audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+            }
+            true
+        }
+        HostCommand::SayTeam(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            if let Some(mp) = sub
+                .mp_client
+                .as_mut()
+                .filter(|mp| mp.state() != NetSessionState::Disconnected)
+            {
+                let wire = sanitize_chat_wire_arg(trimmed);
+                mp.send_reliable_command(&format!("say_team \"{wire}\""));
+            } else {
+                let player_name = active_player_name(console);
+                console.print(&format!("({player_name}): ^5{trimmed}\n"));
+                let _ = audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+            }
+            true
+        }
+        HostCommand::Tell { target, text } => {
+            let target = target.trim();
+            let trimmed = text.trim();
+            if target.is_empty() || trimmed.is_empty() {
+                console.print("Usage: tell <player id> <message>\n");
+                return true;
+            }
+            if let Some(mp) = sub
+                .mp_client
+                .as_mut()
+                .filter(|mp| mp.state() != NetSessionState::Disconnected)
+            {
+                let wire = sanitize_chat_wire_arg(trimmed);
+                mp.send_reliable_command(&format!("tell {target} \"{wire}\""));
+            } else {
+                let player_name = active_player_name(console);
+                console.print(&format!("[{player_name} -> {target}]: ^6{trimmed}\n"));
+                let _ = audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+            }
+            true
+        }
+        HostCommand::MessageMode => {
+            if conn_state == ClientConnState::Active {
+                console.close();
+                sub.keybinds.release_all_actions();
+                sub.chat_prompt.open(ChatPromptMode::Say);
+            }
+            true
+        }
+        HostCommand::MessageMode2 => {
+            if conn_state == ClientConnState::Active {
+                console.close();
+                sub.keybinds.release_all_actions();
+                sub.chat_prompt.open(ChatPromptMode::SayTeam);
+            }
+            true
+        }
+        HostCommand::Raw(_) => false,
+    }
+}
+
+fn dispatch_ingame_keybind_outcome(
+    outcome: BindDispatchOutcome,
+    trigger_sym: i32,
+    sub: &mut ClientSubsystems,
+    console: &mut ConsoleState,
+    swallow_text_input: &mut bool,
+    swallow_chat_char: &mut Option<u8>,
+) {
+    if outcome.toggle_console {
+        console.toggle();
+        if console.is_open() {
+            sub.chat_prompt.cancel();
+        }
+        *swallow_text_input = true;
+    }
+    for cmd in outcome.console_commands {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("messagemode") {
+            sub.keybinds.release_all_actions();
+            sub.chat_prompt.open(ChatPromptMode::Say);
+            *swallow_chat_char = u8::try_from(trigger_sym)
+                .ok()
+                .filter(|byte| (32..=126).contains(byte))
+                .map(|byte| byte.to_ascii_lowercase());
+        } else if trimmed.eq_ignore_ascii_case("messagemode2") {
+            sub.keybinds.release_all_actions();
+            sub.chat_prompt.open(ChatPromptMode::SayTeam);
+            *swallow_chat_char = u8::try_from(trigger_sym)
+                .ok()
+                .filter(|byte| (32..=126).contains(byte))
+                .map(|byte| byte.to_ascii_lowercase());
+        } else {
+            console.exec_ui_command(trimmed);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -4818,11 +5035,33 @@ fn apply_extended_host_command(
     bot_skill: f32,
     now_i32: i32,
 ) {
+    let parsed_host = HostCommand::parse(raw_cmd);
+    if apply_chat_host_command(&parsed_host, *conn_state, paks, sub, console, audio) {
+        return;
+    }
     let trimmed = raw_cmd.trim();
     let (cmd, rest) = trimmed
         .split_once(char::is_whitespace)
         .map_or((trimmed, ""), |(c, r)| (c, r.trim()));
     let lowered = cmd.to_ascii_lowercase();
+    if lowered == "cmd" {
+        if !rest.is_empty() {
+            let forwarded = HostCommand::parse(rest);
+            if apply_chat_host_command(&forwarded, *conn_state, paks, sub, console, audio) {
+                return;
+            }
+            if let Some(mp) = sub
+                .mp_client
+                .as_mut()
+                .filter(|mp| mp.state() != NetSessionState::Disconnected)
+            {
+                mp.send_reliable_command(rest);
+            } else {
+                console.print("Not connected to a server.\n");
+            }
+        }
+        return;
+    }
     if apply_bot_or_cheat_command(&lowered, rest, renderer, bot_ctx, session, console, now_i32) {
         return;
     }
@@ -4966,13 +5205,6 @@ fn apply_extended_host_command(
                 Err(err) => console.print(&format!("^1writeconfig {path} failed: {err}\n")),
             }
         }
-        "say" if !rest.is_empty() => {
-            if let Some(mp) = sub.mp_client.as_mut() {
-                mp.send_reliable_command(&format!("say {rest}"));
-            }
-            let player_name = console.cvar_string("name");
-            console.print(&format!("^2{player_name}^7: {rest}\n"));
-        }
         "+scores" => {
             sub.keybinds
                 .held_actions_mut()
@@ -5020,7 +5252,14 @@ fn handle_mp_events(
                 session.center_print = Some(text.clone());
                 session.center_print_until_ms = now_i32.saturating_add(2500);
             }
-            MpFrameEvent::Chat(text) => console.print(&format!("{text}\n")),
+            MpFrameEvent::Chat(text) => {
+                let cleaned = strip_chat_escape_chars(text);
+                if !cleaned.is_empty() {
+                    console.print(&format!("{cleaned}\n"));
+                    let _ =
+                        audio.play_local_sound(paks, TALK_SOUND_PATH, SoundChannelKind::LocalSound);
+                }
+            }
             MpFrameEvent::Disconnected(reason) => {
                 let formatted = mp.format_disconnect_error(reason);
                 console.print(&format!("^1{formatted}\n"));
@@ -5856,6 +6095,7 @@ pub(crate) fn run_window(
     let mut frame = 0_u32;
     let mut fps = 60.0_f32;
     let mut swallow_text_input = false;
+    let mut swallow_chat_char: Option<u8> = None;
 
     loop {
         let mut weapon_select_triggered = false;
@@ -5907,10 +6147,18 @@ pub(crate) fn run_window(
                     let ctrl = mods & 0x00C0 != 0;
                     if down && (sym == 96 || sym == 126 || scancode == 53 || (sym == 27 && shift)) {
                         console.toggle();
+                        if console.is_open() {
+                            sub.chat_prompt.cancel();
+                        }
                         swallow_text_input = true;
                         continue;
                     }
                     if down && sym == Q3_KEY_ESCAPE {
+                        if !console.is_open() && sub.chat_prompt.is_active() {
+                            sub.chat_prompt.cancel();
+                            swallow_chat_char = None;
+                            continue;
+                        }
                         let con_vis = if console.is_open() {
                             ConsoleVisibility::Open
                         } else {
@@ -5972,10 +6220,30 @@ pub(crate) fn run_window(
                     }
                     if console.is_open() {
                         if down && let Some(key) = console_key_from_sym(sym) {
-                            console.handle_key(key, ctrl, shift);
+                            console.handle_key_with_context(
+                                key,
+                                ctrl,
+                                shift,
+                                conn_state == ClientConnState::Active,
+                            );
                             if let Some(runtime) = ui_runtime.as_mut() {
                                 sync_host_cvars_to_console(&mut runtime.host, &mut console);
                                 sync_console_cvars_to_host(&console, &mut runtime.host);
+                            }
+                        }
+                        continue;
+                    }
+                    if sub.chat_prompt.is_active() {
+                        if down && let Some(key) = console_key_from_sym(sym) {
+                            match sub.chat_prompt.handle_key(key) {
+                                ChatPromptAction::Submit(cmd) => {
+                                    console.queue_host_command(&cmd);
+                                    swallow_chat_char = None;
+                                }
+                                ChatPromptAction::Cancelled => {
+                                    swallow_chat_char = None;
+                                }
+                                ChatPromptAction::Consumed => {}
                             }
                         }
                         continue;
@@ -6018,7 +6286,15 @@ pub(crate) fn run_window(
                         } else {
                             KeyEdge::Released
                         };
-                        let _ = sub.keybinds.handle_key_edge(q3_key, edge);
+                        let outcome = sub.keybinds.handle_key_edge(q3_key, edge);
+                        dispatch_ingame_keybind_outcome(
+                            outcome,
+                            sym,
+                            &mut sub,
+                            &mut console,
+                            &mut swallow_text_input,
+                            &mut swallow_chat_char,
+                        );
                     }
                 }
                 SDL_TEXTINPUT => {
@@ -6029,10 +6305,22 @@ pub(crate) fn run_window(
                             continue;
                         }
                     }
+                    if let Some(expected) = swallow_chat_char.take()
+                        && text.len() == 1
+                        && text[0].to_ascii_lowercase() == expected
+                    {
+                        continue;
+                    }
                     if console.is_open() {
                         for &byte in text {
                             if (32..=126).contains(&byte) {
                                 console.handle_char(char::from(byte));
+                            }
+                        }
+                    } else if sub.chat_prompt.is_active() {
+                        for &byte in text {
+                            if (32..=126).contains(&byte) {
+                                sub.chat_prompt.handle_char(char::from(byte));
                             }
                         }
                     }
@@ -6089,6 +6377,7 @@ pub(crate) fn run_window(
                         .as_ref()
                         .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
                     if !console.is_open()
+                        && !sub.chat_prompt.is_active()
                         && !ui_captured
                         && conn_state == ClientConnState::Active
                         && !session.is_dead()
@@ -6316,8 +6605,10 @@ pub(crate) fn run_window(
         let ui_captures_input = ui_runtime
             .as_ref()
             .is_some_and(|runtime| runtime.host.catcher & KEYCATCH_UI != 0);
-        let input_captured =
-            console_open || ui_captures_input || conn_state != ClientConnState::Active;
+        let input_captured = console_open
+            || sub.chat_prompt.is_active()
+            || ui_captures_input
+            || conn_state != ClientConnState::Active;
         if input_captured {
             sub.keybinds.release_all_actions();
         }
@@ -7251,6 +7542,7 @@ pub(crate) fn run_window(
         draw_console_layer(
             &mut renderer,
             &console,
+            &sub.chat_prompt,
             console_shader,
             font_shader,
             white_shader,
@@ -9650,6 +9942,7 @@ mod tests {
         draw_console_layer(
             &mut renderer,
             &console,
+            &ChatPromptState::default(),
             console_shader,
             font_shader,
             white_shader,
@@ -9692,6 +9985,7 @@ mod tests {
         draw_console_layer(
             &mut suppressed,
             &console,
+            &ChatPromptState::default(),
             cs,
             fs,
             ws,
@@ -9720,6 +10014,7 @@ mod tests {
         draw_console_layer(
             &mut renderer,
             &console,
+            &ChatPromptState::default(),
             console_shader,
             font_shader,
             white_shader,
@@ -9775,6 +10070,7 @@ mod tests {
         draw_console_layer(
             &mut disc_renderer,
             &closed_console,
+            &ChatPromptState::default(),
             d_console,
             d_font,
             d_white,
@@ -10190,6 +10486,277 @@ mod tests {
             session_off.selected_weapon,
             WeaponSlot::Machinegun.index(),
             "cg_autoswitch = 0 must keep Machinegun selected"
+        );
+    }
+
+    fn make_chat_test_pakset(tag: &str) -> (PathBuf, PakSet) {
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let basedir =
+            std::env::temp_dir().join(format!("ioq3_chat_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&basedir);
+        std::fs::create_dir_all(basedir.join("sound").join("misc")).expect("create sound/misc dir");
+        std::fs::write(basedir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write pak0.pk3");
+        let talk_wav = build_test_stereo_wav(&[[9_000, 9_000]; 256], 22_050);
+        std::fs::write(
+            basedir.join("sound").join("misc").join("talk.wav"),
+            talk_wav,
+        )
+        .expect("write talk.wav");
+        let paks = PakSet::open(&basedir).expect("open chat test pakset");
+        (basedir, paks)
+    }
+
+    #[test]
+    fn offline_chat_say_say_team_and_tell_echo_to_console_and_notify_lines() {
+        let mut console = ConsoleState::new();
+        console.update(1_000, 0.0);
+        console.set_cvar_external("name", "Sarge");
+        let (basedir, paks) = make_chat_test_pakset("offline");
+        let mut sub = ClientSubsystems::new();
+        let mut audio = ClientAudio::open_headless(None);
+
+        // In-game plain console text routes to HostCommand::Say and prints `<name>: ^2<text>`.
+        console.open();
+        for ch in "hello arena".chars() {
+            console.handle_char(ch);
+        }
+        console.handle_key_with_context(13, false, false, true);
+        let cmds = console.drain_typed_host_commands();
+        assert_eq!(cmds, vec![HostCommand::Say("hello arena".to_owned())]);
+        for cmd in &cmds {
+            assert!(apply_chat_host_command(
+                cmd,
+                ClientConnState::Active,
+                &paks,
+                &mut sub,
+                &mut console,
+                &mut audio,
+            ));
+        }
+        console.close();
+
+        assert!(
+            audio.sound().active_channel_count() >= 1,
+            "offline say must trigger sound/misc/talk.wav"
+        );
+
+        let notify: Vec<String> = console
+            .notify_lines(1_100, 8)
+            .into_iter()
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect();
+        assert!(
+            notify.iter().any(|line| line == "Sarge: ^2hello arena"),
+            "offline say must echo `<player_name>: ^2<text>` to console and notify lines, got {notify:?}"
+        );
+        assert!(
+            !notify.iter().any(|line| line.contains("Unknown command")),
+            "in-game chat must never emit Unknown command"
+        );
+
+        // Team chat and tell echo cleanly in offline mode as well.
+        assert!(apply_chat_host_command(
+            &HostCommand::SayTeam("guard quad".to_owned()),
+            ClientConnState::Active,
+            &paks,
+            &mut sub,
+            &mut console,
+            &mut audio,
+        ));
+        assert!(apply_chat_host_command(
+            &HostCommand::Tell {
+                target: "Visor".to_owned(),
+                text: "nice rail".to_owned(),
+            },
+            ClientConnState::Active,
+            &paks,
+            &mut sub,
+            &mut console,
+            &mut audio,
+        ));
+        let lines: Vec<String> = console
+            .lines()
+            .iter()
+            .map(|line| String::from_utf8_lossy(&line.text).into_owned())
+            .collect();
+        assert!(lines.iter().any(|l| l == "(Sarge): ^5guard quad"));
+        assert!(lines.iter().any(|l| l == "[Sarge -> Visor]: ^6nice rail"));
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn multiplayer_chat_queues_reliable_commands_and_incoming_chat_strips_escape_char() {
+        let server_sock =
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback test server socket");
+        let server_addr = server_sock
+            .local_addr()
+            .expect("query loopback test server addr");
+        let session =
+            UdpClientSession::connect(&server_addr.to_string(), ClientUserInfo::default(), 1_000)
+                .expect("connect test UDP session");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 320, 240);
+        let mp = MpWorldClient::new(session, MpWorldConfig::default(), &mut renderer);
+
+        let mut sub = ClientSubsystems::new();
+        sub.mp_client = Some(mp);
+        let mut console = ConsoleState::new();
+        console.update(1_500, 0.0);
+        let (basedir, paks) = make_chat_test_pakset("mp");
+        let mut audio = ClientAudio::open_headless(None);
+
+        for cmd in [
+            HostCommand::Say("good game".to_owned()),
+            HostCommand::SayTeam("base clear".to_owned()),
+            HostCommand::Tell {
+                target: "2".to_owned(),
+                text: "nice shot".to_owned(),
+            },
+        ] {
+            assert!(apply_chat_host_command(
+                &cmd,
+                ClientConnState::Active,
+                &paks,
+                &mut sub,
+                &mut console,
+                &mut audio,
+            ));
+        }
+        let mp_ref = sub.mp_client.as_ref().expect("mp client present");
+        assert_eq!(
+            mp_ref.pending_reliable_commands(),
+            vec![
+                "say \"good game\"".to_owned(),
+                "say_team \"base clear\"".to_owned(),
+                "tell 2 \"nice shot\"".to_owned(),
+            ],
+            "multiplayer chat must queue quoted reliable client commands"
+        );
+        assert!(
+            console.lines().is_empty(),
+            "multiplayer chat must not double-echo locally before server broadcast"
+        );
+        assert_eq!(
+            audio.sound().active_channel_count(),
+            0,
+            "multiplayer chat waits for server chat broadcast before playing talk.wav"
+        );
+
+        // Incoming server `chat "Sarge\x19: ^2gg"` renders `Sarge: ^2gg` in console + notify
+        // with all 0x19 chat escape bytes stripped cleanly and plays sound/misc/talk.wav.
+        let mut gameplay = make_test_session(1_500);
+        let parsed = ioq3_cgame::cg_snapshot::parse_server_command("chat \"Sarge\x19: ^2gg\"");
+        let parsed_text = match parsed {
+            ioq3_cgame::cg_snapshot::ServerCmdEvent::Chat { text, .. } => text,
+            other => panic!("expected Chat server command, got {other:?}"),
+        };
+        assert_eq!(parsed_text, "Sarge: ^2gg");
+
+        let events = vec![
+            MpFrameEvent::Chat(parsed_text),
+            // Also verify handle_mp_events strips raw `\x19` defensively even if passed directly.
+            MpFrameEvent::Chat("(Visor)\x19: \x19^5incoming".to_owned()),
+        ];
+        let disconnected = handle_mp_events(
+            mp_ref,
+            &events,
+            &mut gameplay,
+            &paks,
+            &mut audio,
+            &mut console,
+            1_500,
+        );
+        assert!(!disconnected);
+        assert!(
+            audio.sound().active_channel_count() >= 1,
+            "incoming server chat must play sound/misc/talk.wav"
+        );
+
+        let notify: Vec<String> = console
+            .notify_lines(1_600, 8)
+            .into_iter()
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect();
+        assert_eq!(
+            notify,
+            vec!["Sarge: ^2gg".to_owned(), "(Visor): ^5incoming".to_owned()],
+            "incoming server chat must appear in console/notify without 0x19 escape bytes"
+        );
+        assert!(
+            notify.iter().all(|line| !line.contains('\x19')),
+            "rendered chat lines must never contain raw 0x19 bytes"
+        );
+        let _ = std::fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn messagemode_t_and_y_keybinds_open_prompt_submit_chat_and_cancel_on_escape() {
+        let mut sub = ClientSubsystems::new();
+        let mut console = ConsoleState::new();
+        let mut swallow_text_input = false;
+        let mut swallow_chat_char = None;
+
+        // Pressing `t` in-game triggers `messagemode` -> `say: ` prompt and arms swallow for `t`.
+        let outcome_t = sub
+            .keybinds
+            .handle_key_edge(i32::from(b't'), KeyEdge::Pressed);
+        dispatch_ingame_keybind_outcome(
+            outcome_t,
+            i32::from(b't'),
+            &mut sub,
+            &mut console,
+            &mut swallow_text_input,
+            &mut swallow_chat_char,
+        );
+        assert_eq!(sub.chat_prompt.mode(), Some(ChatPromptMode::Say));
+        assert_eq!(swallow_chat_char, Some(b't'));
+
+        // Simulate SDL_TEXTINPUT for the triggering `t` (swallowed), then typing `gg wp`, then Enter.
+        if let Some(expected) = swallow_chat_char.take()
+            && b"t".len() == 1
+            && b"t"[0].to_ascii_lowercase() == expected
+        {
+            // swallowed cleanly
+        } else {
+            sub.chat_prompt.handle_char('t');
+        }
+        for ch in "gg wp".chars() {
+            sub.chat_prompt.handle_char(ch);
+        }
+        assert_eq!(sub.chat_prompt.input(), b"gg wp");
+        match sub.chat_prompt.handle_key(13) {
+            ChatPromptAction::Submit(cmd) => console.queue_host_command(&cmd),
+            other => panic!("expected Submit on Enter, got {other:?}"),
+        }
+        assert!(!sub.chat_prompt.is_active());
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Say("gg wp".to_owned())]
+        );
+
+        // Pressing `y` in-game triggers `messagemode2` -> `say_team: `, and Escape cancels cleanly.
+        let outcome_y = sub
+            .keybinds
+            .handle_key_edge(i32::from(b'y'), KeyEdge::Pressed);
+        dispatch_ingame_keybind_outcome(
+            outcome_y,
+            i32::from(b'y'),
+            &mut sub,
+            &mut console,
+            &mut swallow_text_input,
+            &mut swallow_chat_char,
+        );
+        assert_eq!(sub.chat_prompt.mode(), Some(ChatPromptMode::SayTeam));
+        assert_eq!(swallow_chat_char, Some(b'y'));
+        for ch in "aborted".chars() {
+            sub.chat_prompt.handle_char(ch);
+        }
+        assert_eq!(sub.chat_prompt.handle_key(27), ChatPromptAction::Cancelled);
+        assert!(!sub.chat_prompt.is_active());
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            Vec::<HostCommand>::new()
         );
     }
 }

@@ -767,6 +767,259 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("ui_ioq3", "1", CVAR_ROM),
 ];
 
+/// Maximum number of bytes in the in-game chat prompt (`MAX_SAY_TEXT - 1`).
+pub const MAX_CHAT_INPUT_LEN: usize = 149;
+
+/// Structured host-level command parsed from console command dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostCommand {
+    /// Broadcast chat message (`say <text>`).
+    Say(String),
+    /// Team chat message (`say_team <text>`).
+    SayTeam(String),
+    /// Private message to a player (`tell <target> <text>`).
+    Tell {
+        /// Target player slot number or name.
+        target: String,
+        /// Message body.
+        text: String,
+    },
+    /// Open the in-game `say: ` chat prompt (`messagemode`).
+    MessageMode,
+    /// Open the in-game `say_team: ` chat prompt (`messagemode2`).
+    MessageMode2,
+    /// Any other host-dispatched command string (e.g. `map`, `vid_restart`, `connect`).
+    Raw(String),
+}
+
+impl HostCommand {
+    /// Parse a queued host command string into a typed [`HostCommand`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let (head, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .map_or((trimmed, ""), |(c, r)| (c, r.trim()));
+        if head.eq_ignore_ascii_case("say") {
+            Self::Say(rest.to_owned())
+        } else if head.eq_ignore_ascii_case("say_team") {
+            Self::SayTeam(rest.to_owned())
+        } else if head.eq_ignore_ascii_case("tell") {
+            let (target, text) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(t, msg)| (t.trim(), msg.trim()));
+            Self::Tell {
+                target: target.to_owned(),
+                text: text.to_owned(),
+            }
+        } else if head.eq_ignore_ascii_case("messagemode") {
+            Self::MessageMode
+        } else if head.eq_ignore_ascii_case("messagemode2") {
+            Self::MessageMode2
+        } else {
+            Self::Raw(trimmed.to_owned())
+        }
+    }
+
+    /// Format this host command back into a console host command line.
+    #[must_use]
+    pub fn to_command_string(&self) -> String {
+        match self {
+            Self::Say(text) => {
+                if text.is_empty() {
+                    "say".to_owned()
+                } else {
+                    format!("say {text}")
+                }
+            }
+            Self::SayTeam(text) => {
+                if text.is_empty() {
+                    "say_team".to_owned()
+                } else {
+                    format!("say_team {text}")
+                }
+            }
+            Self::Tell { target, text } => {
+                if target.is_empty() {
+                    "tell".to_owned()
+                } else if text.is_empty() {
+                    format!("tell {target}")
+                } else {
+                    format!("tell {target} {text}")
+                }
+            }
+            Self::MessageMode => "messagemode".to_owned(),
+            Self::MessageMode2 => "messagemode2".to_owned(),
+            Self::Raw(raw) => raw.clone(),
+        }
+    }
+}
+
+/// Active in-game chat input prompt mode (`messagemode` / `messagemode2`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChatPromptMode {
+    /// Global chat prompt (`messagemode` -> `say: `).
+    Say,
+    /// Team chat prompt (`messagemode2` -> `say_team: `).
+    SayTeam,
+}
+
+impl ChatPromptMode {
+    /// Authentic Quake III prompt label drawn at top-left (`Con_DrawNotify`).
+    #[must_use]
+    pub const fn prompt_label(self) -> &'static str {
+        match self {
+            Self::Say => "say: ",
+            Self::SayTeam => "say_team: ",
+        }
+    }
+}
+
+/// Result of dispatching a key event to [`ChatPromptState`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChatPromptAction {
+    /// Key was handled while the prompt stays open.
+    Consumed,
+    /// Prompt was cancelled (Escape or Enter on empty input) and cleared.
+    Cancelled,
+    /// Prompt was submitted via Enter with a non-empty message.
+    Submit(HostCommand),
+}
+
+/// Interactive in-game chat input prompt (`messagemode` / `messagemode2`, `Message_Key`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ChatPromptState {
+    mode: Option<ChatPromptMode>,
+    input: Vec<u8>,
+    cursor: usize,
+}
+
+impl ChatPromptState {
+    /// Create a closed, empty chat prompt.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            mode: None,
+            input: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    /// Open the chat prompt in `mode` (`Con_MessageMode_f` / `Con_MessageMode2_f`).
+    pub fn open(&mut self, mode: ChatPromptMode) {
+        self.mode = Some(mode);
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    /// Cancel and clear the chat prompt.
+    pub fn cancel(&mut self) {
+        self.mode = None;
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    /// Whether the chat prompt is currently capturing input (`KEYCATCH_MESSAGE`).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.mode.is_some()
+    }
+
+    /// Active prompt mode, if open.
+    #[must_use]
+    pub const fn mode(&self) -> Option<ChatPromptMode> {
+        self.mode
+    }
+
+    /// Current typed input bytes.
+    #[must_use]
+    pub fn input(&self) -> &[u8] {
+        &self.input
+    }
+
+    /// Current cursor byte offset inside [`Self::input`].
+    #[must_use]
+    pub const fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Insert a printable ASCII character into the active chat prompt (`Field_CharEvent`).
+    pub fn handle_char(&mut self, ch: char) {
+        if !self.is_active() || !(ch.is_ascii_graphic() || ch == ' ') {
+            return;
+        }
+        if self.input.len() >= MAX_CHAT_INPUT_LEN {
+            return;
+        }
+        let Ok(byte) = u8::try_from(ch) else {
+            return;
+        };
+        let cursor = self.cursor.min(self.input.len());
+        self.input.insert(cursor, byte);
+        self.cursor = cursor + 1;
+    }
+
+    /// Handle a Quake key code while the chat prompt is active (`Message_Key`).
+    pub fn handle_key(&mut self, key: i32) -> ChatPromptAction {
+        let Some(mode) = self.mode else {
+            return ChatPromptAction::Consumed;
+        };
+        match key {
+            KEY_ESCAPE => {
+                self.cancel();
+                ChatPromptAction::Cancelled
+            }
+            KEY_ENTER | KEY_KP_ENTER => {
+                let raw = std::mem::take(&mut self.input);
+                self.mode = None;
+                self.cursor = 0;
+                let text = String::from_utf8_lossy(&raw).trim().to_owned();
+                if text.is_empty() {
+                    ChatPromptAction::Cancelled
+                } else {
+                    let cmd = match mode {
+                        ChatPromptMode::Say => HostCommand::Say(text),
+                        ChatPromptMode::SayTeam => HostCommand::SayTeam(text),
+                    };
+                    ChatPromptAction::Submit(cmd)
+                }
+            }
+            KEY_BACKSPACE => {
+                let cursor = self.cursor.min(self.input.len());
+                if cursor > 0 {
+                    self.input.remove(cursor - 1);
+                    self.cursor = cursor - 1;
+                }
+                ChatPromptAction::Consumed
+            }
+            KEY_DEL => {
+                let cursor = self.cursor.min(self.input.len());
+                if cursor < self.input.len() {
+                    self.input.remove(cursor);
+                }
+                ChatPromptAction::Consumed
+            }
+            KEY_LEFTARROW => {
+                self.cursor = self.cursor.saturating_sub(1);
+                ChatPromptAction::Consumed
+            }
+            KEY_RIGHTARROW => {
+                self.cursor = (self.cursor + 1).min(self.input.len());
+                ChatPromptAction::Consumed
+            }
+            KEY_HOME => {
+                self.cursor = 0;
+                ChatPromptAction::Consumed
+            }
+            KEY_END => {
+                self.cursor = self.input.len();
+                ChatPromptAction::Consumed
+            }
+            _ => ChatPromptAction::Consumed,
+        }
+    }
+}
+
 /// One line of console scrollback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleLine {
@@ -1033,12 +1286,61 @@ impl ConsoleState {
         self.completion = None;
     }
 
-    /// Handle a Quake key code.
+    /// Submit an interactive console line using authentic `Console_Key` routing:
+    ///
+    /// - When **not in-game** (`in_game == false`, e.g., main menu / disconnected / connecting):
+    ///   plain input without a leading `/` or `\` is treated as a command (conceptually
+    ///   prepending `/`).
+    /// - When **in-game** (`in_game == true`) and `con_autochat != 0`:
+    ///   - Input starting with `/` or `\` strips the leading slash and executes as a command.
+    ///   - Plain input NOT starting with `/` or `\` is sent as chat (`say <text>`) and is
+    ///     never executed as a command or reported as `Unknown command`.
+    /// - When `con_autochat == 0`: all input executes as a command regardless of `in_game`.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "in_game reflects clc.state == CA_ACTIVE for authentic Console_Key autochat routing"
+    )]
+    pub fn submit_line_with_context(&mut self, line: &str, in_game: bool) {
+        if line.is_empty() {
+            return;
+        }
+        if line.starts_with('/') || line.starts_with('\\') {
+            self.execute_line(line);
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if in_game && self.cvar_int("con_autochat") != 0 {
+            self.push_host_command("say", trimmed);
+        } else {
+            self.execute_line(trimmed);
+        }
+    }
+
+    /// Handle a Quake key code (main menu / non-in-game context).
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "mirrors Q3 key handling modifier flags"
     )]
-    pub fn handle_key(&mut self, key: i32, ctrl: bool, _shift: bool) {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "convenience wrapper for main-menu / test console input; platform uses handle_key_with_context"
+        )
+    )]
+    pub fn handle_key(&mut self, key: i32, ctrl: bool, shift: bool) {
+        self.handle_key_with_context(key, ctrl, shift, false);
+    }
+
+    /// Handle a Quake key code with explicit in-game connection context (`clc.state == CA_ACTIVE`).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors Q3 key handling modifier flags plus active connection state"
+    )]
+    pub fn handle_key_with_context(&mut self, key: i32, ctrl: bool, _shift: bool, in_game: bool) {
         if !self.open {
             return;
         }
@@ -1057,7 +1359,7 @@ impl ConsoleState {
         }
         match key {
             KEY_TAB => self.complete(),
-            KEY_ENTER | KEY_KP_ENTER => self.submit(),
+            KEY_ENTER | KEY_KP_ENTER => self.submit_with_context(in_game),
             KEY_ESCAPE => self.close(),
             KEY_UPARROW => self.history_up(),
             KEY_DOWNARROW => self.history_down(),
@@ -1241,10 +1543,30 @@ impl ConsoleState {
         requested
     }
 
-    /// Drain pending host-level commands (`map`, `spmap`, `devmap`, `spdevmap`, `disconnect`)
-    /// queued from the console or `ui.qvm`.
+    /// Drain pending host-level commands (`map`, `spmap`, `devmap`, `spdevmap`, `disconnect`,
+    /// `say`, `say_team`, `tell`, `messagemode`, `messagemode2`, ...) queued from the console or `ui.qvm`.
     pub fn drain_host_commands(&mut self) -> Vec<String> {
         std::mem::take(&mut self.host_commands)
+    }
+
+    /// Drain pending host-level commands parsed as structured [`HostCommand`] values.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "structured host command drain API used by tests and chat dispatch"
+        )
+    )]
+    pub fn drain_typed_host_commands(&mut self) -> Vec<HostCommand> {
+        self.drain_host_commands()
+            .into_iter()
+            .map(|raw| HostCommand::parse(&raw))
+            .collect()
+    }
+
+    /// Queue a structured [`HostCommand`] for execution by the platform host loop.
+    pub fn queue_host_command(&mut self, cmd: &HostCommand) {
+        self.host_commands.push(cmd.to_command_string());
     }
 
     fn push_line(&mut self, text: Vec<u8>) {
@@ -1263,7 +1585,11 @@ impl ConsoleState {
         self.scroll = self.scroll.min(self.lines.len());
     }
 
-    fn submit(&mut self) {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "in_game reflects clc.state == CA_ACTIVE for authentic Console_Key autochat routing"
+    )]
+    fn submit_with_context(&mut self, in_game: bool) {
         if self.input.is_empty() {
             return;
         }
@@ -1282,7 +1608,7 @@ impl ConsoleState {
         self.cursor = 0;
         self.completion = None;
         let line = String::from_utf8_lossy(&input).into_owned();
-        self.execute_line(&line);
+        self.submit_line_with_context(&line, in_game);
     }
 
     fn history_up(&mut self) {
@@ -1375,10 +1701,20 @@ impl ConsoleState {
 
     fn complete(&mut self) {
         let cursor = self.cursor.min(self.input.len());
-        let token_start = self.input[..cursor]
+        let raw_token_start = self.input[..cursor]
             .iter()
             .rposition(u8::is_ascii_whitespace)
             .map_or(0, |index| index + 1);
+        let is_first = !self.input[..raw_token_start]
+            .iter()
+            .any(u8::is_ascii_whitespace);
+        let token_start =
+            if is_first && raw_token_start == 0 && matches!(self.input.first(), Some(b'/' | b'\\'))
+            {
+                1
+            } else {
+                raw_token_start
+            };
         let prefix = String::from_utf8_lossy(&self.input[token_start..cursor]).into_owned();
 
         let mut cycle = None;
@@ -1399,19 +1735,20 @@ impl ConsoleState {
             return;
         }
 
-        let is_first = !self.input[..token_start]
-            .iter()
-            .any(u8::is_ascii_whitespace);
         let candidates = if is_first {
             command_candidates(&self.cmd, &self.cvars)
         } else {
-            let first = self.input[..token_start]
+            let first = self.input[..raw_token_start]
                 .split(u8::is_ascii_whitespace)
                 .find(|part| !part.is_empty());
             let Some(first) = first else {
                 return;
             };
-            let first_lower = String::from_utf8_lossy(first).to_ascii_lowercase();
+            let first_clean = first
+                .strip_prefix(b"/")
+                .or_else(|| first.strip_prefix(b"\\"))
+                .unwrap_or(first);
+            let first_lower = String::from_utf8_lossy(first_clean).to_ascii_lowercase();
             if matches!(
                 first_lower.as_str(),
                 "set" | "seta" | "sets" | "setu" | "toggle" | "print" | "reset" | "unset" | "vstr"
@@ -1657,7 +1994,7 @@ impl ConsoleState {
             | "kickall" | "killserver" | "heartbeat" | "sectorlist" | "score" | "stats"
             | "follownext" | "followprev" | "minimize" | "loaddeferred" | "startorbit"
             | "nextframe" | "prevframe" | "nextskin" | "prevskin" | "+scores" | "-scores"
-            | "+attack" | "-attack" | "+zoom" | "-zoom" => {
+            | "+attack" | "-attack" | "+zoom" | "-zoom" | "messagemode" | "messagemode2" => {
                 self.host_commands.push(name.to_owned());
                 true
             }
@@ -1665,19 +2002,33 @@ impl ConsoleState {
                 self.push_host_command(name, &format_quoted_host_args(&tokens[1..]));
                 true
             }
+            "say" | "say_team" => {
+                let text = tokens[1..].join(" ");
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    self.push_host_command(name, trimmed);
+                }
+                true
+            }
+            "tell" => {
+                if tokens.len() < 3 {
+                    self.print("Usage: tell <player id> <message>\n");
+                } else {
+                    self.push_host_command(name, &tokens[1..].join(" "));
+                }
+                true
+            }
             "kicknum" | "banuser" | "banclient" | "dumpuser" | "give" | "exec" | "writeconfig"
-            | "say" | "say_team" | "tell" | "sayto" | "vsay" | "vsay_team" | "vtell" | "vtaunt"
-            | "callvote" | "vote" | "callteamvote" | "teamvote" | "team" | "teamtask"
-            | "follow" | "demo" | "record" | "cinematic" | "video" | "bind" | "unbind"
-            | "globalservers" | "ping" | "serverstatus" | "rcon" | "play" | "screenshot"
-            | "screenshotjpeg" | "dir" | "fdir" | "which" | "touchfile" | "weapon"
-            | "setviewpos" | "cmd" | "tcmd" | "tell_target" | "tell_attacker" | "testgun"
-            | "testmodel" | "setenv" => {
+            | "sayto" | "vsay" | "vsay_team" | "vtell" | "vtaunt" | "callvote" | "vote"
+            | "callteamvote" | "teamvote" | "team" | "teamtask" | "follow" | "demo" | "record"
+            | "cinematic" | "video" | "bind" | "unbind" | "globalservers" | "ping"
+            | "serverstatus" | "rcon" | "play" | "screenshot" | "screenshotjpeg" | "dir"
+            | "fdir" | "which" | "touchfile" | "weapon" | "setviewpos" | "cmd" | "tcmd"
+            | "tell_target" | "tell_attacker" | "testgun" | "testmodel" | "setenv" => {
                 self.push_host_command(name, &tokens[1..].join(" "));
                 true
             }
-            "togglemenu" | "d1" | "nextdemo" | "messagemode" | "messagemode2" | "messagemode3"
-            | "messagemode4" | "wait" => true,
+            "togglemenu" | "d1" | "nextdemo" | "messagemode3" | "messagemode4" | "wait" => true,
             _ if is_movement_action_command(name) => true,
             _ => false,
         }
@@ -2196,7 +2547,11 @@ fn notify_duration_ms(seconds: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConsoleState, MAX_HISTORY};
+    use super::{
+        ChatPromptAction, ChatPromptMode, ChatPromptState, ConsoleState, HostCommand,
+        KEY_BACKSPACE, KEY_DEL, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_KP_ENTER,
+        KEY_LEFTARROW, KEY_RIGHTARROW, MAX_HISTORY,
+    };
 
     fn type_text(console: &mut ConsoleState, text: &str) {
         for ch in text.chars() {
@@ -3047,5 +3402,214 @@ mod tests {
         assert_eq!(console.cvar_int("g_forcerespawn"), 0);
         console.execute_line("/g_forcerespawn 5");
         assert_eq!(console.cvar_int("g_forcerespawn"), 5);
+    }
+
+    #[test]
+    fn main_menu_plain_and_slash_input_execute_as_commands() {
+        let mut console = ConsoleState::new();
+        assert_eq!(
+            console.cvar_int("con_autochat"),
+            1,
+            "con_autochat must default to 1"
+        );
+        console.open();
+
+        // Disconnected / main menu (in_game = false): plain `vid_restart` runs as command.
+        type_text(&mut console, "vid_restart");
+        console.handle_key_with_context(KEY_ENTER, false, false, false);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Raw("vid_restart".to_owned())],
+            "plain vid_restart in main menu must execute as command"
+        );
+
+        // Explicit `/vid_restart` also executes as command.
+        type_text(&mut console, "/vid_restart");
+        console.handle_key_with_context(KEY_ENTER, false, false, false);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Raw("vid_restart".to_owned())],
+            "/vid_restart in main menu must execute as command"
+        );
+
+        // Plain cvar assignment works in main menu without a leading slash.
+        type_text(&mut console, "cg_fov 105");
+        console.handle_key_with_context(KEY_ENTER, false, false, false);
+        assert_eq!(console.cvar_int("cg_fov"), 105);
+    }
+
+    #[test]
+    fn ingame_console_autochat_routes_plain_text_to_say_and_slashes_to_commands() {
+        let mut console = ConsoleState::new();
+        console.open();
+
+        // Plain text in-game (con_autochat 1) emits HostCommand::Say, NEVER Unknown command.
+        type_text(&mut console, "hello world");
+        console.handle_key_with_context(KEY_ENTER, false, false, true);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Say("hello world".to_owned())],
+            "plain console text in-game must emit HostCommand::Say"
+        );
+        assert!(
+            !line_texts(&console)
+                .iter()
+                .any(|line| line.contains("Unknown command")),
+            "chat messages typed in-game must never print Unknown command"
+        );
+
+        // Even a real command name without leading `/` is sent as chat in-game (authentic Console_Key).
+        type_text(&mut console, "status");
+        console.handle_key_with_context(KEY_ENTER, false, false, true);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Say("status".to_owned())],
+            "unslashed command word in-game with con_autochat=1 must be sent as chat"
+        );
+
+        // Leading `/` or `\` executes as a console command / cvar assignment.
+        type_text(&mut console, "/cg_fov 100");
+        console.handle_key_with_context(KEY_ENTER, false, false, true);
+        assert_eq!(console.cvar_int("cg_fov"), 100);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            Vec::<HostCommand>::new()
+        );
+
+        type_text(&mut console, "\\cg_fov 110");
+        console.handle_key_with_context(KEY_KP_ENTER, false, false, true);
+        assert_eq!(console.cvar_int("cg_fov"), 110);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            Vec::<HostCommand>::new()
+        );
+
+        type_text(&mut console, "\\vid_restart");
+        console.handle_key_with_context(KEY_ENTER, false, false, true);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Raw("vid_restart".to_owned())]
+        );
+
+        // Explicit slash chat & messagemode commands parse to structured HostCommand variants.
+        console.submit_line_with_context("/say hi there", true);
+        console.submit_line_with_context("/say_team defend the base", true);
+        console.submit_line_with_context("/tell 2 nice shot", true);
+        console.submit_line_with_context("/messagemode", true);
+        console.submit_line_with_context("/messagemode2", true);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![
+                HostCommand::Say("hi there".to_owned()),
+                HostCommand::SayTeam("defend the base".to_owned()),
+                HostCommand::Tell {
+                    target: "2".to_owned(),
+                    text: "nice shot".to_owned(),
+                },
+                HostCommand::MessageMode,
+                HostCommand::MessageMode2,
+            ]
+        );
+
+        // Turning off con_autochat reverts in-game plain console input back to commands.
+        console.submit_line_with_context("/con_autochat 0", true);
+        assert_eq!(console.cvar_int("con_autochat"), 0);
+        type_text(&mut console, "cg_fov 95");
+        console.handle_key_with_context(KEY_ENTER, false, false, true);
+        assert_eq!(console.cvar_int("cg_fov"), 95);
+        type_text(&mut console, "vid_restart");
+        console.handle_key_with_context(KEY_ENTER, false, false, true);
+        assert_eq!(
+            console.drain_typed_host_commands(),
+            vec![HostCommand::Raw("vid_restart".to_owned())],
+            "con_autochat 0 must revert in-game plain text to console commands"
+        );
+    }
+
+    #[test]
+    fn tab_completion_works_with_leading_slash_and_backslash() {
+        let mut console = ConsoleState::new();
+        console.open();
+
+        type_text(&mut console, "/cg_simple");
+        console.handle_key_with_context(9, false, false, true);
+        assert_eq!(console.input(), b"/cg_simpleItems ");
+
+        console.close();
+        console.open();
+        type_text(&mut console, "\\r_pic");
+        console.handle_key_with_context(9, false, false, true);
+        assert_eq!(console.input(), b"\\r_picmip ");
+
+        console.close();
+        console.open();
+        type_text(&mut console, "/set con_s");
+        console.handle_key_with_context(9, false, false, true);
+        assert_eq!(console.input(), b"/set con_scale ");
+    }
+
+    #[test]
+    fn chat_prompt_messagemode_types_submits_and_cancels() {
+        let mut prompt = ChatPromptState::new();
+        assert!(!prompt.is_active());
+
+        // `messagemode` (`t`): type text, edit cursor, submit on Enter -> HostCommand::Say.
+        prompt.open(ChatPromptMode::Say);
+        assert!(prompt.is_active());
+        assert_eq!(prompt.mode(), Some(ChatPromptMode::Say));
+        assert_eq!(ChatPromptMode::Say.prompt_label(), "say: ");
+        for ch in "helo world!".chars() {
+            prompt.handle_char(ch);
+        }
+        assert_eq!(prompt.handle_key(KEY_HOME), ChatPromptAction::Consumed);
+        assert_eq!(
+            prompt.handle_key(KEY_RIGHTARROW),
+            ChatPromptAction::Consumed
+        );
+        assert_eq!(
+            prompt.handle_key(KEY_RIGHTARROW),
+            ChatPromptAction::Consumed
+        );
+        prompt.handle_char('l');
+        assert_eq!(prompt.handle_key(KEY_END), ChatPromptAction::Consumed);
+        assert_eq!(prompt.handle_key(KEY_BACKSPACE), ChatPromptAction::Consumed);
+        assert_eq!(prompt.handle_key(KEY_LEFTARROW), ChatPromptAction::Consumed);
+        assert_eq!(prompt.handle_key(KEY_DEL), ChatPromptAction::Consumed);
+        prompt.handle_char('d');
+        assert_eq!(prompt.input(), b"hello world");
+
+        assert_eq!(
+            prompt.handle_key(KEY_ENTER),
+            ChatPromptAction::Submit(HostCommand::Say("hello world".to_owned()))
+        );
+        assert!(!prompt.is_active());
+        assert_eq!(prompt.input(), b"");
+
+        // `messagemode2` (`y`): submit on KP_ENTER -> HostCommand::SayTeam.
+        prompt.open(ChatPromptMode::SayTeam);
+        assert_eq!(ChatPromptMode::SayTeam.prompt_label(), "say_team: ");
+        for ch in "incoming".chars() {
+            prompt.handle_char(ch);
+        }
+        assert_eq!(
+            prompt.handle_key(KEY_KP_ENTER),
+            ChatPromptAction::Submit(HostCommand::SayTeam("incoming".to_owned()))
+        );
+        assert!(!prompt.is_active());
+
+        // Escape cancels without emitting chat.
+        prompt.open(ChatPromptMode::Say);
+        for ch in "cancel me".chars() {
+            prompt.handle_char(ch);
+        }
+        assert_eq!(prompt.handle_key(KEY_ESCAPE), ChatPromptAction::Cancelled);
+        assert!(!prompt.is_active());
+        assert_eq!(prompt.input(), b"");
+
+        // Enter on empty / whitespace-only input cancels without emitting.
+        prompt.open(ChatPromptMode::Say);
+        prompt.handle_char(' ');
+        assert_eq!(prompt.handle_key(KEY_ENTER), ChatPromptAction::Cancelled);
+        assert!(!prompt.is_active());
     }
 }

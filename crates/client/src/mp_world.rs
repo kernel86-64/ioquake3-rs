@@ -572,6 +572,16 @@ impl MpWorldClient {
         self.pending_reliable_commands.len()
     }
 
+    /// Snapshot of currently queued reliable client commands (in FIFO sequence order).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn pending_reliable_commands(&self) -> Vec<String> {
+        self.pending_reliable_commands
+            .iter()
+            .map(|(_, cmd)| cmd.clone())
+            .collect()
+    }
+
     /// Cumulative number of valid snapshots decoded over the lifetime of this client.
     #[must_use]
     pub(crate) const fn total_snapshots_received(&self) -> usize {
@@ -1294,8 +1304,8 @@ mod tests {
             &[
                 (1, "print \"Sarge entered the game\n\""),
                 (2, "cp \"You have taken the lead\""),
-                (3, "chat \"Sarge\x19: gg\""),
-                (4, "tchat \"(Visor)\x19: incoming\""),
+                (3, "chat \"Sarge\x19: ^2gg\""),
+                (4, "tchat \"(Visor)\x19: \x19^5incoming\""),
             ],
         );
         let _ = client.ingest_server_payload(2, &cmds_payload, 1050, &mut events);
@@ -1304,8 +1314,8 @@ mod tests {
             vec![
                 MpFrameEvent::ServerPrint("Sarge entered the game\n".to_owned()),
                 MpFrameEvent::CenterPrint("You have taken the lead".to_owned()),
-                MpFrameEvent::Chat("Sarge: gg".to_owned()),
-                MpFrameEvent::Chat("(Visor): incoming".to_owned()),
+                MpFrameEvent::Chat("Sarge: ^2gg".to_owned()),
+                MpFrameEvent::Chat("(Visor): ^5incoming".to_owned()),
             ],
             "all reliable server commands translated into MpFrameEvent variants"
         );
