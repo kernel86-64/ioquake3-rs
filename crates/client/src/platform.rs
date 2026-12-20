@@ -12,11 +12,12 @@ use std::time::Duration;
 use image::{ColorType, ImageFormat};
 use ioq3_cgame::cg_draw::{DEFAULT_CENTER_PRINT_TIME, HudToggle};
 use ioq3_cgame::cg_ents::position_rotated_entity_on_tag;
+use ioq3_cgame::cg_obituary::{ObituaryContext, evaluate_obituary, format_frag_center_print};
 use ioq3_cgame::cg_runtime::{
     CgRuntime, CgRuntimeConfig, DrawGunMode as CgDrawGunMode, GibsMode, ItemRenderMode, MarksMode,
     PredictionMode, ScoreboardVisibility, ShadowMode as CgShadowMode,
 };
-use ioq3_cgame::cg_snapshot::strip_chat_escape_chars;
+use ioq3_cgame::cg_snapshot::{CS_PLAYERS, ConfigStringTable, strip_chat_escape_chars};
 use ioq3_cgame::cg_view::{
     CameraMode, CgViewState, DEFAULT_BOB_PITCH, DEFAULT_BOB_ROLL, DEFAULT_BOB_UP, DEFAULT_FOV,
     DEFAULT_RUN_PITCH, DEFAULT_RUN_ROLL, MAX_FOV, MIN_FOV, STAT_DEAD_YAW, ViewConfig,
@@ -33,10 +34,13 @@ use ioq3_game::bg_public::{
     CONTENTS_BODY, CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_HEIGHT, EF_FIRING, EV_EVENT_BITS,
     EV_FALL_FAR, EV_FALL_MEDIUM, EV_FALL_SHORT, EV_FOOTSPLASH, EV_FOOTSTEP, EV_FOOTSTEP_METAL,
     EV_FOOTWADE, EV_JUMP, EV_JUMP_PAD, EV_SWIM, EV_TAUNT, EV_WATER_CLEAR, EV_WATER_LEAVE,
-    EV_WATER_TOUCH, EV_WATER_UNDER, GT_FFA, GT_SINGLE_PLAYER, MINS_Z, PERS_SCORE, PERS_TEAM,
-    PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION, PMF_DUCKED,
-    PMF_FOLLOW, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD, PW_REGEN,
-    Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, TEAM_SPECTATOR, WEAPON_FIRING,
+    EV_WATER_TOUCH, EV_WATER_UNDER, GT_FFA, GT_SINGLE_PLAYER, MINS_Z, MOD_BFG, MOD_BFG_SPLASH,
+    MOD_GAUNTLET, MOD_GRENADE, MOD_GRENADE_SPLASH, MOD_LIGHTNING, MOD_MACHINEGUN, MOD_PLASMA,
+    MOD_PLASMA_SPLASH, MOD_RAILGUN, MOD_ROCKET, MOD_ROCKET_SPLASH, MOD_SHOTGUN, PERS_SCORE,
+    PERS_TEAM, PLAYER_WIDTH, PM_DEAD, PM_INTERMISSION, PM_NOCLIP, PM_NORMAL, PM_SPINTERMISSION,
+    PMF_DUCKED, PMF_FOLLOW, PMF_RESPAWNED, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_QUAD,
+    PW_REGEN, Pmove, RANK_TIED_FLAG, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS,
+    TEAM_SPECTATOR, WEAPON_FIRING,
 };
 use ioq3_game::g_active::{ClientTimers, client_timer_actions};
 use ioq3_game::g_bot::{ArenaRoster, BotRoster};
@@ -77,7 +81,8 @@ use crate::audio::{
 };
 use crate::avi_capture::{AviCaptureConfig, AviRecorder, DEFAULT_AVI_FRAME_RATE};
 use crate::bots::{
-    AddBotError, BotArena, BotHitResult, BotModelAssets, parse_addbot_args, parse_kick_arg,
+    AddBotError, BotArena, BotHitResult, BotModelAssets, BotStepOutcome, parse_addbot_args,
+    parse_kick_arg,
 };
 use crate::cgame_vm_bridge::CgameVmResources;
 use crate::cinematic::{
@@ -1630,6 +1635,7 @@ struct GameplaySession {
     hit_confirm_alpha: f32,
     center_print: Option<String>,
     center_print_until_ms: i32,
+    killer_name: Option<String>,
     scoreboard: ScoreboardState,
     regen_residual_ms: i32,
     last_powerup_check_ms: i32,
@@ -1664,6 +1670,7 @@ impl GameplaySession {
         self.damage_flash_alpha = 0.0_f32;
         self.center_print = None;
         self.center_print_until_ms = 0;
+        self.killer_name = None;
         self.view_state.seed_player_state(&self.pm.ps);
     }
 
@@ -2567,8 +2574,124 @@ const fn hitscan_damage_and_range(slot: WeaponSlot) -> Option<(i32, f32)> {
     }
 }
 
+const fn weapon_slot_hitscan_mod(slot: WeaponSlot) -> i32 {
+    match slot {
+        WeaponSlot::Gauntlet => MOD_GAUNTLET,
+        WeaponSlot::Machinegun => MOD_MACHINEGUN,
+        WeaponSlot::Shotgun => MOD_SHOTGUN,
+        WeaponSlot::Railgun => MOD_RAILGUN,
+        WeaponSlot::LightningGun => MOD_LIGHTNING,
+        WeaponSlot::GrenadeLauncher => MOD_GRENADE,
+        WeaponSlot::RocketLauncher => MOD_ROCKET,
+        WeaponSlot::PlasmaGun => MOD_PLASMA,
+        WeaponSlot::Bfg10k => MOD_BFG,
+    }
+}
+
+const fn weapon_slot_direct_mod(slot: WeaponSlot) -> i32 {
+    match slot {
+        WeaponSlot::GrenadeLauncher => MOD_GRENADE,
+        WeaponSlot::RocketLauncher => MOD_ROCKET,
+        WeaponSlot::PlasmaGun => MOD_PLASMA,
+        WeaponSlot::Bfg10k => MOD_BFG,
+        WeaponSlot::Gauntlet
+        | WeaponSlot::Machinegun
+        | WeaponSlot::Shotgun
+        | WeaponSlot::Railgun
+        | WeaponSlot::LightningGun => weapon_slot_hitscan_mod(slot),
+    }
+}
+
+const fn weapon_slot_splash_mod(slot: WeaponSlot) -> i32 {
+    match slot {
+        WeaponSlot::GrenadeLauncher => MOD_GRENADE_SPLASH,
+        WeaponSlot::RocketLauncher => MOD_ROCKET_SPLASH,
+        WeaponSlot::PlasmaGun => MOD_PLASMA_SPLASH,
+        WeaponSlot::Bfg10k => MOD_BFG_SPLASH,
+        WeaponSlot::Gauntlet
+        | WeaponSlot::Machinegun
+        | WeaponSlot::Shotgun
+        | WeaponSlot::Railgun
+        | WeaponSlot::LightningGun => weapon_slot_hitscan_mod(slot),
+    }
+}
+
+fn compute_offline_raw_rank(
+    player_score: i32,
+    opponent_scores: impl IntoIterator<Item = i32>,
+) -> i32 {
+    let mut higher = 0_i32;
+    let mut tied = false;
+    for opp_score in opponent_scores {
+        match opp_score.cmp(&player_score) {
+            std::cmp::Ordering::Greater => higher = higher.saturating_add(1),
+            std::cmp::Ordering::Equal => tied = true,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    if tied {
+        higher | RANK_TIED_FLAG
+    } else {
+        higher
+    }
+}
+
+fn format_offline_bot_obituary_line(
+    raw_player_name: &str,
+    bot_name: &str,
+    mod_id: i32,
+    gametype: i32,
+    local_raw_rank: i32,
+    player_score: i32,
+) -> String {
+    let clean_player = if raw_player_name.trim().is_empty() {
+        "UnnamedPlayer".to_owned()
+    } else {
+        raw_player_name.replace('\\', "")
+    };
+    let clean_bot = bot_name.replace('\\', "");
+    let mut cs = ConfigStringTable::new();
+    let _ = cs.update(CS_PLAYERS, format!("n\\{clean_player}\\t\\0"));
+    let _ = cs.update(CS_PLAYERS + 1, format!("n\\{clean_bot}\\t\\0"));
+    evaluate_obituary(&ObituaryContext {
+        target: 1,
+        attacker: 0,
+        mod_id,
+        local_client_num: Some(0),
+        local_raw_rank,
+        local_score: player_score,
+        gametype,
+        configstrings: &cs,
+    })
+    .map_or_else(
+        || format!("{clean_bot}^7 was killed by {clean_player}^7"),
+        |out| out.console_line,
+    )
+}
+
+fn infer_offline_killer_bot_name(
+    bots: &BotArena,
+    bot_step: &BotStepOutcome,
+    player_origin: [f32; 3],
+) -> Option<String> {
+    let best_bot_id = bot_step
+        .bot_fire_events
+        .iter()
+        .filter(|shot| shot.hit_wall_normal.is_none())
+        .min_by(|a, b| {
+            dist_sq_3d(a.target, player_origin).total_cmp(&dist_sq_3d(b.target, player_origin))
+        })
+        .or_else(|| bot_step.bot_fire_events.first())
+        .map(|shot| shot.bot_id)?;
+    bots.bots()
+        .iter()
+        .find(|bot| bot.id == best_bot_id)
+        .map(|bot| format!("{}^7", bot.name))
+}
+
 fn record_bot_hit(
     hit: &BotHitResult,
+    mod_id: i32,
     session: &mut GameplaySession,
     audio: &mut ClientAudio,
     paks: &PakSet,
@@ -2579,10 +2702,27 @@ fn record_bot_hit(
     audio.play_sound_path(paks, HIT_BEEP_SOUND_PATH);
     if hit.killed {
         session.score = session.score.saturating_add(1);
-        let msg = format!("You fragged {}", hit.bot_name);
-        session.center_print = Some(msg.clone());
-        session.center_print_until_ms = now_i32.saturating_add(2000);
-        console.print(&format!("^3{msg}^7 (score: {})\n", session.score));
+        let player_score = session.score;
+        let local_raw_rank =
+            compute_offline_raw_rank(player_score, session.bots.bots().iter().map(|b| b.frags));
+        let gametype = console.cvar_int("g_gametype");
+        let msg = format_frag_center_print(
+            &format!("{}^7", hit.bot_name),
+            gametype,
+            local_raw_rank,
+            player_score,
+        );
+        session.center_print = Some(msg);
+        session.center_print_until_ms = now_i32.saturating_add(DEFAULT_CENTER_PRINT_TIME);
+        let obituary_line = format_offline_bot_obituary_line(
+            &console.cvar_string("name"),
+            &hit.bot_name,
+            mod_id,
+            gametype,
+            local_raw_rank,
+            player_score,
+        );
+        console.print(&format!("{obituary_line}\n"));
     }
 }
 
@@ -3052,6 +3192,7 @@ fn create_gameplay_session(
         hit_confirm_alpha: 0.0_f32,
         center_print: None,
         center_print_until_ms: 0,
+        killer_name: None,
         scoreboard: ScoreboardState::new(),
         regen_residual_ms: 0,
         last_powerup_check_ms: now_i32,
@@ -3197,6 +3338,7 @@ fn respawn_player_at_pose(
     session.weapon_anim = ViewWeaponAnimState::new();
     session.view_state = CgViewState::new();
     session.view_state.seed_player_state(&session.pm.ps);
+    session.killer_name = None;
     session.center_print = Some("RESPAWNED".to_owned());
     session.center_print_until_ms = now_i32.saturating_add(1500);
     sync_weapons_to_player_state(
@@ -7193,6 +7335,12 @@ fn handle_mp_events(
                     let _ = audio.play_chat_sound(paks);
                 }
             }
+            MpFrameEvent::Obituary(line) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    console.print(&format!("{trimmed}\n"));
+                }
+            }
             MpFrameEvent::Disconnected(reason) => {
                 let formatted = mp.format_disconnect_error(reason);
                 console.print(&format!("^1{formatted}\n"));
@@ -9431,6 +9579,7 @@ pub(crate) fn run_window(
                 }
                 let mut hit_any_bot = false;
                 if let Some((base_dmg, range)) = hitscan_damage_and_range(fire_ev.slot) {
+                    let hitscan_mod = weapon_slot_hitscan_mod(fire_ev.slot);
                     let dmg = scale_quad_damage(base_dmg, quad_factor);
                     if fire_ev.hit_positions.is_empty() {
                         let ray_end = vector_ma(&eye, range, &forward);
@@ -9440,6 +9589,7 @@ pub(crate) fn run_window(
                             hit_any_bot = true;
                             record_bot_hit(
                                 &hit,
+                                hitscan_mod,
                                 &mut session,
                                 &mut audio,
                                 &paks,
@@ -9455,6 +9605,7 @@ pub(crate) fn run_window(
                                 hit_any_bot = true;
                                 record_bot_hit(
                                     &hit,
+                                    hitscan_mod,
                                     &mut session,
                                     &mut audio,
                                     &paks,
@@ -9507,6 +9658,7 @@ pub(crate) fn run_window(
                     ) {
                         record_bot_hit(
                             &hit,
+                            weapon_slot_direct_mod(exp.slot),
                             &mut session,
                             &mut audio,
                             &paks,
@@ -9516,6 +9668,7 @@ pub(crate) fn run_window(
                     }
                 }
                 if exp.splash_radius > 0.0 && exp.splash_damage > 0 {
+                    let splash_mod = weapon_slot_splash_mod(exp.slot);
                     let bot_hits = session.bots.apply_splash_damage_excluding(
                         exp.origin,
                         exp.splash_radius,
@@ -9525,7 +9678,15 @@ pub(crate) fn run_window(
                         now_i32,
                     );
                     for hit in &bot_hits {
-                        record_bot_hit(hit, &mut session, &mut audio, &paks, &mut console, now_i32);
+                        record_bot_hit(
+                            hit,
+                            splash_mod,
+                            &mut session,
+                            &mut audio,
+                            &paks,
+                            &mut console,
+                            now_i32,
+                        );
                     }
                 }
             }
@@ -9548,6 +9709,9 @@ pub(crate) fn run_window(
                     apply_self_damage(&mut session.pm.ps, weapon_step.self_damage);
                     session.damage_flash_alpha =
                         (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
+                    if session.pm.ps.stats[STAT_HEALTH] <= 0 {
+                        session.killer_name = None;
+                    }
                 }
             }
 
@@ -9603,6 +9767,12 @@ pub(crate) fn run_window(
                 session.damage_flash_alpha = (session.damage_flash_alpha + 0.65_f32).min(1.0_f32);
                 if session.pm.ps.stats[STAT_HEALTH] > 0 {
                     audio.play_sound_path(&paks, PLAYER_PAIN_SOUND_PATH);
+                } else {
+                    session.killer_name = infer_offline_killer_bot_name(
+                        &session.bots,
+                        &bot_step,
+                        session.pm.ps.origin,
+                    );
                 }
             }
             sub.last_usercmd = command;
@@ -9610,6 +9780,9 @@ pub(crate) fn run_window(
             let fell_into_void =
                 session.player[2] < map_world.map_center[2] - map_world.map_radius * 2.0_f32;
             if !session.is_dead() && (session.pm.ps.stats[STAT_HEALTH] <= 0 || fell_into_void) {
+                if fell_into_void && session.pm.ps.stats[STAT_HEALTH] > 0 {
+                    session.killer_name = None;
+                }
                 enter_player_death(
                     &mut session,
                     &mut audio,
@@ -9821,12 +9994,23 @@ pub(crate) fn run_window(
                                     *ps = pm.ps;
                                 }
                             };
-                        let _ = mp.render_world_predicted(
+                        let render_summary = mp.render_world_predicted(
                             now_i32,
                             map_world.collider.map(),
                             &mut predictor,
                             &mut renderer,
                         );
+                        if !render_summary.events.is_empty() {
+                            let _ = handle_mp_events(
+                                mp,
+                                &render_summary.events,
+                                &mut session,
+                                &paks,
+                                &mut audio,
+                                &mut console,
+                                now_i32,
+                            );
+                        }
                         let local_model = console.cvar_string("model");
                         let cgame = mp.cgame();
                         let _ = play_cgame_effects(
@@ -10221,9 +10405,15 @@ pub(crate) fn run_window(
 
         if should_render_world && scoreboard_open && console.cvar_int("cg_draw2D") != 0 {
             let sb_snap = if external_world_rendered && let Some(mp) = sub.mp_client.as_ref() {
-                build_mp_snapshot(mp.cgame(), &bot_assets, &hud_assets, icon_mode)
+                let mut snap = build_mp_snapshot(mp.cgame(), &bot_assets, &hud_assets, icon_mode);
+                snap.killer_name = if mp.is_local_player_dead() {
+                    mp.killer_name().map(str::to_owned)
+                } else {
+                    None
+                };
+                snap
             } else {
-                build_offline_snapshot(
+                let mut snap = build_offline_snapshot(
                     &console.cvar_string("name"),
                     &console.cvar_string("model"),
                     session.score,
@@ -10232,7 +10422,11 @@ pub(crate) fn run_window(
                     &bot_assets,
                     &hud_assets,
                     icon_mode,
-                )
+                );
+                if session.is_dead() {
+                    snap.killer_name.clone_from(&session.killer_name);
+                }
+                snap
             };
             let _ = draw_scoreboard(
                 &mut renderer,
@@ -12088,6 +12282,7 @@ mod tests {
             hit_confirm_alpha: 0.0,
             center_print: None,
             center_print_until_ms: 0,
+            killer_name: None,
             regen_residual_ms: 0,
             last_powerup_check_ms: now_i32,
             last_ps_event_seq: 0,
@@ -16305,5 +16500,396 @@ mod tests {
                 "cg_shadows={cvar_val} must sync CgRuntime::shadow_mode"
             );
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SpyPic {
+        y: f32,
+        shader: QHandle,
+        color: [f32; 4],
+    }
+
+    struct PicSpyRefExport<'a, R: RefExport> {
+        inner: &'a mut R,
+        current_color: [f32; 4],
+        pics: Vec<SpyPic>,
+    }
+
+    impl<'a, R: RefExport> PicSpyRefExport<'a, R> {
+        fn new(inner: &'a mut R) -> Self {
+            Self {
+                inner,
+                current_color: [1.0, 1.0, 1.0, 1.0],
+                pics: Vec::new(),
+            }
+        }
+    }
+
+    impl<R: RefExport> RefExport for PicSpyRefExport<'_, R> {
+        fn begin_registration(&mut self) -> ioq3_renderer::GlConfig {
+            self.inner.begin_registration()
+        }
+        fn register_model(&mut self, name: &str) -> QHandle {
+            self.inner.register_model(name)
+        }
+        fn register_skin(&mut self, name: &str) -> QHandle {
+            self.inner.register_skin(name)
+        }
+        fn register_shader(&mut self, name: &str) -> QHandle {
+            self.inner.register_shader(name)
+        }
+        fn register_shader_no_mip(&mut self, name: &str) -> QHandle {
+            self.inner.register_shader_no_mip(name)
+        }
+        fn load_world(&mut self, name: &str) {
+            self.inner.load_world(name);
+        }
+        fn end_registration(&mut self) {
+            self.inner.end_registration();
+        }
+        fn clear_scene(&mut self) {
+            self.inner.clear_scene();
+        }
+        fn add_ref_entity_to_scene(&mut self, entity: &RefEntity) {
+            self.inner.add_ref_entity_to_scene(entity);
+        }
+        fn add_poly_to_scene(&mut self, shader: QHandle, verts: &[ioq3_renderer::PolyVert]) {
+            self.inner.add_poly_to_scene(shader, verts);
+        }
+        fn light_for_point(&self, point: [f32; 3]) -> Option<ioq3_renderer::EntityLight> {
+            self.inner.light_for_point(point)
+        }
+        fn add_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.inner.add_light_to_scene(org, intensity, rgb);
+        }
+        fn add_additive_light_to_scene(&mut self, org: [f32; 3], intensity: f32, rgb: [f32; 3]) {
+            self.inner.add_additive_light_to_scene(org, intensity, rgb);
+        }
+        fn render_scene(&mut self, refdef: &RefDef) {
+            self.inner.render_scene(refdef);
+        }
+        fn set_color(&mut self, rgba: Option<[f32; 4]>) {
+            self.current_color = rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            self.inner.set_color(rgba);
+        }
+        fn draw_stretch_pic(
+            &mut self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            s1: f32,
+            t1: f32,
+            s2: f32,
+            t2: f32,
+            shader: QHandle,
+        ) {
+            self.pics.push(SpyPic {
+                y,
+                shader,
+                color: self.current_color,
+            });
+            self.inner
+                .draw_stretch_pic(x, y, w, h, s1, t1, s2, t2, shader);
+        }
+        fn begin_frame(&mut self, stereo_frame: StereoFrame) {
+            self.inner.begin_frame(stereo_frame);
+        }
+        fn end_frame(&mut self) -> (i32, i32) {
+            self.inner.end_frame()
+        }
+        fn mark_fragments(
+            &self,
+            points: &[[f32; 3]],
+            projection: [f32; 3],
+            max_points: usize,
+            max_fragments: usize,
+        ) -> (Vec<[f32; 3]>, Vec<ioq3_renderer::MarkFragment>) {
+            self.inner
+                .mark_fragments(points, projection, max_points, max_fragments)
+        }
+        fn lerp_tag(
+            &self,
+            model: QHandle,
+            start_frame: i32,
+            end_frame: i32,
+            frac: f32,
+            tag_name: &str,
+        ) -> Option<ioq3_renderer::Orientation> {
+            self.inner
+                .lerp_tag(model, start_frame, end_frame, frac, tag_name)
+        }
+        fn model_bounds(&self, model: QHandle) -> Option<([f32; 3], [f32; 3])> {
+            self.inner.model_bounds(model)
+        }
+        fn remap_shader(&mut self, old_shader: &str, new_shader: &str, time_offset: &str) {
+            self.inner.remap_shader(old_shader, new_shader, time_offset);
+        }
+        fn in_pvs(&self, p1: [f32; 3], p2: [f32; 3]) -> bool {
+            self.inner.in_pvs(p1, p2)
+        }
+    }
+
+    fn open_empty_test_pakset(tag: &str) -> PakSet {
+        const EMPTY_ZIP_EOCD: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "ioq3_obituary_test_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp pak dir");
+        std::fs::write(dir.join("pak0.pk3"), EMPTY_ZIP_EOCD).expect("write empty pak0.pk3");
+        let paks = PakSet::open(&dir).expect("open empty test pakset");
+        let _ = std::fs::remove_dir_all(&dir);
+        paks
+    }
+
+    fn setup_mp_obituary_fixture(
+        local_client_num: i32,
+        local_pm_type: i32,
+        local_health: i32,
+        server_time: i32,
+    ) -> (MpWorldClient, Q3Renderer<MockGl>, Vec<MpFrameEvent>) {
+        use ioq3_cgame::cg_obituary::OBITUARY_EVENT_ID;
+        use ioq3_cgame::cg_public::{CgameGameState, CgameSnapshot};
+        use ioq3_cgame::cg_snapshot::{CS_SERVERINFO as CG_CS_SERVERINFO, ET_EVENTS};
+        use ioq3_cgame::cg_view::PmovePredictor;
+        use ioq3_game::bg_public::PERS_RANK;
+        use ioq3_qcommon::entity_state::EntityState;
+
+        struct NoopPred;
+        impl PmovePredictor for NoopPred {
+            fn step(&mut self, _ps: &mut PlayerState, _cmd: &UserCmd, _clip: Option<&ClipMap>) {}
+        }
+
+        let udp = UdpClientSession::connect("127.0.0.1:27960", ClientUserInfo::default(), 1_000)
+            .expect("connect synthetic UDP session");
+        let mut renderer = Q3Renderer::headless(MockGl::new(), 640, 480);
+        let mut mp = MpWorldClient::new(udp, MpWorldConfig::default(), &mut renderer);
+
+        let mut gs = CgameGameState::new();
+        assert!(
+            gs.set_configstring(
+                CG_CS_SERVERINFO,
+                r"\mapname\q3dm17\g_gametype\0\fraglimit\20"
+            ),
+            "set CS_SERVERINFO"
+        );
+        assert!(
+            gs.set_configstring(CS_PLAYERS, r"n\Ranger\t\0\model\sarge"),
+            "set attacker CS_PLAYERS"
+        );
+        assert!(
+            gs.set_configstring(CS_PLAYERS + 1, r"n\Orbb\t\0\model\orbb"),
+            "set victim CS_PLAYERS"
+        );
+        mp.cgame_mut().ingest_gamestate(&gs);
+
+        let mut ps = PlayerState {
+            client_num: local_client_num,
+            command_time: server_time,
+            pm_type: local_pm_type,
+            ..PlayerState::default()
+        };
+        ps.stats[STAT_HEALTH] = local_health;
+        ps.persistant[PERS_SCORE] = 5;
+        ps.persistant[PERS_RANK] = 0;
+        let obit_ent = EntityState {
+            number: 70,
+            e_type: ET_EVENTS + OBITUARY_EVENT_ID,
+            other_entity_num: 1,
+            other_entity_num2: 0,
+            event_parm: MOD_RAILGUN,
+            ..EntityState::default()
+        };
+        mp.cgame_mut().ingest_parsed_snapshot(CgameSnapshot {
+            server_time,
+            ps,
+            entities: vec![obit_ent],
+            ..CgameSnapshot::default()
+        });
+
+        let clip = ClipMap::default();
+        let mut pred = NoopPred;
+        let summary = mp.render_world_predicted(server_time, &clip, &mut pred, &mut renderer);
+        (mp, renderer, summary.events)
+    }
+
+    #[test]
+    fn mp_obituary_attacker_populates_hud_frag_banner_console_and_renders_bigchars() {
+        let server_time = 10_000_i32;
+        let (mp, mut renderer, mut events) =
+            setup_mp_obituary_fixture(0, PM_NORMAL, 100, server_time);
+        assert_eq!(
+            events,
+            vec![MpFrameEvent::Obituary(
+                "Orbb^7 was railed by Ranger^7".to_owned()
+            )],
+            "render_world_predicted must emit MpFrameEvent::Obituary"
+        );
+
+        let mut console = ConsoleState::new();
+        console.update(10_000, 16.0);
+        let mut session = make_test_session(server_time);
+        let paks = open_empty_test_pakset("attacker");
+        let mut audio = ClientAudio::open_headless(None);
+
+        events.push(MpFrameEvent::MapChanged("q3dm17".to_owned()));
+        assert!(
+            !handle_mp_events(
+                &mp,
+                &events,
+                &mut session,
+                &paks,
+                &mut audio,
+                &mut console,
+                server_time,
+            ),
+            "handle_mp_events must not disconnect on obituary"
+        );
+        let notify: Vec<String> = console
+            .notify_lines(10_500, 4)
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert!(
+            notify.iter().any(|l| l == "Orbb^7 was railed by Ranger^7"),
+            "obituary line must appear in top-left Con_DrawNotify overlay, got {notify:?}"
+        );
+
+        let (hud_snap, effective_time, _) = build_mp_hud_snapshot(
+            &mp,
+            &console,
+            125.0,
+            HudIconMode::Icons2D,
+            HudScoreboardState::Closed,
+        )
+        .expect("build MP HUD snapshot");
+        assert_eq!(
+            hud_snap.center_print.as_deref(),
+            Some("You fragged Orbb^7\n^41st^7 place with 5"),
+            "HudSnapshot.center_print must carry 2-line frag banner without MapChanged clobber"
+        );
+
+        let mut hud_assets = HudAssets::register(&mut renderer);
+        hud_assets.bigchars = QHandle(7777);
+        let mut spy = PicSpyRefExport::new(&mut renderer);
+        draw_hud(&mut spy, &hud_assets, &hud_snap, 640, 480, effective_time);
+        let line1_fg: Vec<SpyPic> = spy
+            .pics
+            .iter()
+            .copied()
+            .filter(|p| p.shader == QHandle(7777) && (p.y - 128.0).abs() < 0.01)
+            .collect();
+        let line2_fg: Vec<SpyPic> = spy
+            .pics
+            .iter()
+            .copied()
+            .filter(|p| p.shader == QHandle(7777) && (p.y - 152.0).abs() < 0.01)
+            .collect();
+        assert_eq!(
+            (line1_fg.len(), line2_fg.len()),
+            (14, 13),
+            "draw_hud must render all 14 + 13 foreground bigchars glyphs across 2 centered lines"
+        );
+        assert_eq!(
+            line2_fg[0].color,
+            [0.0, 0.0, 1.0, 1.0],
+            "'^41st' rank prefix must render in Q3 blue"
+        );
+    }
+
+    #[test]
+    fn mp_obituary_victim_sets_killer_name_without_frag_banner() {
+        let server_time = 20_000_i32;
+        let (mp, _renderer, events) = setup_mp_obituary_fixture(1, PM_DEAD, 0, server_time);
+        assert_eq!(
+            events,
+            vec![MpFrameEvent::Obituary(
+                "Orbb^7 was railed by Ranger^7".to_owned()
+            )],
+            "victim MP client must still receive obituary console event"
+        );
+        assert_eq!(
+            mp.killer_name(),
+            Some("Ranger^7"),
+            "victim MP client must expose killer_name()"
+        );
+        assert!(
+            mp.is_local_player_dead(),
+            "victim PM_DEAD state must report is_local_player_dead()"
+        );
+
+        let console = ConsoleState::new();
+        let (victim_hud, _, _) = build_mp_hud_snapshot(
+            &mp,
+            &console,
+            125.0,
+            HudIconMode::Icons2D,
+            HudScoreboardState::Open,
+        )
+        .expect("build victim HUD snapshot");
+        assert_eq!(
+            victim_hud.center_print, None,
+            "victim must never receive 'You fragged' center print"
+        );
+    }
+
+    #[test]
+    fn offline_bot_frag_formats_obituary_center_print_and_tied_rank() {
+        let server_time = 20_000_i32;
+        let mut console = ConsoleState::new();
+        console.execute_line("set name Kernel64");
+        console.update(20_000, 16.0);
+
+        let mut session = make_test_session(server_time);
+        session.bots = BotArena::from_map(
+            r#"{ "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "0" }"#,
+            1,
+            2.0,
+            server_time,
+        );
+        session.bots.bots_mut()[0].name = "Orbb".to_owned();
+        session.bots.bots_mut()[0].frags = 1;
+        let paks = open_empty_test_pakset("offline");
+        let mut audio = ClientAudio::open_headless(None);
+        let hit = BotHitResult {
+            bot_id: 0,
+            bot_name: "Orbb".to_owned(),
+            hit_pos: [0.0; 3],
+            killed: true,
+        };
+        record_bot_hit(
+            &hit,
+            MOD_RAILGUN,
+            &mut session,
+            &mut audio,
+            &paks,
+            &mut console,
+            server_time,
+        );
+        assert_eq!(
+            session.center_print.as_deref(),
+            Some("You fragged Orbb^7\nTied for ^41st^7 place with 1"),
+            "offline frag must honor RANK_TIED_FLAG when tied with leading bot"
+        );
+        assert_eq!(
+            session.center_print_until_ms,
+            server_time + DEFAULT_CENTER_PRINT_TIME,
+            "offline frag banner must stay active for DEFAULT_CENTER_PRINT_TIME (3000ms)"
+        );
+        let lines: Vec<String> = console
+            .notify_lines(20_500, 4)
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert!(
+            lines.iter().any(|l| l == "Orbb^7 was railed by Kernel64^7"),
+            "offline bot frag must print authentic obituary line to console, got {lines:?}"
+        );
     }
 }

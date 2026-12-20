@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use ioq3_cgame::cg_draw::Team as CgTeam;
 use ioq3_cgame::cg_runtime::CgRuntime;
 use ioq3_cgame::cg_snapshot::CS_PLAYERS;
+use ioq3_game::bg_public::{PERS_TEAM, PM_DEAD, STAT_HEALTH, TEAM_SPECTATOR};
 use ioq3_qcommon::q_shared::info_value_for_key;
 use ioq3_renderer::{QHandle, RefExport};
 
@@ -542,19 +543,16 @@ pub(crate) fn build_mp_snapshot(
         });
     }
 
+    let active_ps = cgame
+        .last_predicted_ps
+        .as_ref()
+        .or_else(|| cgame.snapshots.snap.as_ref().map(|s| &s.ps));
+
     // Before the first server `scores` response arrives, synthesize rows from `CS_PLAYERS`
     // so holding Tab immediately shows connected players.
     if rows.is_empty() {
-        let local_client = cgame
-            .last_predicted_ps
-            .as_ref()
-            .or_else(|| cgame.snapshots.snap.as_ref().map(|s| &s.ps))
-            .map(|ps| ps.client_num);
-        let local_score = cgame
-            .last_predicted_ps
-            .as_ref()
-            .or_else(|| cgame.snapshots.snap.as_ref().map(|s| &s.ps))
-            .map_or(0, |ps| ps.persistant[0]);
+        let local_client = active_ps.map(|ps| ps.client_num);
+        let local_score = active_ps.map_or(0, |ps| ps.persistant[0]);
 
         for client_num in 0..64 {
             let Some(info) = cgame.client_info(client_num) else {
@@ -582,11 +580,21 @@ pub(crate) fn build_mp_snapshot(
         }
     }
 
+    let is_dead = active_ps.is_some_and(|ps| {
+        ps.persistant[PERS_TEAM] != TEAM_SPECTATOR
+            && (ps.pm_type == PM_DEAD || ps.stats[STAT_HEALTH] <= 0)
+    });
+    let killer_name = if is_dead {
+        cgame.killer_name.clone()
+    } else {
+        None
+    };
+
     ScoreboardSnapshot {
         rows,
         is_team_game: sb.gametype.is_team_game(),
         team_scores: sb.team_scores,
-        killer_name: None,
+        killer_name,
         icon_mode,
     }
 }
@@ -1116,9 +1124,9 @@ mod tests {
         SB_MAXCLIENTS_INTER, SB_MAXCLIENTS_NORMAL, SB_NAME_X, SB_NORMAL_HEIGHT, SB_PING_X,
         SB_RATING_WIDTH, SB_SCORE_X, SB_TIME_X, SB_TOP, SCOREBOARD_FADE_MS, ScoreboardAssets,
         ScoreboardForce, ScoreboardRow, ScoreboardSnapshot, ScoreboardState, ScoreboardTeam,
-        ScoreboardTrigger, build_offline_snapshot, compute_ffa_banner, draw_scoreboard,
-        format_placement_banner, format_score_line, format_team_banner, ordinal_place,
-        row_layout_for_count, sort_rows, visible_rows,
+        ScoreboardTrigger, build_mp_snapshot, build_offline_snapshot, compute_ffa_banner,
+        draw_scoreboard, format_placement_banner, format_score_line, format_team_banner,
+        ordinal_place, row_layout_for_count, sort_rows, visible_rows,
     };
     use crate::bots::{BotArena, BotModelAssets};
     use crate::hud::{HudAssets, HudIconMode};
@@ -1834,6 +1842,109 @@ mod tests {
             stats.triangles_drawn > 0,
             "real PakSet scoreboard must render 3D MD3 head triangles, got {}",
             stats.triangles_drawn
+        );
+    }
+
+    #[test]
+    fn build_mp_snapshot_populates_obituary_killer_name_only_while_dead() {
+        use ioq3_cgame::cg_obituary::OBITUARY_EVENT_ID;
+        use ioq3_cgame::cg_public::{CgameGameState, CgameSnapshot};
+        use ioq3_cgame::cg_runtime::{CgRuntime, CgRuntimeConfig};
+        use ioq3_cgame::cg_snapshot::{CS_PLAYERS, CS_SERVERINFO, ET_EVENTS};
+        use ioq3_cgame::cg_view::PmovePredictor;
+        use ioq3_game::bg_public::{MOD_RAILGUN, PM_DEAD, PM_NORMAL, STAT_HEALTH};
+        use ioq3_qcommon::cm_load::ClipMap;
+        use ioq3_qcommon::entity_state::EntityState;
+        use ioq3_qcommon::msg::UserCmd;
+        use ioq3_qcommon::player_state::PlayerState;
+
+        struct NoopPred;
+        impl PmovePredictor for NoopPred {
+            fn step(&mut self, _ps: &mut PlayerState, _cmd: &UserCmd, _clip: Option<&ClipMap>) {}
+        }
+
+        let mut rec = RecordingRefExport::new();
+        let hud_assets = HudAssets::register(&mut rec);
+        let sb_assets = ScoreboardAssets::register(&mut rec, &hud_assets);
+        let bot_assets = BotModelAssets::register(&mut rec);
+        let mut cgame = CgRuntime::init(CgRuntimeConfig::default(), &mut rec);
+
+        let mut gs = CgameGameState::new();
+        assert!(
+            gs.set_configstring(CS_SERVERINFO, r"\mapname\q3dm17\g_gametype\0"),
+            "set CS_SERVERINFO"
+        );
+        assert!(
+            gs.set_configstring(CS_PLAYERS, r"n\Ranger\t\0\model\sarge"),
+            "set CS_PLAYERS 0"
+        );
+        assert!(
+            gs.set_configstring(CS_PLAYERS + 1, r"n\Orbb\t\0\model\orbb"),
+            "set CS_PLAYERS 1"
+        );
+        cgame.ingest_gamestate(&gs);
+
+        let mut dead_ps = PlayerState {
+            client_num: 1,
+            command_time: 4_000,
+            pm_type: PM_DEAD,
+            ..PlayerState::default()
+        };
+        dead_ps.stats[STAT_HEALTH] = 0;
+        let obit_ent = EntityState {
+            number: 72,
+            e_type: ET_EVENTS + OBITUARY_EVENT_ID,
+            other_entity_num: 1,
+            other_entity_num2: 0,
+            event_parm: MOD_RAILGUN,
+            ..EntityState::default()
+        };
+        cgame.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 4_000,
+            ps: dead_ps,
+            entities: vec![obit_ent],
+            ..CgameSnapshot::default()
+        });
+        let mut pred = NoopPred;
+        let _ = cgame.draw_active_frame(4_000, &[], None, &mut pred, &mut rec);
+
+        let dead_snap = build_mp_snapshot(&cgame, &bot_assets, &hud_assets, HudIconMode::Icons2D);
+        assert_eq!(
+            dead_snap.killer_name.as_deref(),
+            Some("Ranger^7"),
+            "PM_DEAD MP scoreboard must expose killer_name from EV_OBITUARY"
+        );
+
+        rec.pics.clear();
+        let drew = draw_scoreboard(&mut rec, &sb_assets, &dead_snap, 1.0, 640, 480, 4_000);
+        assert!(drew, "dead MP scoreboard must draw");
+        let y40_glyphs = rec
+            .pics
+            .iter()
+            .filter(|p| p.shader == sb_assets.bigchars && (p.y - 40.0).abs() < 0.01)
+            .count();
+        assert_eq!(
+            y40_glyphs, 15,
+            "'Fragged by Ranger' has 15 foreground bigchars glyphs at y = 40"
+        );
+
+        let mut alive_ps = PlayerState {
+            client_num: 1,
+            command_time: 6_000,
+            pm_type: PM_NORMAL,
+            ..PlayerState::default()
+        };
+        alive_ps.stats[STAT_HEALTH] = 125;
+        cgame.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 6_000,
+            ps: alive_ps,
+            ..CgameSnapshot::default()
+        });
+        let _ = cgame.draw_active_frame(6_000, &[], None, &mut pred, &mut rec);
+        let alive_snap = build_mp_snapshot(&cgame, &bot_assets, &hud_assets, HudIconMode::Icons2D);
+        assert_eq!(
+            alive_snap.killer_name, None,
+            "living MP scoreboard must not display stale killer_name"
         );
     }
 }

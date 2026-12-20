@@ -213,6 +213,8 @@ pub(crate) enum MpFrameEvent {
     CenterPrint(String),
     /// Global or team chat line (`chat` or `tchat` reliable command).
     Chat(String),
+    /// Player death or frag obituary notification line (`EV_OBITUARY`).
+    Obituary(String),
     /// Server terminated the connection or the session timed out.
     Disconnected(String),
 }
@@ -744,6 +746,7 @@ impl MpWorldClient {
         self.record_handshake_progress_if_changed(&mut events);
         if !disconnected {
             let _ = self.advance_server_time(now_ms);
+            self.drain_cgame_obituary_events(&mut events);
         }
 
         MpPollOutcome {
@@ -831,6 +834,8 @@ impl MpWorldClient {
             renderer,
         );
         self.last_frame_report = Some(frame_report);
+        let mut events = Vec::new();
+        self.drain_cgame_obituary_events(&mut events);
 
         let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) = self.extract_hud_readout();
 
@@ -844,7 +849,7 @@ impl MpWorldClient {
             hud_score,
             hud_powerups,
             connected_map: self.current_map.clone(),
-            events: Vec::new(),
+            events,
         }
     }
 
@@ -921,6 +926,8 @@ impl MpWorldClient {
             renderer,
         );
         self.last_frame_report = Some(frame_report);
+        let mut events = Vec::new();
+        self.drain_cgame_obituary_events(&mut events);
 
         let (hud_health, hud_armor, hud_ammo, hud_score, hud_powerups) = self.extract_hud_readout();
 
@@ -934,7 +941,7 @@ impl MpWorldClient {
             hud_score,
             hud_powerups,
             connected_map: self.current_map.clone(),
-            events: Vec::new(),
+            events,
         }
     }
 
@@ -952,7 +959,9 @@ impl MpWorldClient {
         let poll = self.poll_network(now_ms, usercmds);
         let mut summary = self.render_world(now_ms, usercmds, clip, predictor, renderer);
         summary.snapshots_received = poll.snapshots_received;
-        summary.events = poll.events;
+        let mut combined_events = poll.events;
+        combined_events.extend(summary.events);
+        summary.events = combined_events;
         summary
     }
 
@@ -1009,6 +1018,18 @@ impl MpWorldClient {
             return false;
         }
         ps.pm_type == PM_DEAD || ps.stats[STAT_HEALTH] <= 0
+    }
+
+    /// Display name of the player who most recently fragged the local client (`cg.killerName`).
+    #[must_use]
+    pub(crate) fn killer_name(&self) -> Option<&str> {
+        self.cgame.killer_name.as_deref()
+    }
+
+    fn drain_cgame_obituary_events(&mut self, events: &mut Vec<MpFrameEvent>) {
+        for line in self.cgame.drain_obituary_lines() {
+            events.push(MpFrameEvent::Obituary(line));
+        }
     }
 
     /// Returns `true` when the local player is currently on `TEAM_SPECTATOR`.
@@ -4953,6 +4974,165 @@ mod tests {
             (client.cgame.view.zoom_sensitivity - 1.0).abs() < 1.0e-5,
             "unzoomed mouse sensitivity should return to 1.0, got {}",
             client.cgame.view.zoom_sensitivity
+        );
+    }
+
+    #[test]
+    fn obituary_snapshot_attacker_emits_mp_event_and_frag_center_print() {
+        use ioq3_cgame::cg_obituary::OBITUARY_EVENT_ID;
+        use ioq3_cgame::cg_snapshot::{CS_PLAYERS, ET_EVENTS};
+        use ioq3_game::bg_public::{MOD_RAILGUN, PERS_RANK, PM_NORMAL};
+
+        let (_sock, mut client, mut renderer) = bind_dummy_client();
+        let p0 = i32::try_from(CS_PLAYERS).expect("CS_PLAYERS fits i32");
+        let gs = build_gamestate_payload(
+            0,
+            0,
+            &[
+                (0, "\\mapname\\q3dm17\\g_gametype\\0\\fraglimit\\20"),
+                (p0, "n\\Kernel64\\t\\0\\model\\sarge"),
+                (p0 + 1, "n\\Orbb\\t\\0\\model\\orbb"),
+            ],
+            0,
+            0x4242,
+        );
+        let mut init_events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1_000, &mut init_events);
+
+        let mut ps = PlayerState {
+            client_num: 0,
+            command_time: 2_000,
+            pm_type: PM_NORMAL,
+            ..PlayerState::default()
+        };
+        ps.stats[STAT_HEALTH] = 100;
+        ps.persistant[PERS_SCORE] = 5;
+        ps.persistant[PERS_RANK] = 0;
+
+        let obit_ent = EntityState {
+            number: 70,
+            e_type: ET_EVENTS + OBITUARY_EVENT_ID,
+            other_entity_num: 1,
+            other_entity_num2: 0,
+            event_parm: MOD_RAILGUN,
+            ..EntityState::default()
+        };
+        let snap_bytes = build_uncompressed_snapshot_payload(0, 2_000, &ps, &[obit_ent], &[]);
+        let mut ingest_events = Vec::new();
+        assert_eq!(
+            client.ingest_server_payload(2, &snap_bytes, 2_000, &mut ingest_events),
+            1,
+            "uncompressed obituary snapshot must decode cleanly"
+        );
+
+        let clip = ClipMap::default();
+        let mut pred = noop_predictor;
+        let summary = client.render_world_predicted(2_000, &clip, &mut pred, &mut renderer);
+        assert_eq!(
+            summary.events,
+            vec![MpFrameEvent::Obituary(
+                "Orbb^7 was railed by Kernel64^7".to_owned()
+            )],
+            "render_world_predicted must drain EV_OBITUARY into MpFrameEvent::Obituary"
+        );
+        assert_eq!(
+            client
+                .cgame()
+                .active_center_print
+                .as_ref()
+                .map(|b| b.text.as_str()),
+            Some("You fragged Orbb^7\n^41st^7 place with 5"),
+            "local attacker must receive 2-line FFA frag center print"
+        );
+        assert_eq!(
+            client.killer_name(),
+            None,
+            "local attacker was not killed so killer_name stays None"
+        );
+    }
+
+    #[test]
+    fn obituary_snapshot_victim_sets_killer_name_without_frag_banner() {
+        use ioq3_cgame::cg_obituary::OBITUARY_EVENT_ID;
+        use ioq3_cgame::cg_snapshot::{CS_PLAYERS, ET_EVENTS};
+        use ioq3_game::bg_public::{MOD_RAILGUN, PM_NORMAL};
+
+        let (_sock, mut client, mut renderer) = bind_dummy_client();
+        let p0 = i32::try_from(CS_PLAYERS).expect("CS_PLAYERS fits i32");
+        let gs = build_gamestate_payload(
+            0,
+            0,
+            &[
+                (0, "\\mapname\\q3dm17\\g_gametype\\0\\fraglimit\\20"),
+                (p0, "n\\Kernel64\\t\\0\\model\\sarge"),
+                (p0 + 1, "n\\Orbb\\t\\0\\model\\orbb"),
+            ],
+            1,
+            0x4242,
+        );
+        let mut events = Vec::new();
+        let _ = client.ingest_server_payload(1, &gs, 1_000, &mut events);
+
+        let mut dead_ps = PlayerState {
+            client_num: 1,
+            command_time: 3_000,
+            pm_type: super::PM_DEAD,
+            ..PlayerState::default()
+        };
+        dead_ps.stats[STAT_HEALTH] = 0;
+
+        let obit_ent = EntityState {
+            number: 71,
+            e_type: ET_EVENTS + OBITUARY_EVENT_ID,
+            other_entity_num: 1,
+            other_entity_num2: 0,
+            event_parm: MOD_RAILGUN,
+            ..EntityState::default()
+        };
+        let snap_bytes = build_uncompressed_snapshot_payload(0, 3_000, &dead_ps, &[obit_ent], &[]);
+        events.clear();
+        let _ = client.ingest_server_payload(2, &snap_bytes, 3_000, &mut events);
+
+        let clip = ClipMap::default();
+        let mut pred = noop_predictor;
+        let summary = client.render_world(3_000, &[], &clip, &mut pred, &mut renderer);
+        assert_eq!(
+            summary.events,
+            vec![MpFrameEvent::Obituary(
+                "Orbb^7 was railed by Kernel64^7".to_owned()
+            )],
+            "victim client must still emit obituary notification line"
+        );
+        assert_eq!(
+            client.killer_name(),
+            Some("Kernel64^7"),
+            "victim client must record attacker display name in killer_name()"
+        );
+        assert_eq!(
+            client.cgame().active_center_print,
+            None,
+            "victim must never see 'You fragged' center print"
+        );
+        assert!(
+            client.is_local_player_dead(),
+            "victim PM_DEAD snapshot marks local player dead"
+        );
+
+        // Respawn snapshot clears killer_name automatically.
+        let mut alive_ps = PlayerState {
+            client_num: 1,
+            command_time: 5_000,
+            pm_type: PM_NORMAL,
+            ..PlayerState::default()
+        };
+        alive_ps.stats[STAT_HEALTH] = 125;
+        let respawn_bytes = build_uncompressed_snapshot_payload(0, 5_000, &alive_ps, &[], &[]);
+        let _ = client.ingest_server_payload(3, &respawn_bytes, 5_000, &mut events);
+        let _ = client.render_world(5_000, &[], &clip, &mut pred, &mut renderer);
+        assert_eq!(
+            client.killer_name(),
+            None,
+            "respawning to PM_NORMAL must clear killer_name()"
         );
     }
 }
