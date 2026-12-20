@@ -59,6 +59,7 @@ use crate::cg_localents::{
     LocalEntityEvent, LocalEntityFlags, LocalEntityPool, MarkFadeMode, MarkPolyPool,
     SmokePuffParams, Trajectory as LocalTrajectory, TrajectoryType, evaluate_trajectory,
 };
+use crate::cg_obituary::{OBITUARY_EVENT_ID, ObituaryContext, evaluate_obituary};
 use crate::cg_public::{CgameGameState, CgameSnapshot};
 pub use crate::cg_shadows::ShadowMode;
 use crate::cg_shadows::{PlayerShadowInput, PlayerShadowResult, SHADOW_SHADER_NAME, player_shadow};
@@ -901,6 +902,9 @@ pub struct CgRuntime {
     pub attacker_name: String,
     /// Timestamp when damage from the most recent attacker was observed.
     pub attacker_time_ms: i32,
+    /// Display name of the player who most recently fragged the local client (`cg.killerName`).
+    pub killer_name: Option<String>,
+    pending_obituary_lines: Vec<String>,
     client_infos: Vec<ClientPlayerInfo>,
     player_anim_states: Vec<PlayerAnimRuntimeState>,
     player_anim_configs: HashMap<String, PlayerAnimationConfig>,
@@ -1001,6 +1005,8 @@ impl CgRuntime {
             weapon_select_time_ms: 0,
             attacker_name: String::new(),
             attacker_time_ms: 0,
+            killer_name: None,
+            pending_obituary_lines: Vec::new(),
             client_infos: vec![ClientPlayerInfo::default(); MAX_CLIENTS],
             player_anim_states: vec![PlayerAnimRuntimeState::default(); MAX_CLIENTS],
             player_anim_configs: HashMap::new(),
@@ -1030,6 +1036,11 @@ impl CgRuntime {
     /// Show or hide the full scoreboard overlay (`+scores` / `-scores`).
     pub const fn set_scoreboard_visibility(&mut self, visibility: ScoreboardVisibility) {
         self.score_visible = visibility;
+    }
+
+    /// Drain newly formatted `EV_OBITUARY` console/HUD notification lines since the last frame.
+    pub fn drain_obituary_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_obituary_lines)
     }
 
     /// Enable or disable 2D HUD and scoreboard rendering (`cg_draw2D`).
@@ -1643,6 +1654,8 @@ impl CgRuntime {
         self.active_tracers.clear();
         self.active_center_print = None;
         self.pickup_banner = None;
+        self.killer_name = None;
+        self.pending_obituary_lines.clear();
         self.score_visible = ScoreboardVisibility::Hidden;
         self.pending_server_commands.clear();
         self.pending_model_registrations.clear();
@@ -1832,6 +1845,7 @@ impl CgRuntime {
                 self.active_tracers.clear();
                 self.active_center_print = None;
                 self.pickup_banner = None;
+                self.killer_name = None;
                 self.intermission = 0;
                 self.view.reset_transitions();
                 self.view_weapon_anim = ViewWeaponAnimState::default();
@@ -1913,35 +1927,27 @@ impl CgRuntime {
         clip: Option<&ClipMap>,
         renderer: &mut R,
     ) {
-        let entity_idx = usize::try_from(entity_num).ok();
-        let snap_time = self
-            .snapshots
-            .snap
-            .as_ref()
-            .map_or(effective_time, |s| s.server_time);
-        let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
-        let (origin, old_origin, weapon, ent_powerups, other_entity_num, ent_client_num) =
-            entity_idx
-                .and_then(|idx| self.snapshots.entity(idx))
-                .map_or(([0.0; 3], [0.0; 3], 0, 0, -1, entity_num), |cent| {
-                    let pos = evaluate_entity_origin(
-                        cent,
-                        snap_time,
-                        next_snap_time,
-                        self.snapshots.frame_interpolation,
-                        effective_time,
-                    );
-                    (
-                        pos,
-                        cent.current_state.origin2,
-                        cent.current_state.weapon,
-                        cent.current_state.powerups,
-                        cent.current_state.other_entity_num,
-                        cent.current_state.client_num,
-                    )
-                });
+        let (
+            origin,
+            old_origin,
+            weapon,
+            ent_powerups,
+            other_entity_num,
+            other_entity_num2,
+            ent_client_num,
+        ) = self.resolve_entity_event_state(entity_num, effective_time);
 
         let base_event = event & !EV_EVENT_BITS;
+        if base_event == OBITUARY_EVENT_ID {
+            self.apply_obituary_event(
+                other_entity_num,
+                other_entity_num2,
+                event_parm,
+                local_client_num,
+                effective_time,
+            );
+            return;
+        }
         let dir_byte = u8::try_from(event_parm & 0xff).unwrap_or(0);
         let effective_parm = self.event_variant_parm(event, event_parm);
         // Per `CG_EntityEvent` (`cg_event.c:772-794`), `EV_GLOBAL_ITEM_PICKUP` plays its
@@ -2016,6 +2022,84 @@ impl CgRuntime {
         }
     }
 
+    fn resolve_entity_event_state(
+        &self,
+        entity_num: i32,
+        effective_time: i32,
+    ) -> ([f32; 3], [f32; 3], i32, i32, i32, i32, i32) {
+        let snap_time = self
+            .snapshots
+            .snap
+            .as_ref()
+            .map_or(effective_time, |s| s.server_time);
+        let next_snap_time = self.snapshots.next_snap.as_ref().map(|s| s.server_time);
+        usize::try_from(entity_num)
+            .ok()
+            .and_then(|idx| self.snapshots.entity(idx))
+            .map_or(([0.0; 3], [0.0; 3], 0, 0, -1, -1, entity_num), |cent| {
+                let pos = evaluate_entity_origin(
+                    cent,
+                    snap_time,
+                    next_snap_time,
+                    self.snapshots.frame_interpolation,
+                    effective_time,
+                );
+                (
+                    pos,
+                    cent.current_state.origin2,
+                    cent.current_state.weapon,
+                    cent.current_state.powerups,
+                    cent.current_state.other_entity_num,
+                    cent.current_state.other_entity_num2,
+                    cent.current_state.client_num,
+                )
+            })
+    }
+
+    fn apply_obituary_event(
+        &mut self,
+        target: i32,
+        attacker: i32,
+        mod_id: i32,
+        local_client_num: Option<i32>,
+        effective_time: i32,
+    ) {
+        let (local_raw_rank, local_score) = self.snapshots.snap.as_ref().map_or((0, 0), |snap| {
+            (
+                snap.ps.persistant[PERS_RANK],
+                snap.ps.persistant[PERS_SCORE],
+            )
+        });
+        let Some(outcome) = evaluate_obituary(&ObituaryContext {
+            target,
+            attacker,
+            mod_id,
+            local_client_num,
+            local_raw_rank,
+            local_score,
+            gametype: self.server_info.gametype,
+            configstrings: &self.configstrings,
+        }) else {
+            return;
+        };
+        if let Some(center) = outcome.center_print {
+            self.active_center_print = Some(CenterPrintBanner {
+                text: center,
+                start_time_ms: effective_time,
+            });
+        }
+        if let Some(killer) = outcome.killer_name {
+            self.killer_name = Some(killer);
+        } else if local_client_num == Some(target) {
+            self.killer_name = None;
+        }
+        if self.console_prints.len() >= MAX_PRINT_HISTORY {
+            let _ = self.console_prints.remove(0);
+        }
+        self.console_prints.push(outcome.console_line.clone());
+        self.pending_obituary_lines.push(outcome.console_line);
+    }
+
     fn transition_predicted_player_state<R: RefExport>(
         &mut self,
         cur_snap: &CgSnapshot,
@@ -2024,6 +2108,9 @@ impl CgRuntime {
         effective_time: i32,
         renderer: &mut R,
     ) -> usize {
+        if predicted_ps.pm_type < PM_DEAD {
+            self.killer_name = None;
+        }
         let old_ps = self.last_predicted_ps.unwrap_or(cur_snap.ps);
         let ps_transition =
             self.ps_transitions

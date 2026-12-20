@@ -6,6 +6,7 @@ pub mod cg_ents;
 pub mod cg_localents;
 pub mod cg_main;
 pub mod cg_newdraw;
+pub mod cg_obituary;
 pub mod cg_public;
 pub mod cg_runtime;
 pub mod cg_shadows;
