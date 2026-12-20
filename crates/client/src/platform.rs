@@ -11208,6 +11208,15 @@ fn build_mp_hud_snapshot(
 
     let damage_flash_alpha = mp_hud_damage_flash_alpha(cgame, effective_time);
     let (crosshair_index, crosshair_size, crosshair_mode) = mp_hud_crosshair_config(console, ps);
+    let crosshair_target = if crosshair_mode != CrosshairMode::Hidden
+        && console.cvar_int("cg_drawCrosshairNames") != 0
+        && console.cvar_int("cg_thirdPerson") == 0
+        && (is_spectator || ps.stats[STAT_HEALTH] > 0)
+    {
+        cgame.active_crosshair_target(effective_time)
+    } else {
+        None
+    };
     let local_model = mp_hud_local_model(cgame, ps, console);
 
     let hud_snap = HudSnapshot {
@@ -11245,8 +11254,7 @@ fn build_mp_hud_snapshot(
             .demo_recording_status()
             .map(|(name, bytes)| format!("RECORDING {name}: {}k", bytes / 1024)),
         voip_meter: None,
-        // Plug `cgame.active_crosshair_target(effective_time)` in here once cgame crosshair scanning merges.
-        crosshair_target: None,
+        crosshair_target,
     };
 
     Some((hud_snap, effective_time, local_model))
