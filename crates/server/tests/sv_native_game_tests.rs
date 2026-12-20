@@ -4899,3 +4899,153 @@ fn bot_chat_respects_muted_policy_and_bot_nochat_cvar_sync() {
         "set bot_nochat 0 must immediately unmute ServerBotChat"
     );
 }
+
+#[test]
+fn player_snapshot_entity_packs_authentic_solid_for_standing_and_crouching() {
+    use ioq3_game::bg_public::{CONTENTS_BODY, CROUCH_HEIGHT, ET_PLAYER, PMF_DUCKED};
+
+    const EXPECTED_STANDING_SOLID: i32 = (64 << 16) | (24 << 8) | 15;
+    const EXPECTED_CROUCHING_SOLID: i32 = (48 << 16) | (24 << 8) | 15;
+
+    let mut game = NativeGameBackend::from_clip_map(
+        ioq3_qcommon::cm_load::ClipMap::default(),
+        NativeGameConfig::default(),
+    );
+    let _ = must_ok(
+        game.client_connect(
+            0,
+            "\\name\\Target\\team\\free",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect player",
+    );
+    let _ = game.client_begin(0);
+    if let Some(ps0) = game.player_state_mut(0) {
+        ps0.origin = [160.0, 0.0, 24.0];
+    }
+
+    let standing = must_some(
+        game.snapshot_entities().into_iter().find(|e| e.number == 0),
+        "standing player snapshot entity",
+    );
+    assert_eq!(standing.state.e_type, ET_PLAYER, "standing e_type");
+    assert_eq!(
+        standing.state.solid, EXPECTED_STANDING_SOLID,
+        "standing living player must pack (64<<16)|(24<<8)|15"
+    );
+    assert_eq!(standing.contents, CONTENTS_BODY, "standing contents");
+    assert_eq!(standing.maxs, [15.0, 15.0, 32.0], "standing maxs");
+
+    if let Some(ps0) = game.player_state_mut(0) {
+        ps0.pm_flags |= PMF_DUCKED;
+    }
+    let crouched = must_some(
+        game.snapshot_entities().into_iter().find(|e| e.number == 0),
+        "crouching player snapshot entity",
+    );
+    assert_eq!(
+        crouched.state.solid, EXPECTED_CROUCHING_SOLID,
+        "crouching living player must pack (48<<16)|(24<<8)|15"
+    );
+    assert_eq!(
+        crouched.maxs,
+        [15.0, 15.0, CROUCH_HEIGHT],
+        "crouching maxs must use CROUCH_HEIGHT (16)"
+    );
+}
+
+#[test]
+fn player_snapshot_entity_clears_solid_for_dead_and_gibbed_players() {
+    use ioq3_game::bg_public::{
+        CONTENTS_CORPSE, EF_DEAD, ET_INVISIBLE, ET_PLAYER, PW_QUAD, WP_RAILGUN,
+    };
+
+    let mut game = NativeGameBackend::from_clip_map(
+        ioq3_qcommon::cm_load::ClipMap::default(),
+        NativeGameConfig::default(),
+    );
+    for (slot, name) in [(0_usize, "Shooter"), (1_usize, "Target")] {
+        let _ = must_ok(
+            game.client_connect(
+                slot,
+                &format!("\\name\\{name}\\team\\free"),
+                ConnectTiming::FirstTime,
+                ClientType::Human,
+            ),
+            "connect player",
+        );
+        let _ = game.client_begin(slot);
+    }
+
+    // 1. Intact corpse: unboosted Railgun (100 dmg) against 100 HP -> 0 HP (> GIB_HEALTH).
+    let _ = game.client_command(0, "give all", CheatPolicy::Enabled);
+    let _ = game.client_command(0, "setviewpos 0 0 24 0", CheatPolicy::Enabled);
+    let _ = game.client_command(1, "setviewpos 160 0 24 180", CheatPolicy::Enabled);
+    if let Some(ps0) = game.player_state_mut(0) {
+        ps0.weapon = usize_to_i32(WP_RAILGUN);
+    }
+    if let Some(ps1) = game.player_state_mut(1) {
+        ps1.stats[STAT_HEALTH] = 100;
+    }
+    let _ = game.run_frame(100);
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 150,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_RAILGUN).unwrap_or(0),
+            ..UserCmd::default()
+        },
+    );
+    let _ = game.run_frame(150);
+    let dead_intact = must_some(
+        game.snapshot_entities().into_iter().find(|e| e.number == 1),
+        "dead intact player snapshot entity",
+    );
+    assert_eq!(dead_intact.state.e_type, ET_PLAYER, "dead corpse e_type");
+    assert_ne!(
+        dead_intact.state.e_flags & EF_DEAD,
+        0,
+        "dead corpse must carry EF_DEAD"
+    );
+    assert_eq!(
+        dead_intact.state.solid, 0,
+        "dead intact corpse must pack solid == 0"
+    );
+    assert_eq!(
+        dead_intact.contents, CONTENTS_CORPSE,
+        "dead intact corpse must report CONTENTS_CORPSE"
+    );
+
+    // 2. Gibbed player: Quad Railgun (300 dmg) -> <= GIB_HEALTH (-40).
+    let _ = game.reset_for_restart(200);
+    let _ = game.client_command(0, "give all", CheatPolicy::Enabled);
+    let _ = game.client_command(0, "setviewpos 0 0 24 0", CheatPolicy::Enabled);
+    let _ = game.client_command(1, "setviewpos 160 0 24 180", CheatPolicy::Enabled);
+    if let Some(ps0) = game.player_state_mut(0) {
+        ps0.weapon = usize_to_i32(WP_RAILGUN);
+        ps0.powerups[PW_QUAD] = 30_000;
+    }
+    let _ = game.run_frame(250);
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 300,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_RAILGUN).unwrap_or(0),
+            ..UserCmd::default()
+        },
+    );
+    let _ = game.run_frame(300);
+    let gibbed = must_some(
+        game.snapshot_entities().into_iter().find(|e| e.number == 1),
+        "gibbed player snapshot entity",
+    );
+    assert_eq!(gibbed.state.e_type, ET_INVISIBLE, "gibbed e_type");
+    assert_eq!(gibbed.state.solid, 0, "gibbed player must pack solid == 0");
+    assert_eq!(
+        gibbed.contents, 0,
+        "gibbed player must report contents == 0"
+    );
+}

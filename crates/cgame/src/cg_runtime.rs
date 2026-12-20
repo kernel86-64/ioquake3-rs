@@ -25,7 +25,7 @@ use ioq3_game::bg_public::{
     IT_WEAPON, LIGHTNING_RANGE, MASK_SHOT, PW_HASTE,
 };
 use ioq3_game::g_weapon::SURF_NOIMPACT;
-use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::cm_load::{CONTENTS_FOG, CONTENTS_SOLID, ClipMap};
 use ioq3_qcommon::cm_trace::box_trace;
 use ioq3_qcommon::entity_state::{EntityState, Trajectory as WireTrajectory};
 use ioq3_qcommon::msg::UserCmd;
@@ -44,8 +44,9 @@ use ioq3_renderer::types::{
 };
 
 use crate::cg_draw::{
-    AspectMode, CgHudMedia, GameType, HudDrawConfig, HudDrawStats, HudToggle, PlayerHudData,
-    SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d, draw_scoreboard,
+    AspectMode, CgHudMedia, FADE_TIME, GameType, HudDrawConfig, HudDrawStats, HudToggle,
+    PlayerHudData, SCORE_NOT_PRESENT, ScoreEntry, ScoreboardData, ScreenScale, Team, draw_2d,
+    draw_scoreboard,
 };
 use crate::cg_effects::{FeedbackSound, GIB_MODEL_PATHS, PlayerFeedbackState, gib_player};
 pub use crate::cg_ents::ItemRenderMode;
@@ -70,11 +71,11 @@ use crate::cg_snapshot::{
     TR_INTERPOLATE, TrackedEntity, parse_server_command,
 };
 use crate::cg_view::{
-    CROUCH_VIEWHEIGHT, CameraMode, CgCollisionWorld, CgPredictState, CgViewState, DEFAULT_FOV,
-    DEFAULT_VIEWHEIGHT, DF_FIXED_FOV, FixedFovMode, InterpolateAngleMode, MAX_FOV, MIN_FOV,
-    PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL,
+    CONTENTS_BODY, CROUCH_VIEWHEIGHT, CameraMode, CgCollisionWorld, CgPredictState, CgViewState,
+    DEFAULT_FOV, DEFAULT_VIEWHEIGHT, DF_FIXED_FOV, FixedFovMode, InterpolateAngleMode, MAX_FOV,
+    MIN_FOV, PM_DEAD, PM_INTERMISSION, PM_SPINTERMISSION, PMF_FOLLOW, PmovePredictor, SOLID_BMODEL,
     STAT_HEALTH, SolidEntity, StepSmoothingMode, ViewConfig, ZoomState, build_damage_blend_entity,
-    calc_view_values, effective_camera_mode, pm_update_view_angles,
+    calc_view_values, cg_trace, effective_camera_mode, pm_update_view_angles,
 };
 use crate::cg_weapons::{
     ANIM_TOGGLEBIT, CgameEffect, DEFAULT_SWING_SPEED, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
@@ -212,6 +213,16 @@ const DEFAULT_TRACER_CHANCE: f32 = 0.4;
 const DEFAULT_TRACER_WIDTH: f32 = 1.0;
 /// Default length of a bullet tracer streak in world units (`cg_tracerLength`).
 const DEFAULT_TRACER_LENGTH: f32 = 100.0;
+/// Forward ray distance in world units for crosshair entity traces (`CG_ScanForCrosshairEntity`).
+const CROSSHAIR_TRACE_DISTANCE: f32 = 131_072.0;
+/// Total hold-and-fade window in milliseconds for a sighted crosshair target (`CG_DrawCrosshairNames`).
+const CROSSHAIR_TARGET_TIMEOUT_MS: i32 = 1_000;
+/// Peak render opacity for crosshair target names (`color[3] * 0.5f` in `CG_DrawCrosshairNames`).
+const CROSSHAIR_NAME_MAX_ALPHA: f32 = 0.5;
+/// Fallback standing player bounding-box mins when an `ET_PLAYER` snapshot arrives with `solid == 0`.
+const FALLBACK_PLAYER_MINS: [f32; 3] = [-15.0, -15.0, -24.0];
+/// Fallback standing player bounding-box maxs when an `ET_PLAYER` snapshot arrives with `solid == 0`.
+const FALLBACK_PLAYER_MAXS: [f32; 3] = [15.0, 15.0, 32.0];
 
 // ---------------------------------------------------------------------------
 // Public configuration, telemetry, and state types
@@ -904,6 +915,10 @@ pub struct CgRuntime {
     pub attacker_time_ms: i32,
     /// Display name of the player who most recently fragged the local client (`cg.killerName`).
     pub killer_name: Option<String>,
+    /// Client slot most recently sighted under the first-person crosshair (`cg.crosshairClientNum`).
+    pub crosshair_client_num: Option<i32>,
+    /// Client render timestamp in milliseconds when [`Self::crosshair_client_num`] was sighted (`cg.crosshairClientTime`).
+    pub crosshair_client_time_ms: i32,
     pending_obituary_lines: Vec<String>,
     client_infos: Vec<ClientPlayerInfo>,
     player_anim_states: Vec<PlayerAnimRuntimeState>,
@@ -1006,6 +1021,8 @@ impl CgRuntime {
             attacker_name: String::new(),
             attacker_time_ms: 0,
             killer_name: None,
+            crosshair_client_num: None,
+            crosshair_client_time_ms: 0,
             pending_obituary_lines: Vec::new(),
             client_infos: vec![ClientPlayerInfo::default(); MAX_CLIENTS],
             player_anim_states: vec![PlayerAnimRuntimeState::default(); MAX_CLIENTS],
@@ -1185,6 +1202,35 @@ impl CgRuntime {
         self.client_infos.get(client_num)
     }
 
+    /// Return the currently active crosshair target `(display_name, alpha)` at `now_ms`,
+    /// holding at alpha `0.5` for `800` ms and fading linearly to `0.0` by `1000` ms
+    /// (`CG_DrawCrosshairNames` in `cg_draw.c`).
+    #[must_use]
+    pub fn active_crosshair_target(&self, now_ms: i32) -> Option<(String, f32)> {
+        if self.crosshair_client_time_ms <= 0 {
+            return None;
+        }
+        let slot_i32 = self.crosshair_client_num?;
+        let slot = usize::try_from(slot_i32)
+            .ok()
+            .filter(|&s| s < MAX_CLIENTS)?;
+        let elapsed = now_ms.checked_sub(self.crosshair_client_time_ms)?;
+        if !(0..CROSSHAIR_TARGET_TIMEOUT_MS).contains(&elapsed) {
+            return None;
+        }
+        let name = self.resolve_client_display_name(slot)?;
+        let remaining = CROSSHAIR_TARGET_TIMEOUT_MS - elapsed;
+        let fade = if remaining < FADE_TIME {
+            let rem_f32 = f32::from(u16::try_from(remaining).ok()?);
+            let fade_f32 = f32::from(u16::try_from(FADE_TIME).ok()?);
+            rem_f32 / fade_f32
+        } else {
+            1.0_f32
+        };
+        let alpha = (fade * CROSSHAIR_NAME_MAX_ALPHA).clamp(0.0, CROSSHAIR_NAME_MAX_ALPHA);
+        Some((name, alpha))
+    }
+
     /// Ingest a packed [`CgameGameState`] (from [`ClientMessageParser::game_state`] or
     /// server handshake) into [`ConfigStringTable`] and refresh match metadata.
     ///
@@ -1198,6 +1244,8 @@ impl CgRuntime {
             *state = PlayerAnimRuntimeState::default();
         }
         self.last_predicted_ps = None;
+        self.crosshair_client_num = None;
+        self.crosshair_client_time_ms = 0;
         self.refresh_from_configstrings();
     }
 
@@ -1337,31 +1385,19 @@ impl CgRuntime {
             renderer,
         );
 
-        let mut effective_view_config = self.view_config;
-        effective_view_config.third_person =
-            effective_camera_mode(self.view_config.third_person, &predicted_ps);
-
-        let mut view_values = calc_view_values(
-            &mut self.view,
+        let (camera_mode, refdef) = self.build_frame_view(
+            &cur_snap,
             &predicted_ps,
-            &effective_view_config,
             &collision_world,
             error_offset,
             effective_time,
-            StereoFrame::Center,
         );
-        view_values.refdef.areamask = cur_snap.areamask;
-
-        self.maybe_emit_powerup_wearoff(&predicted_ps, effective_time);
-        self.update_frame_timing(effective_time);
-        self.local_entities
-            .set_view_origin(view_values.refdef.vieworg);
 
         let (entities_submitted, marks_drawn, local_ent_events) = self.render_3d_scene(
             &cur_snap,
             &predicted_ps,
-            effective_view_config.third_person,
-            &view_values.refdef,
+            camera_mode,
+            &refdef,
             effective_time,
             clip,
             renderer,
@@ -1371,7 +1407,7 @@ impl CgRuntime {
             .saturating_add(predicted_events_dispatched)
             .saturating_add(local_ent_events.len());
         self.last_local_events = local_ent_events;
-        self.last_refdef = Some(view_values.refdef);
+        self.last_refdef = Some(refdef);
         self.last_predicted_ps = Some(predicted_ps);
 
         let hud_stats = self.render_2d_hud(&predicted_ps, effective_time, renderer);
@@ -1655,6 +1691,8 @@ impl CgRuntime {
         self.active_center_print = None;
         self.pickup_banner = None;
         self.killer_name = None;
+        self.crosshair_client_num = None;
+        self.crosshair_client_time_ms = 0;
         self.pending_obituary_lines.clear();
         self.score_visible = ScoreboardVisibility::Hidden;
         self.pending_server_commands.clear();
@@ -1846,6 +1884,8 @@ impl CgRuntime {
                 self.active_center_print = None;
                 self.pickup_banner = None;
                 self.killer_name = None;
+                self.crosshair_client_num = None;
+                self.crosshair_client_time_ms = 0;
                 self.intermission = 0;
                 self.view.reset_transitions();
                 self.view_weapon_anim = ViewWeaponAnimState::default();
@@ -2768,7 +2808,18 @@ impl CgRuntime {
         let frac = self.snapshots.frame_interpolation;
         let mut solids = Vec::new();
         for es in &snap.entities {
-            let Some(mut solid) = SolidEntity::from_entity_state(es) else {
+            let maybe_solid = SolidEntity::from_entity_state(es).or_else(|| {
+                (es.e_type == ET_PLAYER && (es.e_flags & EF_DEAD) == 0).then(|| {
+                    SolidEntity::aabb(
+                        es.number,
+                        fallback_entity_origin(es),
+                        FALLBACK_PLAYER_MINS,
+                        FALLBACK_PLAYER_MAXS,
+                        CONTENTS_BODY,
+                    )
+                })
+            });
+            let Some(mut solid) = maybe_solid else {
                 continue;
             };
             if let Ok(idx) = usize::try_from(es.number)
@@ -2782,6 +2833,120 @@ impl CgRuntime {
             solids.push(solid);
         }
         solids
+    }
+
+    fn build_frame_view(
+        &mut self,
+        cur_snap: &CgSnapshot,
+        predicted_ps: &PlayerState,
+        collision_world: &CgCollisionWorld<'_>,
+        error_offset: [f32; 3],
+        effective_time: i32,
+    ) -> (CameraMode, RefDef) {
+        let mut effective_view_config = self.view_config;
+        let camera_mode = effective_camera_mode(self.view_config.third_person, predicted_ps);
+        effective_view_config.third_person = camera_mode;
+
+        let mut view_values = calc_view_values(
+            &mut self.view,
+            predicted_ps,
+            &effective_view_config,
+            collision_world,
+            error_offset,
+            effective_time,
+            StereoFrame::Center,
+        );
+        view_values.refdef.areamask = cur_snap.areamask;
+
+        if camera_mode == CameraMode::FirstPerson
+            && predicted_ps.pm_type != PM_INTERMISSION
+            && predicted_ps.pm_type != PM_SPINTERMISSION
+        {
+            self.scan_for_crosshair_entity(
+                cur_snap,
+                predicted_ps,
+                &view_values.refdef,
+                collision_world,
+                effective_time,
+            );
+        }
+        self.maybe_emit_powerup_wearoff(predicted_ps, effective_time);
+        self.update_frame_timing(effective_time);
+        self.local_entities
+            .set_view_origin(view_values.refdef.vieworg);
+
+        (camera_mode, view_values.refdef)
+    }
+
+    fn scan_for_crosshair_entity(
+        &mut self,
+        cur_snap: &CgSnapshot,
+        predicted_ps: &PlayerState,
+        refdef: &RefDef,
+        collision_world: &CgCollisionWorld<'_>,
+        effective_time: i32,
+    ) {
+        let start = refdef.vieworg;
+        let forward = refdef.viewaxis[0];
+        let end = [
+            start[0] + forward[0] * CROSSHAIR_TRACE_DISTANCE,
+            start[1] + forward[1] * CROSSHAIR_TRACE_DISTANCE,
+            start[2] + forward[2] * CROSSHAIR_TRACE_DISTANCE,
+        ];
+        let hit = cg_trace(
+            collision_world,
+            start,
+            [0.0; 3],
+            [0.0; 3],
+            end,
+            predicted_ps.client_num,
+            CONTENTS_SOLID | CONTENTS_BODY,
+        );
+        let Ok(slot) = usize::try_from(hit.entity_num) else {
+            return;
+        };
+        if slot >= MAX_CLIENTS || hit.entity_num == predicted_ps.client_num {
+            return;
+        }
+        if collision_world
+            .point_contents(hit.trace.endpos, 0)
+            .contains(CONTENTS_FOG)
+        {
+            return;
+        }
+        let target_es = cur_snap
+            .entities
+            .iter()
+            .find(|e| e.number == hit.entity_num)
+            .or_else(|| self.snapshots.entity(slot).map(|cent| &cent.current_state));
+        let Some(es) = target_es else {
+            return;
+        };
+        if (es.powerups & (1_i32 << PW_INVIS)) != 0 || (es.e_flags & EF_DEAD) != 0 {
+            return;
+        }
+        if self.resolve_client_display_name(slot).is_none() {
+            return;
+        }
+        self.crosshair_client_num = Some(hit.entity_num);
+        self.crosshair_client_time_ms = effective_time;
+    }
+
+    fn resolve_client_display_name(&self, slot: usize) -> Option<String> {
+        if slot >= MAX_CLIENTS {
+            return None;
+        }
+        if let Some(raw_cs) = self.configstrings.get(CS_PLAYERS + slot)
+            && !raw_cs.is_empty()
+            && let Ok(name_bytes) = info_value_for_key(raw_cs.as_bytes(), b"n")
+            && !name_bytes.is_empty()
+        {
+            return Some(String::from_utf8_lossy(&name_bytes).into_owned());
+        }
+        self.client_infos
+            .get(slot)
+            .filter(|info| !info.name.is_empty())
+            .map(|info| info.name.clone())
     }
 
     fn add_packet_entities(

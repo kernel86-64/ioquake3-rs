@@ -24,25 +24,26 @@ use ioq3_game::bg_pmove::{
     BUTTON_ATTACK, BUTTON_USE_HOLDABLE, ENTITYNUM_NONE, ENTITYNUM_WORLD, PmoveHost, pmove,
 };
 use ioq3_game::bg_public::{
-    ANIM_TOGGLEBIT, CONTENTS_BODY, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID, DEAD_HEIGHT,
-    DEFAULT_GRAVITY, EF_DEAD, EF_NODRAW, ET_EVENTS, ET_INVISIBLE, ET_ITEM, ET_MISSILE, ET_MOVER,
-    ET_PLAYER, ET_PORTAL, ET_TEAM, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
-    EV_DEATH1, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE,
-    EV_INVUL_IMPACT, EV_JUICED, EV_KAMIKAZE, EV_MISSILE_HIT, EV_MISSILE_MISS, EV_OBELISKEXPLODE,
-    EV_OBELISKPAIN, EV_OBITUARY, EV_POWERUP_REGEN, EV_PROXIMITY_MINE_STICK,
-    EV_PROXIMITY_MINE_TRIGGER, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC,
-    GIB_HEALTH, GT_CTF, HI_INVULNERABILITY, HI_KAMIKAZE, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH,
-    IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS,
-    MOD_BFG, MOD_BFG_SPLASH, MOD_FALLING, MOD_GAUNTLET, MOD_GRAPPLE, MOD_GRENADE,
-    MOD_GRENADE_SPLASH, MOD_LAVA, MOD_LIGHTNING, MOD_MACHINEGUN, MOD_PLASMA, MOD_PLASMA_SPLASH,
-    MOD_RAILGUN, MOD_ROCKET, MOD_ROCKET_SPLASH, MOD_SHOTGUN, MOD_SLIME, MOD_SUICIDE,
-    MOD_TRIGGER_HURT, MOD_UNKNOWN, PERS_ASSIST_COUNT, PERS_CAPTURES, PERS_DEFEND_COUNT,
-    PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS, PERS_IMPRESSIVE_COUNT, PERS_KILLED,
-    PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED,
-    PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_INVULNERABILITY,
-    PW_NEUTRALFLAG, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
-    STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRAPPLING_HOOK, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
-    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    ANIM_TOGGLEBIT, CONTENTS_BODY, CONTENTS_CORPSE, CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_SOLID,
+    CROUCH_HEIGHT, DEAD_HEIGHT, DEFAULT_GRAVITY, EF_DEAD, EF_NODRAW, ET_EVENTS, ET_INVISIBLE,
+    ET_ITEM, ET_MISSILE, ET_MOVER, ET_PLAYER, ET_PORTAL, ET_TEAM, ET_TELEPORT_TRIGGER,
+    EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL, EV_DEATH1, EV_FALL_FAR, EV_FALL_MEDIUM,
+    EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE, EV_INVUL_IMPACT, EV_JUICED, EV_KAMIKAZE,
+    EV_MISSILE_HIT, EV_MISSILE_MISS, EV_OBELISKEXPLODE, EV_OBELISKPAIN, EV_OBITUARY,
+    EV_POWERUP_REGEN, EV_PROXIMITY_MINE_STICK, EV_PROXIMITY_MINE_TRIGGER, EV_RAILTRAIL, EV_SHOTGUN,
+    EV_USE_ITEM0, EVENT_VALID_MSEC, GIB_HEALTH, GT_CTF, HI_INVULNERABILITY, HI_KAMIKAZE, HI_MEDKIT,
+    IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID,
+    MASK_SHOT, MAX_PS_EVENTS, MOD_BFG, MOD_BFG_SPLASH, MOD_FALLING, MOD_GAUNTLET, MOD_GRAPPLE,
+    MOD_GRENADE, MOD_GRENADE_SPLASH, MOD_LAVA, MOD_LIGHTNING, MOD_MACHINEGUN, MOD_PLASMA,
+    MOD_PLASMA_SPLASH, MOD_RAILGUN, MOD_ROCKET, MOD_ROCKET_SPLASH, MOD_SHOTGUN, MOD_SLIME,
+    MOD_SUICIDE, MOD_TRIGGER_HURT, MOD_UNKNOWN, PERS_ASSIST_COUNT, PERS_CAPTURES,
+    PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
+    PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
+    PMF_ALL_TIMES, PMF_DUCKED, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT,
+    PW_HASTE, PW_INVIS, PW_INVULNERABILITY, PW_NEUTRALFLAG, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR,
+    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRAPPLING_HOOK,
+    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
+    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
     FALL_FAR_DAMAGE, FALL_MEDIUM_DAMAGE, LAVA_DAMAGE_PER_LEVEL, SLIME_DAMAGE_PER_LEVEL,
@@ -938,6 +939,43 @@ struct NativeClient {
     unstuck_yaw_dir: i8,
 }
 
+/// Packed `EntityState::solid` X/Y half-width for living players (`PLAYER_MAXS[0]`).
+const PLAYER_SOLID_HALF_WIDTH: i32 = 15;
+/// Packed `EntityState::solid` downward Z extent for living players (`-PLAYER_MINS[2]`).
+const PLAYER_SOLID_Z_DOWN: i32 = 24;
+/// Standing player bounding-box top Z extent (`PLAYER_MAXS[2]`).
+const PLAYER_STAND_MAXS_Z: i32 = 32;
+/// Crouching player bounding-box top Z extent (`CROUCH_MAXS_Z` / `CROUCH_HEIGHT`).
+const PLAYER_CROUCH_MAXS_Z: i32 = 16;
+
+fn encode_player_solid_and_bounds(client: &NativeClient) -> (i32, [f32; 3], i32) {
+    if client.corpse == CorpseState::Gibbed {
+        return (0, PLAYER_MAXS, 0);
+    }
+    if client.ps.stats[STAT_HEALTH] <= 0 {
+        return (
+            0,
+            [PLAYER_MAXS[0], PLAYER_MAXS[1], DEAD_HEIGHT],
+            CONTENTS_CORPSE,
+        );
+    }
+    let is_ducked = (client.ps.pm_flags & PMF_DUCKED) != 0;
+    let (max_z, max_z_f32) = if is_ducked {
+        (PLAYER_CROUCH_MAXS_Z, CROUCH_HEIGHT)
+    } else {
+        (PLAYER_STAND_MAXS_Z, PLAYER_MAXS[2])
+    };
+    let x = PLAYER_SOLID_HALF_WIDTH.clamp(1, 255);
+    let zd = PLAYER_SOLID_Z_DOWN.clamp(1, 255);
+    let zu = (max_z + 32).clamp(1, 255);
+    let solid = (zu << 16) | (zd << 8) | x;
+    (
+        solid,
+        [PLAYER_MAXS[0], PLAYER_MAXS[1], max_z_f32],
+        CONTENTS_BODY,
+    )
+}
+
 fn player_snapshot_entity(client: &NativeClient) -> NativeWorldEntity {
     let slot_i32 = i32::try_from(client.slot).unwrap_or(0);
     let mut e_flags = client.ps.e_flags;
@@ -957,11 +995,7 @@ fn player_snapshot_entity(client: &NativeClient) -> NativeWorldEntity {
     } else {
         ET_PLAYER
     };
-    let contents = if client.corpse == CorpseState::Gibbed {
-        0
-    } else {
-        CONTENTS_BODY
-    };
+    let (solid, maxs, contents) = encode_player_solid_and_bounds(client);
     let mut state = EntityState {
         number: slot_i32,
         e_type,
@@ -971,6 +1005,7 @@ fn player_snapshot_entity(client: &NativeClient) -> NativeWorldEntity {
         angles: client.ps.viewangles,
         angles2: [0.0, i32_to_f32(client.ps.movement_dir), 0.0],
         modelindex: 0,
+        solid,
         weapon: client.ps.weapon,
         legs_anim: client.ps.legs_anim,
         torso_anim: client.ps.torso_anim,
@@ -991,7 +1026,7 @@ fn player_snapshot_entity(client: &NativeClient) -> NativeWorldEntity {
         number: client.slot,
         state,
         mins: PLAYER_MINS,
-        maxs: PLAYER_MAXS,
+        maxs,
         contents,
         sv_flags: 0,
     }

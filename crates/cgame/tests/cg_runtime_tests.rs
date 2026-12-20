@@ -2833,4 +2833,254 @@ mod world_entities_fx_tests {
             "BOTH_DEATH1 (anim 0) must animate smoothly across frames instead of snapping flat, got {frames:?}"
         );
     }
+
+    fn build_single_brush_clipmap(mins: [f32; 3], maxs: [f32; 3], contents: i32) -> ClipMap {
+        use ioq3_qcommon::cm_load::{CBrush, CBrushSide, CLeaf, CModel, CNode, CPlane};
+
+        let defs: [([f32; 3], f32); 6] = [
+            ([-1.0, 0.0, 0.0], -mins[0]),
+            ([1.0, 0.0, 0.0], maxs[0]),
+            ([0.0, -1.0, 0.0], -mins[1]),
+            ([0.0, 1.0, 0.0], maxs[1]),
+            ([0.0, 0.0, -1.0], -mins[2]),
+            ([0.0, 0.0, 1.0], maxs[2]),
+        ];
+        let mut planes = Vec::with_capacity(6);
+        let mut sides = Vec::with_capacity(6);
+        for (normal, dist) in defs {
+            let signbits = u8::from(normal[0] < 0.0)
+                | (u8::from(normal[1] < 0.0) << 1)
+                | (u8::from(normal[2] < 0.0) << 2);
+            let plane_index = planes.len();
+            planes.push(CPlane {
+                normal,
+                dist,
+                signbits,
+            });
+            sides.push(CBrushSide {
+                plane_index,
+                surface_flags: 0,
+                shader_num: 0,
+            });
+        }
+        let brush = CBrush {
+            shader_num: 0,
+            contents,
+            bounds_min: mins,
+            bounds_max: maxs,
+            sides,
+            check_count: 0,
+        };
+        ClipMap {
+            planes,
+            nodes: vec![CNode {
+                plane_index: 0,
+                children: [-1, -1],
+            }],
+            leafs: vec![CLeaf {
+                cluster: 0,
+                area: 0,
+                mins: [-1024.0, -1024.0, -1024.0],
+                maxs: [1024.0, 1024.0, 1024.0],
+                first_leaf_surface: 0,
+                num_leaf_surfaces: 0,
+                first_leaf_brush: 0,
+                num_leaf_brushes: 1,
+            }],
+            leaf_brushes: vec![0],
+            brushes: vec![brush],
+            models: vec![CModel::default()],
+            num_clusters: 1,
+            cluster_bytes: 1,
+            visibility: vec![0xff],
+            num_areas: 1,
+            area_portals: vec![0],
+            ..ClipMap::default()
+        }
+    }
+
+    #[test]
+    fn crosshair_scan_detects_visible_opponent_holds_and_fades_over_1000ms() {
+        let mut renderer = RecordingRefExport::new();
+        let mut runtime = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+        runtime.ingest_gamestate(&build_synthetic_gamestate());
+        let _ = runtime
+            .configstrings
+            .update(CS_PLAYERS + 1, "n\\Visor\\t\\0\\model\\visor".to_owned());
+
+        let local_ps = make_player_state(0, 1_000, [0.0, 0.0, 24.0], 100, 50);
+        // Opponent directly along +X at [200, 0, 24] with synthetic `solid == 0` fallback!
+        let opponent = make_interpolated_player_entity(1, [200.0, 0.0, 24.0]);
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_000,
+            ps: local_ps,
+            entities: vec![opponent],
+            ..CgameSnapshot::default()
+        });
+
+        let mut predictor = NoOpPredictor;
+        let _ = runtime.draw_active_frame(1_000, &[], None, &mut predictor, &mut renderer);
+
+        assert_eq!(
+            runtime.crosshair_client_num,
+            Some(1),
+            "crosshair trace must hit living opponent in slot 1"
+        );
+        assert_eq!(
+            runtime.crosshair_client_time_ms, 1_000,
+            "crosshair timestamp must record sighting frame time"
+        );
+
+        // Next frame at t=1100: look 90 deg left (+Y) so crosshair no longer hits opponent,
+        // exercising the authentic 1000ms hold-and-fade window from t=1000.
+        let mut turned_ps = make_player_state(0, 1_100, [0.0, 0.0, 24.0], 100, 50);
+        turned_ps.viewangles = [0.0, 90.0, 0.0];
+        runtime.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_100,
+            ps: turned_ps,
+            entities: vec![opponent],
+            ..CgameSnapshot::default()
+        });
+        let _ = runtime.draw_active_frame(1_100, &[], None, &mut predictor, &mut renderer);
+        assert_eq!(
+            runtime.crosshair_client_time_ms, 1_000,
+            "looking away must preserve original sighting timestamp for fade-out"
+        );
+
+        let expected_timeline = [
+            (1_000, Some(0.5_f32)),
+            (1_500, Some(0.5_f32)),
+            (1_800, Some(0.5_f32)),
+            (1_900, Some(0.25_f32)),
+            (1_950, Some(0.125_f32)),
+            (2_000, None),
+            (2_500, None),
+        ];
+        for (query_ms, expected_alpha) in expected_timeline {
+            let actual = runtime.active_crosshair_target(query_ms);
+            match expected_alpha {
+                Some(alpha) => {
+                    let Some((name, got_alpha)) = actual else {
+                        panic!("expected active crosshair target at {query_ms}ms");
+                    };
+                    assert_eq!(name, "Visor", "target display name at {query_ms}ms");
+                    assert!(
+                        (got_alpha - alpha).abs() < 1.0e-5,
+                        "alpha mismatch at {query_ms}ms: got {got_alpha}, expected {alpha}"
+                    );
+                }
+                None => assert_eq!(
+                    actual, None,
+                    "crosshair target must expire at {query_ms}ms (>= 1000ms elapsed)"
+                ),
+            }
+        }
+
+        // MapRestart and shutdown must reset crosshair tracking immediately.
+        runtime.queue_server_command("map_restart");
+        let _ = runtime.draw_active_frame(1_150, &[], None, &mut predictor, &mut renderer);
+        assert_eq!(
+            runtime.crosshair_client_num, None,
+            "map_restart must clear crosshair_client_num"
+        );
+        assert_eq!(
+            runtime.crosshair_client_time_ms, 0,
+            "map_restart must clear crosshair_client_time_ms"
+        );
+    }
+
+    #[test]
+    fn crosshair_scan_ignores_invisible_dead_wall_occluded_and_fogged_opponents() {
+        use ioq3_cgame::cg_ents::{EF_DEAD, PW_INVIS};
+        use ioq3_qcommon::cm_load::{CONTENTS_FOG, CONTENTS_SOLID};
+
+        const PACKED_STANDING_SOLID: i32 = (64 << 16) | (24 << 8) | 15;
+
+        let local_ps = make_player_state(0, 1_000, [0.0, 0.0, 24.0], 100, 50);
+        let mut base_opp = make_interpolated_player_entity(1, [200.0, 0.0, 24.0]);
+        base_opp.solid = PACKED_STANDING_SOLID;
+
+        let init_runtime = || {
+            let mut renderer = RecordingRefExport::new();
+            let mut rt = CgRuntime::init(CgRuntimeConfig::default(), &mut renderer);
+            rt.ingest_gamestate(&build_synthetic_gamestate());
+            let _ = rt
+                .configstrings
+                .update(CS_PLAYERS + 1, "n\\Visor\\t\\0\\model\\visor".to_owned());
+            (rt, renderer)
+        };
+        let mut predictor = NoOpPredictor;
+
+        // 1. Invisible (`PW_INVIS`) opponent must be ignored.
+        let (mut rt_invis, mut ren_invis) = init_runtime();
+        let mut invis_opp = base_opp;
+        invis_opp.powerups = 1 << PW_INVIS;
+        rt_invis.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_000,
+            ps: local_ps,
+            entities: vec![invis_opp],
+            ..CgameSnapshot::default()
+        });
+        let _ = rt_invis.draw_active_frame(1_000, &[], None, &mut predictor, &mut ren_invis);
+        assert_eq!(
+            rt_invis.active_crosshair_target(1_000),
+            None,
+            "PW_INVIS opponent must not register as crosshair target"
+        );
+
+        // 2. Dead (`EF_DEAD`) opponent must be ignored even if `solid != 0`.
+        let (mut rt_dead, mut ren_dead) = init_runtime();
+        let mut dead_opp = base_opp;
+        dead_opp.e_flags = EF_DEAD;
+        rt_dead.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_000,
+            ps: local_ps,
+            entities: vec![dead_opp],
+            ..CgameSnapshot::default()
+        });
+        let _ = rt_dead.draw_active_frame(1_000, &[], None, &mut predictor, &mut ren_dead);
+        assert_eq!(
+            rt_dead.active_crosshair_target(1_000),
+            None,
+            "EF_DEAD opponent must not register as crosshair target"
+        );
+
+        // 3. Wall-occluded (`CONTENTS_SOLID` brush at x=80..112) opponent must be ignored.
+        let wall_clip = build_single_brush_clipmap(
+            [80.0, -128.0, -64.0],
+            [112.0, 128.0, 128.0],
+            CONTENTS_SOLID,
+        );
+        let (mut rt_wall, mut ren_wall) = init_runtime();
+        rt_wall.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_000,
+            ps: local_ps,
+            entities: vec![base_opp],
+            ..CgameSnapshot::default()
+        });
+        let _ =
+            rt_wall.draw_active_frame(1_000, &[], Some(&wall_clip), &mut predictor, &mut ren_wall);
+        assert_eq!(
+            rt_wall.active_crosshair_target(1_000),
+            None,
+            "wall-occluded opponent behind CONTENTS_SOLID brush must be ignored"
+        );
+
+        // 4. Opponent inside a `CONTENTS_FOG` volume must be ignored (`cg_draw.c:2017`).
+        let fog_clip =
+            build_single_brush_clipmap([150.0, -128.0, -64.0], [260.0, 128.0, 128.0], CONTENTS_FOG);
+        let (mut rt_fog, mut ren_fog) = init_runtime();
+        rt_fog.ingest_parsed_snapshot(CgameSnapshot {
+            server_time: 1_000,
+            ps: local_ps,
+            entities: vec![base_opp],
+            ..CgameSnapshot::default()
+        });
+        let _ = rt_fog.draw_active_frame(1_000, &[], Some(&fog_clip), &mut predictor, &mut ren_fog);
+        assert_eq!(
+            rt_fog.active_crosshair_target(1_000),
+            None,
+            "opponent shrouded in CONTENTS_FOG must be ignored"
+        );
+    }
 }
