@@ -40,6 +40,8 @@ pub(crate) const PICKUP_DISPLAY_MS: i32 = 3000;
 pub(crate) const WEAPON_SELECT_TIME: i32 = 1500;
 /// Tail fade-out duration in milliseconds (`FADE_TIME` in `cg_local.h`).
 pub(crate) const FADE_TIME_MS: i32 = 200;
+/// Total lifetime of the sighted player name above the crosshair (`CG_DrawCrosshairNames`).
+pub(crate) const CROSSHAIR_NAME_DISPLAY_MS: i32 = 1_000;
 /// Sentinel score indicating no opponent score present (`SCORE_NOT_PRESENT` in `q_shared.h`).
 pub(crate) const SCORE_NOT_PRESENT: i32 = -9999;
 
@@ -350,6 +352,9 @@ pub(crate) struct HudSnapshot {
     /// Normalized `VoIP` microphone power (`0.0..=1.0`) for `SCR_DrawVoipMeter`
     /// (`code/client/cl_scrn.c`); `None` hides the meter.
     pub(crate) voip_meter: Option<f32>,
+    /// Sighted player/bot display name and pre-scaled alpha in `0.0..=0.5` (`fade * 0.5`)
+    /// for `CG_DrawCrosshairNames` (`code/cgame/cg_draw.c:2039-2074`).
+    pub(crate) crosshair_target: Option<(String, f32)>,
 }
 
 impl Default for HudSnapshot {
@@ -385,6 +390,7 @@ impl Default for HudSnapshot {
             powerups: [0; MAX_POWERUPS],
             recording_status: None,
             voip_meter: None,
+            crosshair_target: None,
         }
     }
 }
@@ -525,6 +531,11 @@ pub(crate) fn draw_hud<R: RefExport>(
     // Remaining authentic 2D HUD overlays (`CG_Draw2D`).
     // Do not draw weapon-select or center-print over the scoreboard when it is open.
     draw_crosshair(renderer, assets, &layout, snap);
+    if snap.scoreboard_state == HudScoreboardState::Closed
+        && snap.crosshair_mode != CrosshairMode::Hidden
+    {
+        draw_crosshair_name(renderer, assets, &layout, snap);
+    }
     if snap.scoreboard_state == HudScoreboardState::Closed {
         draw_weapon_select(renderer, assets, &layout, snap, now_ms);
     }
@@ -1098,6 +1109,16 @@ pub(crate) fn fade_color(start_ms: i32, total_ms: i32, now_ms: i32) -> Option<f3
     Some(alpha)
 }
 
+/// Port of `CG_DrawCrosshairNames` fade curve (`code/cgame/cg_draw.c:2053-2070`):
+/// returns `Some(fade * 0.5)` (`0.5` for `0..=800` ms, linear fade over `800..1000` ms)
+/// while `0 <= now_ms - last_seen_ms < 1000` and `last_seen_ms > 0`.
+pub(crate) fn compute_crosshair_name_alpha(last_seen_ms: i32, now_ms: i32) -> Option<f32> {
+    if last_seen_ms <= 0 {
+        return None;
+    }
+    fade_color(last_seen_ms, CROSSHAIR_NAME_DISPLAY_MS, now_ms).map(|fade| fade * 0.5)
+}
+
 /// Port of `CG_DrawCrosshair` (`code/cgame/cg_draw.c`): centered at `(320, 240)` with
 /// `cg_crosshairSize` (default `24`) and optional `CG_ColorForHealth` coloring.
 fn draw_crosshair<R: RefExport>(
@@ -1184,6 +1205,46 @@ fn draw_crosshair<R: RefExport>(
     for arm in arms {
         draw_rect(renderer, assets.white, arm, color);
     }
+}
+
+/// Port of `CG_DrawCrosshairNames` (`code/cgame/cg_draw.c:2039-2074`): draws the sighted
+/// target's colored name centered at `(320 - w / 2, 170)` using `BIGCHAR_WIDTH` (`16x16`)
+/// with pre-scaled `alpha` (`color[3] * 0.5f`).
+fn draw_crosshair_name<R: RefExport>(
+    renderer: &mut R,
+    assets: &HudAssets,
+    layout: &HudLayout,
+    snap: &HudSnapshot,
+) {
+    const CROSSHAIR_NAME_Y: f32 = 170.0;
+
+    let Some((ref name, raw_alpha)) = snap.crosshair_target else {
+        return;
+    };
+    if !raw_alpha.is_finite() || raw_alpha <= 0.001 {
+        return;
+    }
+    let alpha = raw_alpha.clamp(0.0, 1.0);
+    let visible_len = visible_char_count(name);
+    if visible_len == 0 {
+        return;
+    }
+
+    let vx = (VIRTUAL_WIDTH - usize_to_f32(visible_len) * BIGCHAR_WIDTH) * 0.5;
+    let rect = layout.rect_center(vx, CROSSHAIR_NAME_Y, BIGCHAR_WIDTH, BIGCHAR_HEIGHT);
+    draw_string(
+        renderer,
+        assets.bigchars,
+        name,
+        rect[0],
+        rect[1],
+        TextStyle {
+            char_w: rect[2],
+            char_h: rect[3],
+            color: [1.0, 1.0, 1.0, alpha],
+            color_mode: TextColorMode::ParseCodes,
+        },
+    );
 }
 
 /// Port of `CG_DrawWeaponSelect` (`code/cgame/cg_weapons.c`).
@@ -1844,8 +1905,8 @@ mod tests {
         HEAD_MODEL_PATH, HEAD_SKIN_PATH, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
         NUMBER_SHADER_COUNT, PICKUP_DISPLAY_MS, PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH,
         SCORE_NOT_PRESENT, STAT_MINUS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH, WEAPON_COUNT,
-        WEAPON_SELECT_TIME, adjust_from_640, ammo_color, color_for_health, draw_hud, fade_color,
-        format_match_time, health_color,
+        WEAPON_SELECT_TIME, adjust_from_640, ammo_color, color_for_health,
+        compute_crosshair_name_alpha, draw_hud, fade_color, format_match_time, health_color,
     };
 
     #[derive(Clone, Debug)]
@@ -2070,6 +2131,7 @@ mod tests {
             powerups: [0; super::MAX_POWERUPS],
             recording_status: None,
             voip_meter: None,
+            crosshair_target: None,
         }
     }
 
@@ -3250,6 +3312,129 @@ mod tests {
         assert_eq!(
             meter_pics, 24,
             "SCR_DrawVoipMeter must draw centered VoIP bar near y=10"
+        );
+    }
+
+    #[test]
+    fn crosshair_name_alpha_curve_matches_cg_draw_crosshair_names() {
+        let cases = [
+            (0, 0, None),
+            (0, 500, None),
+            (-10, 500, None),
+            (1_000, 999, None),
+            (1_000, 1_000, Some(0.5)),
+            (1_000, 1_500, Some(0.5)),
+            (1_000, 1_800, Some(0.5)),
+            (1_000, 1_900, Some(0.25)),
+            (1_000, 2_000, None),
+            (1_000, 2_500, None),
+        ];
+        for (last_seen_ms, now_ms, expected) in cases {
+            let actual = compute_crosshair_name_alpha(last_seen_ms, now_ms);
+            match (actual, expected) {
+                (Some(got), Some(exp)) => assert!(
+                    (got - exp).abs() < 1e-4,
+                    "alpha mismatch for last_seen={last_seen_ms}, now={now_ms}: got {got}, expected {exp}"
+                ),
+                (None, None) => {}
+                _ => panic!(
+                    "alpha presence mismatch for last_seen={last_seen_ms}, now={now_ms}: got {actual:?}, expected {expected:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn crosshair_name_renders_centered_at_y170_with_color_codes_and_hides_when_suppressed() {
+        let mut spy = RecordingRefExport::new();
+        let assets = HudAssets::register(&mut spy);
+        let base_snap = HudSnapshot {
+            draw_status: false,
+            score1: SCORE_NOT_PRESENT,
+            score2: SCORE_NOT_PRESENT,
+            fraglimit: 0,
+            crosshair_mode: CrosshairMode::HealthColored,
+            scoreboard_state: HudScoreboardState::Closed,
+            crosshair_target: Some(("^1Orbb^7!".to_owned(), 0.5)),
+            ..HudSnapshot::default()
+        };
+        draw_hud(&mut spy, &assets, &base_snap, 640, 480, 1_000);
+
+        let fg_glyphs: Vec<&RecordedPic> = spy
+            .pics
+            .iter()
+            .filter(|p| p.shader == assets.bigchars && (p.y - 170.0).abs() < 1e-3)
+            .collect();
+        assert_eq!(
+            fg_glyphs.len(),
+            5,
+            "expected 5 visible bigchars glyphs for '^1Orbb^7!' at y=170"
+        );
+        // Centered: visible width = 5 * 16 = 80 -> start x = 320 - 40 = 280.
+        assert!(
+            (fg_glyphs[0].x - 280.0).abs() < 1e-3
+                && (fg_glyphs[0].w - 16.0).abs() < 1e-3
+                && (fg_glyphs[0].h - 16.0).abs() < 1e-3,
+            "crosshair name must center 16x16 bigchars at (280, 170), got {:?}",
+            fg_glyphs[0]
+        );
+        for glyph in &fg_glyphs[..4] {
+            assert_eq!(
+                glyph.color,
+                [1.0, 0.0, 0.0, 0.5],
+                "^1 glyphs must preserve red RGB and 0.5 alpha"
+            );
+        }
+        assert_eq!(
+            fg_glyphs[4].color,
+            [1.0, 1.0, 1.0, 0.5],
+            "^7 glyph must restore white RGB while preserving 0.5 alpha"
+        );
+
+        let shadow_glyphs: Vec<&RecordedPic> = spy
+            .pics
+            .iter()
+            .filter(|p| p.shader == assets.bigchars && (p.y - 172.0).abs() < 1e-3)
+            .collect();
+        assert_eq!(
+            shadow_glyphs.len(),
+            5,
+            "drop shadow must draw 5 glyphs at y=172"
+        );
+        for glyph in &shadow_glyphs {
+            assert_eq!(
+                glyph.color,
+                [0.0, 0.0, 0.0, 0.5],
+                "drop shadow must preserve target alpha 0.5"
+            );
+        }
+
+        // Hidden when CrosshairMode::Hidden (`cg_drawCrosshair 0`).
+        spy.pics.clear();
+        let hidden_crosshair = HudSnapshot {
+            crosshair_mode: CrosshairMode::Hidden,
+            ..base_snap.clone()
+        };
+        draw_hud(&mut spy, &assets, &hidden_crosshair, 640, 480, 1_000);
+        assert!(
+            !spy.pics
+                .iter()
+                .any(|p| p.shader == assets.bigchars && (168.0..=174.0).contains(&p.y)),
+            "crosshair target name must be hidden when CrosshairMode::Hidden"
+        );
+
+        // Hidden when HudScoreboardState::Open.
+        spy.pics.clear();
+        let open_scoreboard = HudSnapshot {
+            scoreboard_state: HudScoreboardState::Open,
+            ..base_snap
+        };
+        draw_hud(&mut spy, &assets, &open_scoreboard, 640, 480, 1_000);
+        assert!(
+            !spy.pics
+                .iter()
+                .any(|p| p.shader == assets.bigchars && (168.0..=174.0).contains(&p.y)),
+            "crosshair target name must be hidden when scoreboard is open"
         );
     }
 }

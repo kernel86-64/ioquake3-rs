@@ -26,7 +26,7 @@ use ioq3_game::bg_public::{
     ANIM_TOGGLEBIT, CONTENTS_PLAYERCLIP, CONTENTS_SOLID, DEFAULT_HEIGHT, DEFAULT_VIEWHEIGHT,
     GT_FFA, MINS_Z, MOD_BFG, MOD_GAUNTLET, MOD_GRENADE, MOD_LIGHTNING, MOD_MACHINEGUN, MOD_PLASMA,
     MOD_RAILGUN, MOD_ROCKET, MOD_ROCKET_SPLASH, MOD_SHOTGUN, MOD_SUICIDE, PLAYER_WIDTH, PM_DEAD,
-    PM_NORMAL, PW_BATTLESUIT, PW_QUAD, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
+    PM_NORMAL, PW_BATTLESUIT, PW_INVIS, PW_QUAD, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
     STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
     WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
@@ -41,7 +41,7 @@ use ioq3_game::g_weapon::{
     ClipMapHost, DEFAULT_SHOTGUN_DAMAGE, GAUNTLET_DAMAGE, LIGHTNING_DAMAGE, MACHINEGUN_DAMAGE,
     MUZZLE_FORWARD_OFFSET, SURF_NOIMPACT,
 };
-use ioq3_qcommon::cm_load::ClipMap;
+use ioq3_qcommon::cm_load::{CONTENTS_FOG, ClipMap};
 use ioq3_qcommon::cm_trace::box_trace;
 use ioq3_qcommon::pak::PakSet;
 use ioq3_qcommon::player_state::PlayerState;
@@ -1537,6 +1537,66 @@ impl BotArena {
         })
     }
 
+    /// Scans along a `131_072`-unit ray from `eye` in direction `forward`
+    /// (`CG_ScanForCrosshairEntity`, `code/cgame/cg_draw.c`), returning the display name of the
+    /// closest living, non-invisible, non-fogged bot in front of any `CONTENTS_SOLID` world wall.
+    pub(crate) fn scan_crosshair_target(
+        &self,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        clip: Option<&ClipMap>,
+        now_ms: i32,
+    ) -> Option<&str> {
+        const CROSSHAIR_SCAN_RANGE: f32 = 131_072.0;
+
+        if !eye.iter().all(|c| c.is_finite()) || !forward.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let (fwd_len, fwd_dir) = vector_normalize2(&forward);
+        if fwd_len <= 1.0e-6_f32 {
+            return None;
+        }
+        let end = vector_ma(&eye, CROSSHAIR_SCAN_RANGE, &fwd_dir);
+
+        let wall_frac = if let Some(cm) = clip {
+            let tr = box_trace(cm, eye, end, [0.0; 3], [0.0; 3], 0, CONTENTS_SOLID, false);
+            if tr.startsolid || tr.allsolid {
+                return None;
+            }
+            tr.fraction
+        } else {
+            1.0_f32
+        };
+
+        let mut closest: Option<(&str, f32, [f32; 3])> = None;
+        for bot in &self.bots {
+            if !bot.is_alive() {
+                continue;
+            }
+            if bot.ps.powerups[PW_INVIS] > 0 && bot.ps.powerups[PW_INVIS] > now_ms {
+                continue;
+            }
+            let (mins, maxs) = bot.aabb();
+            let Some((t, hit_pos)) = ray_segment_aabb_hit(eye, end, mins, maxs) else {
+                continue;
+            };
+            if t >= wall_frac {
+                continue;
+            }
+            if closest.is_none_or(|(_, best_t, _)| t < best_t) {
+                closest = Some((bot.name.as_str(), t, hit_pos));
+            }
+        }
+
+        let (target_name, _, hit_pos) = closest?;
+        if let Some(cm) = clip
+            && (cm.point_contents(hit_pos, 0) & CONTENTS_FOG) != 0
+        {
+            return None;
+        }
+        Some(target_name)
+    }
+
     /// Returns world-space AABBs of all currently alive bots for direct projectile collision.
     pub(crate) fn live_target_boxes(&self) -> Vec<ProjectileTargetBox> {
         self.bots
@@ -2960,7 +3020,7 @@ mod tests {
     use ioq3_game::bg_public::{
         CONTENTS_SOLID, PM_DEAD, PM_NORMAL, WP_MACHINEGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER,
     };
-    use ioq3_qcommon::cm_load::ClipMap;
+    use ioq3_qcommon::cm_load::{CONTENTS_FOG, ClipMap};
     use ioq3_qcommon::cm_trace::box_trace;
     use ioq3_qcommon::pak::{DEFAULT_BASEDIR, PakSet};
     use ioq3_qcommon::q_math::{angles_to_axis, vectoangles, vector_length, vector_subtract};
@@ -4637,6 +4697,162 @@ aifile bots/anarki_c.c
         assert!(
             muted_lines.is_empty(),
             "BotChatPolicy::Muted must suppress all offline bot chat lines, got {muted_lines:?}"
+        );
+    }
+
+    fn synthetic_box_brush_clipmap(mins: [f32; 3], maxs: [f32; 3], contents: i32) -> ClipMap {
+        use ioq3_qcommon::cm_load::{CBrush, CBrushSide, CLeaf, CModel, CNode, CPlane};
+
+        let defs: [([f32; 3], f32); 6] = [
+            ([-1.0, 0.0, 0.0], -mins[0]),
+            ([1.0, 0.0, 0.0], maxs[0]),
+            ([0.0, -1.0, 0.0], -mins[1]),
+            ([0.0, 1.0, 0.0], maxs[1]),
+            ([0.0, 0.0, -1.0], -mins[2]),
+            ([0.0, 0.0, 1.0], maxs[2]),
+        ];
+        let mut planes = Vec::with_capacity(6);
+        let mut sides = Vec::with_capacity(6);
+        for (normal, dist) in defs {
+            let signbits = u8::from(normal[0] < 0.0)
+                | (u8::from(normal[1] < 0.0) << 1)
+                | (u8::from(normal[2] < 0.0) << 2);
+            let plane_index = planes.len();
+            planes.push(CPlane {
+                normal,
+                dist,
+                signbits,
+            });
+            sides.push(CBrushSide {
+                plane_index,
+                surface_flags: 0,
+                shader_num: 0,
+            });
+        }
+        ClipMap {
+            planes,
+            nodes: vec![CNode {
+                plane_index: 0,
+                children: [-1, -1],
+            }],
+            leafs: vec![CLeaf {
+                cluster: 0,
+                area: 0,
+                mins,
+                maxs,
+                first_leaf_surface: 0,
+                num_leaf_surfaces: 0,
+                first_leaf_brush: 0,
+                num_leaf_brushes: 1,
+            }],
+            leaf_brushes: vec![0],
+            brushes: vec![CBrush {
+                shader_num: 0,
+                contents,
+                bounds_min: mins,
+                bounds_max: maxs,
+                sides,
+                check_count: 0,
+            }],
+            models: vec![CModel::default()],
+            num_clusters: 1,
+            cluster_bytes: 1,
+            visibility: vec![0xff],
+            num_areas: 1,
+            area_portals: vec![0],
+            ..ClipMap::default()
+        }
+    }
+
+    #[test]
+    fn scan_crosshair_target_selects_closest_bot_and_ignores_dead_invis_fog_and_walls() {
+        use ioq3_game::bg_public::PW_INVIS;
+
+        let collinear = r#"
+{ "classname" "info_player_deathmatch" "origin" "0 0 24" }
+{ "classname" "info_player_deathmatch" "origin" "200 0 24" }
+{ "classname" "info_player_deathmatch" "origin" "400 0 24" }
+"#;
+        let mut arena = BotArena::from_map(collinear, 2, 3.0, 1_000);
+        let eye = [0.0, 0.0, 40.0];
+        let forward = [1.0, 0.0, 0.0];
+
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, None, 1_000),
+            Some("Sarge"),
+            "crosshair ray must return the closest aimed-at bot"
+        );
+        assert_eq!(
+            arena.scan_crosshair_target(eye, [0.0, 1.0, 0.0], None, 1_000),
+            None,
+            "off-axis crosshair ray must return None"
+        );
+
+        let blocking_wall = synthetic_box_brush_clipmap(
+            [90.0, -128.0, -64.0],
+            [110.0, 128.0, 128.0],
+            CONTENTS_SOLID,
+        );
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, Some(&blocking_wall), 1_000),
+            None,
+            "BSP solid wall in front of bot must block crosshair target scan"
+        );
+        let back_wall = synthetic_box_brush_clipmap(
+            [300.0, -128.0, -64.0],
+            [320.0, 128.0, 128.0],
+            CONTENTS_SOLID,
+        );
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, Some(&back_wall), 1_000),
+            Some("Sarge"),
+            "wall behind closer bot must not block sighting it"
+        );
+
+        let fog_volume = synthetic_box_brush_clipmap(
+            [170.0, -128.0, -64.0],
+            [230.0, 128.0, 128.0],
+            CONTENTS_FOG,
+        );
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, Some(&fog_volume), 1_000),
+            None,
+            "bot inside CONTENTS_FOG volume must not show crosshair name"
+        );
+
+        arena.bots_mut()[0].ps.powerups[PW_INVIS] = 5_000;
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, None, 1_000),
+            Some("Visor"),
+            "invisible bot must be skipped in favor of visible bot behind it"
+        );
+        arena.bots_mut()[1].ps.powerups[PW_INVIS] = 5_000;
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, None, 1_000),
+            None,
+            "all invisible bots must return None"
+        );
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, None, 5_000),
+            Some("Sarge"),
+            "expired PW_INVIS (powerups[PW_INVIS] <= now_ms) must make bot visible again"
+        );
+        arena.bots_mut()[0].ps.powerups[PW_INVIS] = 0;
+        arena.bots_mut()[1].ps.powerups[PW_INVIS] = 0;
+
+        let kill = arena
+            .apply_hitscan_ray([0.0, 0.0, 24.0], [250.0, 0.0, 24.0], 500, 1_000)
+            .expect("lethal ray should kill Sarge");
+        assert!(kill.killed, "Sarge must be dead");
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, None, 1_000),
+            Some("Visor"),
+            "dead closer bot must be ignored so living bot behind it is sighted"
+        );
+        assert_eq!(
+            arena.scan_crosshair_target(eye, forward, Some(&back_wall), 1_000),
+            None,
+            "wall at X=300 must block sighting Visor at X=400 once Sarge is dead"
         );
     }
 }

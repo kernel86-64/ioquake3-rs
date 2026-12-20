@@ -104,7 +104,8 @@ use crate::gamepad::{
 use crate::hud::{
     CROSSHAIR_COUNT, CrosshairMode, HudAssets, HudIconMode, HudScoreboardState, HudSnapshot,
     PICKUP_ICON_ARMOR, PICKUP_ICON_HEALTH, PICKUP_ICON_POWERUP_BASE, POWERUP_ICON_COUNT,
-    SCORE_NOT_PRESENT, WEAPON_COUNT, WEAPON_SELECT_TIME, draw_hud, fade_color,
+    SCORE_NOT_PRESENT, WEAPON_COUNT, WEAPON_SELECT_TIME, compute_crosshair_name_alpha, draw_hud,
+    fade_color,
 };
 use crate::item_models::{
     SIMPLE_ITEM_RADIUS, barrel_model_for_classname, icon_for_classname, model_for_classname,
@@ -1635,6 +1636,8 @@ struct GameplaySession {
     hit_confirm_alpha: f32,
     center_print: Option<String>,
     center_print_until_ms: i32,
+    crosshair_target_name: Option<String>,
+    crosshair_target_time_ms: i32,
     killer_name: Option<String>,
     scoreboard: ScoreboardState,
     regen_residual_ms: i32,
@@ -1670,6 +1673,8 @@ impl GameplaySession {
         self.damage_flash_alpha = 0.0_f32;
         self.center_print = None;
         self.center_print_until_ms = 0;
+        self.crosshair_target_name = None;
+        self.crosshair_target_time_ms = 0;
         self.killer_name = None;
         self.view_state.seed_player_state(&self.pm.ps);
     }
@@ -3196,6 +3201,8 @@ fn create_gameplay_session(
         hit_confirm_alpha: 0.0_f32,
         center_print: None,
         center_print_until_ms: 0,
+        crosshair_target_name: None,
+        crosshair_target_time_ms: 0,
         killer_name: None,
         scoreboard: ScoreboardState::new(),
         regen_residual_ms: 0,
@@ -3230,6 +3237,8 @@ fn transition_session_to_dead(
     session.damage_flash_alpha = 1.0_f32;
     session.center_print = Some(session.death_state.hud_hint(now_i32));
     session.center_print_until_ms = now_i32.saturating_add(250);
+    session.crosshair_target_name = None;
+    session.crosshair_target_time_ms = 0;
 
     let sound =
         PLAYER_DEATH_SOUND_PATHS[session.death_sound_index % PLAYER_DEATH_SOUND_PATHS.len()];
@@ -3343,6 +3352,8 @@ fn respawn_player_at_pose(
     session.view_state = CgViewState::new();
     session.view_state.seed_player_state(&session.pm.ps);
     session.killer_name = None;
+    session.crosshair_target_name = None;
+    session.crosshair_target_time_ms = 0;
     session.center_print = Some("RESPAWNED".to_owned());
     session.center_print_until_ms = now_i32.saturating_add(1500);
     sync_weapons_to_player_state(
@@ -10309,6 +10320,14 @@ pub(crate) fn run_window(
                 } else {
                     CrosshairMode::Static
                 };
+                let crosshair_target = update_offline_crosshair_target(
+                    &mut session,
+                    &console,
+                    listener_eye,
+                    view_axis[0],
+                    Some(map_world.collider.map()),
+                    now_i32,
+                );
                 let hud_snap = HudSnapshot {
                     health: session.pm.ps.stats[STAT_HEALTH],
                     armor: session.pm.ps.stats[STAT_ARMOR],
@@ -10348,6 +10367,7 @@ pub(crate) fn run_window(
                     voip_meter: sub
                         .voip
                         .hud_meter_power(&VoipConfig::from_console(&console)),
+                    crosshair_target,
                 };
                 draw_hud(
                     &mut renderer,
@@ -11090,6 +11110,57 @@ fn mp_hud_local_model(cgame: &CgRuntime, ps: &PlayerState, console: &ConsoleStat
         )
 }
 
+/// Port of `CG_DrawCrosshairNames` + `CG_ScanForCrosshairEntity` (`code/cgame/cg_draw.c`)
+/// for offline bot matches: scans along `(eye, forward)` when alive in first-person with
+/// `cg_drawCrosshair != 0` and `cg_drawCrosshairNames != 0`, updates `session`'s last-seen
+/// target and timestamp on hit, and returns `(name, alpha)` faded over 1000 ms (`max 0.5`).
+fn update_offline_crosshair_target(
+    session: &mut GameplaySession,
+    console: &ConsoleState,
+    eye: [f32; 3],
+    forward: [f32; 3],
+    clip: Option<&ClipMap>,
+    now_ms: i32,
+) -> Option<(String, f32)> {
+    if session.is_dead()
+        || session.pm.ps.stats[STAT_HEALTH] <= 0
+        || console.cvar_int("cg_drawCrosshair") == 0
+        || console.cvar_int("cg_drawCrosshairNames") == 0
+        || console.cvar_int("cg_thirdPerson") != 0
+    {
+        return None;
+    }
+    let effective_now = now_ms.max(1);
+    if let Some(hit_name) = session
+        .bots
+        .scan_crosshair_target(eye, forward, clip, effective_now)
+    {
+        if session.crosshair_target_name.as_deref() != Some(hit_name) {
+            session.crosshair_target_name = Some(hit_name.to_owned());
+        }
+        session.crosshair_target_time_ms = effective_now;
+    }
+    let alpha = compute_crosshair_name_alpha(session.crosshair_target_time_ms, effective_now)?;
+    let name = session.crosshair_target_name.as_ref()?.clone();
+    Some((name, alpha))
+}
+
+fn mp_hud_damage_flash_alpha(cgame: &CgRuntime, effective_time: i32) -> f32 {
+    const MP_DAMAGE_FLASH_MS: i32 = 500;
+
+    let damage_elapsed = effective_time.saturating_sub(cgame.view.damage_time);
+    if cgame.view.damage_time > 0
+        && (0..MP_DAMAGE_FLASH_MS).contains(&damage_elapsed)
+        && cgame.view.damage_value > 0.0
+    {
+        let time_frac = 1.0_f32 - int_to_f32(damage_elapsed) / int_to_f32(MP_DAMAGE_FLASH_MS);
+        let intensity = (cgame.view.damage_value / 25.0_f32).clamp(0.25, 1.0);
+        (time_frac * intensity).clamp(0.0, 1.0)
+    } else {
+        0.0_f32
+    }
+}
+
 /// Build an authentic Q3A [`HudSnapshot`] from [`MpWorldClient`]'s predicted/snapshot
 /// [`PlayerState`], returning `(snapshot, effective_time_ms, local_model_spec)`.
 ///
@@ -11102,8 +11173,6 @@ fn build_mp_hud_snapshot(
     icon_mode: HudIconMode,
     scoreboard_state: HudScoreboardState,
 ) -> Option<(HudSnapshot, i32, String)> {
-    const MP_DAMAGE_FLASH_MS: i32 = 500;
-
     let cgame = mp.cgame();
     let ps = cgame
         .last_predicted_ps
@@ -11137,18 +11206,7 @@ fn build_mp_hud_snapshot(
             .then(|| banner.text.clone())
     });
 
-    let damage_elapsed = effective_time.saturating_sub(cgame.view.damage_time);
-    let damage_flash_alpha = if cgame.view.damage_time > 0
-        && (0..MP_DAMAGE_FLASH_MS).contains(&damage_elapsed)
-        && cgame.view.damage_value > 0.0
-    {
-        let time_frac = 1.0_f32 - int_to_f32(damage_elapsed) / int_to_f32(MP_DAMAGE_FLASH_MS);
-        let intensity = (cgame.view.damage_value / 25.0_f32).clamp(0.25, 1.0);
-        (time_frac * intensity).clamp(0.0, 1.0)
-    } else {
-        0.0_f32
-    };
-
+    let damage_flash_alpha = mp_hud_damage_flash_alpha(cgame, effective_time);
     let (crosshair_index, crosshair_size, crosshair_mode) = mp_hud_crosshair_config(console, ps);
     let local_model = mp_hud_local_model(cgame, ps, console);
 
@@ -11187,6 +11245,8 @@ fn build_mp_hud_snapshot(
             .demo_recording_status()
             .map(|(name, bytes)| format!("RECORDING {name}: {}k", bytes / 1024)),
         voip_meter: None,
+        // Plug `cgame.active_crosshair_target(effective_time)` in here once cgame crosshair scanning merges.
+        crosshair_target: None,
     };
 
     Some((hud_snap, effective_time, local_model))
@@ -12328,6 +12388,8 @@ mod tests {
             hit_confirm_alpha: 0.0,
             center_print: None,
             center_print_until_ms: 0,
+            crosshair_target_name: None,
+            crosshair_target_time_ms: 0,
             killer_name: None,
             regen_residual_ms: 0,
             last_powerup_check_ms: now_i32,
@@ -16936,6 +16998,87 @@ mod tests {
         assert!(
             lines.iter().any(|l| l == "Orbb^7 was railed by Kernel64^7"),
             "offline bot frag must print authentic obituary line to console, got {lines:?}"
+        );
+    }
+
+    #[test]
+    fn offline_crosshair_target_tracks_fade_cvars_and_resets_on_respawn() {
+        let mut console = ConsoleState::new();
+        let mut session = make_test_session(1_000);
+        session.bots = BotArena::from_map(
+            r#"
+            { "classname" "info_player_deathmatch" "origin" "0 0 24" "angle" "0" }
+            { "classname" "info_player_deathmatch" "origin" "200 0 24" "angle" "180" }
+            "#,
+            1,
+            3.0,
+            1_000,
+        );
+        session.bots.bots_mut()[0].name = "^1Orbb^7".to_owned();
+
+        let eye = [
+            session.pm.ps.origin[0],
+            session.pm.ps.origin[1],
+            session.pm.ps.origin[2] + int_to_f32(session.pm.ps.viewheight),
+        ];
+        let aim_hit = [1.0_f32, 0.0, 0.0];
+        let aim_miss = [0.0_f32, 1.0, 0.0];
+
+        // Sighted at t=1000: alpha = 0.5.
+        let hit =
+            update_offline_crosshair_target(&mut session, &console, eye, aim_hit, None, 1_000)
+                .expect("aimed-at bot must populate crosshair target");
+        assert_eq!(hit.0, "^1Orbb^7");
+        assert!((hit.1 - 0.5).abs() < 1e-4, "initial alpha must be 0.5");
+
+        // Swept away: stays at 0.5 through 800ms, fades to 0.25 at 900ms, expires at 1000ms.
+        let hold =
+            update_offline_crosshair_target(&mut session, &console, eye, aim_miss, None, 1_800)
+                .expect("crosshair name must persist at 800ms");
+        assert!((hold.1 - 0.5).abs() < 1e-4, "800ms alpha must remain 0.5");
+        let fading =
+            update_offline_crosshair_target(&mut session, &console, eye, aim_miss, None, 1_900)
+                .expect("crosshair name must fade at 900ms");
+        assert!((fading.1 - 0.25).abs() < 1e-4, "900ms alpha must be 0.25");
+        assert_eq!(
+            update_offline_crosshair_target(&mut session, &console, eye, aim_miss, None, 2_000),
+            None,
+            "crosshair name must expire at 1000ms"
+        );
+
+        // Cvar guards: cg_drawCrosshairNames 0, cg_drawCrosshair 0, and cg_thirdPerson 1 suppress scan.
+        let _ = update_offline_crosshair_target(&mut session, &console, eye, aim_hit, None, 3_000);
+        console.set_cvar_external("cg_drawCrosshairNames", "0");
+        assert_eq!(
+            update_offline_crosshair_target(&mut session, &console, eye, aim_hit, None, 3_100),
+            None,
+            "cg_drawCrosshairNames 0 must suppress crosshair target"
+        );
+        console.set_cvar_external("cg_drawCrosshairNames", "1");
+        console.set_cvar_external("cg_thirdPerson", "1");
+        assert_eq!(
+            update_offline_crosshair_target(&mut session, &console, eye, aim_hit, None, 3_100),
+            None,
+            "cg_thirdPerson 1 must suppress crosshair target"
+        );
+        console.set_cvar_external("cg_thirdPerson", "0");
+        console.set_cvar_external("cg_drawCrosshair", "0");
+        assert_eq!(
+            update_offline_crosshair_target(&mut session, &console, eye, aim_hit, None, 3_100),
+            None,
+            "cg_drawCrosshair 0 must suppress crosshair target"
+        );
+        console.set_cvar_external("cg_drawCrosshair", "4");
+
+        // Respawn resets sticky crosshair target state.
+        let _ = update_offline_crosshair_target(&mut session, &console, eye, aim_hit, None, 3_200);
+        respawn_player_at_pose(&mut session, [0.0, 0.0, 0.0], 90.0, GT_FFA, 3_300);
+        assert_eq!(session.crosshair_target_name, None);
+        assert_eq!(session.crosshair_target_time_ms, 0);
+        assert_eq!(
+            update_offline_crosshair_target(&mut session, &console, eye, aim_miss, None, 3_350),
+            None,
+            "respawn must clear prior crosshair target timer"
         );
     }
 }
