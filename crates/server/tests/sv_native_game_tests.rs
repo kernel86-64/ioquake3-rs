@@ -4334,3 +4334,568 @@ fn native_server_initializes_sv_voip_and_advertises_opus_protocol() {
         "infoResponse must omit \\voip\\opus when sv_voip == 0, got: {body2}"
     );
 }
+
+// ============================================================================
+// 20. EV_OBITUARY Broadcasts, Same-Tick PERS_RANK, and Authentic ServerBotChat
+// ============================================================================
+
+fn open_real_pakset_arc() -> Option<std::sync::Arc<PakSet>> {
+    if let Ok(dir) = ioq3_qcommon::pak::discover_game_basedir(None)
+        && let Ok(paks) = PakSet::open(&dir)
+    {
+        return Some(std::sync::Arc::new(paks));
+    }
+    open_stock_paks_for_server().map(std::sync::Arc::new)
+}
+
+#[test]
+fn ev_obituary_emitted_with_broadcast_and_same_tick_rank_on_weapon_kill() {
+    use ioq3_game::bg_public::{EV_OBITUARY, MOD_RAILGUN, PERS_RANK, RANK_TIED_FLAG};
+    use ioq3_server::sv_snapshot::SVF_BROADCAST;
+
+    let bsp = synthetic_ffa_bsp();
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(
+            &bsp,
+            NativeGameConfig {
+                map_name: "obit_arena".to_owned(),
+                gametype: GT_FFA,
+                frag_limit: 10,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "load synthetic arena for obituary test",
+    );
+
+    for (slot, name) in [(0_usize, "Ranger"), (1_usize, "Orbb")] {
+        let info = format!("\\name\\{name}\\model\\sarge");
+        let _ = must_ok(
+            game.client_connect(slot, &info, ConnectTiming::FirstTime, ClientType::Human),
+            "connect player",
+        );
+        let _ = game.client_begin(slot);
+    }
+
+    let p0_init = must_some(game.player_state(0), "p0 initial ps");
+    assert_eq!(
+        p0_init.persistant[PERS_RANK], RANK_TIED_FLAG,
+        "both players at 0 frags must start tied for 1st"
+    );
+
+    if let Some(ps) = game.player_state_mut(0) {
+        ps.origin = [-128.0, 0.0, 24.0];
+        ps.velocity = [0.0; 3];
+        ps.viewangles = [0.0, 0.0, 0.0];
+        ps.stats[STAT_WEAPONS] |= 1 << WP_RAILGUN;
+        ps.weapon = usize_to_i32(WP_RAILGUN);
+        ps.ammo[WP_RAILGUN] = 10;
+        ps.weaponstate = 0;
+        ps.weapon_time = 0;
+    }
+    if let Some(ps) = game.player_state_mut(1) {
+        ps.origin = [64.0, 0.0, 24.0];
+        ps.velocity = [0.0; 3];
+        ps.stats[STAT_HEALTH] = 80;
+        ps.stats[STAT_ARMOR] = 0;
+    }
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 100,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_RAILGUN).unwrap_or(7),
+            ..UserCmd::default()
+        },
+    );
+
+    let p0_after = must_some(game.player_state(0), "p0 post-frag ps");
+    let p1_after = must_some(game.player_state(1), "p1 post-frag ps");
+    assert_eq!(p0_after.persistant[PERS_SCORE], 1, "killer score must be 1");
+    assert_eq!(
+        p0_after.persistant[PERS_RANK], 0,
+        "killer rank must immediately become untied 1st (0) in the same tick"
+    );
+    assert_eq!(
+        p1_after.persistant[PERS_RANK], 1,
+        "victim rank must immediately become 2nd (1) in the same tick"
+    );
+
+    let snap_ents = game.snapshot_entities();
+    let rail_obit = must_some(
+        snap_ents
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_OBITUARY),
+        "railgun kill must emit ET_EVENTS + EV_OBITUARY entity",
+    );
+    assert_eq!(
+        rail_obit.sv_flags, SVF_BROADCAST,
+        "EV_OBITUARY must carry SVF_BROADCAST"
+    );
+    assert_eq!(rail_obit.state.other_entity_num, 1, "victim must be slot 1");
+    assert_eq!(
+        rail_obit.state.other_entity_num2, 0,
+        "killer must be slot 0"
+    );
+    assert_eq!(
+        rail_obit.state.event_parm, MOD_RAILGUN,
+        "railgun kill must report MOD_RAILGUN"
+    );
+}
+
+#[test]
+fn ev_obituary_emitted_on_suicide_command_and_rocket_splash() {
+    use ioq3_game::bg_public::{
+        EV_OBITUARY, MOD_ROCKET_SPLASH, MOD_SUICIDE, PERS_RANK, RANK_TIED_FLAG,
+    };
+    use ioq3_server::sv_snapshot::SVF_BROADCAST;
+
+    let bsp = synthetic_ffa_bsp();
+    let mut game = must_ok(
+        NativeGameBackend::from_bsp_bytes(
+            &bsp,
+            NativeGameConfig {
+                map_name: "obit_suicide".to_owned(),
+                gametype: GT_FFA,
+                frag_limit: 10,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "load synthetic arena for suicide obituary test",
+    );
+    for (slot, name) in [(0_usize, "Ranger"), (1_usize, "Orbb")] {
+        let info = format!("\\name\\{name}\\model\\sarge");
+        let _ = must_ok(
+            game.client_connect(slot, &info, ConnectTiming::FirstTime, ClientType::Human),
+            "connect player",
+        );
+        let _ = game.client_begin(slot);
+    }
+
+    let _ = game.client_command(0, "kill", CheatPolicy::Disabled);
+    let p0_suic = must_some(game.player_state(0), "p0 post-kill ps");
+    let p1_suic = must_some(game.player_state(1), "p1 post-kill ps");
+    assert_eq!(
+        p0_suic.persistant[PERS_SCORE], -1,
+        "/kill must decrement score to -1"
+    );
+    assert_eq!(
+        p0_suic.persistant[PERS_RANK] & !RANK_TIED_FLAG,
+        1,
+        "/kill must demote victim to 2nd place in the same tick"
+    );
+    assert_eq!(
+        p1_suic.persistant[PERS_RANK], 0,
+        "surviving player must immediately advance to untied 1st place"
+    );
+
+    let snap_suic = game.snapshot_entities();
+    let suic_obit = must_some(
+        snap_suic
+            .iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_OBITUARY),
+        "/kill must emit EV_OBITUARY",
+    );
+    assert_eq!(suic_obit.sv_flags, SVF_BROADCAST, "suicide SVF_BROADCAST");
+    assert_eq!(suic_obit.state.event_parm, MOD_SUICIDE, "MOD_SUICIDE");
+    assert_eq!(suic_obit.state.other_entity_num, 0, "suicide victim slot 0");
+    assert_eq!(
+        suic_obit.state.other_entity_num2, 0,
+        "Cmd_Kill_f passes self as attacker (otherEntityNum2 == victim)"
+    );
+
+    // Rocket splash self-kill reports MOD_ROCKET_SPLASH.
+    let _ = game.reset_for_restart(1_000);
+    if let Some(ps) = game.player_state_mut(0) {
+        ps.origin = [0.0, 0.0, 24.0];
+        ps.delta_angles = [0; 3];
+        ps.viewangles = [89.0, 0.0, 0.0];
+        ps.stats[STAT_HEALTH] = 15;
+        ps.stats[STAT_ARMOR] = 0;
+        ps.stats[STAT_WEAPONS] |= 1 << WP_ROCKET_LAUNCHER;
+        ps.weapon = usize_to_i32(WP_ROCKET_LAUNCHER);
+        ps.ammo[WP_ROCKET_LAUNCHER] = 5;
+        ps.weaponstate = 0;
+        ps.weapon_time = 0;
+    }
+    let pitch_down = angle_to_short(89.0);
+    let _ = game.client_think(
+        0,
+        UserCmd {
+            server_time: 1_050,
+            angles: [pitch_down, 0, 0],
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_ROCKET_LAUNCHER).unwrap_or(5),
+            ..UserCmd::default()
+        },
+    );
+    let _ = game.run_frame(1_100);
+    let _ = game.run_frame(1_150);
+    let splash_obit = must_some(
+        game.snapshot_entities()
+            .into_iter()
+            .find(|e| e.state.e_type == ET_EVENTS + EV_OBITUARY),
+        "rocket splash death must emit EV_OBITUARY",
+    );
+    assert_eq!(
+        splash_obit.state.event_parm, MOD_ROCKET_SPLASH,
+        "floor rocket self-frag must carry MOD_ROCKET_SPLASH"
+    );
+}
+
+#[test]
+fn ev_obituary_transmits_over_live_udp_snapshot_with_updated_rank() {
+    use ioq3_game::bg_public::{EV_OBITUARY, MOD_RAILGUN, PERS_RANK};
+
+    let bsp = synthetic_ffa_bsp();
+    let mut runner = must_ok(
+        NativeDedicatedRunner::bind_native(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            "udp_obit",
+            &bsp,
+            LocalServerConfig::default(),
+            NativeGameConfig {
+                map_name: "udp_obit".to_owned(),
+                gametype: GT_FFA,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "bind UDP server for obituary wire test",
+    );
+    let addr = must_ok(runner.local_addr(), "bound local_addr");
+
+    let mut killer = UdpTestClient::new(addr, 4101, "Killer", PROTOCOL_MODERN_71);
+    let mut victim = UdpTestClient::new(addr, 4102, "Victim", PROTOCOL_MODERN_71);
+    killer.connect_handshake(&mut runner, 100, 20);
+    victim.connect_handshake(&mut runner, 150, 20);
+
+    let idle0 = UserCmd {
+        server_time: 200,
+        ..UserCmd::default()
+    };
+    killer.send_client_packet(200, &[], Some((MoveDeltaMode::NoDelta, &[idle0])));
+    victim.send_client_packet(200, &[], Some((MoveDeltaMode::NoDelta, &[idle0])));
+    let _ = must_ok(runner.poll_and_step(250, 50), "enter world tick");
+    killer.drain_udp();
+    victim.drain_udp();
+
+    if let Some(ps) = runner.server_mut().game_mut().player_state_mut(0) {
+        ps.origin = [-100.0, 0.0, 24.0];
+        ps.velocity = [0.0; 3];
+        ps.viewangles = [0.0, 0.0, 0.0];
+        ps.stats[STAT_WEAPONS] |= 1 << WP_RAILGUN;
+        ps.weapon = usize_to_i32(WP_RAILGUN);
+        ps.ammo[WP_RAILGUN] = 5;
+        ps.weaponstate = 0;
+        ps.weapon_time = 0;
+    }
+    if let Some(ps) = runner.server_mut().game_mut().player_state_mut(1) {
+        ps.origin = [80.0, 0.0, 24.0];
+        ps.velocity = [0.0; 3];
+        ps.stats[STAT_HEALTH] = 50;
+        ps.stats[STAT_ARMOR] = 0;
+    }
+
+    let fire_cmd = UserCmd {
+        server_time: 300,
+        buttons: BUTTON_ATTACK,
+        weapon: u8::try_from(WP_RAILGUN).unwrap_or(7),
+        ..UserCmd::default()
+    };
+    killer.send_client_packet(300, &[], Some((MoveDeltaMode::Delta, &[fire_cmd])));
+    let _ = must_ok(runner.poll_and_step(300, 50), "railgun kill tick");
+    killer.drain_udp();
+
+    let latest = must_some(killer.snapshots.last(), "killer snapshot after frag");
+    assert_eq!(
+        latest.snapshot.ps.persistant[PERS_SCORE], 1,
+        "wire snapshot must carry updated PERS_SCORE == 1"
+    );
+    assert_eq!(
+        latest.snapshot.ps.persistant[PERS_RANK], 0,
+        "wire snapshot must carry updated PERS_RANK == 0 (1st place)"
+    );
+    let wire_obit = must_some(
+        latest
+            .snapshot
+            .entities
+            .iter()
+            .find(|e| e.e_type == ET_EVENTS + EV_OBITUARY),
+        "wire snapshot must deliver EV_OBITUARY entity",
+    );
+    assert_eq!(wire_obit.other_entity_num, 1, "wire victim slot 1");
+    assert_eq!(wire_obit.other_entity_num2, 0, "wire killer slot 0");
+    assert_eq!(wire_obit.event_parm, MOD_RAILGUN, "wire MOD_RAILGUN");
+}
+
+fn drain_bot_chat_lines(
+    server: &mut ioq3_server::sv_native_game::NativeLocalServer,
+    now_ms: &mut i32,
+    ticks: usize,
+    exclude_prefix: Option<&str>,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for _ in 0..ticks {
+        *now_ms += 50;
+        let effects = server.game_mut().run_frame(*now_ms);
+        for (_, cmd) in effects.server_commands {
+            let excluded = exclude_prefix.is_some_and(|prefix| cmd.starts_with(prefix));
+            if cmd.starts_with("chat \"") && !excluded {
+                found.push(cmd);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn bot_chat_real_pakset_emits_enter_game_and_rchat_reply_commands() {
+    use ioq3_server::sv_bot_chat::{BotChatPace, BotChatPolicy};
+
+    let Some(paks) = open_real_pakset_arc() else {
+        return;
+    };
+    let bsp = synthetic_ffa_bsp();
+    let mut server = must_ok(
+        spawn_native_local_server(
+            "q3dm1",
+            &bsp,
+            LocalServerConfig::default(),
+            NativeGameConfig {
+                map_name: "q3dm1".to_owned(),
+                gametype: GT_FFA,
+                bot_count: 2,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "spawn server with 2 pre-spawned bots",
+    );
+    server.configure_bot_chat(BotChatPolicy::Enabled, BotChatPace::Fast);
+    assert!(
+        server.enable_bot_chat_from_paks(std::sync::Arc::clone(&paks)),
+        "enable_bot_chat_from_paks must initialize ChatEngine from real baseq3 paks"
+    );
+
+    let _ = must_ok(
+        server.game_mut().client_connect(
+            2,
+            "\\name\\Kernel64\\model\\sarge",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect human slot 2",
+    );
+    let _ = server.game_mut().client_begin(2);
+
+    let mut now_ms = 0_i32;
+    let enter_chats = drain_bot_chat_lines(&mut server, &mut now_ms, 100, None);
+    assert!(
+        !enter_chats.is_empty(),
+        "pre-spawned bots must emit real `chat \"...\"` lines on entering game"
+    );
+
+    now_ms += 4_000;
+    let say_effects = server.game_mut().client_command(
+        2,
+        "say \"you look strange today\"",
+        CheatPolicy::Disabled,
+    );
+    assert!(
+        say_effects
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.starts_with("chat \"Kernel64")),
+        "human `say` must echo Kernel64's chat command"
+    );
+
+    let reply_chats = drain_bot_chat_lines(&mut server, &mut now_ms, 100, Some("chat \"Kernel64"));
+    assert!(
+        !reply_chats.is_empty(),
+        "a bot must reply via rchat.c to `say \"you look strange today\"`"
+    );
+}
+
+fn stage_railgun_frag(
+    server: &mut ioq3_server::sv_native_game::NativeLocalServer,
+    shooter_slot: usize,
+    victim_slot: usize,
+    now_ms: i32,
+) {
+    for (slot, orig, hp) in [
+        (shooter_slot, [-100.0, 0.0, 24.0], 100),
+        (victim_slot, [80.0, 0.0, 24.0], 40),
+    ] {
+        if let Some(ps) = server.game_mut().player_state_mut(slot) {
+            ps.origin = orig;
+            ps.velocity = [0.0; 3];
+            ps.delta_angles = [0; 3];
+            ps.viewangles = [0.0, 0.0, 0.0];
+            ps.stats[STAT_HEALTH] = hp;
+            ps.stats[STAT_ARMOR] = 0;
+            ps.stats[STAT_WEAPONS] |= 1 << WP_RAILGUN;
+            ps.weapon = usize_to_i32(WP_RAILGUN);
+            ps.ammo[WP_RAILGUN] = 10;
+            ps.weaponstate = 0;
+            ps.weapon_time = 0;
+        }
+    }
+    let _ = server.game_mut().client_think(
+        shooter_slot,
+        UserCmd {
+            server_time: now_ms + 50,
+            buttons: BUTTON_ATTACK,
+            weapon: u8::try_from(WP_RAILGUN).unwrap_or(7),
+            ..UserCmd::default()
+        },
+    );
+}
+
+#[test]
+fn bot_chat_real_pakset_emits_kill_and_death_chat_commands() {
+    use ioq3_server::sv_bot_chat::{BotChatPace, BotChatPolicy};
+
+    let Some(paks) = open_real_pakset_arc() else {
+        return;
+    };
+    let bsp = synthetic_ffa_bsp();
+    let mut server = must_ok(
+        spawn_native_local_server(
+            "q3dm1",
+            &bsp,
+            LocalServerConfig::default(),
+            NativeGameConfig {
+                map_name: "q3dm1".to_owned(),
+                gametype: GT_FFA,
+                bot_count: 1,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "spawn server with 1 bot",
+    );
+    server.configure_bot_chat(BotChatPolicy::Enabled, BotChatPace::Fast);
+    assert!(
+        server.enable_bot_chat_from_paks(paks),
+        "enable_bot_chat_from_paks must initialize ChatEngine"
+    );
+
+    let _ = must_ok(
+        server.game_mut().client_connect(
+            1,
+            "\\name\\Kernel64\\model\\sarge",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect human slot 1",
+    );
+    let _ = server.game_mut().client_begin(1);
+
+    // Clear initial enter_game greeting via map_restart.
+    let mut now_ms = 5_000_i32;
+    let _ = server.game_mut().reset_for_restart(now_ms);
+
+    // 1. Bot 0 rails human 1 -> BotChat_Kill taunt.
+    stage_railgun_frag(&mut server, 0, 1, now_ms);
+    let kill_chats = drain_bot_chat_lines(&mut server, &mut now_ms, 100, None);
+    assert!(
+        kill_chats.iter().any(|c| c.starts_with("chat \"Sarge")),
+        "bot fragging human must emit an authentic BotChat_Kill command, got {kill_chats:?}"
+    );
+
+    // 2. Human 1 rails bot 0 -> BotChat_Death reaction.
+    now_ms += 4_000;
+    let _ = server.game_mut().reset_for_restart(now_ms);
+    stage_railgun_frag(&mut server, 1, 0, now_ms);
+    let death_chats = drain_bot_chat_lines(&mut server, &mut now_ms, 100, None);
+    assert!(
+        death_chats.iter().any(|c| c.starts_with("chat \"Sarge")),
+        "fragged bot must emit an authentic BotChat_Death command, got {death_chats:?}"
+    );
+}
+
+#[test]
+fn bot_chat_respects_muted_policy_and_bot_nochat_cvar_sync() {
+    use ioq3_server::sv_bot_chat::{BotChatPace, BotChatPolicy};
+
+    let Some(paks) = open_real_pakset_arc() else {
+        return;
+    };
+    let bsp = synthetic_ffa_bsp();
+    let mut server = must_ok(
+        spawn_native_local_server(
+            "q3dm1",
+            &bsp,
+            LocalServerConfig::default(),
+            NativeGameConfig {
+                map_name: "q3dm1".to_owned(),
+                gametype: GT_FFA,
+                bot_count: 1,
+                ..NativeGameConfig::default()
+            },
+        ),
+        "spawn server for muted bot chat test",
+    );
+
+    assert_eq!(server.cvar("bot_nochat"), Some("0"), "default bot_nochat");
+    assert_eq!(
+        server.cvar("bot_fastchat"),
+        Some("0"),
+        "default bot_fastchat"
+    );
+
+    server.configure_bot_chat(BotChatPolicy::Muted, BotChatPace::Fast);
+    assert_eq!(
+        server.cvar("bot_nochat"),
+        Some("1"),
+        "configure_bot_chat(Muted) must sync bot_nochat cvar to 1"
+    );
+    assert_eq!(
+        server.cvar("bot_fastchat"),
+        Some("1"),
+        "configure_bot_chat(Fast) must sync bot_fastchat cvar to 1"
+    );
+    assert!(
+        server.enable_bot_chat_from_paks(paks),
+        "enable_bot_chat_from_paks must succeed"
+    );
+
+    let _ = must_ok(
+        server.game_mut().client_connect(
+            1,
+            "\\name\\Human\\model\\sarge",
+            ConnectTiming::FirstTime,
+            ClientType::Human,
+        ),
+        "connect human slot 1",
+    );
+    let _ = server.game_mut().client_begin(1);
+    let _ = server.game_mut().client_command(
+        1,
+        "say \"you look strange today\"",
+        CheatPolicy::Disabled,
+    );
+
+    let mut now_ms = 0_i32;
+    for _ in 0..120 {
+        now_ms += 50;
+        let _ = server.run_frame(50);
+        let effects = server.game_mut().run_frame(now_ms);
+        let any_bot_chat = effects
+            .server_commands
+            .iter()
+            .any(|(_, cmd)| cmd.starts_with("chat \""));
+        assert!(
+            !any_bot_chat,
+            "BotChatPolicy::Muted must suppress all bot chat lines"
+        );
+    }
+
+    // Re-enabling via console `set bot_nochat 0` unmutes bot replies.
+    let _ = must_ok(
+        server.execute_console_command("set bot_nochat 0", now_ms),
+        "set bot_nochat 0",
+    );
+    assert_eq!(
+        server.game().bot_chat().policy(),
+        BotChatPolicy::Enabled,
+        "set bot_nochat 0 must immediately unmute ServerBotChat"
+    );
+}

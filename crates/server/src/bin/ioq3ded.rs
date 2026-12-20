@@ -2,6 +2,7 @@
 //! legacy protocol `68` (Quake III 1.32b/c cross-play) and `71` (ioquake3).
 
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,7 +107,7 @@ fn parse_bin_args(raw_args: &[String]) -> Result<BinOptions, String> {
 fn run_native_server(
     options: &BinOptions,
     map_name: &str,
-    paks: &PakSet,
+    paks: &Arc<PakSet>,
     config: ioq3_server::sv_loopback::LocalServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bsp_bytes = paks.load_bsp(map_name)?;
@@ -125,6 +126,10 @@ fn run_native_server(
         config,
         game_cfg,
     )?;
+    for (cvar_name, cvar_val) in &options.launch.cvars {
+        runner.server_mut().set_cvar(cvar_name, cvar_val);
+    }
+    let _ = runner.enable_bot_chat_from_paks(Arc::clone(paks));
     if let Some(ref password) = options.launch.rcon_password {
         runner.set_rcon_password(Some(password.clone()));
     }
@@ -169,7 +174,7 @@ fn run_native_server(
 fn run_server(options: &BinOptions) -> Result<(), Box<dyn std::error::Error>> {
     let basedir = discover_game_basedir(options.launch.basedir.as_deref())?;
     let map_name = options.launch.map.as_deref().unwrap_or("q3dm1");
-    let paks = PakSet::open(&basedir)?;
+    let paks = Arc::new(PakSet::open(&basedir)?);
 
     let mut config = options.launch.to_local_server_config();
     config.protocol_compat = options.protocol;

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
 
 use ioq3_game::ai_main::{
     BotBrain, BotEnemyObservation, BotGoalTarget, BotSkillProfile, BotWorldPerception,
@@ -28,15 +29,19 @@ use ioq3_game::bg_public::{
     ET_PLAYER, ET_PORTAL, ET_TEAM, ET_TELEPORT_TRIGGER, EV_BULLET_HIT_FLESH, EV_BULLET_HIT_WALL,
     EV_DEATH1, EV_FALL_FAR, EV_FALL_MEDIUM, EV_FIRE_WEAPON, EV_GIB_PLAYER, EV_GRENADE_BOUNCE,
     EV_INVUL_IMPACT, EV_JUICED, EV_KAMIKAZE, EV_MISSILE_HIT, EV_MISSILE_MISS, EV_OBELISKEXPLODE,
-    EV_OBELISKPAIN, EV_POWERUP_REGEN, EV_PROXIMITY_MINE_STICK, EV_PROXIMITY_MINE_TRIGGER,
-    EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC, GIB_HEALTH, GT_CTF,
-    HI_INVULNERABILITY, HI_KAMIKAZE, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH, IT_POWERUP, IT_TEAM,
-    IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS, PERS_ASSIST_COUNT,
-    PERS_CAPTURES, PERS_DEFEND_COUNT, PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS,
-    PERS_IMPRESSIVE_COUNT, PERS_KILLED, PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL,
-    PMF_ALL_TIMES, PMF_RESPAWNED, PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS,
-    PW_INVULNERABILITY, PW_NEUTRALFLAG, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH,
-    STAT_MAX_HEALTH, STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
+    EV_OBELISKPAIN, EV_OBITUARY, EV_POWERUP_REGEN, EV_PROXIMITY_MINE_STICK,
+    EV_PROXIMITY_MINE_TRIGGER, EV_RAILTRAIL, EV_SHOTGUN, EV_USE_ITEM0, EVENT_VALID_MSEC,
+    GIB_HEALTH, GT_CTF, HI_INVULNERABILITY, HI_KAMIKAZE, HI_MEDKIT, IT_AMMO, IT_ARMOR, IT_HEALTH,
+    IT_POWERUP, IT_TEAM, IT_WEAPON, MASK_DEADSOLID, MASK_PLAYERSOLID, MASK_SHOT, MAX_PS_EVENTS,
+    MOD_BFG, MOD_BFG_SPLASH, MOD_FALLING, MOD_GAUNTLET, MOD_GRAPPLE, MOD_GRENADE,
+    MOD_GRENADE_SPLASH, MOD_LAVA, MOD_LIGHTNING, MOD_MACHINEGUN, MOD_PLASMA, MOD_PLASMA_SPLASH,
+    MOD_RAILGUN, MOD_ROCKET, MOD_ROCKET_SPLASH, MOD_SHOTGUN, MOD_SLIME, MOD_SUICIDE,
+    MOD_TRIGGER_HURT, MOD_UNKNOWN, PERS_ASSIST_COUNT, PERS_CAPTURES, PERS_DEFEND_COUNT,
+    PERS_EXCELLENT_COUNT, PERS_GAUNTLET_FRAG_COUNT, PERS_HITS, PERS_IMPRESSIVE_COUNT, PERS_KILLED,
+    PERS_RANK, PERS_SCORE, PM_DEAD, PM_INTERMISSION, PM_NORMAL, PMF_ALL_TIMES, PMF_RESPAWNED,
+    PMF_TIME_KNOCKBACK, PW_BATTLESUIT, PW_FLIGHT, PW_HASTE, PW_INVIS, PW_INVULNERABILITY,
+    PW_NEUTRALFLAG, PW_QUAD, PW_REGEN, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
+    STAT_WEAPONS, WP_BFG, WP_GAUNTLET, WP_GRAPPLING_HOOK, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
     WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_active::{
@@ -87,12 +92,12 @@ use ioq3_game::g_team::{
     pick_team, team_check_hurt_carrier, team_frag_bonuses, touch_flag,
 };
 use ioq3_game::g_team_arena::{
-    CombatantLife, CombatantSnapshot, FireAim, HarvesterEvent, HasteState, MOD_JUICED, MOD_NAIL,
-    MOD_PROXIMITY_MINE, NAILGUN_LIFETIME_MS, OBELISK_MAXS, OBELISK_MINS, OneFlagEvent,
-    OneFlagState, OverloadDamageOutcome, PROX_LAUNCHER_SPEED, PROX_MINE_SPLASH_DAMAGE,
-    ProxMineEvent, QuadState, ShieldDamageOutcome, TeamArenaHoldable, TeamArenaModeState,
-    TeamArenaObjectiveEvent, TeamArenaState, TeamRune, WP_CHAINGUN, WP_NAILGUN, WP_PROX_LAUNCHER,
-    is_team_arena_gametype,
+    CombatantLife, CombatantSnapshot, FireAim, HarvesterEvent, HasteState, MOD_CHAINGUN,
+    MOD_JUICED, MOD_KAMIKAZE, MOD_NAIL, MOD_PROXIMITY_MINE, NAILGUN_LIFETIME_MS, OBELISK_MAXS,
+    OBELISK_MINS, OneFlagEvent, OneFlagState, OverloadDamageOutcome, PROX_LAUNCHER_SPEED,
+    PROX_MINE_SPLASH_DAMAGE, ProxMineEvent, QuadState, ShieldDamageOutcome, TeamArenaHoldable,
+    TeamArenaModeState, TeamArenaObjectiveEvent, TeamArenaState, TeamRune, WP_CHAINGUN, WP_NAILGUN,
+    WP_PROX_LAUNCHER, is_team_arena_gametype,
 };
 use ioq3_game::g_trigger::{
     CONTENTS_TRIGGER, JumpPadEventStatus, TRIGGER_TELEPORT_SPECTATOR, TeleportEffects,
@@ -129,10 +134,13 @@ use crate::dedicated::{
     MAX_UDP_PACKET_SIZE, bind_udp_with_port_fallback, net_adr_to_socket_addr,
     socket_addr_to_net_adr,
 };
+use crate::sv_bot_chat::{
+    ActiveChatParticipant, BotChatPace, BotChatPolicy, ServerBotChat, strip_color_codes,
+};
 use crate::sv_ccmds::{
     BanKind, ClientSlotState, ClientSlotSummary, GT_FFA, GT_SINGLE_PLAYER, MAX_CLIENTS,
-    MapCommandPlan, SERVER_MAXBANS, ServerAdminAction, dispatch_server_command, format_console_say,
-    format_console_tell, format_dump_user, format_status_table,
+    MapCommandPlan, SERVER_MAXBANS, ServerAdminAction, ServerCmdError, dispatch_server_command,
+    format_console_say, format_console_tell, format_dump_user, format_status_table,
 };
 use crate::sv_client::{
     ChallengeConfig, ChallengeError, ChallengeTable, ClientParseError, ClientState, ConnectParams,
@@ -622,6 +630,36 @@ struct DamageRequest {
     dir: [f32; 3],
     dflags: i32,
     weapon: usize,
+    mod_override: Option<i32>,
+}
+
+impl DamageRequest {
+    const fn means_of_death(&self) -> i32 {
+        if let Some(mod_id) = self.mod_override {
+            return mod_id;
+        }
+        let is_splash = (self.dflags & DAMAGE_RADIUS) != 0;
+        match (self.weapon, is_splash) {
+            (WP_GAUNTLET, _) => MOD_GAUNTLET,
+            (WP_MACHINEGUN, _) => MOD_MACHINEGUN,
+            (WP_SHOTGUN, _) => MOD_SHOTGUN,
+            (WP_GRENADE_LAUNCHER, false) => MOD_GRENADE,
+            (WP_GRENADE_LAUNCHER, true) => MOD_GRENADE_SPLASH,
+            (WP_ROCKET_LAUNCHER, false) => MOD_ROCKET,
+            (WP_ROCKET_LAUNCHER, true) => MOD_ROCKET_SPLASH,
+            (WP_PLASMAGUN, false) => MOD_PLASMA,
+            (WP_PLASMAGUN, true) => MOD_PLASMA_SPLASH,
+            (WP_RAILGUN, _) => MOD_RAILGUN,
+            (WP_LIGHTNING, _) => MOD_LIGHTNING,
+            (WP_BFG, false) => MOD_BFG,
+            (WP_BFG, true) => MOD_BFG_SPLASH,
+            (WP_GRAPPLING_HOOK, _) => MOD_GRAPPLE,
+            (WP_NAILGUN, _) => MOD_NAIL,
+            (WP_CHAINGUN, _) => MOD_CHAINGUN,
+            (WP_PROX_LAUNCHER, _) => MOD_PROXIMITY_MINE,
+            _ => MOD_UNKNOWN,
+        }
+    }
 }
 
 struct NativeCollisionHost<'a> {
@@ -856,6 +894,13 @@ struct VictimDamageResult {
     should_gib: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BotGreetingState {
+    #[default]
+    Pending,
+    Attempted,
+}
+
 #[derive(Clone, Debug)]
 struct NativeClient {
     slot: usize,
@@ -884,6 +929,7 @@ struct NativeClient {
     carrying_flag: Option<Team>,
     team_state: PlayerTeamState,
     brain: Option<BotBrain>,
+    bot_greeting: BotGreetingState,
     nav_goal_node: Option<usize>,
     nav_retarget_at_ms: i32,
     prev_origin: [f32; 3],
@@ -1004,6 +1050,7 @@ pub struct NativeGameBackend {
     total_shots: u32,
     total_pickups: u32,
     events: Vec<NativeGameEvent>,
+    bot_chat: ServerBotChat,
 }
 
 impl NativeGameBackend {
@@ -1122,7 +1169,55 @@ impl NativeGameBackend {
             total_shots: 0,
             total_pickups: 0,
             events: Vec::new(),
+            bot_chat: ServerBotChat::new(),
         }
+    }
+
+    /// Load `botfiles/` chat tables and `scripts/bots.txt` from `paks` into [`ServerBotChat`],
+    /// registering any already-connected AI bots and triggering initial `BotChat_EnterGame`
+    /// greetings when at least two participants are in the arena.
+    pub fn enable_bot_chat_from_paks(&mut self, paks: Arc<PakSet>) -> bool {
+        if !self.bot_chat.attach_paks(paks) {
+            return false;
+        }
+        let existing_bots: Vec<(usize, String, String, f32)> = self
+            .slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .filter(|c| c.client_type == ClientType::Bot)
+            .map(|c| {
+                let skill = c
+                    .brain
+                    .as_ref()
+                    .map_or(self.config.bot_skill, |b| b.profile().skill);
+                (
+                    c.slot,
+                    c.userinfo.name.clone(),
+                    c.userinfo.model.clone(),
+                    skill,
+                )
+            })
+            .collect();
+        for (slot, name, model, skill) in existing_bots {
+            let _ = self
+                .bot_chat
+                .register_bot(slot, &name, &model, skill, self.level_time_ms);
+        }
+        self.try_trigger_pending_bot_greetings();
+        true
+    }
+
+    /// Update `bot_nochat` ([`BotChatPolicy`]) and `bot_fastchat` ([`BotChatPace`]) on the
+    /// active [`ServerBotChat`] manager.
+    pub fn configure_bot_chat(&mut self, policy: BotChatPolicy, pace: BotChatPace) {
+        self.bot_chat.set_policy(policy);
+        self.bot_chat.set_pace(pace);
+    }
+
+    /// Borrow the server-side [`ServerBotChat`] coordinator.
+    #[must_use]
+    pub const fn bot_chat(&self) -> &ServerBotChat {
+        &self.bot_chat
     }
 
     /// Borrow the active [`NativeGameConfig`].
@@ -1353,6 +1448,7 @@ impl NativeGameBackend {
         self.team_game.red_score = 0;
         self.team_game.blue_score = 0;
         self.team_arena.reset();
+        self.bot_chat.reset_for_map_restart(new_level_time_ms);
         for item in &mut self.items {
             if item.inuse {
                 let _ = respawn_item(item);
@@ -2008,6 +2104,7 @@ impl NativeGameBackend {
                     dir: [0.0, 0.0, 1.0],
                     dflags: DAMAGE_NO_ARMOR | DAMAGE_NO_KNOCKBACK,
                     weapon: WP_NONE,
+                    mod_override: Some(MOD_FALLING),
                 },
                 effects,
             );
@@ -2026,10 +2123,10 @@ impl NativeGameBackend {
                     client.next_hazard_damage_ms =
                         self.level_time_ms.saturating_add(HAZARD_TICK_MS);
                 }
-                let per_level = if (watertype & CONTENTS_LAVA) != 0 {
-                    LAVA_DAMAGE_PER_LEVEL
+                let (per_level, hazard_mod) = if (watertype & CONTENTS_LAVA) != 0 {
+                    (LAVA_DAMAGE_PER_LEVEL, MOD_LAVA)
                 } else {
-                    SLIME_DAMAGE_PER_LEVEL
+                    (SLIME_DAMAGE_PER_LEVEL, MOD_SLIME)
                 };
                 self.apply_damage(
                     DamageRequest {
@@ -2040,6 +2137,7 @@ impl NativeGameBackend {
                         dir: [0.0, 0.0, 1.0],
                         dflags: DAMAGE_NO_KNOCKBACK,
                         weapon: WP_NONE,
+                        mod_override: Some(hazard_mod),
                     },
                     effects,
                 );
@@ -2191,6 +2289,7 @@ impl NativeGameBackend {
                         dir: [0.0, 0.0, 1.0],
                         dflags: outcome.dflags | DAMAGE_NO_KNOCKBACK,
                         weapon: WP_NONE,
+                        mod_override: Some(MOD_TRIGGER_HURT),
                     });
                 }
             }
@@ -2557,6 +2656,7 @@ impl NativeGameBackend {
                     dir: ctx.forward,
                     dflags: 0,
                     weapon: WP_GAUNTLET,
+                    mod_override: None,
                 },
                 effects,
             );
@@ -2704,6 +2804,7 @@ impl NativeGameBackend {
                         dir: ctx.forward,
                         dflags: 0,
                         weapon: WP_MACHINEGUN,
+                        mod_override: None,
                     },
                     effects,
                 );
@@ -2769,6 +2870,7 @@ impl NativeGameBackend {
                         dir: ctx.forward,
                         dflags: 0,
                         weapon: WP_SHOTGUN,
+                        mod_override: None,
                     },
                     effects,
                 );
@@ -2797,6 +2899,7 @@ impl NativeGameBackend {
                     dir: ctx.forward,
                     dflags: 0,
                     weapon: WP_LIGHTNING,
+                    mod_override: None,
                 },
                 effects,
             );
@@ -2829,6 +2932,7 @@ impl NativeGameBackend {
                         dir: ctx.forward,
                         dflags: 0,
                         weapon: WP_RAILGUN,
+                        mod_override: None,
                     },
                     effects,
                 );
@@ -3002,14 +3106,38 @@ impl NativeGameBackend {
 
         self.record_ctf_carrier_hurt_and_drop(req, victim_team, result.dropped_flag, effects);
         if kill_transition == KillTransition::Killed {
-            self.handle_team_arena_player_killed(req.victim, victim_team, result.origin, effects);
-            let victim_carry = if result.dropped_flag.is_some() {
-                FlagCarryState::CarryingEnemyFlag
-            } else {
-                FlagCarryState::NotCarrying
-            };
-            self.record_kill_or_suicide(req, victim_team, result.origin, victim_carry);
+            self.finalize_player_death(req, victim_team, result, effects);
         }
+    }
+
+    fn finalize_player_death(
+        &mut self,
+        req: DamageRequest,
+        victim_team: Team,
+        result: VictimDamageResult,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        let mod_id = req.means_of_death();
+        self.handle_team_arena_player_killed(req.victim, victim_team, result.origin, effects);
+        let victim_carry = if result.dropped_flag.is_some() {
+            FlagCarryState::CarryingEnemyFlag
+        } else {
+            FlagCarryState::NotCarrying
+        };
+        self.record_kill_or_suicide(req, victim_team, result.origin, victim_carry);
+        self.update_ranks_and_exit_rules(effects);
+
+        let victim_i32 = i32::try_from(req.victim).unwrap_or(0);
+        let killer_i32 = req
+            .attacker
+            .and_then(|idx| i32::try_from(idx).ok())
+            .unwrap_or(ENTITYNUM_WORLD);
+        self.emit_temp_event_with_flags(result.origin, EV_OBITUARY, SVF_BROADCAST, |state| {
+            state.event_parm = mod_id;
+            state.other_entity_num = victim_i32;
+            state.other_entity_num2 = killer_i32;
+        });
+        self.notify_bot_chat_death(req.attacker, req.victim, mod_id);
     }
 
     fn record_attacker_hit(&mut self, attacker: Option<usize>, victim: usize, victim_team: Team) {
@@ -3274,6 +3402,7 @@ impl NativeGameBackend {
                     dir,
                     dflags: DAMAGE_RADIUS,
                     weapon,
+                    mod_override: None,
                 });
             }
         }
@@ -3379,6 +3508,7 @@ impl NativeGameBackend {
                     dir: det.dir,
                     dflags: 0,
                     weapon,
+                    mod_override: None,
                 },
                 effects,
             );
@@ -4269,6 +4399,7 @@ impl NativeGameBackend {
                 {
                     effects.broadcast_cmd(banner);
                 }
+                self.try_trigger_pending_bot_greetings();
             }
         }
     }
@@ -4286,7 +4417,11 @@ impl NativeGameBackend {
         };
         if let KillOutcome::Killed { timestamp_ms, .. } = kill_outcome {
             let mut dropped_flag = None;
+            let mut death_origin = [0.0_f32; 3];
+            let mut victim_team = Team::Free;
             if let Some(Some(client)) = self.slots.get_mut(client_num) {
+                death_origin = client.ps.origin;
+                victim_team = client.team;
                 client.last_kill_time_ms = Some(timestamp_ms);
                 client.deaths = client.deaths.saturating_add(1);
                 client.frags = client.frags.saturating_sub(1);
@@ -4313,23 +4448,20 @@ impl NativeGameBackend {
                     .drop_flag(flag_team, drop_origin, self.level_time_ms);
                 effects.set_cs(CS_FLAGSTATUS, self.team_game.flag_status_configstring());
             }
-            if let Some((victim_team, death_origin)) = self
-                .slots
-                .get(client_num)
-                .and_then(Option::as_ref)
-                .map(|c| (c.team, c.ps.origin))
-            {
-                self.handle_team_arena_player_killed(
-                    client_num,
-                    victim_team,
-                    death_origin,
-                    effects,
-                );
-            }
+            self.handle_team_arena_player_killed(client_num, victim_team, death_origin, effects);
             self.events.push(NativeGameEvent::Suicide {
                 victim: client_num,
                 weapon: WP_NONE,
             });
+            self.update_ranks_and_exit_rules(effects);
+
+            let victim_i32 = i32::try_from(client_num).unwrap_or(0);
+            self.emit_temp_event_with_flags(death_origin, EV_OBITUARY, SVF_BROADCAST, |state| {
+                state.event_parm = MOD_SUICIDE;
+                state.other_entity_num = victim_i32;
+                state.other_entity_num2 = victim_i32;
+            });
+            self.notify_bot_chat_death(None, client_num, MOD_SUICIDE);
         }
     }
 
@@ -4556,6 +4688,7 @@ impl NativeGameBackend {
                         dir: shot.direction,
                         dflags: 0,
                         weapon: WP_CHAINGUN,
+                        mod_override: None,
                     },
                     effects,
                 );
@@ -4606,6 +4739,7 @@ impl NativeGameBackend {
                             dir: det.dir,
                             dflags: DAMAGE_NO_KNOCKBACK | DAMAGE_NO_PROTECTION,
                             weapon: WP_PROX_LAUNCHER,
+                            mod_override: Some(MOD_JUICED),
                         },
                         effects,
                     );
@@ -4626,6 +4760,7 @@ impl NativeGameBackend {
                     dir: det.dir,
                     dflags: DAMAGE_RADIUS,
                     weapon: WP_PROX_LAUNCHER,
+                    mod_override: None,
                 },
                 effects,
             );
@@ -4715,6 +4850,7 @@ impl NativeGameBackend {
                     dir: [0.0, 0.0, 1.0],
                     dflags,
                     weapon: WP_NONE,
+                    mod_override: Some(MOD_KAMIKAZE),
                 },
                 effects,
             );
@@ -5039,6 +5175,7 @@ impl NativeGameBackend {
                                     dir: [0.0, 0.0, 1.0],
                                     dflags: DAMAGE_RADIUS,
                                     weapon: WP_PROX_LAUNCHER,
+                                    mod_override: None,
                                 },
                                 effects,
                             );
@@ -5193,6 +5330,148 @@ impl NativeGameBackend {
             TeamArenaModeState::Inactive => {}
         }
     }
+
+    fn build_chat_participants(&self) -> Vec<ActiveChatParticipant> {
+        self.slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .filter(|c| c.in_world && c.team != Team::Spectator)
+            .map(|c| {
+                let in_combat = c.ps.stats[STAT_HEALTH] > 0
+                    && c.brain
+                        .as_ref()
+                        .and_then(BotBrain::current_enemy)
+                        .and_then(|eid| usize::try_from(eid).ok())
+                        .and_then(|eslot| self.slots.get(eslot).and_then(Option::as_ref))
+                        .is_some_and(|enemy| {
+                            enemy.in_world
+                                && enemy.team != Team::Spectator
+                                && enemy.ps.stats[STAT_HEALTH] > 0
+                        });
+                ActiveChatParticipant {
+                    slot: c.slot,
+                    clean_name: strip_color_codes(&clean_client_name(&c.userinfo.name)),
+                    score: c.ps.persistant[PERS_SCORE],
+                    in_combat,
+                }
+            })
+            .collect()
+    }
+
+    fn try_trigger_pending_bot_greetings(&mut self) {
+        if !self.bot_chat.is_active() {
+            return;
+        }
+        let participants = self.build_chat_participants();
+        if participants.len() < 2 {
+            return;
+        }
+        let pending_bots: Vec<usize> = self
+            .slots
+            .iter()
+            .filter_map(Option::as_ref)
+            .filter(|c| {
+                c.in_world
+                    && c.team != Team::Spectator
+                    && c.client_type == ClientType::Bot
+                    && c.bot_greeting == BotGreetingState::Pending
+            })
+            .map(|c| c.slot)
+            .collect();
+        for bot_slot in pending_bots {
+            if let Some(Some(client)) = self.slots.get_mut(bot_slot) {
+                client.bot_greeting = BotGreetingState::Attempted;
+            }
+            self.bot_chat.trigger_enter_game(
+                bot_slot,
+                self.config.gametype,
+                &self.config.map_name,
+                &participants,
+                self.level_time_ms,
+            );
+        }
+    }
+
+    fn notify_bot_chat_death(&mut self, killer: Option<usize>, victim: usize, mod_id: i32) {
+        if !self.bot_chat.is_active() {
+            return;
+        }
+        let participants = self.build_chat_participants();
+        self.bot_chat.notify_death(
+            killer,
+            victim,
+            mod_id,
+            self.config.gametype,
+            &participants,
+            self.level_time_ms,
+        );
+    }
+
+    fn handle_say_command(
+        &mut self,
+        client_num: usize,
+        rest_args: &str,
+        effects: &mut NativeGameSideEffects,
+    ) {
+        let speaker = self
+            .slots
+            .get(client_num)
+            .and_then(Option::as_ref)
+            .map(|c| (c.userinfo.name.clone(), c.client_type));
+        let Some((speaker_name, speaker_type)) = speaker else {
+            return;
+        };
+        let formatted = format_chat_command(
+            ChatScope::All,
+            &speaker_name,
+            rest_args,
+            self.gametype,
+            None,
+        );
+        effects.broadcast_cmd(formatted.wire_command);
+        if speaker_type == ClientType::Human && self.bot_chat.is_active() {
+            let participants = self.build_chat_participants();
+            self.bot_chat.notify_player_chat(
+                client_num,
+                rest_args,
+                self.config.gametype,
+                &participants,
+                self.level_time_ms,
+            );
+        }
+    }
+
+    fn step_bot_chat_frame(&mut self, effects: &mut NativeGameSideEffects) {
+        if !self.bot_chat.is_active() {
+            return;
+        }
+        let participants = self.build_chat_participants();
+        let outbound = self.bot_chat.poll_frame(
+            self.config.gametype,
+            &self.config.map_name,
+            &participants,
+            self.level_time_ms,
+        );
+        for chat in outbound {
+            let Some(bot_name) = self
+                .slots
+                .get(chat.bot_slot)
+                .and_then(Option::as_ref)
+                .filter(|c| c.client_type == ClientType::Bot)
+                .map(|c| c.userinfo.name.clone())
+            else {
+                continue;
+            };
+            let formatted = format_chat_command(
+                ChatScope::All,
+                &bot_name,
+                &chat.message,
+                self.gametype,
+                None,
+            );
+            effects.broadcast_cmd(formatted.wire_command);
+        }
+    }
 }
 
 impl ServerGameBackend for NativeGameBackend {
@@ -5215,9 +5494,13 @@ impl ServerGameBackend for NativeGameBackend {
         let spot = self.choose_spawn_point(team, SpawnPhase::Initial, None);
         let ps = self.build_spawn_player_state(client_num, &parsed, team, &spot, None);
 
+        let bot_skill = info_value_for_key(userinfo.as_bytes(), b"skill")
+            .ok()
+            .and_then(|bytes| std::str::from_utf8(&bytes).ok()?.trim().parse::<f32>().ok())
+            .map_or(self.config.bot_skill, clamp_bot_skill);
         let brain = match client_type {
             ClientType::Bot => {
-                let skill_profile = BotSkillProfile::for_skill(self.config.bot_skill);
+                let skill_profile = BotSkillProfile::for_skill(bot_skill);
                 let slot_i32 = i32::try_from(client_num).unwrap_or(0);
                 let bot_seed = q_rand(&mut self.prng_seed)
                     .wrapping_mul(1_664_525)
@@ -5232,6 +5515,8 @@ impl ServerGameBackend for NativeGameBackend {
             weapon: u8::try_from(ps.weapon).unwrap_or(0),
             ..UserCmd::default()
         };
+        let reg_name = parsed.name.clone();
+        let reg_model = parsed.model.clone();
 
         self.slots[client_num] = Some(NativeClient {
             slot: client_num,
@@ -5260,6 +5545,7 @@ impl ServerGameBackend for NativeGameBackend {
             carrying_flag: None,
             team_state: PlayerTeamState::default(),
             brain,
+            bot_greeting: BotGreetingState::Pending,
             nav_goal_node: None,
             nav_retarget_at_ms: 0,
             prev_origin: spot.origin,
@@ -5267,6 +5553,16 @@ impl ServerGameBackend for NativeGameBackend {
             unstuck_until_ms: 0,
             unstuck_yaw_dir: if client_num.is_multiple_of(2) { 1 } else { -1 },
         });
+
+        if client_type == ClientType::Bot && self.bot_chat.is_active() {
+            let _ = self.bot_chat.register_bot(
+                client_num,
+                &reg_name,
+                &reg_model,
+                bot_skill,
+                self.level_time_ms,
+            );
+        }
 
         let mut effects = NativeGameSideEffects::default();
         if let Some(cs) = self.build_player_cs(client_num) {
@@ -5306,6 +5602,7 @@ impl ServerGameBackend for NativeGameBackend {
         }
         effects.broadcast_cmd(format!("print \"{name}^7 entered the game\\n\""));
         self.update_ranks_and_exit_rules(&mut effects);
+        self.try_trigger_pending_bot_greetings();
         effects
     }
 
@@ -5371,16 +5668,7 @@ impl ServerGameBackend for NativeGameBackend {
                 effects.send_cmd(client_num, score_cmd);
             }
         } else if verb.eq_ignore_ascii_case("say") {
-            if let Some(client) = self.slots.get(client_num).and_then(Option::as_ref) {
-                let formatted = format_chat_command(
-                    ChatScope::All,
-                    &client.userinfo.name,
-                    &rest_args,
-                    self.gametype,
-                    None,
-                );
-                effects.broadcast_cmd(formatted.wire_command);
-            }
+            self.handle_say_command(client_num, &rest_args, &mut effects);
         } else if verb.eq_ignore_ascii_case("say_team") {
             let summaries = self.build_client_summaries();
             if let Some(client) = self.slots.get(client_num).and_then(Option::as_ref) {
@@ -5448,6 +5736,7 @@ impl ServerGameBackend for NativeGameBackend {
         let Some(client) = self.slots.get_mut(client_num).and_then(Option::take) else {
             return effects;
         };
+        self.bot_chat.unregister_bot(client_num);
 
         if let Some(carried) = client.carrying_flag {
             let _ = self
@@ -5498,6 +5787,7 @@ impl ServerGameBackend for NativeGameBackend {
         self.step_ai_bots(&mut effects);
         self.step_missiles(&mut effects);
         self.step_team_arena_frame(&mut effects);
+        self.step_bot_chat_frame(&mut effects);
         for client in self.slots.iter_mut().flatten() {
             if client.ps.external_event != 0 {
                 client.cached_event = client.ps.external_event;
@@ -6028,6 +6318,79 @@ impl NativeLocalServer {
         self.seed_cvar("fs_game", trimmed, CVAR_SYSTEMINFO);
     }
 
+    /// Enable authentic Quake III Arena bot chat from `paks`, registering any already-spawned
+    /// AI bots and syncing `bot_nochat` / `bot_fastchat` server cvars.
+    pub fn enable_bot_chat_from_paks(&mut self, paks: Arc<PakSet>) -> bool {
+        self.sync_bot_chat_cvars();
+        self.game.enable_bot_chat_from_paks(paks)
+    }
+
+    /// Configure `bot_nochat` ([`BotChatPolicy`]) and `bot_fastchat` ([`BotChatPace`]) on the
+    /// server, updating both the server cvars and the underlying [`NativeGameBackend`].
+    pub fn configure_bot_chat(&mut self, policy: BotChatPolicy, pace: BotChatPace) {
+        let nochat = match policy {
+            BotChatPolicy::Enabled => "0",
+            BotChatPolicy::Muted => "1",
+        };
+        let fastchat = match pace {
+            BotChatPace::Standard => "0",
+            BotChatPace::Fast => "1",
+        };
+        self.seed_cvar("bot_nochat", nochat, 0);
+        self.seed_cvar("bot_fastchat", fastchat, 0);
+        self.game.configure_bot_chat(policy, pace);
+    }
+
+    /// Look up the current value of a server cvar (case-insensitive).
+    #[must_use]
+    pub fn cvar(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        let meta = self.cvar_meta.get(&lower)?;
+        self.cvars.get(&meta.canonical_name).map(String::as_str)
+    }
+
+    /// Set or update a server cvar, refreshing `CS_SERVERINFO` / `CS_SYSTEMINFO` if flagged
+    /// and syncing `bot_nochat` / `bot_fastchat` to [`ServerBotChat`].
+    pub fn set_cvar(&mut self, name: &str, value: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let flags = self.cvar_meta.get(&lower).map_or(0, |m| m.flags);
+        self.seed_cvar(trimmed, value, flags);
+        if (flags & CVAR_SERVERINFO) != 0 {
+            self.refresh_serverinfo_configstring();
+        }
+        if (flags & CVAR_SYSTEMINFO) != 0 {
+            let systeminfo = self.build_info_for_flag(CVAR_SYSTEMINFO, InfoStringKind::Big);
+            let _ = self.configstrings.set(CS_SYSTEMINFO, &systeminfo);
+        }
+        if lower == "bot_nochat" || lower == "bot_fastchat" {
+            self.sync_bot_chat_cvars();
+        }
+    }
+
+    fn sync_bot_chat_cvars(&mut self) {
+        let policy = if self
+            .cvar("bot_nochat")
+            .is_some_and(|val| parse_cvar_int(val) != 0)
+        {
+            BotChatPolicy::Muted
+        } else {
+            BotChatPolicy::Enabled
+        };
+        let pace = if self
+            .cvar("bot_fastchat")
+            .is_some_and(|val| parse_cvar_int(val) != 0)
+        {
+            BotChatPace::Fast
+        } else {
+            BotChatPace::Standard
+        };
+        self.game.configure_bot_chat(policy, pace);
+    }
+
     fn refresh_serverinfo_configstring(&mut self) {
         let serverinfo = self.build_info_for_flag(CVAR_SERVERINFO, InfoStringKind::Standard);
         let _ = self.configstrings.set(CS_SERVERINFO, &serverinfo);
@@ -6116,6 +6479,7 @@ impl NativeLocalServer {
         if self.state != ServerLifecycleState::Game {
             return outbound;
         }
+        self.sync_bot_chat_cvars();
 
         for (slot, client) in self.clients.iter_mut().enumerate() {
             if client.state == ClientState::Active {
@@ -6154,8 +6518,28 @@ impl NativeLocalServer {
             return Err(LocalServerError::ServerNotRunning(self.state));
         }
         let summaries = self.build_client_summaries(now_ms);
-        let action = dispatch_server_command(cmd, &summaries)?;
-        Ok(self.apply_admin_action(action, &summaries))
+        match dispatch_server_command(cmd, &summaries) {
+            Ok(action) => Ok(self.apply_admin_action(action, &summaries)),
+            Err(ServerCmdError::UnknownCommand(ref verb))
+                if verb.eq_ignore_ascii_case("set")
+                    || verb.eq_ignore_ascii_case("seta")
+                    || verb.eq_ignore_ascii_case("sets") =>
+            {
+                let mut cmd_sys = CmdSystem::new();
+                cmd_sys.tokenize_string(Some(cmd.as_bytes()));
+                if cmd_sys.argc() < 3 {
+                    return Err(LocalServerError::Command(ServerCmdError::MissingArgument {
+                        command: verb.clone(),
+                        usage: "set <variable> <value>",
+                    }));
+                }
+                let key = String::from_utf8_lossy(cmd_sys.argv(1)).into_owned();
+                let val = String::from_utf8_lossy(cmd_sys.argv(2)).into_owned();
+                self.set_cvar(&key, &val);
+                Ok(Vec::new())
+            }
+            Err(err) => Err(LocalServerError::Command(err)),
+        }
     }
 
     /// Borrow the underlying [`NativeGameBackend`].
@@ -7487,6 +7871,8 @@ impl NativeLocalServer {
         self.seed_cvar("sv_fps", &fps_str, 0);
         self.seed_cvar("sv_mapChecksum", &checksum_str, CVAR_ROM);
         self.seed_cvar("sv_running", "1", 0);
+        self.seed_cvar("bot_nochat", "0", 0);
+        self.seed_cvar("bot_fastchat", "0", 0);
     }
 
     fn seed_cvar(&mut self, name: &str, value: &str, flags: i32) {
@@ -7846,6 +8232,17 @@ impl NativeDedicatedRunner {
     /// Configure or clear remote `rcon` password.
     pub fn set_rcon_password(&mut self, password: Option<String>) {
         self.rcon_password = password.filter(|pw| !pw.is_empty());
+    }
+
+    /// Enable authentic Quake III Arena bot chat from `paks` on the hosted [`NativeLocalServer`].
+    pub fn enable_bot_chat_from_paks(&mut self, paks: Arc<PakSet>) -> bool {
+        self.server.enable_bot_chat_from_paks(paks)
+    }
+
+    /// Configure `bot_nochat` ([`BotChatPolicy`]) and `bot_fastchat` ([`BotChatPace`]) on the
+    /// hosted [`NativeLocalServer`].
+    pub fn configure_bot_chat(&mut self, policy: BotChatPolicy, pace: BotChatPace) {
+        self.server.configure_bot_chat(policy, pace);
     }
 
     /// Borrow the underlying [`NativeLocalServer`].
