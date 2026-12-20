@@ -24,10 +24,11 @@ use ioq3_game::ai_main::{
 use ioq3_game::bg_pmove::{ENTITYNUM_NONE, pmove};
 use ioq3_game::bg_public::{
     ANIM_TOGGLEBIT, CONTENTS_PLAYERCLIP, CONTENTS_SOLID, DEFAULT_HEIGHT, DEFAULT_VIEWHEIGHT,
-    GT_FFA, MINS_Z, PLAYER_WIDTH, PM_DEAD, PM_NORMAL, PW_BATTLESUIT, PW_QUAD, Pmove, STAT_ARMOR,
-    STAT_HEALTH, STAT_MAX_HEALTH, STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET,
-    WP_GRENADE_LAUNCHER, WP_LIGHTNING, WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN,
-    WP_ROCKET_LAUNCHER, WP_SHOTGUN,
+    GT_FFA, MINS_Z, MOD_BFG, MOD_GAUNTLET, MOD_GRENADE, MOD_LIGHTNING, MOD_MACHINEGUN, MOD_PLASMA,
+    MOD_RAILGUN, MOD_ROCKET, MOD_ROCKET_SPLASH, MOD_SHOTGUN, MOD_SUICIDE, PLAYER_WIDTH, PM_DEAD,
+    PM_NORMAL, PW_BATTLESUIT, PW_QUAD, Pmove, STAT_ARMOR, STAT_HEALTH, STAT_MAX_HEALTH,
+    STAT_WEAPONS, WEAPON_READY, WP_BFG, WP_GAUNTLET, WP_GRENADE_LAUNCHER, WP_LIGHTNING,
+    WP_MACHINEGUN, WP_NONE, WP_PLASMAGUN, WP_RAILGUN, WP_ROCKET_LAUNCHER, WP_SHOTGUN,
 };
 use ioq3_game::g_bot::{BotInfo, BotRoster};
 use ioq3_game::g_combat::{
@@ -50,6 +51,9 @@ use ioq3_qcommon::q_math::{
     vector_subtract,
 };
 use ioq3_renderer::{Orientation, QHandle, RF_MINLIGHT, RefEntity, RefEntityType, RefExport};
+use ioq3_server::sv_bot_chat::{ActiveChatParticipant, OutboundBotChat, ServerBotChat};
+pub(crate) use ioq3_server::sv_bot_chat::{BotChatPace, BotChatPolicy};
+use ioq3_server::sv_ccmds::MAX_CLIENTS;
 
 use crate::view_bob::{
     PowerupShaders, add_ref_entity_with_powerups, add_weapon_with_powerups,
@@ -594,6 +598,7 @@ pub(crate) struct BotStepOutcome {
     pub(crate) bot_fire_events: Vec<BotShotVisual>,
     pub(crate) fragged_bots: Vec<String>,
     pub(crate) bot_respawns: Vec<[f32; 3]>,
+    pub(crate) chat_lines: Vec<String>,
 }
 
 /// Outcome of a player hitscan ray or splash explosion striking an arena bot.
@@ -626,6 +631,7 @@ pub(crate) struct ArenaBot {
     patrol_target_idx: usize,
     patrol_retarget_ms: i32,
     rng_seed: i32,
+    chat_slot: usize,
 }
 
 impl ArenaBot {
@@ -676,8 +682,63 @@ impl ArenaBot {
     }
 }
 
-/// Manages all 3D arena bots, map spawn points, patrol waypoints, combat, and MD3 submission.
-#[derive(Clone, Debug)]
+/// Reserved virtual client slot for the local human player in [`ServerBotChat`].
+const HUMAN_CHAT_SLOT: usize = 0;
+/// Default map identifier used for offline bot chat variable substitution until overridden.
+const DEFAULT_OFFLINE_MAP_NAME: &str = "q3dm1";
+/// Default clean player name used for offline bot chat variable substitution until overridden.
+const DEFAULT_OFFLINE_PLAYER_NAME: &str = "UnnamedPlayer";
+/// Window in milliseconds during which a delayed player death is attributed to the last bot hit.
+const RECENT_BOT_HIT_ATTRIBUTION_MS: i32 = 300;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ChatPollPhase {
+    #[default]
+    Unpolled,
+    Polled,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PlayerLifePhase {
+    #[default]
+    UnobservedOrDead,
+    Alive,
+    DeathNotified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlayerCombatPresence {
+    Alive,
+    Dead,
+}
+
+#[derive(Debug)]
+struct OfflineChatContext {
+    gametype: i32,
+    map_name: String,
+    player_name: String,
+    poll_phase: ChatPollPhase,
+    player_life: PlayerLifePhase,
+    last_player_attacker: Option<(usize, i32, i32)>,
+    last_time_ms: i32,
+}
+
+impl OfflineChatContext {
+    fn new(gametype: i32, now_ms: i32) -> Self {
+        Self {
+            gametype,
+            map_name: DEFAULT_OFFLINE_MAP_NAME.to_owned(),
+            player_name: DEFAULT_OFFLINE_PLAYER_NAME.to_owned(),
+            poll_phase: ChatPollPhase::Unpolled,
+            player_life: PlayerLifePhase::UnobservedOrDead,
+            last_player_attacker: None,
+            last_time_ms: now_ms,
+        }
+    }
+}
+
+/// Manages all 3D arena bots, map spawn points, patrol waypoints, combat, chat, and MD3 submission.
+#[derive(Debug)]
 pub(crate) struct BotArena {
     bots: Vec<ArenaBot>,
     roster: Arc<BotRoster>,
@@ -686,7 +747,12 @@ pub(crate) struct BotArena {
     player_frags: i32,
     next_bot_id: usize,
     roster_rng_seed: i32,
+    chat: ServerBotChat,
+    chat_ctx: OfflineChatContext,
 }
+
+/// Alias for [`BotArena`] acting as the offline skirmish bot and chat manager.
+pub(crate) type BotManager = BotArena;
 
 #[derive(Clone, Copy, Debug)]
 struct BotSnapshot {
@@ -722,6 +788,7 @@ enum FragAttribution {
 struct PendingBotHit {
     attacker_idx: usize,
     victim_idx: usize,
+    weapon_id: usize,
     damage: i32,
     knockback: i32,
     dir: [f32; 3],
@@ -890,6 +957,8 @@ impl BotArena {
             player_frags: 0,
             next_bot_id: 0,
             roster_rng_seed: BASE_BOT_RNG_SEED ^ 0x1357_2468,
+            chat: ServerBotChat::new(),
+            chat_ctx: OfflineChatContext::new(gametype, now_ms),
         };
 
         if !arena.spawns.is_empty() {
@@ -1035,6 +1104,8 @@ impl BotArena {
         } else {
             (id + 2) % self.waypoints.len()
         };
+        let chat_slot = self.allocate_bot_chat_slot();
+        let model_spec = format!("{}/{skin_name}", spec.model_name);
 
         self.bots.push(ArenaBot {
             id,
@@ -1055,7 +1126,22 @@ impl BotArena {
             patrol_target_idx,
             patrol_retarget_ms: now_ms.saturating_add(PATROL_RETARGET_INTERVAL_MS),
             rng_seed: rng_seed.wrapping_add(31_337),
+            chat_slot,
         });
+        self.chat_ctx.last_time_ms = self.chat_ctx.last_time_ms.max(now_ms);
+        if self.chat.is_active() && chat_slot > HUMAN_CHAT_SLOT && chat_slot < MAX_CLIENTS {
+            let _ = self
+                .chat
+                .register_bot(chat_slot, &name, &model_spec, clamped_skill, now_ms);
+            let participants = self.build_chat_participants(PlayerCombatPresence::Alive);
+            self.chat.trigger_enter_game(
+                chat_slot,
+                self.chat_ctx.gametype,
+                &self.chat_ctx.map_name,
+                &participants,
+                now_ms,
+            );
+        }
 
         Some(AddedBotInfo {
             name,
@@ -1095,7 +1181,9 @@ impl BotArena {
             return 0;
         }
         let before = self.bots.len();
+        let mut removed_slots = Vec::new();
         if cleaned.eq_ignore_ascii_case("allbots") || cleaned.eq_ignore_ascii_case("all") {
+            removed_slots.extend(self.bots.iter().map(|bot| bot.chat_slot));
             self.bots.clear();
         } else {
             let needle_stripped = strip_q3_color_codes(&cleaned);
@@ -1108,8 +1196,14 @@ impl BotArena {
                     || bot.model_spec().eq_ignore_ascii_case(&cleaned)
                     || (bot.skin_name != DEFAULT_BOT_SKIN
                         && bot.skin_name.eq_ignore_ascii_case(&cleaned));
+                if exact_match {
+                    removed_slots.push(bot.chat_slot);
+                }
                 !exact_match
             });
+        }
+        for slot in removed_slots {
+            self.chat.unregister_bot(slot);
         }
         before.saturating_sub(self.bots.len())
     }
@@ -1117,8 +1211,86 @@ impl BotArena {
     /// Removes a bot by its `client_num` (`clientkick <clientNum>`), returning `true` if removed.
     pub(crate) fn kick_client_num(&mut self, client_num: i32) -> bool {
         let before = self.bots.len();
-        self.bots.retain(|bot| bot.ps.client_num != client_num);
+        let mut removed_slots = Vec::new();
+        self.bots.retain(|bot| {
+            let keep = bot.ps.client_num != client_num;
+            if !keep {
+                removed_slots.push(bot.chat_slot);
+            }
+            keep
+        });
+        for slot in removed_slots {
+            self.chat.unregister_bot(slot);
+        }
         self.bots.len() < before
+    }
+
+    /// Loads authentic Quake III Arena `botfiles/` chat scripts from `paks`, registers any
+    /// already-spawned bots onto deterministic virtual slots `1..=self.bots.len()` (reserving
+    /// slot `0` for the local human player), and queues initial `BotChat_EnterGame` greetings.
+    pub(crate) fn enable_chat_from_paks(&mut self, paks: Arc<PakSet>) -> bool {
+        if !self.chat.attach_paks(paks) {
+            return false;
+        }
+        for (idx, bot) in self.bots.iter_mut().enumerate() {
+            bot.chat_slot = idx.saturating_add(1);
+        }
+        self.register_existing_bots_for_chat();
+        true
+    }
+
+    /// Configures `bot_nochat` ([`BotChatPolicy`]) and `bot_fastchat` ([`BotChatPace`]) on the
+    /// embedded [`ServerBotChat`], triggering initial enter-game lines for any pre-spawned bots
+    /// if chat has not yet been polled.
+    pub(crate) fn configure_chat(&mut self, policy: BotChatPolicy, pace: BotChatPace) {
+        self.chat.set_policy(policy);
+        self.chat.set_pace(pace);
+        if self.chat.is_active()
+            && self.chat_ctx.poll_phase == ChatPollPhase::Unpolled
+            && policy == BotChatPolicy::Enabled
+        {
+            self.trigger_enter_for_existing_bots();
+        }
+    }
+
+    /// Sets the active map shortname (e.g. `"q3dm17"`) used in offline bot chat templates.
+    pub(crate) fn set_chat_map_name(&mut self, map_name: &str) {
+        let trimmed = map_name.trim();
+        if !trimmed.is_empty() {
+            trimmed.clone_into(&mut self.chat_ctx.map_name);
+        }
+    }
+
+    /// Sets the local human player's display name used in offline bot chat variable expansion.
+    pub(crate) fn set_chat_player_name(&mut self, player_name: &str) {
+        let trimmed = player_name.trim();
+        if !trimmed.is_empty() {
+            trimmed.clone_into(&mut self.chat_ctx.player_name);
+        }
+    }
+
+    /// Feeds a local human player's offline `say` message through `botfiles/rchat.c` so arena
+    /// bots generate authentic character-specific replies on subsequent simulation steps.
+    pub(crate) fn notify_player_chat(
+        &mut self,
+        player_name: &str,
+        message: &str,
+        gametype: i32,
+        map_name: &str,
+        now_ms: i32,
+    ) {
+        self.chat_ctx.last_time_ms = self.chat_ctx.last_time_ms.max(now_ms);
+        self.chat_ctx.gametype = gametype;
+        self.set_chat_map_name(map_name);
+        self.set_chat_player_name(player_name);
+        let participants = self.build_chat_participants(PlayerCombatPresence::Alive);
+        self.chat.notify_player_chat(
+            HUMAN_CHAT_SLOT,
+            message,
+            self.chat_ctx.gametype,
+            &participants,
+            now_ms,
+        );
     }
 
     /// Read-only slice of all arena bots.
@@ -1147,7 +1319,7 @@ impl BotArena {
     }
 
     /// Advances AI thinking, `bg_pmove::pmove` collision physics, LOS-gated bot shooting,
-    /// and 3-second dead-bot respawning for one simulation frame.
+    /// 3-second dead-bot respawning, and authentic Q3A bot chat polling for one simulation frame.
     pub(crate) fn step(
         &mut self,
         now_ms: i32,
@@ -1156,6 +1328,9 @@ impl BotArena {
         player_health: i32,
         clip: &ClipMap,
     ) -> BotStepOutcome {
+        self.chat_ctx.last_time_ms = self.chat_ctx.last_time_ms.max(now_ms);
+        self.sync_pre_step_player_life(player_health, now_ms);
+
         let mut outcome = BotStepOutcome::default();
 
         // 1. Respawn dead bots whose 3-second timer has elapsed at the furthest spawn from the player,
@@ -1165,16 +1340,74 @@ impl BotArena {
             expire_player_powerups(&mut bot.ps, now_ms);
         }
 
-        // 2. Capture immutable perception snapshot of all bots before stepping each bot.
-        let snapshots = self.snapshot_bots();
+        // 2. Think + pmove + shooting for each live bot against an immutable perception snapshot.
         let mut pending_bot_hits = Vec::new();
-        let waypoints = &self.waypoints;
+        let lethal_player_attacker = self.step_live_bots(
+            now_ms,
+            player_origin,
+            player_vel,
+            player_health,
+            clip,
+            &mut outcome,
+            &mut pending_bot_hits,
+        );
 
-        // 3. Think + pmove + shooting for each live bot.
+        let post_player_presence = if player_health.saturating_sub(outcome.player_damage_taken) > 0
+        {
+            PlayerCombatPresence::Alive
+        } else {
+            PlayerCombatPresence::Dead
+        };
+
+        // 3. Apply bot-vs-bot hits deferred from the per-bot loop.
+        self.apply_pending_bot_hits(
+            &pending_bot_hits,
+            post_player_presence,
+            now_ms,
+            &mut outcome,
+        );
+
+        // 4. Notify bot chat if a bot fragged the local human player on this step, then drain chat.
+        if let Some((killer_slot, weap_id)) = lethal_player_attacker
+            && self.chat_ctx.player_life != PlayerLifePhase::DeathNotified
+        {
+            self.chat_ctx.player_life = PlayerLifePhase::DeathNotified;
+            self.notify_chat_death(
+                Some(killer_slot),
+                HUMAN_CHAT_SLOT,
+                mod_for_weapon_id(weap_id),
+                PlayerCombatPresence::Dead,
+                now_ms,
+            );
+        }
+        outcome.chat_lines = self.poll_bot_chat_lines(post_player_presence, now_ms);
+
+        outcome
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-frame live-bot loop threads player state, BSP ClipMap, outcome, and deferred hit buffer"
+    )]
+    fn step_live_bots(
+        &mut self,
+        now_ms: i32,
+        player_origin: [f32; 3],
+        player_vel: [f32; 3],
+        player_health: i32,
+        clip: &ClipMap,
+        outcome: &mut BotStepOutcome,
+        pending_bot_hits: &mut Vec<PendingBotHit>,
+    ) -> Option<(usize, usize)> {
+        let snapshots = self.snapshot_bots();
+        let waypoints = &self.waypoints;
+        let mut lethal_player_attacker = None;
+
         for (bot_idx, bot) in self.bots.iter_mut().enumerate() {
             if !bot.is_alive() {
                 continue;
             }
+            let dmg_before = outcome.player_damage_taken;
             step_single_bot(
                 bot,
                 bot_idx,
@@ -1185,15 +1418,25 @@ impl BotArena {
                 player_vel,
                 player_health,
                 clip,
-                &mut outcome,
-                &mut pending_bot_hits,
+                outcome,
+                pending_bot_hits,
             );
+            if outcome.player_damage_taken > dmg_before {
+                let weap_id = outcome
+                    .bot_fire_events
+                    .last()
+                    .map_or_else(|| bot.active_weapon_id(), |ev| ev.weapon_id);
+                self.chat_ctx.last_player_attacker =
+                    Some((bot.chat_slot, mod_for_weapon_id(weap_id), now_ms));
+                if player_health > 0
+                    && dmg_before < player_health
+                    && outcome.player_damage_taken >= player_health
+                {
+                    lethal_player_attacker = Some((bot.chat_slot, weap_id));
+                }
+            }
         }
-
-        // 4. Apply bot-vs-bot hits deferred from the per-bot loop.
-        self.apply_pending_bot_hits(&pending_bot_hits, now_ms, &mut outcome);
-
-        outcome
+        lethal_player_attacker
     }
 
     fn snapshot_bots(&self) -> Vec<BotSnapshot> {
@@ -1213,23 +1456,32 @@ impl BotArena {
     fn apply_pending_bot_hits(
         &mut self,
         pending_bot_hits: &[PendingBotHit],
+        player_presence: PlayerCombatPresence,
         now_ms: i32,
         outcome: &mut BotStepOutcome,
     ) {
         for &hit in pending_bot_hits {
-            let victim_name = if let Some(victim) = self.bots.get_mut(hit.victim_idx) {
+            let victim_killed = if let Some(victim) = self.bots.get_mut(hit.victim_idx) {
                 if !victim.is_alive() {
                     continue;
                 }
                 let killed =
                     apply_damage_to_bot(victim, hit.damage, hit.knockback, hit.dir, 0, now_ms);
-                killed.then(|| victim.name.clone())
+                killed.then(|| (victim.name.clone(), victim.chat_slot))
             } else {
                 None
             };
-            if let Some(name) = victim_name {
+            if let Some((name, victim_slot)) = victim_killed {
                 outcome.fragged_bots.push(name);
                 self.award_frag(FragAttribution::Bot(hit.attacker_idx));
+                let attacker_slot = self.bots.get(hit.attacker_idx).map(|b| b.chat_slot);
+                self.notify_chat_death(
+                    attacker_slot,
+                    victim_slot,
+                    mod_for_weapon_id(hit.weapon_id),
+                    player_presence,
+                    now_ms,
+                );
             }
         }
     }
@@ -1267,6 +1519,14 @@ impl BotArena {
         let killed = apply_damage_to_bot(&mut self.bots[bot_idx], damage, damage, dir, 0, now_ms);
         if killed {
             self.award_frag(FragAttribution::Player);
+            let victim_slot = self.bots[bot_idx].chat_slot;
+            self.notify_chat_death(
+                Some(HUMAN_CHAT_SLOT),
+                victim_slot,
+                mod_for_hitscan_damage(damage),
+                PlayerCombatPresence::Alive,
+                now_ms,
+            );
         }
 
         Some(BotHitResult {
@@ -1312,6 +1572,14 @@ impl BotArena {
         let killed = apply_damage_to_bot(&mut self.bots[bot_idx], damage, damage, dir, 0, now_ms);
         if killed {
             self.award_frag(FragAttribution::Player);
+            let victim_slot = self.bots[bot_idx].chat_slot;
+            self.notify_chat_death(
+                Some(HUMAN_CHAT_SLOT),
+                victim_slot,
+                mod_for_direct_damage(damage),
+                PlayerCombatPresence::Alive,
+                now_ms,
+            );
         }
         Some(BotHitResult {
             bot_id: self.bots[bot_idx].id,
@@ -1389,6 +1657,14 @@ impl BotArena {
             );
             if killed {
                 self.award_frag(FragAttribution::Player);
+                let victim_slot = self.bots[bot_idx].chat_slot;
+                self.notify_chat_death(
+                    Some(HUMAN_CHAT_SLOT),
+                    victim_slot,
+                    MOD_ROCKET_SPLASH,
+                    PlayerCombatPresence::Alive,
+                    now_ms,
+                );
             }
 
             results.push(BotHitResult {
@@ -1484,6 +1760,206 @@ impl BotArena {
             }
         }
     }
+
+    fn allocate_bot_chat_slot(&self) -> usize {
+        (1..MAX_CLIENTS)
+            .find(|&candidate| !self.bots.iter().any(|bot| bot.chat_slot == candidate))
+            .unwrap_or(MAX_CLIENTS)
+    }
+
+    fn register_existing_bots_for_chat(&mut self) {
+        let now_ms = self.chat_ctx.last_time_ms;
+        let registrations: Vec<(usize, String, String, f32)> = self
+            .bots
+            .iter()
+            .filter(|bot| bot.chat_slot > HUMAN_CHAT_SLOT && bot.chat_slot < MAX_CLIENTS)
+            .map(|bot| (bot.chat_slot, bot.name.clone(), bot.model_spec(), bot.skill))
+            .collect();
+
+        for (slot, name, model_spec, skill) in registrations {
+            let _ = self
+                .chat
+                .register_bot(slot, &name, &model_spec, skill, now_ms);
+        }
+        self.trigger_enter_for_existing_bots();
+    }
+
+    fn trigger_enter_for_existing_bots(&mut self) {
+        if !self.chat.is_active() {
+            return;
+        }
+        let now_ms = self.chat_ctx.last_time_ms;
+        let participants = self.build_chat_participants(PlayerCombatPresence::Alive);
+        let slots: Vec<usize> = self
+            .bots
+            .iter()
+            .map(|bot| bot.chat_slot)
+            .filter(|&slot| slot > HUMAN_CHAT_SLOT && slot < MAX_CLIENTS)
+            .collect();
+        for slot in slots {
+            self.chat.trigger_enter_game(
+                slot,
+                self.chat_ctx.gametype,
+                &self.chat_ctx.map_name,
+                &participants,
+                now_ms,
+            );
+        }
+    }
+
+    fn sync_pre_step_player_life(&mut self, player_health: i32, now_ms: i32) {
+        if player_health > 0 {
+            self.chat_ctx.player_life = PlayerLifePhase::Alive;
+            return;
+        }
+        if self.chat_ctx.player_life == PlayerLifePhase::Alive {
+            self.chat_ctx.player_life = PlayerLifePhase::DeathNotified;
+            let (killer, mod_id) = self
+                .chat_ctx
+                .last_player_attacker
+                .filter(|&(_, _, hit_ms)| {
+                    now_ms.saturating_sub(hit_ms) <= RECENT_BOT_HIT_ATTRIBUTION_MS
+                })
+                .map_or((None, MOD_SUICIDE), |(slot, mod_id, _)| {
+                    (Some(slot), mod_id)
+                });
+            self.notify_chat_death(
+                killer,
+                HUMAN_CHAT_SLOT,
+                mod_id,
+                PlayerCombatPresence::Dead,
+                now_ms,
+            );
+        }
+    }
+
+    fn notify_chat_death(
+        &mut self,
+        killer: Option<usize>,
+        victim: usize,
+        mod_id: i32,
+        player_presence: PlayerCombatPresence,
+        now_ms: i32,
+    ) {
+        if !self.chat.is_active() {
+            return;
+        }
+        self.chat_ctx.last_time_ms = self.chat_ctx.last_time_ms.max(now_ms);
+        let participants = self.build_chat_participants(player_presence);
+        self.chat.notify_death(
+            killer,
+            victim,
+            mod_id,
+            self.chat_ctx.gametype,
+            &participants,
+            now_ms,
+        );
+    }
+
+    fn poll_bot_chat_lines(
+        &mut self,
+        player_presence: PlayerCombatPresence,
+        now_ms: i32,
+    ) -> Vec<String> {
+        if !self.chat.is_active() {
+            return Vec::new();
+        }
+        self.chat_ctx.poll_phase = ChatPollPhase::Polled;
+        let participants = self.build_chat_participants(player_presence);
+        let ready = self.chat.poll_frame(
+            self.chat_ctx.gametype,
+            &self.chat_ctx.map_name,
+            &participants,
+            now_ms,
+        );
+        ready
+            .iter()
+            .filter_map(|utterance| self.format_outbound_chat(utterance))
+            .collect()
+    }
+
+    fn format_outbound_chat(&self, utterance: &OutboundBotChat) -> Option<String> {
+        let bot = self
+            .bots
+            .iter()
+            .find(|bot| bot.chat_slot == utterance.bot_slot)?;
+        Some(format!("{}^7: ^2{}", bot.name, utterance.message))
+    }
+
+    fn build_chat_participants(
+        &self,
+        player_presence: PlayerCombatPresence,
+    ) -> Vec<ActiveChatParticipant> {
+        let mut participants = Vec::with_capacity(self.bots.len().saturating_add(1));
+        let stripped_player = strip_q3_color_codes(self.chat_ctx.player_name.trim());
+        let clean_player = if stripped_player.is_empty() {
+            DEFAULT_OFFLINE_PLAYER_NAME.to_owned()
+        } else {
+            stripped_player
+        };
+        participants.push(ActiveChatParticipant {
+            slot: HUMAN_CHAT_SLOT,
+            clean_name: clean_player,
+            score: self.player_frags,
+            in_combat: false,
+        });
+
+        for bot in &self.bots {
+            if bot.chat_slot == HUMAN_CHAT_SLOT || bot.chat_slot >= MAX_CLIENTS {
+                continue;
+            }
+            let stripped_bot = strip_q3_color_codes(bot.name.trim());
+            let in_combat = bot.is_alive()
+                && bot.brain.current_enemy().is_some_and(|enemy_ent| {
+                    if enemy_ent == HUMAN_PLAYER_ENTITY_NUM {
+                        player_presence == PlayerCombatPresence::Alive
+                    } else {
+                        self.bots
+                            .iter()
+                            .any(|other| other.is_alive() && other.entity_num() == enemy_ent)
+                    }
+                });
+            participants.push(ActiveChatParticipant {
+                slot: bot.chat_slot,
+                clean_name: if stripped_bot.is_empty() {
+                    "Bot".to_owned()
+                } else {
+                    stripped_bot
+                },
+                score: bot.frags,
+                in_combat,
+            });
+        }
+        participants
+    }
+}
+
+const fn mod_for_weapon_id(weapon_id: usize) -> i32 {
+    match weapon_id {
+        WP_GAUNTLET => MOD_GAUNTLET,
+        WP_SHOTGUN => MOD_SHOTGUN,
+        WP_GRENADE_LAUNCHER => MOD_GRENADE,
+        WP_ROCKET_LAUNCHER => MOD_ROCKET,
+        WP_LIGHTNING => MOD_LIGHTNING,
+        WP_RAILGUN => MOD_RAILGUN,
+        WP_PLASMAGUN => MOD_PLASMA,
+        WP_BFG => MOD_BFG,
+        _ => MOD_MACHINEGUN,
+    }
+}
+
+const fn mod_for_hitscan_damage(damage: i32) -> i32 {
+    match damage {
+        50 | 150 => MOD_GAUNTLET,
+        8 | 24 => MOD_LIGHTNING,
+        10 | 30 => MOD_SHOTGUN,
+        d if d >= 90 => MOD_RAILGUN,
+        _ => MOD_MACHINEGUN,
+    }
+}
+
+const fn mod_for_direct_damage(damage: i32) -> i32 {
+    if damage <= 25 { MOD_PLASMA } else { MOD_ROCKET }
 }
 
 fn extract_map_spawns_and_waypoints(
@@ -1799,6 +2275,7 @@ fn resolve_bot_shot(
                 pending_bot_hits.push(PendingBotHit {
                     attacker_idx,
                     victim_idx,
+                    weapon_id,
                     damage: shot_damage,
                     knockback: shot_knockback,
                     dir,
@@ -3931,6 +4408,235 @@ aifile bots/anarki_c.c
         assert!(
             rec.entities.iter().all(|e| (e.renderfx & RF_NOSHADOW) == 0),
             "cg_shadows=2 must leave offline bot RefEntities without RF_NOSHADOW"
+        );
+    }
+
+    fn open_discovered_baseq3_paks() -> Option<Arc<PakSet>> {
+        let basedir = ioq3_qcommon::pak::discover_game_basedir(None)
+            .ok()
+            .or_else(|| {
+                let fallback = Path::new(DEFAULT_BASEDIR).to_path_buf();
+                fallback.join("pak0.pk3").is_file().then_some(fallback)
+            });
+        let Some(basedir) = basedir else {
+            eprintln!("skipping offline bot chat test: baseq3 basedir not discovered");
+            return None;
+        };
+        let Ok(paks) = PakSet::open(&basedir) else {
+            eprintln!(
+                "skipping offline bot chat test: failed to open PakSet at {}",
+                basedir.display()
+            );
+            return None;
+        };
+        if !paks.contains_file("botfiles/rchat.c") {
+            eprintln!("skipping offline bot chat test: botfiles/rchat.c missing from PakSet");
+            return None;
+        }
+        Some(Arc::new(paks))
+    }
+
+    fn collect_chat_until(
+        arena: &mut super::BotManager,
+        start_ms: i32,
+        end_ms: i32,
+        player_origin: [f32; 3],
+        player_health: i32,
+        clip: &ClipMap,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut now_ms = start_ms;
+        while now_ms <= end_ms {
+            let outcome = arena.step(now_ms, player_origin, [0.0; 3], player_health, clip);
+            lines.extend(outcome.chat_lines);
+            now_ms += 100;
+        }
+        lines
+    }
+
+    fn assert_formatted_bot_chat_line(line: &str, expected_bot_name: &str) {
+        let expected_prefix = format!("{expected_bot_name}^7: ^2");
+        assert!(
+            line.starts_with(&expected_prefix),
+            "expected chat line from {expected_bot_name} prefixed with {expected_prefix:?}, got {line:?}"
+        );
+        let body = &line[expected_prefix.len()..];
+        assert!(
+            !body.trim().is_empty() && !body.contains("[invalid var]"),
+            "bot chat message body must be non-empty and cleanly expanded, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn offline_bot_chat_emits_authentic_enter_and_death_lines_from_pakset() {
+        use ioq3_game::bg_public::GT_FFA;
+        use ioq3_game::g_bot::BotRoster;
+
+        use super::{BotChatPace, BotChatPolicy, BotManager};
+
+        let Some(paks) = open_discovered_baseq3_paks() else {
+            return;
+        };
+        let clip = synthetic_solid_floor_clipmap();
+        let roster = Arc::new(BotRoster::load_from_pak_set(&paks).expect("load scripts/bots.txt"));
+
+        // Pre-spawn Sarge before attaching PakSet so virtual slot 1 registration is exercised,
+        // then add Orbb after attaching PakSet so dynamic slot 2 enter-game registration is exercised.
+        let mut arena = BotManager::from_map_with_roster_for_gametype(
+            SYNTHETIC_FOUR_SPAWN_ENTITIES,
+            roster,
+            1,
+            4.0,
+            GT_FFA,
+            1_000,
+        );
+        arena.set_chat_player_name("Ranger");
+        arena.set_chat_map_name("q3dm17");
+        assert!(
+            arena.enable_chat_from_paks(Arc::clone(&paks)),
+            "enable_chat_from_paks must load real Q3A botfiles"
+        );
+        arena.configure_chat(BotChatPolicy::Enabled, BotChatPace::Fast);
+        let added = arena
+            .add_bot_spec("orbb", 4.0, None, None, 1_000)
+            .expect("add Orbb");
+        assert_eq!(added.name, "Orbb", "second bot must resolve to Orbb");
+        assert_eq!(arena.bots()[0].chat_slot, 1, "Sarge occupies slot 1");
+        assert_eq!(arena.bots()[1].chat_slot, 2, "Orbb occupies slot 2");
+
+        let far_player = [10_000.0, 0.0, 24.0];
+        let enter_lines = collect_chat_until(&mut arena, 1_100, 5_500, far_player, 100, &clip);
+        assert!(
+            enter_lines.iter().any(|l| l.starts_with("Sarge^7: ^2")),
+            "pre-spawned Sarge must emit authentic game_enter chat: {enter_lines:?}"
+        );
+        assert!(
+            enter_lines.iter().any(|l| l.starts_with("Orbb^7: ^2")),
+            "newly added Orbb must emit authentic game_enter chat: {enter_lines:?}"
+        );
+        for line in &enter_lines {
+            let speaker = if line.starts_with("Sarge") {
+                "Sarge"
+            } else {
+                "Orbb"
+            };
+            assert_formatted_bot_chat_line(line, speaker);
+        }
+
+        // Lethal railgun hitscan from player onto Orbb triggers authentic BotChat_Death.
+        let orbb_origin = arena.bots()[1].ps.origin;
+        let hit = arena
+            .apply_hitscan_ray(
+                [orbb_origin[0] - 80.0, orbb_origin[1], orbb_origin[2] + 10.0],
+                [orbb_origin[0] + 80.0, orbb_origin[1], orbb_origin[2] + 10.0],
+                150,
+                6_000,
+            )
+            .expect("rail shot must strike Orbb");
+        assert!(hit.killed, "150 damage rail shot must kill Orbb");
+
+        let death_lines = collect_chat_until(&mut arena, 6_100, 10_400, far_player, 100, &clip);
+        let orbb_death = death_lines
+            .iter()
+            .find(|l| l.starts_with("Orbb^7: ^2"))
+            .expect("fragged Orbb must emit authentic death chat line");
+        assert_formatted_bot_chat_line(orbb_death, "Orbb");
+    }
+
+    #[test]
+    fn offline_bot_chat_emits_frag_taunt_rchat_reply_and_honors_muted_policy() {
+        use ioq3_game::bg_public::GT_FFA;
+        use ioq3_game::g_bot::BotRoster;
+
+        use super::{BotChatPace, BotChatPolicy, BotManager};
+
+        let Some(paks) = open_discovered_baseq3_paks() else {
+            return;
+        };
+        let clip = ClipMap::default();
+        let single_spawn =
+            r#"{ "classname" "info_player_deathmatch" "origin" "220 0 24" "angle" "180" }"#;
+        let roster = Arc::new(BotRoster::load_from_pak_set(&paks).expect("load scripts/bots.txt"));
+
+        let mut arena = BotManager::from_map_with_roster_for_gametype(
+            single_spawn,
+            roster,
+            0,
+            5.0,
+            GT_FFA,
+            1_000,
+        );
+        arena.set_chat_player_name("Ranger");
+        arena.configure_chat(BotChatPolicy::Enabled, BotChatPace::Fast);
+        assert!(
+            arena.enable_chat_from_paks(Arc::clone(&paks)),
+            "attach real Q3A paks"
+        );
+        arena
+            .add_bot_spec("anarki", 5.0, None, None, 1_000)
+            .expect("spawn Anarki");
+
+        // Drain Anarki's initial game_enter line while keeping the human player out of sight.
+        for step_idx in 1..=45 {
+            let now_ms = 1_000 + step_idx * 100;
+            arena.bots_mut()[0].ps.origin = [220.0, 0.0, 24.0];
+            arena.bots_mut()[0].ps.velocity = [0.0; 3];
+            let _ = arena.step(now_ms, [10_000.0, 0.0, 24.0], [0.0; 3], 100, &clip);
+        }
+
+        // 1. Place low-health human player directly in front of Anarki so Anarki scores a frag
+        //    and emits an authentic character-specific kill taunt.
+        let mut frag_chat_lines = Vec::new();
+        let mut current_player_hp = 5_i32;
+        for step_idx in 0..=45 {
+            let now_ms = 6_000 + step_idx * 100;
+            arena.bots_mut()[0].ps.origin = [220.0, 0.0, 24.0];
+            arena.bots_mut()[0].ps.velocity = [0.0; 3];
+            let out = arena.step(now_ms, [0.0, 0.0, 24.0], [0.0; 3], current_player_hp, &clip);
+            current_player_hp = current_player_hp.saturating_sub(out.player_damage_taken);
+            frag_chat_lines.extend(out.chat_lines);
+        }
+        assert!(
+            current_player_hp <= 0,
+            "skill-5 Anarki must frag 5-HP visible player, remaining hp {current_player_hp}"
+        );
+        assert!(
+            !frag_chat_lines.is_empty(),
+            "Anarki must emit kill chat after fragging human player"
+        );
+        assert_formatted_bot_chat_line(&frag_chat_lines[0], "Anarki");
+
+        // 2. Player `say` message triggers authentic `botfiles/rchat.c` reply from Anarki.
+        arena.notify_player_chat("Ranger", "you look strange today", GT_FFA, "q3dm1", 15_000);
+        let mut reply_lines = Vec::new();
+        for step_idx in 1..=45 {
+            let now_ms = 15_000 + step_idx * 100;
+            arena.bots_mut()[0].ps.origin = [220.0, 0.0, 24.0];
+            arena.bots_mut()[0].ps.velocity = [0.0; 3];
+            let out = arena.step(now_ms, [10_000.0, 0.0, 24.0], [0.0; 3], 100, &clip);
+            reply_lines.extend(out.chat_lines);
+        }
+        assert!(
+            !reply_lines.is_empty(),
+            "Anarki must reply to player say via botfiles/rchat.c"
+        );
+        assert_formatted_bot_chat_line(&reply_lines[0], "Anarki");
+
+        // 3. Muted policy suppresses all enter, death, random, and rchat utterances.
+        arena.configure_chat(BotChatPolicy::Muted, BotChatPace::Fast);
+        arena.notify_player_chat("Ranger", "are you male or female", GT_FFA, "q3dm1", 25_000);
+        let _ = arena.apply_hitscan_ray([0.0, 0.0, 24.0], [300.0, 0.0, 24.0], 200, 25_100);
+        let muted_lines = collect_chat_until(
+            &mut arena,
+            25_200,
+            32_000,
+            [10_000.0, 0.0, 24.0],
+            100,
+            &clip,
+        );
+        assert!(
+            muted_lines.is_empty(),
+            "BotChatPolicy::Muted must suppress all offline bot chat lines, got {muted_lines:?}"
         );
     }
 }

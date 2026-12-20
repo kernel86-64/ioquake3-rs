@@ -10,6 +10,7 @@ name = "ioquake3"
 path = "src/main.rs"
 
 [dependencies]
+ioq3-botlib = { path = "../botlib" }
 ioq3-qcommon = { path = "../qcommon" }
 ioq3-q3ui = { path = "../q3ui" }
 ioq3-game = { path = "../game" }
