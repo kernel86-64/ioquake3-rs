@@ -313,8 +313,8 @@ mod tests {
     #[test]
     fn obituary_produces_frag_banner_console_line_and_killer_name() {
         let mut cs = ConfigStringTable::new();
-        let _ = cs.set(CS_PLAYERS, "n\\Kernel64\\t\\0\\model\\sarge");
-        let _ = cs.set(CS_PLAYERS + 1, "n\\Orbb\\t\\0\\model\\orbb");
+        let _ = cs.update(CS_PLAYERS, "n\\Kernel64\\t\\0\\model\\sarge");
+        let _ = cs.update(CS_PLAYERS + 1, "n\\Orbb\\t\\0\\model\\orbb");
 
         let attacker_view = evaluate_obituary(&ObituaryContext {
             target: 1,

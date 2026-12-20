@@ -81,8 +81,8 @@ use crate::audio::{
 };
 use crate::avi_capture::{AviCaptureConfig, AviRecorder, DEFAULT_AVI_FRAME_RATE};
 use crate::bots::{
-    AddBotError, BotArena, BotHitResult, BotModelAssets, BotStepOutcome, parse_addbot_args,
-    parse_kick_arg,
+    AddBotError, BotArena, BotChatPace, BotChatPolicy, BotHitResult, BotModelAssets,
+    BotStepOutcome, parse_addbot_args, parse_kick_arg,
 };
 use crate::cgame_vm_bridge::CgameVmResources;
 use crate::cinematic::{
@@ -1821,6 +1821,7 @@ impl ClientSubsystems {
     fn start_and_connect_listen_server(
         &mut self,
         map_world: &ActiveMapWorld,
+        paks: &Arc<PakSet>,
         session: &mut GameplaySession,
         renderer: &mut Q3Renderer<SystemGl>,
         console: &mut ConsoleState,
@@ -1829,7 +1830,7 @@ impl ClientSubsystems {
         allow_cheats: CheatPolicy,
         now_i32: i32,
     ) {
-        self.start_listen_server_for_map(map_world, console, allow_cheats);
+        self.start_listen_server_for_map(map_world, paks, console, allow_cheats);
         let Some(listen_port) = self.listen_server.as_ref().map(ListenServer::bound_port) else {
             return;
         };
@@ -1897,6 +1898,7 @@ impl ClientSubsystems {
     fn start_listen_server_for_map(
         &mut self,
         map_world: &ActiveMapWorld,
+        paks: &Arc<PakSet>,
         console: &mut ConsoleState,
         allow_cheats: CheatPolicy,
     ) {
@@ -1905,7 +1907,9 @@ impl ClientSubsystems {
         console.set_cvar_external("sv_cheats", allow_cheats.as_cvar_str());
         let cfg = ListenServerConfig::from_console(console, allow_cheats);
         match ListenServer::start(&map_world.map_name, &map_world.bsp_bytes, &cfg) {
-            Ok(listen) => {
+            Ok(mut listen) => {
+                let _ = listen.enable_bot_chat_from_paks(Arc::clone(paks));
+                listen.sync_from_client(console, 0);
                 let bound = listen.bound_addr();
                 console.set_cvar_external("net_port", &listen.bound_port().to_string());
                 console.set_cvar_external("sv_running", "1");
@@ -6968,6 +6972,21 @@ fn apply_extended_host_command(
     now_i32: i32,
 ) {
     let parsed_host = HostCommand::parse(raw_cmd);
+    if let HostCommand::Say(text) = &parsed_host
+        && sub
+            .mp_client
+            .as_ref()
+            .is_none_or(|mp| mp.state() == NetSessionState::Disconnected)
+        && !text.trim().is_empty()
+    {
+        session.bots.notify_player_chat(
+            &active_player_name(console),
+            text.trim(),
+            console.cvar_int("g_gametype"),
+            &map_world.map_name,
+            now_i32,
+        );
+    }
     if apply_chat_host_command(&parsed_host, *conn_state, paks, sub, console, audio) {
         return;
     }
@@ -7216,6 +7235,8 @@ fn apply_extended_host_command(
                 gametype,
                 now_i32,
             );
+            session.bots.set_chat_map_name(&map_world.map_name);
+            let _ = session.bots.enable_chat_from_paks(Arc::clone(paks));
             sub.map_speakers = transition_map_audio(
                 &map_world.entity_string,
                 map_world.world_sim.speakers(),
@@ -7864,6 +7885,8 @@ fn apply_start_map_command(
                 gametype,
                 now_i32,
             );
+            session.bots.set_chat_map_name(&map_world.map_name);
+            let _ = session.bots.enable_chat_from_paks(Arc::clone(paks));
             if sp_campaign && let Some(arena) = bot_ctx.arenas.by_map(map_name) {
                 let sp_skill = console.cvar_float("g_spSkill");
                 let skill = if sp_skill >= 1.0 {
@@ -7898,6 +7921,7 @@ fn apply_start_map_command(
                 };
                 sub.start_and_connect_listen_server(
                     map_world,
+                    paks,
                     session,
                     renderer,
                     console,
@@ -8319,6 +8343,8 @@ pub(crate) fn run_window(
         initial_gametype,
         initial_now_i32,
     );
+    session.bots.set_chat_map_name(&map_world.map_name);
+    let _ = session.bots.enable_chat_from_paks(Arc::clone(&paks));
 
     if let Some(runtime) = ui_runtime.as_mut() {
         sync_host_cvars_to_console(&mut runtime.host, &mut console);
@@ -8340,6 +8366,7 @@ pub(crate) fn run_window(
         {
             sub.start_and_connect_listen_server(
                 &map_world,
+                &paks,
                 &mut session,
                 &mut renderer,
                 &mut console,
@@ -9716,6 +9743,21 @@ pub(crate) fn run_window(
             }
 
             // Step live 3D arena bots (`BotBrain`, `bg_pmove`, LOS combat, 3s respawn).
+            session
+                .bots
+                .set_chat_player_name(&active_player_name(&console));
+            session.bots.configure_chat(
+                if console.cvar_int("bot_nochat") != 0 {
+                    BotChatPolicy::Muted
+                } else {
+                    BotChatPolicy::Enabled
+                },
+                if console.cvar_int("bot_fastchat") != 0 {
+                    BotChatPace::Fast
+                } else {
+                    BotChatPace::Standard
+                },
+            );
             let bot_step = session.bots.step(
                 now_i32,
                 session.pm.ps.origin,
@@ -9723,6 +9765,10 @@ pub(crate) fn run_window(
                 session.pm.ps.stats[STAT_HEALTH],
                 map_world.collider.map(),
             );
+            for chat_line in &bot_step.chat_lines {
+                console.print(&format!("{chat_line}\n"));
+                let _ = audio.play_chat_sound(&paks);
+            }
             for shot in &bot_step.bot_fire_events {
                 let bot_ent = i32::try_from(shot.bot_id.saturating_add(1)).unwrap_or(1);
                 if let Some(slot) = WeaponSlot::from_wp_id(shot.weapon_id) {

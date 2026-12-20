@@ -10,10 +10,13 @@
 //! ioquake3 (protocol 71, Modern checksum netchan) clients simultaneously.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
+use ioq3_qcommon::pak::PakSet;
 use ioq3_server::dedicated::{
     DEFAULT_SERVER_PORT, DedicatedError, DedicatedTickStats, PORT_FALLBACK_ATTEMPTS,
 };
+use ioq3_server::sv_bot_chat::{BotChatPace, BotChatPolicy};
 use ioq3_server::sv_ccmds::{GT_FFA, GT_SINGLE_PLAYER, MAX_CLIENTS};
 use ioq3_server::sv_client::ProtocolCompat;
 use ioq3_server::sv_loopback::{CheatPolicy, DEFAULT_HOSTNAME, LocalServerConfig, PureMode};
@@ -287,6 +290,11 @@ impl ListenServer {
         self.runner.server_mut().add_bot(name)
     }
 
+    /// Attach `paks` so listen-server bots speak authentic Q3A `botfiles/` chat lines.
+    pub(crate) fn enable_bot_chat_from_paks(&mut self, paks: Arc<PakSet>) -> bool {
+        self.runner.enable_bot_chat_from_paks(paks)
+    }
+
     /// Spawn a bot with explicit model and skill onto the listen server.
     pub(crate) fn add_bot_with_spec(
         &mut self,
@@ -337,6 +345,17 @@ impl ListenServer {
             console.cvar_int("pmove_fixed"),
             console.cvar_int("pmove_msec"),
         );
+        let chat_policy = if console.cvar_int("bot_nochat") != 0 {
+            BotChatPolicy::Muted
+        } else {
+            BotChatPolicy::Enabled
+        };
+        let chat_pace = if console.cvar_int("bot_fastchat") != 0 {
+            BotChatPace::Fast
+        } else {
+            BotChatPace::Standard
+        };
+        server.configure_bot_chat(chat_policy, chat_pace);
 
         let password = normalize_optional_secret(&console.cvar_string("g_password"));
         server.set_password(password);
