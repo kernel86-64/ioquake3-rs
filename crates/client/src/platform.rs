@@ -8305,6 +8305,8 @@ pub(crate) fn run_window(
     let _ = unsafe { SDL_SetHint(c"SDL_TOUCH_MOUSE_EVENTS".as_ptr(), c"0".as_ptr()) };
     // SAFETY: Static NUL-terminated hint name and value; valid before `SDL_Init`.
     let _ = unsafe { SDL_SetHint(c"SDL_MOUSE_TOUCH_EVENTS".as_ptr(), c"0".as_ptr()) };
+    // SAFETY: Static NUL-terminated hint name and value; trap Android Back as `SDLK_AC_BACK`.
+    let _ = unsafe { SDL_SetHint(c"SDL_ANDROID_TRAP_BACK_BUTTON".as_ptr(), c"1".as_ptr()) };
 
     // SAFETY: SDL_Init takes a bitmask of subsystem flags.
     if unsafe { SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) } != 0 {

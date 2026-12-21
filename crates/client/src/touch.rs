@@ -92,21 +92,21 @@ impl TouchButton {
         match self {
             Self::Fire => TouchRect {
                 x: 0.80,
-                y: 0.72,
+                y: 0.66,
                 w: 0.16,
-                h: 0.22,
+                h: 0.20,
             },
             Self::Jump => TouchRect {
                 x: 0.82,
-                y: 0.48,
+                y: 0.44,
                 w: 0.14,
-                h: 0.18,
+                h: 0.17,
             },
             Self::NextWeapon => TouchRect {
                 x: 0.82,
                 y: 0.24,
                 w: 0.14,
-                h: 0.16,
+                h: 0.15,
             },
             Self::Menu => TouchRect {
                 x: 0.02,
@@ -229,9 +229,19 @@ impl TouchFrameOutput {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FingerRole {
     MenuPointer,
-    MoveStick { origin_x: f32, origin_y: f32 },
-    Look { last_x: f32, last_y: f32 },
-    Button(TouchButton),
+    MoveStick {
+        origin_x: f32,
+        origin_y: f32,
+    },
+    Look {
+        last_x: f32,
+        last_y: f32,
+    },
+    Button {
+        button: TouchButton,
+        last_x: f32,
+        last_y: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -318,7 +328,11 @@ impl TouchController {
                         id: finger_id,
                         x,
                         y,
-                        role: FingerRole::Button(button),
+                        role: FingerRole::Button {
+                            button,
+                            last_x: x,
+                            last_y: y,
+                        },
                     });
                     return None;
                 }
@@ -383,7 +397,19 @@ impl TouchController {
                 *last_y = y;
                 None
             }
-            FingerRole::MoveStick { .. } | FingerRole::Button(_) => None,
+            FingerRole::Button {
+                button: TouchButton::Fire,
+                last_x,
+                last_y,
+            } => {
+                // Allow aiming while holding FIRE (standard mobile FPS thumb tracking).
+                self.pending_look_dx += x - *last_x;
+                self.pending_look_dy += y - *last_y;
+                *last_x = x;
+                *last_y = y;
+                None
+            }
+            FingerRole::MoveStick { .. } | FingerRole::Button { .. } => None,
         }
     }
 
@@ -411,8 +437,14 @@ impl TouchController {
         let mut buttons_held = 0_u8;
         for finger in &self.fingers {
             match finger.role {
-                FingerRole::Button(TouchButton::Fire) => buttons_held |= TOUCH_BTN_FIRE_BIT,
-                FingerRole::Button(TouchButton::Jump) => buttons_held |= TOUCH_BTN_JUMP_BIT,
+                FingerRole::Button {
+                    button: TouchButton::Fire,
+                    ..
+                } => buttons_held |= TOUCH_BTN_FIRE_BIT,
+                FingerRole::Button {
+                    button: TouchButton::Jump,
+                    ..
+                } => buttons_held |= TOUCH_BTN_JUMP_BIT,
                 _ => {}
             }
         }
@@ -485,9 +517,12 @@ impl TouchController {
     }
 
     fn is_button_pressed(&self, button: TouchButton) -> bool {
-        self.fingers
-            .iter()
-            .any(|f| f.role == FingerRole::Button(button))
+        self.fingers.iter().any(|f| {
+            matches!(
+                f.role,
+                FingerRole::Button { button: b, .. } if b == button
+            )
+        })
     }
 }
 
@@ -921,6 +956,26 @@ mod tests {
             cmd.buttons & BUTTON_ATTACK,
             0,
             "UserCmd BUTTON_ATTACK must be set while touch FIRE is held"
+        );
+    }
+
+    #[test]
+    fn dragging_fire_button_aims_while_firing() {
+        let mut tc = TouchController::new();
+        let (fx, fy) = TouchButton::Fire.rect().center();
+        let _ = tc.on_finger_down(7, fx, fy, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_motion(7, fx + 0.05, fy - 0.03);
+        let out = tc.take_frame_output();
+        assert!(out.fire_held(), "FIRE must remain held while dragging");
+        assert!(
+            (out.look_dx - 0.05).abs() < 1e-5,
+            "dragging FIRE must accumulate look_dx (got {})",
+            out.look_dx
+        );
+        assert!(
+            (out.look_dy + 0.03).abs() < 1e-5,
+            "dragging FIRE must accumulate look_dy (got {})",
+            out.look_dy
         );
     }
 }

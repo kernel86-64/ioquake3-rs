@@ -39,6 +39,7 @@
         <activity
             android:name=".QuakeGameActivity"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:enableOnBackInvokedCallback="false"
             android:exported="false"
             android:hardwareAccelerated="true"
             android:preferMinimalPostProcessing="true"
