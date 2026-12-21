@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold geometric Quake III-inspired crescent ring in Expressive Fiery Amber -->
+    <path
+        android:fillColor="#FF8A4C"
+        android:pathData="M54,28c-15.5,0 -27,11.2 -27,25.5c0,11.8 7.8,21.5 18.8,24.4l2.2,-6.8c-7.8,-2.2 -13.2,-9.2 -13.2,-17.6c0,-10.4 8.5,-18.5 19.2,-18.5s19.2,8.1 19.2,18.5c0,8.4 -5.4,15.4 -13.2,17.6l2.2,6.8c11,-2.9 18.8,-12.6 18.8,-24.4C81,39.2 69.5,28 54,28z" />
+    <!-- Three Arena spikes (left, center, right) in Railgun Cyan & Fiery Amber -->
+    <path
+        android:fillColor="#4FD8EB"
+        android:pathData="M51,38h6l-1.2,44h-3.6z" />
+    <path
+        android:fillColor="#FFB594"
+        android:pathData="M39.5,46h5.2l-1,26h-3.2z" />
+    <path
+        android:fillColor="#FFB594"
+        android:pathData="M63.3,46h5.2l-1,26h-3.2z" />
+</vector>

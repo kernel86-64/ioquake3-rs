@@ -1,0 +1,5 @@
+!build.gradle.kts
+.gradle/
+build/
+local.properties
+*.iml
