@@ -1,0 +1,926 @@
+//! Multi-touch input controller and translucent virtual controls overlay for Android / touchscreens.
+//!
+//! Provides two operating modes:
+//! - [`TouchInputMode::MenuUi`]: maps single-finger touch down / drag / release to virtual cursor
+//!   coordinates and left-click so `vm/ui.qvm` menus are directly tappable.
+//! - [`TouchInputMode::Gameplay`]: tracks simultaneous fingers across a left virtual thumbstick
+//!   (`x < 0.42`, `y > 0.35`), a right look drag zone (`x >= 0.42` outside buttons), and
+//!   normalized action buttons (**FIRE**, **JUMP**, **NEXT WEAPON**, **MENU/ESC**, **CONSOLE**).
+
+use ioq3_game::bg_pmove::BUTTON_ATTACK;
+use ioq3_qcommon::msg::UserCmd;
+use ioq3_renderer::{QHandle, RefExport};
+
+use crate::console_font::{SMALLCHAR_HEIGHT, SMALLCHAR_WIDTH, glyph_uv};
+
+/// Maximum Quake III `UserCmd` movement axis magnitude (`[-127, 127]`).
+const MAX_MOVE_AXIS: f32 = 127.0;
+/// Normalized radius of full virtual thumbstick deflection.
+const STICK_MAX_RADIUS: f32 = 0.12;
+/// Normalized deadzone fraction (`0.0..1.0`) for virtual thumbstick.
+const STICK_DEADZONE: f32 = 0.08;
+/// Horizontal split between the left movement zone and right look zone.
+const MOVE_ZONE_MAX_X: f32 = 0.42;
+/// Minimum normalized Y coordinate for the left movement zone (leaves top-left clear for ESC).
+const MOVE_ZONE_MIN_Y: f32 = 0.35;
+/// Default resting center for the virtual thumbstick indicator when idle.
+const STICK_IDLE_CENTER: (f32, f32) = (0.16, 0.76);
+/// Default yaw degrees per full-screen horizontal drag at sensitivity 5.0.
+const TOUCH_LOOK_YAW_DEG_PER_SCREEN: f32 = 240.0;
+/// Default pitch degrees per full-screen vertical drag at sensitivity 5.0.
+const TOUCH_LOOK_PITCH_DEG_PER_SCREEN: f32 = 150.0;
+
+const TOUCH_BTN_FIRE_BIT: u8 = 1 << 0;
+const TOUCH_BTN_JUMP_BIT: u8 = 1 << 1;
+
+const TOUCH_EDGE_NEXT_WEAPON_BIT: u8 = 1 << 0;
+const TOUCH_EDGE_MENU_BIT: u8 = 1 << 1;
+const TOUCH_EDGE_CONSOLE_BIT: u8 = 1 << 2;
+
+/// Normalized screen rectangle (`0.0..=1.0` in both axes, origin at top-left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TouchRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl TouchRect {
+    /// Returns `true` when normalized point `(px, py)` lies inside this rectangle.
+    #[must_use]
+    pub(crate) fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    /// Center point `(cx, cy)` of this normalized rectangle.
+    #[must_use]
+    pub(crate) fn center(self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+/// On-screen virtual action buttons active during gameplay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TouchButton {
+    Fire,
+    Jump,
+    NextWeapon,
+    Menu,
+    Console,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ButtonVisualState {
+    Idle,
+    Pressed,
+}
+
+impl TouchButton {
+    /// All touch buttons in hit-test order.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Fire,
+        Self::Jump,
+        Self::NextWeapon,
+        Self::Menu,
+        Self::Console,
+    ];
+
+    /// Normalized screen rectangle for this button.
+    #[must_use]
+    pub(crate) const fn rect(self) -> TouchRect {
+        match self {
+            Self::Fire => TouchRect {
+                x: 0.80,
+                y: 0.72,
+                w: 0.16,
+                h: 0.22,
+            },
+            Self::Jump => TouchRect {
+                x: 0.82,
+                y: 0.48,
+                w: 0.14,
+                h: 0.18,
+            },
+            Self::NextWeapon => TouchRect {
+                x: 0.82,
+                y: 0.24,
+                w: 0.14,
+                h: 0.16,
+            },
+            Self::Menu => TouchRect {
+                x: 0.02,
+                y: 0.02,
+                w: 0.10,
+                h: 0.10,
+            },
+            Self::Console => TouchRect {
+                x: 0.88,
+                y: 0.02,
+                w: 0.10,
+                h: 0.10,
+            },
+        }
+    }
+
+    /// Short uppercase label drawn inside the button on the touch overlay.
+    #[must_use]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Fire => "FIRE",
+            Self::Jump => "JUMP",
+            Self::NextWeapon => "WEAP",
+            Self::Menu => "ESC",
+            Self::Console => "CON",
+        }
+    }
+
+    /// Base RGBA tint for the button fill when idle vs. pressed.
+    #[must_use]
+    const fn fill_color(self, state: ButtonVisualState) -> [f32; 4] {
+        let alpha = match state {
+            ButtonVisualState::Pressed => 0.55,
+            ButtonVisualState::Idle => 0.24,
+        };
+        match self {
+            Self::Fire => [0.95, 0.28, 0.20, alpha],
+            Self::Jump => [0.22, 0.76, 0.92, alpha],
+            Self::NextWeapon => [0.95, 0.76, 0.22, alpha],
+            Self::Menu | Self::Console => [0.30, 0.34, 0.40, alpha],
+        }
+    }
+}
+
+/// Active input mode routing touch events either to UI menus or to 3D gameplay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TouchInputMode {
+    MenuUi,
+    Gameplay,
+}
+
+/// Synthetic pointer event emitted in [`TouchInputMode::MenuUi`] to drive `vm/ui.qvm`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TouchUiEvent {
+    Press { x: f32, y: f32 },
+    Move { x: f32, y: f32 },
+    Release { x: f32, y: f32 },
+}
+
+/// Per-frame gameplay output sampled from [`TouchController`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TouchFrameOutput {
+    /// Analog forward/backward movement in `-127..=127`.
+    pub forward_move: i8,
+    /// Analog right/left strafe movement in `-127..=127`.
+    pub right_move: i8,
+    /// Accumulated normalized horizontal look drag delta since the previous frame.
+    pub look_dx: f32,
+    /// Accumulated normalized vertical look drag delta since the previous frame.
+    pub look_dy: f32,
+    buttons_held: u8,
+    edges_pressed: u8,
+}
+
+impl TouchFrameOutput {
+    /// Returns `true` while a finger is holding the **FIRE** button.
+    #[must_use]
+    pub(crate) const fn fire_held(&self) -> bool {
+        self.buttons_held & TOUCH_BTN_FIRE_BIT != 0
+    }
+
+    /// Returns `true` while a finger is holding the **JUMP** button.
+    #[must_use]
+    pub(crate) const fn jump_held(&self) -> bool {
+        self.buttons_held & TOUCH_BTN_JUMP_BIT != 0
+    }
+
+    /// Returns `true` on the frame **NEXT WEAPON** was tapped.
+    #[must_use]
+    pub(crate) const fn next_weapon_pressed(&self) -> bool {
+        self.edges_pressed & TOUCH_EDGE_NEXT_WEAPON_BIT != 0
+    }
+
+    /// Returns `true` on the frame **MENU/ESC** was tapped.
+    #[must_use]
+    pub(crate) const fn menu_pressed(&self) -> bool {
+        self.edges_pressed & TOUCH_EDGE_MENU_BIT != 0
+    }
+
+    /// Returns `true` on the frame **CONSOLE** was tapped.
+    #[must_use]
+    pub(crate) const fn console_pressed(&self) -> bool {
+        self.edges_pressed & TOUCH_EDGE_CONSOLE_BIT != 0
+    }
+
+    /// Convert normalized look drag deltas into `(yaw_delta_deg, pitch_delta_deg)`.
+    #[must_use]
+    pub(crate) fn look_deltas_deg(&self, sensitivity: f32) -> (f32, f32) {
+        let scale = if sensitivity.is_finite() && sensitivity > 0.0 {
+            sensitivity / 5.0
+        } else {
+            1.0
+        };
+        let yaw_delta = -self.look_dx * TOUCH_LOOK_YAW_DEG_PER_SCREEN * scale;
+        let pitch_delta = self.look_dy * TOUCH_LOOK_PITCH_DEG_PER_SCREEN * scale;
+        (yaw_delta, pitch_delta)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FingerRole {
+    MenuPointer,
+    MoveStick { origin_x: f32, origin_y: f32 },
+    Look { last_x: f32, last_y: f32 },
+    Button(TouchButton),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActiveFinger {
+    id: i64,
+    x: f32,
+    y: f32,
+    role: FingerRole,
+}
+
+/// Pure-Rust multi-touch input state machine.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TouchController {
+    fingers: Vec<ActiveFinger>,
+    ever_used: bool,
+    pending_look_dx: f32,
+    pending_look_dy: f32,
+    pending_edges: u8,
+}
+
+impl TouchController {
+    /// Create a fresh touch controller with no active touches.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if touch controls should be drawn on screen.
+    #[must_use]
+    pub(crate) const fn should_draw_overlay(&self) -> bool {
+        self.ever_used || cfg!(target_os = "android")
+    }
+
+    /// Number of currently tracked active fingers.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn active_finger_count(&self) -> usize {
+        self.fingers.len()
+    }
+
+    /// Release all tracked gameplay fingers (e.g. when entering menu or console).
+    pub(crate) fn clear_gameplay_touches(&mut self) {
+        self.fingers
+            .retain(|f| matches!(f.role, FingerRole::MenuPointer));
+        self.pending_look_dx = 0.0;
+        self.pending_look_dy = 0.0;
+    }
+
+    /// Handle an `SDL_FINGERDOWN` event with normalized coordinates in `0.0..=1.0`.
+    pub(crate) fn on_finger_down(
+        &mut self,
+        finger_id: i64,
+        raw_x: f32,
+        raw_y: f32,
+        mode: TouchInputMode,
+    ) -> Option<TouchUiEvent> {
+        self.ever_used = true;
+        let x = sanitize_unit(raw_x);
+        let y = sanitize_unit(raw_y);
+        // Drop any stale entry for the same finger id.
+        self.fingers.retain(|f| f.id != finger_id);
+
+        match mode {
+            TouchInputMode::MenuUi => {
+                if self
+                    .fingers
+                    .iter()
+                    .any(|f| matches!(f.role, FingerRole::MenuPointer))
+                {
+                    return None;
+                }
+                self.fingers.push(ActiveFinger {
+                    id: finger_id,
+                    x,
+                    y,
+                    role: FingerRole::MenuPointer,
+                });
+                Some(TouchUiEvent::Press { x, y })
+            }
+            TouchInputMode::Gameplay => {
+                if let Some(button) = hit_test_button(x, y) {
+                    self.record_button_edge(button);
+                    self.fingers.push(ActiveFinger {
+                        id: finger_id,
+                        x,
+                        y,
+                        role: FingerRole::Button(button),
+                    });
+                    return None;
+                }
+                if x < MOVE_ZONE_MAX_X
+                    && y > MOVE_ZONE_MIN_Y
+                    && !self
+                        .fingers
+                        .iter()
+                        .any(|f| matches!(f.role, FingerRole::MoveStick { .. }))
+                {
+                    self.fingers.push(ActiveFinger {
+                        id: finger_id,
+                        x,
+                        y,
+                        role: FingerRole::MoveStick {
+                            origin_x: x,
+                            origin_y: y,
+                        },
+                    });
+                    return None;
+                }
+                if x >= MOVE_ZONE_MAX_X
+                    && !self
+                        .fingers
+                        .iter()
+                        .any(|f| matches!(f.role, FingerRole::Look { .. }))
+                {
+                    self.fingers.push(ActiveFinger {
+                        id: finger_id,
+                        x,
+                        y,
+                        role: FingerRole::Look {
+                            last_x: x,
+                            last_y: y,
+                        },
+                    });
+                }
+                None
+            }
+        }
+    }
+
+    /// Handle an `SDL_FINGERMOTION` event with normalized coordinates in `0.0..=1.0`.
+    pub(crate) fn on_finger_motion(
+        &mut self,
+        finger_id: i64,
+        raw_x: f32,
+        raw_y: f32,
+    ) -> Option<TouchUiEvent> {
+        self.ever_used = true;
+        let x = sanitize_unit(raw_x);
+        let y = sanitize_unit(raw_y);
+        let finger = self.fingers.iter_mut().find(|f| f.id == finger_id)?;
+        finger.x = x;
+        finger.y = y;
+        match &mut finger.role {
+            FingerRole::MenuPointer => Some(TouchUiEvent::Move { x, y }),
+            FingerRole::Look { last_x, last_y } => {
+                self.pending_look_dx += x - *last_x;
+                self.pending_look_dy += y - *last_y;
+                *last_x = x;
+                *last_y = y;
+                None
+            }
+            FingerRole::MoveStick { .. } | FingerRole::Button(_) => None,
+        }
+    }
+
+    /// Handle an `SDL_FINGERUP` event with normalized coordinates in `0.0..=1.0`.
+    pub(crate) fn on_finger_up(
+        &mut self,
+        finger_id: i64,
+        raw_x: f32,
+        raw_y: f32,
+    ) -> Option<TouchUiEvent> {
+        let x = sanitize_unit(raw_x);
+        let y = sanitize_unit(raw_y);
+        let pos = self.fingers.iter().position(|f| f.id == finger_id)?;
+        let removed = self.fingers.swap_remove(pos);
+        if matches!(removed.role, FingerRole::MenuPointer) {
+            Some(TouchUiEvent::Release { x, y })
+        } else {
+            None
+        }
+    }
+
+    /// Sample and drain per-frame gameplay touch outputs (analog stick, look deltas, buttons).
+    pub(crate) fn take_frame_output(&mut self) -> TouchFrameOutput {
+        let (forward_move, right_move) = self.stick_axes();
+        let mut buttons_held = 0_u8;
+        for finger in &self.fingers {
+            match finger.role {
+                FingerRole::Button(TouchButton::Fire) => buttons_held |= TOUCH_BTN_FIRE_BIT,
+                FingerRole::Button(TouchButton::Jump) => buttons_held |= TOUCH_BTN_JUMP_BIT,
+                _ => {}
+            }
+        }
+        let output = TouchFrameOutput {
+            forward_move,
+            right_move,
+            look_dx: self.pending_look_dx,
+            look_dy: self.pending_look_dy,
+            buttons_held,
+            edges_pressed: self.pending_edges,
+        };
+        self.pending_look_dx = 0.0;
+        self.pending_look_dy = 0.0;
+        self.pending_edges = 0;
+        output
+    }
+
+    fn record_button_edge(&mut self, button: TouchButton) {
+        match button {
+            TouchButton::NextWeapon => self.pending_edges |= TOUCH_EDGE_NEXT_WEAPON_BIT,
+            TouchButton::Menu => self.pending_edges |= TOUCH_EDGE_MENU_BIT,
+            TouchButton::Console => self.pending_edges |= TOUCH_EDGE_CONSOLE_BIT,
+            TouchButton::Fire | TouchButton::Jump => {}
+        }
+    }
+
+    fn stick_axes(&self) -> (i8, i8) {
+        let Some(finger) = self
+            .fingers
+            .iter()
+            .find(|f| matches!(f.role, FingerRole::MoveStick { .. }))
+        else {
+            return (0, 0);
+        };
+        let FingerRole::MoveStick { origin_x, origin_y } = finger.role else {
+            return (0, 0);
+        };
+        let norm_x = (finger.x - origin_x) / STICK_MAX_RADIUS;
+        let norm_y = (finger.y - origin_y) / STICK_MAX_RADIUS;
+        let mag = norm_x.hypot(norm_y);
+        if mag <= STICK_DEADZONE || !mag.is_finite() {
+            return (0, 0);
+        }
+        let clamped_mag = mag.min(1.0);
+        let scaled = (clamped_mag - STICK_DEADZONE) / (1.0 - STICK_DEADZONE);
+        let dir_x = norm_x / mag;
+        let dir_y = norm_y / mag;
+        let right = f32_to_move_axis(dir_x * scaled * MAX_MOVE_AXIS);
+        // Screen Y grows downward; dragging up (negative dy) moves forward (+127).
+        let forward = f32_to_move_axis(-dir_y * scaled * MAX_MOVE_AXIS);
+        (forward, right)
+    }
+
+    fn active_stick_visual(&self) -> ((f32, f32), (f32, f32), bool) {
+        for finger in &self.fingers {
+            if let FingerRole::MoveStick { origin_x, origin_y } = finger.role {
+                let dx = finger.x - origin_x;
+                let dy = finger.y - origin_y;
+                let dist = dx.hypot(dy);
+                let knob = if dist > STICK_MAX_RADIUS {
+                    let scale = STICK_MAX_RADIUS / dist;
+                    (origin_x + dx * scale, origin_y + dy * scale)
+                } else {
+                    (finger.x, finger.y)
+                };
+                return ((origin_x, origin_y), knob, true);
+            }
+        }
+        (STICK_IDLE_CENTER, STICK_IDLE_CENTER, false)
+    }
+
+    fn is_button_pressed(&self, button: TouchButton) -> bool {
+        self.fingers
+            .iter()
+            .any(|f| f.role == FingerRole::Button(button))
+    }
+}
+
+/// Merge analog touch movement, jump, and fire into a Quake III [`UserCmd`].
+pub(crate) fn merge_touch_into_usercmd(cmd: &mut UserCmd, touch: &TouchFrameOutput) {
+    cmd.forward_move = clamp_move_i8(i16::from(cmd.forward_move) + i16::from(touch.forward_move));
+    cmd.right_move = clamp_move_i8(i16::from(cmd.right_move) + i16::from(touch.right_move));
+    if touch.jump_held() {
+        cmd.up_move = 127;
+    }
+    if touch.fire_held() {
+        cmd.buttons |= BUTTON_ATTACK;
+    }
+}
+
+/// Draw translucent virtual touch controls over the active 2D HUD.
+///
+/// Only renders when touch input has been used or on `target_os = "android"`.
+pub(crate) fn draw_touch_overlay<R: RefExport>(
+    renderer: &mut R,
+    controller: &TouchController,
+    white_shader: QHandle,
+    font_shader: QHandle,
+    screen_width: i32,
+    screen_height: i32,
+) {
+    if !controller.should_draw_overlay() || screen_width <= 0 || screen_height <= 0 {
+        return;
+    }
+    let sw = dim_to_f32(screen_width);
+    let sh = dim_to_f32(screen_height);
+
+    // 1. Virtual left thumbstick base + knob.
+    let (stick_origin, stick_knob, stick_active) = controller.active_stick_visual();
+    let base_r = STICK_MAX_RADIUS * sw.min(sh);
+    let knob_r = base_r * 0.42;
+    let base_center = (stick_origin.0 * sw, stick_origin.1 * sh);
+    let knob_center = (stick_knob.0 * sw, stick_knob.1 * sh);
+
+    let base_alpha = if stick_active { 0.28 } else { 0.14 };
+    draw_bordered_rect(
+        renderer,
+        white_shader,
+        TouchRect {
+            x: base_center.0 - base_r,
+            y: base_center.1 - base_r,
+            w: base_r * 2.0,
+            h: base_r * 2.0,
+        },
+        [0.85, 0.90, 0.95, base_alpha],
+        [1.0, 1.0, 1.0, base_alpha + 0.18],
+    );
+    let knob_alpha = if stick_active { 0.65 } else { 0.30 };
+    draw_bordered_rect(
+        renderer,
+        white_shader,
+        TouchRect {
+            x: knob_center.0 - knob_r,
+            y: knob_center.1 - knob_r,
+            w: knob_r * 2.0,
+            h: knob_r * 2.0,
+        },
+        [1.0, 1.0, 1.0, knob_alpha],
+        [1.0, 1.0, 1.0, (knob_alpha + 0.20).min(1.0)],
+    );
+
+    // 2. Action buttons (FIRE, JUMP, WEAP, ESC, CON).
+    for button in TouchButton::ALL {
+        let rect = button.rect();
+        let visual = if controller.is_button_pressed(button) {
+            ButtonVisualState::Pressed
+        } else {
+            ButtonVisualState::Idle
+        };
+        let fill = button.fill_color(visual);
+        let (border_alpha, label_alpha) = match visual {
+            ButtonVisualState::Pressed => (0.85, 0.98),
+            ButtonVisualState::Idle => (0.42, 0.78),
+        };
+        let border = [1.0, 1.0, 1.0, border_alpha];
+        let px_rect = TouchRect {
+            x: rect.x * sw,
+            y: rect.y * sh,
+            w: rect.w * sw,
+            h: rect.h * sh,
+        };
+        draw_bordered_rect(renderer, white_shader, px_rect, fill, border);
+        let (cx, cy) = px_rect.center();
+        draw_centered_label(renderer, font_shader, button.label(), cx, cy, label_alpha);
+    }
+
+    renderer.set_color(None);
+}
+
+fn draw_bordered_rect<R: RefExport>(
+    renderer: &mut R,
+    white_shader: QHandle,
+    rect: TouchRect,
+    fill: [f32; 4],
+    border: [f32; 4],
+) {
+    let thickness = 2.0_f32;
+    renderer.set_color(Some(fill));
+    renderer.draw_stretch_pic(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+    renderer.set_color(Some(border));
+    renderer.draw_stretch_pic(
+        rect.x,
+        rect.y,
+        rect.w,
+        thickness,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+    renderer.draw_stretch_pic(
+        rect.x,
+        rect.y + rect.h - thickness,
+        rect.w,
+        thickness,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+    renderer.draw_stretch_pic(
+        rect.x,
+        rect.y,
+        thickness,
+        rect.h,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+    renderer.draw_stretch_pic(
+        rect.x + rect.w - thickness,
+        rect.y,
+        thickness,
+        rect.h,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        white_shader,
+    );
+}
+
+fn draw_centered_label<R: RefExport>(
+    renderer: &mut R,
+    font_shader: QHandle,
+    label: &str,
+    center_x: f32,
+    center_y: f32,
+    alpha: f32,
+) {
+    let cw = SMALLCHAR_WIDTH;
+    let ch = SMALLCHAR_HEIGHT;
+    let count = f32::from(u16::try_from(label.len()).unwrap_or(0));
+    let start_x = center_x - (count * cw) * 0.5;
+    let start_y = center_y - ch * 0.5;
+    renderer.set_color(Some([1.0, 1.0, 1.0, alpha]));
+    for (idx, byte) in label.bytes().enumerate() {
+        let col = f32::from(u16::try_from(idx).unwrap_or(0));
+        let (s1, t1, s2, t2) = glyph_uv(byte);
+        renderer.draw_stretch_pic(
+            start_x + col * cw,
+            start_y,
+            cw,
+            ch,
+            s1,
+            t1,
+            s2,
+            t2,
+            font_shader,
+        );
+    }
+}
+
+fn hit_test_button(x: f32, y: f32) -> Option<TouchButton> {
+    TouchButton::ALL
+        .into_iter()
+        .find(|btn| btn.rect().contains(x, y))
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_move_i8(sum: i16) -> i8 {
+    i8::try_from(sum.clamp(-127, 127)).unwrap_or(0)
+}
+
+fn f32_to_move_axis(val: f32) -> i8 {
+    if !val.is_finite() {
+        return 0;
+    }
+    let clamped = val.clamp(-MAX_MOVE_AXIS, MAX_MOVE_AXIS).round();
+    let negative = clamped.is_sign_negative();
+    let mag = clamped.abs();
+    let mut best = 0_i8;
+    for candidate in 1_i8..=127_i8 {
+        if f32::from(candidate) <= mag + 0.5_f32 {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    if negative { -best } else { best }
+}
+
+fn dim_to_f32(v: i32) -> f32 {
+    if let Ok(narrow) = i16::try_from(v) {
+        f32::from(narrow)
+    } else if v > 0 {
+        f32::from(i16::MAX)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_tap_emits_press_move_and_release() {
+        let mut tc = TouchController::new();
+        assert_eq!(
+            tc.on_finger_down(1, 0.5, 0.4, TouchInputMode::MenuUi),
+            Some(TouchUiEvent::Press { x: 0.5, y: 0.4 }),
+            "first finger down in MenuUi mode must emit Press"
+        );
+        // Second simultaneous finger in menu mode is ignored so cursor doesn't jump.
+        assert_eq!(
+            tc.on_finger_down(2, 0.1, 0.1, TouchInputMode::MenuUi),
+            None,
+            "second finger in MenuUi mode must be ignored"
+        );
+        assert_eq!(
+            tc.on_finger_motion(1, 0.55, 0.45),
+            Some(TouchUiEvent::Move { x: 0.55, y: 0.45 }),
+            "moving menu finger must emit Move"
+        );
+        assert_eq!(
+            tc.on_finger_up(1, 0.55, 0.45),
+            Some(TouchUiEvent::Release { x: 0.55, y: 0.45 }),
+            "lifting menu finger must emit Release"
+        );
+        assert_eq!(
+            tc.active_finger_count(),
+            0,
+            "all fingers must be cleared after release"
+        );
+    }
+
+    #[test]
+    fn virtual_stick_produces_analog_forward_and_strafe_movement() {
+        let mut tc = TouchController::new();
+        // Touch down in left movement zone (x < 0.42, y > 0.35).
+        assert_eq!(
+            tc.on_finger_down(10, 0.20, 0.70, TouchInputMode::Gameplay),
+            None,
+            "gameplay stick down must not emit UI event"
+        );
+        // Drag straight up by full radius -> forward_move == +127, right_move == 0.
+        let _ = tc.on_finger_motion(10, 0.20, 0.70 - STICK_MAX_RADIUS);
+        let out_fwd = tc.take_frame_output();
+        assert_eq!(
+            out_fwd.forward_move, 127,
+            "dragging stick up must produce full +127 forward_move"
+        );
+        assert_eq!(
+            out_fwd.right_move, 0,
+            "pure vertical stick drag must produce 0 right_move"
+        );
+
+        // Drag straight right -> right_move == +127, forward_move == 0.
+        let _ = tc.on_finger_motion(10, 0.20 + STICK_MAX_RADIUS, 0.70);
+        let out_right = tc.take_frame_output();
+        assert_eq!(
+            out_right.forward_move, 0,
+            "pure horizontal stick drag must produce 0 forward_move"
+        );
+        assert_eq!(
+            out_right.right_move, 127,
+            "dragging stick right must produce full +127 right_move"
+        );
+
+        // Release returns to neutral.
+        let _ = tc.on_finger_up(10, 0.20 + STICK_MAX_RADIUS, 0.70);
+        let out_idle = tc.take_frame_output();
+        assert_eq!(
+            (out_idle.forward_move, out_idle.right_move),
+            (0, 0),
+            "releasing stick must return axes to zero"
+        );
+    }
+
+    #[test]
+    fn right_look_zone_accumulates_and_drains_drag_deltas() {
+        let mut tc = TouchController::new();
+        // x = 0.55, y = 0.50 is inside right look zone and outside all buttons.
+        let _ = tc.on_finger_down(20, 0.55, 0.50, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_motion(20, 0.65, 0.45);
+        let _ = tc.on_finger_motion(20, 0.70, 0.40);
+        let frame1 = tc.take_frame_output();
+        assert!(
+            (frame1.look_dx - 0.15).abs() < 1e-5,
+            "look_dx must accumulate horizontal drag delta (got {})",
+            frame1.look_dx
+        );
+        assert!(
+            (frame1.look_dy + 0.10).abs() < 1e-5,
+            "look_dy must accumulate vertical drag delta (got {})",
+            frame1.look_dy
+        );
+
+        // Next frame without motion must drain deltas to 0.
+        let frame2 = tc.take_frame_output();
+        assert!(
+            frame2.look_dx.abs() < 1e-6 && frame2.look_dy.abs() < 1e-6,
+            "look deltas must drain to zero after take_frame_output"
+        );
+    }
+
+    #[test]
+    fn action_buttons_fire_jump_weapon_esc_and_console_trigger_correctly() {
+        let mut tc = TouchController::new();
+        let (fx, fy) = TouchButton::Fire.rect().center();
+        let (jx, jy) = TouchButton::Jump.rect().center();
+        let (wx, wy) = TouchButton::NextWeapon.rect().center();
+        let (mx, my) = TouchButton::Menu.rect().center();
+        let (cx, cy) = TouchButton::Console.rect().center();
+
+        let _ = tc.on_finger_down(1, fx, fy, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_down(2, jx, jy, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_down(3, wx, wy, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_down(4, mx, my, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_down(5, cx, cy, TouchInputMode::Gameplay);
+
+        let frame1 = tc.take_frame_output();
+        assert!(frame1.fire_held(), "FIRE button must be held");
+        assert!(frame1.jump_held(), "JUMP button must be held");
+        assert!(
+            frame1.next_weapon_pressed(),
+            "NEXT WEAPON must trigger edge on press"
+        );
+        assert!(frame1.menu_pressed(), "MENU/ESC must trigger edge on press");
+        assert!(
+            frame1.console_pressed(),
+            "CONSOLE must trigger edge on press"
+        );
+
+        // Held buttons remain active on next frame, while one-shot edges clear.
+        let frame2 = tc.take_frame_output();
+        assert!(frame2.fire_held(), "FIRE must stay held while finger down");
+        assert!(frame2.jump_held(), "JUMP must stay held while finger down");
+        assert!(
+            !frame2.next_weapon_pressed() && !frame2.menu_pressed() && !frame2.console_pressed(),
+            "edge buttons must not re-fire while held"
+        );
+
+        let _ = tc.on_finger_up(1, fx, fy);
+        let _ = tc.on_finger_up(2, jx, jy);
+        let frame3 = tc.take_frame_output();
+        assert!(!frame3.fire_held(), "FIRE must clear on finger up");
+        assert!(!frame3.jump_held(), "JUMP must clear on finger up");
+    }
+
+    #[test]
+    fn multitouch_simultaneous_move_look_and_fire_merge_into_usercmd() {
+        let mut tc = TouchController::new();
+        let (fx, fy) = TouchButton::Fire.rect().center();
+
+        // Finger 1: move stick forward-left.
+        let _ = tc.on_finger_down(1, 0.20, 0.70, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_motion(1, 0.20 - STICK_MAX_RADIUS, 0.70 - STICK_MAX_RADIUS);
+        // Finger 2: look right.
+        let _ = tc.on_finger_down(2, 0.55, 0.50, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_motion(2, 0.65, 0.52);
+        // Finger 3: hold FIRE.
+        let _ = tc.on_finger_down(3, fx, fy, TouchInputMode::Gameplay);
+
+        let out = tc.take_frame_output();
+        assert!(
+            out.forward_move > 50,
+            "simultaneous stick must move forward (got {})",
+            out.forward_move
+        );
+        assert!(
+            out.right_move < -50,
+            "simultaneous stick must strafe left (got {})",
+            out.right_move
+        );
+        assert!(
+            out.look_dx > 0.09,
+            "simultaneous look finger must produce positive look_dx (got {})",
+            out.look_dx
+        );
+        assert!(out.fire_held(), "simultaneous FIRE button must be held");
+
+        let mut cmd = UserCmd::default();
+        merge_touch_into_usercmd(&mut cmd, &out);
+        assert_eq!(
+            cmd.forward_move, out.forward_move,
+            "UserCmd forward_move must match touch stick"
+        );
+        assert_eq!(
+            cmd.right_move, out.right_move,
+            "UserCmd right_move must match touch stick"
+        );
+        assert_ne!(
+            cmd.buttons & BUTTON_ATTACK,
+            0,
+            "UserCmd BUTTON_ATTACK must be set while touch FIRE is held"
+        );
+    }
+}

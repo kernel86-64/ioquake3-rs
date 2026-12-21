@@ -207,6 +207,9 @@ pub fn default_q3_homepath_for_os(
         "macos" => home
             .filter(|p| !p.as_os_str().is_empty())
             .map(|h| h.join("Library").join("Application Support").join("Quake3")),
+        "android" => home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|h| h.join("ioquake3-rs")),
         _ => home
             .filter(|p| !p.as_os_str().is_empty())
             .map(|h| h.join(".q3a")),
@@ -371,7 +374,19 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
         standard_roots.push(PathBuf::from("/Applications/ioquake3"));
         standard_roots.push(PathBuf::from("/Applications/Quake3"));
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        standard_roots.push(PathBuf::from(
+            "/sdcard/Android/data/org.ioquake.ioquake3rs/files",
+        ));
+        standard_roots.push(PathBuf::from(
+            "/storage/emulated/0/Android/data/org.ioquake.ioquake3rs/files",
+        ));
+        standard_roots.push(PathBuf::from("/sdcard/ioquake3-rs"));
+        standard_roots.push(PathBuf::from("/storage/emulated/0/ioquake3-rs"));
+        standard_roots.push(PathBuf::from("/sdcard/Quake3"));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         if let Some(home) = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -2773,7 +2788,7 @@ textures/test/culled
         let custom = Path::new("/custom/ioq3_home");
 
         // Explicit IOQ3_HOMEPATH override wins on every OS.
-        for os in ["linux", "macos", "windows", "freebsd"] {
+        for os in ["linux", "macos", "windows", "freebsd", "android"] {
             assert_eq!(
                 default_q3_homepath_for_os(
                     os,
@@ -2827,6 +2842,11 @@ textures/test/culled
             default_q3_homepath_for_os("macos", None, None, Some(appdata), Some(profile)),
             None,
             "macOS without HOME must return None"
+        );
+        assert_eq!(
+            default_q3_homepath_for_os("android", None, Some(home), None, None),
+            Some(home.join("ioquake3-rs")),
+            "Android must default to $HOME/ioquake3-rs"
         );
         assert_eq!(
             default_q3_homepath_for_os("linux", None, None, Some(appdata), Some(profile)),

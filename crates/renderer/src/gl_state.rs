@@ -69,6 +69,7 @@ pub const GL_PACK_ALIGNMENT: u32 = 0x0d05;
 
 // Data types
 pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+pub const GL_UNSIGNED_SHORT: u32 = 0x1403;
 pub const GL_UNSIGNED_INT: u32 = 0x1405;
 pub const GL_FLOAT: u32 = 0x1406;
 
@@ -499,7 +500,11 @@ fn dispatch_client_active_texture(tex_enum: u32) {
     let _ = tex_enum;
 }
 
-#[cfg_attr(all(unix, not(target_os = "macos")), link(name = "GL"))]
+#[cfg_attr(
+    all(unix, not(target_os = "macos"), not(target_os = "android")),
+    link(name = "GL")
+)]
+#[cfg_attr(target_os = "android", link(name = "GLESv1_CM"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
 #[cfg_attr(target_os = "windows", link(name = "opengl32"))]
 unsafe extern "system" {
@@ -511,13 +516,10 @@ unsafe extern "system" {
     fn glStencilOp(fail: u32, zfail: u32, zpass: u32);
     fn glDepthMask(flag: u8);
     fn glDepthFunc(func: u32);
-    fn glDepthRange(near_val: f64, far_val: f64);
     fn glAlphaFunc(func: u32, ref_val: f32);
     fn glCullFace(mode: u32);
     fn glFrontFace(mode: u32);
-    fn glPolygonMode(face: u32, mode: u32);
     fn glPolygonOffset(factor: f32, units: f32);
-    fn glClipPlane(plane: u32, equation: *const f64);
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
@@ -525,7 +527,6 @@ unsafe extern "system" {
     fn glMatrixMode(mode: u32);
     fn glLoadIdentity();
     fn glLoadMatrixf(m: *const f32);
-    fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64);
     fn glBindTexture(target: u32, texture: u32);
     fn glTexEnvi(target: u32, pname: u32, param: c_int);
     fn glGenTextures(n: c_int, textures: *mut u32);
@@ -563,12 +564,54 @@ unsafe extern "system" {
     fn glGetIntegerv(pname: u32, params: *mut c_int);
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "android"))]
 #[cfg_attr(all(unix, not(target_os = "macos")), link(name = "GL"))]
+#[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
+#[cfg_attr(target_os = "windows", link(name = "opengl32"))]
+unsafe extern "system" {
+    fn glDepthRange(near_val: f64, far_val: f64);
+    fn glPolygonMode(face: u32, mode: u32);
+    fn glClipPlane(plane: u32, equation: *const f64);
+    fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64);
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "GLESv1_CM")]
+unsafe extern "system" {
+    fn glDepthRangef(near_val: f32, far_val: f32);
+    fn glClipPlanef(plane: u32, equation: *const f32);
+    fn glOrthof(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32);
+}
+
+#[cfg(unix)]
+#[cfg_attr(
+    all(unix, not(target_os = "macos"), not(target_os = "android")),
+    link(name = "GL")
+)]
+#[cfg_attr(target_os = "android", link(name = "GLESv1_CM"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
 unsafe extern "C" {
     fn glActiveTexture(texture: u32);
     fn glClientActiveTexture(texture: u32);
+}
+
+#[cfg(any(target_os = "android", test))]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::as_conversions,
+    reason = "OpenGL ES 1.1 only provides single-precision f32 entry points (glDepthRangef, glClipPlanef, glOrthof)"
+)]
+const fn f64_to_f32_gles(v: f64) -> f32 {
+    v as f32
+}
+
+#[cfg(any(target_os = "android", test))]
+fn convert_indices_u16(indices: &[u32]) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        out.push(u16::try_from(idx).ok()?);
+    }
+    Some(out)
 }
 
 const fn texture_unit_enum(unit: u32) -> u32 {
@@ -765,6 +808,16 @@ impl GlApi for SystemGl {
     }
 
     fn depth_range(&mut self, near: f64, far: f64) {
+        #[cfg(target_os = "android")]
+        {
+            let near_f = f64_to_f32_gles(near);
+            let far_f = f64_to_f32_gles(far);
+            // SAFETY: `glDepthRangef` takes scalar f32 bounds and requires only a current GLES context.
+            unsafe {
+                glDepthRangef(near_f, far_f);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         // SAFETY: `glDepthRange` takes scalar f64 bounds and requires only a current GL context.
         unsafe {
             glDepthRange(near, far);
@@ -793,6 +846,11 @@ impl GlApi for SystemGl {
     }
 
     fn polygon_mode(&mut self, face: u32, mode: u32) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (face, mode);
+        }
+        #[cfg(not(target_os = "android"))]
         // SAFETY: `glPolygonMode` takes scalar enums and requires only a current GL context.
         unsafe {
             glPolygonMode(face, mode);
@@ -808,6 +866,20 @@ impl GlApi for SystemGl {
 
     fn clip_plane(&mut self, plane_idx: u32, eq: [f64; 4]) {
         let plane = clip_plane_enum(plane_idx);
+        #[cfg(target_os = "android")]
+        {
+            let eq_f32 = [
+                f64_to_f32_gles(eq[0]),
+                f64_to_f32_gles(eq[1]),
+                f64_to_f32_gles(eq[2]),
+                f64_to_f32_gles(eq[3]),
+            ];
+            // SAFETY: `eq_f32` is a live `[f32; 4]` array of 4 readable floats as required by `glClipPlanef`.
+            unsafe {
+                glClipPlanef(plane, eq_f32.as_ptr());
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         // SAFETY: `eq` is a live `[f64; 4]` array of 4 readable doubles as required by `glClipPlane`.
         unsafe {
             glClipPlane(plane, eq.as_ptr());
@@ -864,6 +936,21 @@ impl GlApi for SystemGl {
     }
 
     fn ortho(&mut self, left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64) {
+        #[cfg(target_os = "android")]
+        {
+            // SAFETY: `glOrthof` takes six scalar f32 planes and requires only a current GLES context.
+            unsafe {
+                glOrthof(
+                    f64_to_f32_gles(left),
+                    f64_to_f32_gles(right),
+                    f64_to_f32_gles(bottom),
+                    f64_to_f32_gles(top),
+                    f64_to_f32_gles(z_near),
+                    f64_to_f32_gles(z_far),
+                );
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         // SAFETY: `glOrtho` takes six scalar f64 planes and requires only a current GL context.
         unsafe {
             glOrtho(left, right, bottom, top, z_near, z_far);
@@ -921,6 +1008,9 @@ impl GlApi for SystemGl {
         if rgba.len() < required {
             return;
         }
+        #[cfg(target_os = "android")]
+        let internal_format = gl_enum_i32(GL_RGBA);
+        #[cfg(not(target_os = "android"))]
         let internal_format = gl_enum_i32(GL_RGBA8);
         // SAFETY: Setting unpack alignment to 1 prevents row padding over-reads in `glTexImage2D`.
         unsafe {
@@ -992,6 +1082,10 @@ impl GlApi for SystemGl {
         let Ok(index_count) = c_int::try_from(indices.len()) else {
             return;
         };
+        #[cfg(target_os = "android")]
+        let Some(indices_u16) = convert_indices_u16(indices) else {
+            return;
+        };
 
         let multitexture = has_multitexture_support();
         if multitexture {
@@ -1043,6 +1137,18 @@ impl GlApi for SystemGl {
             false
         };
 
+        #[cfg(target_os = "android")]
+        // SAFETY: Every element of `indices_u16` was bounds-checked against `xyz`, `uv0`, `colors`,
+        // and `uv1` (when present), and all client array slices remain live for this call.
+        unsafe {
+            glDrawElements(
+                GL_TRIANGLES,
+                index_count,
+                GL_UNSIGNED_SHORT,
+                indices_u16.as_ptr().cast::<c_void>(),
+            );
+        }
+        #[cfg(not(target_os = "android"))]
         // SAFETY: Every element of `indices` was bounds-checked against `xyz`, `uv0`, `colors`,
         // and `uv1` (when present), and all client array slices remain live for this call.
         unsafe {
@@ -2212,4 +2318,35 @@ fn color_channel_to_u8(channel: f32) -> u8 {
         bit >>= 1;
     }
     result
+}
+
+#[cfg(test)]
+mod gles_helper_tests {
+    use super::*;
+
+    #[test]
+    fn f64_to_f32_gles_converts_depth_and_ortho_bounds() {
+        assert!(
+            (f64_to_f32_gles(0.3_f64) - 0.3_f32).abs() < 1e-6,
+            "DEPTH_HACK_FAR must convert accurately to f32"
+        );
+        assert!(
+            (f64_to_f32_gles(640.0_f64) - 640.0_f32).abs() < 1e-6,
+            "ortho coordinate must convert accurately to f32"
+        );
+    }
+
+    #[test]
+    fn convert_indices_u16_succeeds_in_range_and_rejects_overflow() {
+        assert_eq!(
+            convert_indices_u16(&[0, 1, 2, u32::from(u16::MAX)]),
+            Some(vec![0_u16, 1, 2, u16::MAX]),
+            "indices within u16::MAX must narrow cleanly"
+        );
+        assert_eq!(
+            convert_indices_u16(&[0, u32::from(u16::MAX) + 1]),
+            None,
+            "index exceeding u16::MAX must return None"
+        );
+    }
 }

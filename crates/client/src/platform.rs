@@ -137,6 +137,10 @@ use crate::scoreboard::{
     build_offline_snapshot, draw_scoreboard,
 };
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
+use crate::touch::{
+    TouchController, TouchFrameOutput, TouchInputMode, TouchUiEvent, draw_touch_overlay,
+    merge_touch_into_usercmd,
+};
 use crate::ui_3d_scene::{
     UI_VIRTUAL_HEIGHT, UI_VIRTUAL_WIDTH, UiAssetCache, draw_ui_interleaved, ui_virtual_transform,
 };
@@ -174,6 +178,14 @@ const SDL_GL_STENCIL_SIZE: c_int = 7;
 const SDL_GL_STEREO: c_int = 12;
 const SDL_GL_MULTISAMPLEBUFFERS: c_int = 13;
 const SDL_GL_MULTISAMPLESAMPLES: c_int = 14;
+#[cfg(target_os = "android")]
+const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
+#[cfg(target_os = "android")]
+const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
+#[cfg(target_os = "android")]
+const SDL_GL_CONTEXT_PROFILE_MASK: c_int = 21;
+#[cfg(target_os = "android")]
+const SDL_GL_CONTEXT_PROFILE_ES: c_int = 0x0004;
 const MAX_MULTISAMPLE_SAMPLES: i32 = 16;
 const SDL_QUIT: u32 = 0x100;
 const SDL_WINDOWEVENT: u32 = 0x200;
@@ -186,6 +198,9 @@ const SDL_MOUSEMOTION: u32 = 0x400;
 const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
 const SDL_MOUSEWHEEL: u32 = 0x403;
+const SDL_FINGERDOWN: u32 = 0x700;
+const SDL_FINGERUP: u32 = 0x701;
+const SDL_FINGERMOTION: u32 = 0x702;
 const SDL_TEXTINPUT: u32 = 0x303;
 const SDLK_INSERT: i32 = 0x4000_0049;
 const SDLK_KP_0: i32 = 0x4000_0062;
@@ -370,6 +385,33 @@ impl SdlEvent {
         self.data_bytes::<2>(offset).map_or(0, u16::from_ne_bytes)
     }
 
+    fn data_u32(&self, offset: usize) -> u32 {
+        self.data_bytes::<4>(offset).map_or(0, u32::from_ne_bytes)
+    }
+
+    fn data_i64(&self, offset: usize) -> i64 {
+        self.data_bytes::<8>(offset).map_or(0, i64::from_ne_bytes)
+    }
+
+    fn data_f32(&self, offset: usize) -> f32 {
+        self.data_bytes::<4>(offset).map_or(0.0, f32::from_ne_bytes)
+    }
+
+    fn as_touch_finger_event(&self) -> SdlTouchFingerEvent {
+        SdlTouchFingerEvent {
+            kind: self.kind,
+            timestamp: self.data_u32(4),
+            touch_id: self.data_i64(8),
+            finger_id: self.data_i64(16),
+            x: self.data_f32(24),
+            y: self.data_f32(28),
+            dx: self.data_f32(32),
+            dy: self.data_f32(36),
+            pressure: self.data_f32(40),
+            window_id: self.data_u32(44),
+        }
+    }
+
     fn text_bytes(&self) -> &[u8] {
         let Some(text) = self.data.get(8..40) else {
             return &[];
@@ -380,6 +422,21 @@ impl SdlEvent {
             .unwrap_or(text.len());
         text.get(..len).unwrap_or(&[])
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SdlTouchFingerEvent {
+    kind: u32,
+    timestamp: u32,
+    touch_id: i64,
+    finger_id: i64,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    pressure: f32,
+    window_id: u32,
 }
 
 #[repr(C)]
@@ -2192,6 +2249,95 @@ fn gamepad_config_from_console(console: &ConsoleState) -> GamepadConfig {
     )
 }
 
+fn apply_touch_look(
+    touch: &TouchFrameOutput,
+    sensitivity: f32,
+    session: &mut GameplaySession,
+    sub: &mut ClientSubsystems,
+    freelook: FreelookMode,
+) {
+    if touch.look_dx == 0.0 && touch.look_dy == 0.0 {
+        return;
+    }
+    let (yaw_delta, pitch_delta) = touch.look_deltas_deg(sensitivity);
+    if let Some(mp) = sub.mp_client.as_mut() {
+        if !mp.is_local_player_dead() {
+            let mp_freelook = if freelook == FreelookMode::Enabled {
+                MpFreelook::Enabled
+            } else {
+                MpFreelook::Disabled
+            };
+            mp.apply_view_angle_delta(yaw_delta, pitch_delta, mp_freelook);
+        }
+    } else if !session.is_dead() {
+        session.yaw += yaw_delta;
+        if freelook == FreelookMode::Enabled {
+            session.pitch = (session.pitch + pitch_delta).clamp(-89.0_f32, 89.0_f32);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "touch UI dispatch updates cursor, UI VM, cinematics, audio, and console in one place"
+)]
+fn dispatch_touch_ui_event(
+    ui_event: TouchUiEvent,
+    paks: &PakSet,
+    renderer: &mut Q3Renderer<SystemGl>,
+    sub: &mut ClientSubsystems,
+    ui_runtime: &mut Option<UiVmRuntime<'_>>,
+    ui_fullscreen: &mut bool,
+    video: &mut VideoHostState,
+    console: &mut ConsoleState,
+    audio: &mut ClientAudio,
+) {
+    if console.is_open() {
+        return;
+    }
+    let (x, y, button_edge) = match ui_event {
+        TouchUiEvent::Press { x, y } => (x, y, Some(1_i32)),
+        TouchUiEvent::Move { x, y } => (x, y, None),
+        TouchUiEvent::Release { x, y } => (x, y, Some(0_i32)),
+    };
+    if button_edge == Some(1) && sub.active_cinematic.is_some() {
+        // SAFETY: SDL_GetTicks is a pure timer query after SDL_Init.
+        let skip_ms = i32::try_from(unsafe { SDL_GetTicks() } & 0x7fff_ffff).unwrap_or(0);
+        stop_cinematic_and_advance(
+            paks,
+            renderer,
+            sub,
+            ui_runtime,
+            ui_fullscreen,
+            console,
+            audio,
+            skip_ms,
+        );
+        return;
+    }
+    let Some(runtime) = ui_runtime.as_mut() else {
+        return;
+    };
+    if runtime.host.catcher & KEYCATCH_UI == 0 {
+        return;
+    }
+    video.ui_cursor.set_normalized(x, y);
+    if let Err(error) = video.ui_cursor.sync_to_vm(runtime) {
+        eprintln!("ioquake3-rs: touch UI mouse event: {error}");
+    }
+    if let Some(down_flag) = button_edge
+        && (down_flag == 0 || video.ui_cursor.is_inside_menu_area())
+    {
+        sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+        if let Err(error) = runtime.key_event(Q3_MOUSE1, down_flag) {
+            eprintln!("ioquake3-rs: touch UI mouse key: {error}");
+        }
+        drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
+        sync_host_cvars_to_console(&mut runtime.host, console);
+    }
+    drain_ui_sounds(runtime, audio, paks);
+}
+
 fn apply_gamepad_look(
     gp: &GamepadFrameOutput,
     session: &mut GameplaySession,
@@ -3648,6 +3794,13 @@ impl UiCursorState {
         self.screen_y = int_to_f32(rel_y)
             .mul_add(sy, self.screen_y)
             .clamp(0.0, max_y);
+    }
+
+    fn set_normalized(&mut self, nx: f32, ny: f32) {
+        let max_x = int_to_f32(self.width.saturating_sub(1));
+        let max_y = int_to_f32(self.height.saturating_sub(1));
+        self.screen_x = (nx.clamp(0.0, 1.0) * int_to_f32(self.width)).clamp(0.0, max_x);
+        self.screen_y = (ny.clamp(0.0, 1.0) * int_to_f32(self.height)).clamp(0.0, max_y);
     }
 
     fn menu_x_bounds(&self) -> (f32, f32) {
@@ -8140,6 +8293,9 @@ pub(crate) fn run_window(
     let initial_presentation = startup_video.presentation;
     let initial_r_mode = startup_video.r_mode;
 
+    #[cfg(target_os = "android")]
+    let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP;
+    #[cfg(not(target_os = "android"))]
     let window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | initial_presentation.sdl_create_flags();
     let requested_msaa = clamp_multisample_samples(console.cvar_int("r_ext_multisample"));
@@ -8147,6 +8303,17 @@ pub(crate) fn run_window(
 
     let ((window_guard, _context), active_msaa) =
         create_gl_window_with_msaa_fallback(requested_msaa, |msaa| {
+            #[cfg(target_os = "android")]
+            {
+                // SAFETY: SDL video is initialized; requesting OpenGL ES profile before SDL_CreateWindow.
+                let _ = unsafe {
+                    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES)
+                };
+                // SAFETY: SDL video is initialized; requesting OpenGL ES 1.1 major version before SDL_CreateWindow.
+                let _ = unsafe { SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 1) };
+                // SAFETY: SDL video is initialized; requesting OpenGL ES 1.1 minor version before SDL_CreateWindow.
+                let _ = unsafe { SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1) };
+            }
             // SAFETY: SDL video is initialized; configuring MSAA buffers before SDL_CreateWindow.
             let _ = unsafe { SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, msaa.buffers) };
             // SAFETY: SDL video is initialized; configuring MSAA samples before SDL_CreateWindow.
@@ -8492,6 +8659,7 @@ pub(crate) fn run_window(
     }
 
     let mut prev_ticks = 0_u32;
+    let mut touch = TouchController::new();
     let mut frame_pacer = FramePacer::default();
     let mut event = SdlEvent::default();
     let mut frame = 0_u32;
@@ -8914,6 +9082,40 @@ pub(crate) fn run_window(
                     }
                     sync_gamepad_cvar_name(&gamepad, &mut console);
                 }
+                SDL_FINGERDOWN | SDL_FINGERUP | SDL_FINGERMOTION => {
+                    let tf = event.as_touch_finger_event();
+                    let ui_captured = ui_runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
+                    let touch_mode = if ui_captured
+                        || sub.active_cinematic.is_some()
+                        || conn_state != ClientConnState::Active
+                    {
+                        TouchInputMode::MenuUi
+                    } else {
+                        TouchInputMode::Gameplay
+                    };
+                    let ui_ev = match event.kind {
+                        SDL_FINGERDOWN => {
+                            touch.on_finger_down(tf.finger_id, tf.x, tf.y, touch_mode)
+                        }
+                        SDL_FINGERMOTION => touch.on_finger_motion(tf.finger_id, tf.x, tf.y),
+                        _ => touch.on_finger_up(tf.finger_id, tf.x, tf.y),
+                    };
+                    if let Some(ev) = ui_ev {
+                        dispatch_touch_ui_event(
+                            ev,
+                            &paks,
+                            &mut renderer,
+                            &mut sub,
+                            &mut ui_runtime,
+                            &mut ui_fullscreen,
+                            &mut video,
+                            &mut console,
+                            &mut audio,
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -9194,7 +9396,17 @@ pub(crate) fn run_window(
             sync_gamepad_cvar_name(&gamepad, &mut console);
         }
         let gp = gamepad.poll(&live_cvars.gamepad, dt);
-        if gp.menu_pressed() && !console.is_open() && !sub.chat_prompt.is_active() {
+        let touch_out = touch.take_frame_output();
+        if touch_out.console_pressed() {
+            console.toggle();
+            if console.is_open() {
+                sub.chat_prompt.cancel();
+            }
+        }
+        if (gp.menu_pressed() || touch_out.menu_pressed())
+            && !console.is_open()
+            && !sub.chat_prompt.is_active()
+        {
             if sub.active_cinematic.is_some() {
                 stop_cinematic_and_advance(
                     &paks,
@@ -9231,13 +9443,19 @@ pub(crate) fn run_window(
         if input_captured {
             sub.keybinds.release_all_actions();
             sub.gamepad_zoom = MpZoomState::Normal;
+            touch.clear_gameplay_touches();
         } else {
             sub.gamepad_zoom = if gp.zoom_held() {
                 MpZoomState::Zoomed
             } else {
                 MpZoomState::Normal
             };
-            if apply_gamepad_weapon_cycle(gp.weapon_cycle, &mut session, &mut sub, now_i32) {
+            let weapon_cycle = if touch_out.next_weapon_pressed() {
+                GamepadWeaponCycle::Next
+            } else {
+                gp.weapon_cycle
+            };
+            if apply_gamepad_weapon_cycle(weapon_cycle, &mut session, &mut sub, now_i32) {
                 session.weapon_select_time_ms = now_i32.max(1);
                 session.pickup_time_ms = 0;
             }
@@ -9304,6 +9522,13 @@ pub(crate) fn run_window(
         }
         if !input_captured {
             apply_gamepad_look(&gp, &mut session, &mut sub, live_cvars.freelook);
+            apply_touch_look(
+                &touch_out,
+                live_cvars.sensitivity,
+                &mut session,
+                &mut sub,
+                live_cvars.freelook,
+            );
         }
         let mut mouse_x = 0_i32;
         let mut mouse_y = 0_i32;
@@ -9316,8 +9541,8 @@ pub(crate) fn run_window(
                 .keybinds
                 .held_actions()
                 .is_active(HeldAction::UseHoldable);
-        let gamepad_fire_held = !input_captured && gp.fire_held();
-        let gamepad_jump_held = !input_captured && gp.jump_held();
+        let gamepad_fire_held = !input_captured && (gp.fire_held() || touch_out.fire_held());
+        let gamepad_jump_held = !input_captured && (gp.jump_held() || touch_out.jump_held());
         let manual_fire_held = game_key(SDL_SCANCODE_F)
             || (!input_captured && (mouse_buttons & 1 != 0 || mouse1_pressed_this_frame))
             || keybind_attack
@@ -9370,6 +9595,9 @@ pub(crate) fn run_window(
                         GamepadInputMode::Gameplay
                     },
                 );
+                if !input_captured {
+                    merge_touch_into_usercmd(&mut cmd, &touch_out);
+                }
                 cmd.angles = mp.viewangles_shorts();
                 sub.last_usercmd = mp.push_local_usercmd(cmd, now_i32);
             }
@@ -9443,6 +9671,9 @@ pub(crate) fn run_window(
                     GamepadInputMode::Gameplay
                 },
             );
+            if !input_captured && !player_dead {
+                merge_touch_into_usercmd(&mut command, &touch_out);
+            }
             session.pm.ps.pm_type = if player_dead {
                 PM_DEAD
             } else if session.noclip.is_enabled() {
@@ -10526,6 +10757,17 @@ pub(crate) fn run_window(
                 white_shader,
                 &video.ui_cursor,
                 &mut renderer,
+            );
+        }
+
+        if should_render_world && !input_captured && !scoreboard_open {
+            draw_touch_overlay(
+                &mut renderer,
+                &touch,
+                white_shader,
+                font_shader,
+                video.width,
+                video.height,
             );
         }
 
