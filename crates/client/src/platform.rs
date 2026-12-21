@@ -65,8 +65,9 @@ use ioq3_qcommon::q_shared::Parser;
 use ioq3_renderer::flares::{DEFAULT_FLARE_FADE, DEFAULT_FLARE_SIZE, FLARE_STD_COEFF, FlareConfig};
 use ioq3_renderer::gl_state::{
     GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl, clear_gl_proc_loader,
-    is_valid_gl_proc_ptr, register_gl_proc_loader,
 };
+#[cfg(not(target_os = "android"))]
+use ioq3_renderer::gl_state::{is_valid_gl_proc_ptr, register_gl_proc_loader};
 use ioq3_renderer::{
     DynamicLightMode, FullscreenMode, Gl2Settings, MultisampleMode, Q3Renderer, QHandle,
     RF_MINLIGHT, RefDef, RefEntity, RefEntityType, RefExport, RendererBackend, ShadowRenderMode,
@@ -476,6 +477,7 @@ unsafe extern "C" {
         closest: *mut SdlDisplayMode,
     ) -> *mut SdlDisplayMode;
     fn SDL_SetWindowDisplayMode(window: *mut c_void, mode: *const SdlDisplayMode) -> c_int;
+    #[cfg(not(target_os = "android"))]
     fn SDL_GL_GetProcAddress(proc: *const c_char) -> *mut c_void;
     fn SDL_GL_CreateContext(window: *mut c_void) -> *mut c_void;
     fn SDL_GL_DeleteContext(context: *mut c_void);
@@ -495,6 +497,8 @@ unsafe extern "C" {
     fn SDL_GetTicks() -> u32;
     fn SDL_SetWindowTitle(window: *mut c_void, title: *const c_char);
     fn SDL_StartTextInput();
+    #[cfg(target_os = "android")]
+    fn SDL_StopTextInput();
 }
 
 /// Resolve authentic ioquake3 `r_mode` into `(width, height)` pixel dimensions.
@@ -869,6 +873,7 @@ type GlBlitFramebufferFn =
     unsafe extern "system" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, u32, u32);
 
 /// Adapter passing `SDL_GL_GetProcAddress` to `ioq3_renderer::gl_state::register_gl_proc_loader`.
+#[cfg(not(target_os = "android"))]
 fn sdl_gl_proc_loader(name: *const c_char) -> *mut c_void {
     if name.is_null() {
         return std::ptr::null_mut();
@@ -891,6 +896,7 @@ struct FboProcs {
     blit_framebuffer: GlBlitFramebufferFn,
 }
 
+#[cfg(not(target_os = "android"))]
 fn load_gl_proc(primary: &CStr, fallback: &CStr) -> Option<*mut c_void> {
     // SAFETY: `primary` is a NUL-terminated static C string and a GL context is current.
     let ptr = unsafe { SDL_GL_GetProcAddress(primary.as_ptr()) };
@@ -908,68 +914,83 @@ fn load_gl_proc(primary: &CStr, fallback: &CStr) -> Option<*mut c_void> {
 
 impl FboProcs {
     fn probe() -> Option<Self> {
-        let gen_fbo_sym = load_gl_proc(c"glGenFramebuffers", c"glGenFramebuffersEXT")?;
-        let del_fbo_sym = load_gl_proc(c"glDeleteFramebuffers", c"glDeleteFramebuffersEXT")?;
-        let bind_fbo_sym = load_gl_proc(c"glBindFramebuffer", c"glBindFramebufferEXT")?;
-        let create_rbo_sym = load_gl_proc(c"glGenRenderbuffers", c"glGenRenderbuffersEXT")?;
-        let free_rbo_sym = load_gl_proc(c"glDeleteRenderbuffers", c"glDeleteRenderbuffersEXT")?;
-        let attach_rbo_bind_sym = load_gl_proc(c"glBindRenderbuffer", c"glBindRenderbufferEXT")?;
-        let rbo_storage_sym = load_gl_proc(c"glRenderbufferStorage", c"glRenderbufferStorageEXT")?;
-        let fbo_attach_sym = load_gl_proc(
-            c"glFramebufferRenderbuffer",
-            c"glFramebufferRenderbufferEXT",
-        )?;
-        let check_status_sym =
-            load_gl_proc(c"glCheckFramebufferStatus", c"glCheckFramebufferStatusEXT")?;
-        let blit_sym = load_gl_proc(c"glBlitFramebuffer", c"glBlitFramebufferEXT")?;
+        // OpenGL ES 1.1 on Android has no desktop FBO/blit entry points, and EGL's
+        // `eglGetProcAddress` returns non-null trampolines whose dispatch slot is
+        // NULL in a GLES 1.1 context (crashing with SIGSEGV at pc=0x0). Render
+        // directly to the native full-screen SurfaceView drawable instead.
+        #[cfg(target_os = "android")]
+        {
+            None
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let gen_fbo_sym = load_gl_proc(c"glGenFramebuffers", c"glGenFramebuffersEXT")?;
+            let del_fbo_sym = load_gl_proc(c"glDeleteFramebuffers", c"glDeleteFramebuffersEXT")?;
+            let bind_fbo_sym = load_gl_proc(c"glBindFramebuffer", c"glBindFramebufferEXT")?;
+            let create_rbo_sym = load_gl_proc(c"glGenRenderbuffers", c"glGenRenderbuffersEXT")?;
+            let free_rbo_sym = load_gl_proc(c"glDeleteRenderbuffers", c"glDeleteRenderbuffersEXT")?;
+            let attach_rbo_bind_sym =
+                load_gl_proc(c"glBindRenderbuffer", c"glBindRenderbufferEXT")?;
+            let rbo_storage_sym =
+                load_gl_proc(c"glRenderbufferStorage", c"glRenderbufferStorageEXT")?;
+            let fbo_attach_sym = load_gl_proc(
+                c"glFramebufferRenderbuffer",
+                c"glFramebufferRenderbufferEXT",
+            )?;
+            let check_status_sym =
+                load_gl_proc(c"glCheckFramebufferStatus", c"glCheckFramebufferStatusEXT")?;
+            let blit_sym = load_gl_proc(c"glBlitFramebuffer", c"glBlitFramebufferEXT")?;
 
-        // SAFETY: Each non-null symbol returned by `SDL_GL_GetProcAddress` matches the
-        // standard OpenGL 3.0 / EXT_framebuffer_object / EXT_framebuffer_blit C ABI signature.
-        let gen_framebuffers =
-            unsafe { std::mem::transmute::<*mut c_void, GlGenFramebuffersFn>(gen_fbo_sym) };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let delete_framebuffers =
-            unsafe { std::mem::transmute::<*mut c_void, GlDeleteFramebuffersFn>(del_fbo_sym) };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let bind_framebuffer =
-            unsafe { std::mem::transmute::<*mut c_void, GlBindFramebufferFn>(bind_fbo_sym) };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let gen_renderbuffers =
-            unsafe { std::mem::transmute::<*mut c_void, GlGenRenderbuffersFn>(create_rbo_sym) };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let delete_renderbuffers =
-            unsafe { std::mem::transmute::<*mut c_void, GlDeleteRenderbuffersFn>(free_rbo_sym) };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let bind_renderbuffer = unsafe {
-            std::mem::transmute::<*mut c_void, GlBindRenderbufferFn>(attach_rbo_bind_sym)
-        };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let renderbuffer_storage =
-            unsafe { std::mem::transmute::<*mut c_void, GlRenderbufferStorageFn>(rbo_storage_sym) };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let framebuffer_renderbuffer = unsafe {
-            std::mem::transmute::<*mut c_void, GlFramebufferRenderbufferFn>(fbo_attach_sym)
-        };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let check_framebuffer_status = unsafe {
-            std::mem::transmute::<*mut c_void, GlCheckFramebufferStatusFn>(check_status_sym)
-        };
-        // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
-        let blit_framebuffer =
-            unsafe { std::mem::transmute::<*mut c_void, GlBlitFramebufferFn>(blit_sym) };
+            // SAFETY: Each non-null symbol returned by `SDL_GL_GetProcAddress` matches the
+            // standard OpenGL 3.0 / EXT_framebuffer_object / EXT_framebuffer_blit C ABI signature.
+            let gen_framebuffers =
+                unsafe { std::mem::transmute::<*mut c_void, GlGenFramebuffersFn>(gen_fbo_sym) };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let delete_framebuffers =
+                unsafe { std::mem::transmute::<*mut c_void, GlDeleteFramebuffersFn>(del_fbo_sym) };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let bind_framebuffer =
+                unsafe { std::mem::transmute::<*mut c_void, GlBindFramebufferFn>(bind_fbo_sym) };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let gen_renderbuffers =
+                unsafe { std::mem::transmute::<*mut c_void, GlGenRenderbuffersFn>(create_rbo_sym) };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let delete_renderbuffers = unsafe {
+                std::mem::transmute::<*mut c_void, GlDeleteRenderbuffersFn>(free_rbo_sym)
+            };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let bind_renderbuffer = unsafe {
+                std::mem::transmute::<*mut c_void, GlBindRenderbufferFn>(attach_rbo_bind_sym)
+            };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let renderbuffer_storage = unsafe {
+                std::mem::transmute::<*mut c_void, GlRenderbufferStorageFn>(rbo_storage_sym)
+            };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let framebuffer_renderbuffer = unsafe {
+                std::mem::transmute::<*mut c_void, GlFramebufferRenderbufferFn>(fbo_attach_sym)
+            };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let check_framebuffer_status = unsafe {
+                std::mem::transmute::<*mut c_void, GlCheckFramebufferStatusFn>(check_status_sym)
+            };
+            // SAFETY: Matching OpenGL C ABI signature from `SDL_GL_GetProcAddress`.
+            let blit_framebuffer =
+                unsafe { std::mem::transmute::<*mut c_void, GlBlitFramebufferFn>(blit_sym) };
 
-        Some(Self {
-            gen_framebuffers,
-            delete_framebuffers,
-            bind_framebuffer,
-            gen_renderbuffers,
-            delete_renderbuffers,
-            bind_renderbuffer,
-            renderbuffer_storage,
-            framebuffer_renderbuffer,
-            check_framebuffer_status,
-            blit_framebuffer,
-        })
+            Some(Self {
+                gen_framebuffers,
+                delete_framebuffers,
+                bind_framebuffer,
+                gen_renderbuffers,
+                delete_renderbuffers,
+                bind_renderbuffer,
+                renderbuffer_storage,
+                framebuffer_renderbuffer,
+                check_framebuffer_status,
+                blit_framebuffer,
+            })
+        }
     }
 }
 
@@ -8367,11 +8388,22 @@ pub(crate) fn run_window(
     }
     // Load OpenGL 1.2+ / ARB multitexture entry points via SDL_GL_GetProcAddress
     // (required on Windows where opengl32.dll only statically exports OpenGL 1.1).
-    // SAFETY: An OpenGL context is current on this thread and `sdl_gl_proc_loader`
-    // forwards to `SDL_GL_GetProcAddress`, returning valid `extern "system"` GL entry points.
-    let _gl_ext = unsafe { register_gl_proc_loader(sdl_gl_proc_loader) };
-    // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing.
-    unsafe { SDL_StartTextInput() };
+    // On Android, libGLESv1_CM.so statically exports core glActiveTexture/glClientActiveTexture
+    // and eglGetProcAddress can return stubs; keep the static GLES 1.1 symbols directly.
+    #[cfg(not(target_os = "android"))]
+    {
+        // SAFETY: An OpenGL context is current on this thread and `sdl_gl_proc_loader`
+        // forwards to `SDL_GL_GetProcAddress`, returning valid `extern "system"` GL entry points.
+        let _gl_ext = unsafe { register_gl_proc_loader(sdl_gl_proc_loader) };
+        // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing on desktop.
+        unsafe { SDL_StartTextInput() };
+    }
+    #[cfg(target_os = "android")]
+    let mut android_text_input_active = {
+        // SAFETY: Ensure soft keyboard starts hidden until console or chat prompt opens.
+        unsafe { SDL_StopTextInput() };
+        false
+    };
 
     let mut video = VideoHostState {
         window_ptr,
@@ -10157,6 +10189,21 @@ pub(crate) fn run_window(
             let title = CString::new(title_text).unwrap_or_default();
             // SAFETY: window_ptr live; title NUL-terminated for the call.
             unsafe { SDL_SetWindowTitle(window_ptr, title.as_ptr()) };
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            let want_text_input = console.is_open() || sub.chat_prompt.is_active();
+            if want_text_input != android_text_input_active {
+                if want_text_input {
+                    // SAFETY: SDL video is initialized; show soft keyboard for console/chat.
+                    unsafe { SDL_StartTextInput() };
+                } else {
+                    // SAFETY: SDL video is initialized; hide soft keyboard during gameplay/menus.
+                    unsafe { SDL_StopTextInput() };
+                }
+                android_text_input_active = want_text_input;
+            }
         }
 
         // ---- Render Frame via Real ioq3-renderer (`RefExport`) ----
