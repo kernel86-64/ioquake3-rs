@@ -14,13 +14,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroup
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -193,7 +194,9 @@ fun ConfigScreen(
                         val scales = listOf(75 to "75% Performance", 100 to "100% Native")
                         ButtonGroup(
                             overflowIndicator = { menuState ->
-                                ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                                FilledTonalIconButton(onClick = { menuState.show() }) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -222,7 +225,9 @@ fun ConfigScreen(
                     val configFiles = listOf("q3config.cfg", "autoexec.cfg")
                     ButtonGroup(
                         overflowIndicator = { menuState ->
-                            ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                            FilledTonalIconButton(onClick = { menuState.show() }) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {

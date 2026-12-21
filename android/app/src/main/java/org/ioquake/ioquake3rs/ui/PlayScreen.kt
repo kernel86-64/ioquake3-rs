@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Terminal
@@ -27,12 +28,12 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -117,7 +118,9 @@ fun PlayScreen(
                         )
                         ButtonGroup(
                             overflowIndicator = { menuState ->
-                                ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                                FilledTonalIconButton(onClick = { menuState.show() }) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -155,7 +158,9 @@ fun PlayScreen(
                         )
                         ButtonGroup(
                             overflowIndicator = { menuState ->
-                                ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                                FilledTonalIconButton(onClick = { menuState.show() }) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -186,7 +191,9 @@ fun PlayScreen(
                         )
                         ButtonGroup(
                             overflowIndicator = { menuState ->
-                                ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                                FilledTonalIconButton(onClick = { menuState.show() }) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
