@@ -202,9 +202,11 @@ const SDL_MOUSEWHEEL: u32 = 0x403;
 const SDL_FINGERDOWN: u32 = 0x700;
 const SDL_FINGERUP: u32 = 0x701;
 const SDL_FINGERMOTION: u32 = 0x702;
+const SDL_TOUCH_MOUSEID: u32 = u32::MAX;
 const SDL_TEXTINPUT: u32 = 0x303;
 const SDLK_INSERT: i32 = 0x4000_0049;
 const SDLK_KP_0: i32 = 0x4000_0062;
+const SDLK_AC_BACK: i32 = 0x4000_010e;
 const SDL_KMOD_NUM: u16 = 0x1000;
 const UI_CTRL_V_CHAR: i32 = 22;
 const DEFAULT_M_PITCH: f32 = 0.022;
@@ -452,6 +454,7 @@ struct SdlDisplayMode {
 #[link(name = "SDL2")]
 unsafe extern "C" {
     fn SDL_Init(flags: u32) -> c_int;
+    fn SDL_SetHint(name: *const c_char, value: *const c_char) -> c_int;
     fn SDL_Quit();
     fn SDL_GetError() -> *const c_char;
     fn SDL_CreateWindow(
@@ -8294,6 +8297,15 @@ pub(crate) fn run_window(
 
     let title = CString::new("ioquake3-rs").map_err(|e| PlatformError(e.to_string()))?;
 
+    // Disable SDL2's synthetic touch->mouse and mouse->touch event duplication so
+    // touchscreen input is handled exclusively by `TouchController` without firing
+    // spurious `SDL_MOUSEBUTTONDOWN` (shooting on any touch) or `SDL_MOUSEMOTION`
+    // (corrupting UI menu cursor coordinates).
+    // SAFETY: Static NUL-terminated hint name and value; valid before `SDL_Init`.
+    let _ = unsafe { SDL_SetHint(c"SDL_TOUCH_MOUSE_EVENTS".as_ptr(), c"0".as_ptr()) };
+    // SAFETY: Static NUL-terminated hint name and value; valid before `SDL_Init`.
+    let _ = unsafe { SDL_SetHint(c"SDL_MOUSE_TOUCH_EVENTS".as_ptr(), c"0".as_ptr()) };
+
     // SAFETY: SDL_Init takes a bitmask of subsystem flags.
     if unsafe { SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) } != 0 {
         return Err(sdl_error("SDL_Init"));
@@ -8675,15 +8687,21 @@ pub(crate) fn run_window(
         }
     }
 
-    let mut mouse = MouseGuard { enabled: false };
-    if config.frames.is_none() {
-        // SAFETY: SDL relative mouse mode toggle, valid before event loop.
-        if unsafe { SDL_SetRelativeMouseMode(1) } == 0 {
-            mouse.enabled = true;
-        } else {
-            eprintln!("ioquake3-rs: relative mouse mode unavailable; keyboard-only controls");
-        }
-    }
+    let mouse = {
+        #[cfg(not(target_os = "android"))]
+        let enabled = config.frames.is_none() && {
+            // SAFETY: SDL relative mouse mode toggle, valid before event loop.
+            if unsafe { SDL_SetRelativeMouseMode(1) } == 0 {
+                true
+            } else {
+                eprintln!("ioquake3-rs: relative mouse mode unavailable; keyboard-only controls");
+                false
+            }
+        };
+        #[cfg(target_os = "android")]
+        let enabled = false;
+        MouseGuard { enabled }
+    };
     let mut gamepad = SdlGamepadHost::init(console.cvar_int("in_joystickNo"));
     sync_gamepad_cvar_name(&gamepad, &mut console);
     if let Some(name) = gamepad.controller_name() {
@@ -8786,7 +8804,7 @@ pub(crate) fn run_window(
                         swallow_text_input = true;
                         continue;
                     }
-                    if down && sym == Q3_KEY_ESCAPE {
+                    if down && (sym == Q3_KEY_ESCAPE || sym == SDLK_AC_BACK) {
                         if !console.is_open() && sub.chat_prompt.is_active() {
                             sub.chat_prompt.cancel();
                             swallow_chat_char = None;
@@ -8965,7 +8983,7 @@ pub(crate) fn run_window(
                     }
                 }
                 SDL_MOUSEMOTION => {
-                    if console.is_open() {
+                    if event.data_u32(12) == SDL_TOUCH_MOUSEID || console.is_open() {
                         continue;
                     }
                     let Some(runtime) = ui_runtime.as_mut() else {
@@ -8990,7 +9008,7 @@ pub(crate) fn run_window(
                     }
                 }
                 SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
-                    if console.is_open() {
+                    if event.data_u32(12) == SDL_TOUCH_MOUSEID || console.is_open() {
                         continue;
                     }
                     let down = event.kind == SDL_MOUSEBUTTONDOWN;
@@ -9038,6 +9056,9 @@ pub(crate) fn run_window(
                     }
                 }
                 SDL_MOUSEWHEEL => {
+                    if event.data_u32(12) == SDL_TOUCH_MOUSEID {
+                        continue;
+                    }
                     let ui_captured = ui_runtime
                         .as_ref()
                         .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
