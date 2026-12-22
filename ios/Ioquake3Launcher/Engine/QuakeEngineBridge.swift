@@ -9,15 +9,25 @@ final class QuakeEngineBridge: ObservableObject {
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var lastExitCode: Int32?
 
-    func launch(arguments: [String]) {
+    func launch(arguments: [String], useRetina: Bool, stretch43: Bool) {
         guard !isRunning else { return }
         isRunning = true
         lastExitCode = nil
         OrientationController.lockLandscape()
 
-        // IMPORTANT: Run via a RunLoop timer (MainActor.assumeIsolated) instead of
-        // DispatchQueue.main.async / Task so the serial GCD main queue is NOT blocked
-        // while SDL_PollEvent pumps CFRunLoop (otherwise UIKit's on-screen keyboard freezes).
+        if useRetina {
+            unsetenv("IOQ3_NO_HIGHDPI")
+        } else {
+            setenv("IOQ3_NO_HIGHDPI", "1", 1)
+        }
+        if stretch43 {
+            setenv("IOQ3_ASPECT_STRETCH", "4:3", 1)
+        } else {
+            unsetenv("IOQ3_ASPECT_STRETCH")
+        }
+
+        // Run via a RunLoop timer instead of DispatchQueue.main.async / Task so the serial
+        // GCD main queue is NOT blocked while SDL_PollEvent pumps CFRunLoop (keeps keyboard responsive).
         Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -64,10 +74,14 @@ enum OrientationController {
     }
 
     private static func requestGeometryUpdate(_ mask: UIInterfaceOrientationMask) {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
-            return
+        if #available(iOS 16.0, *) {
+            guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+                return
+            }
+            let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
+            scene.requestGeometryUpdate(prefs) { _ in }
+        } else {
+            UIViewController.attemptRotationToDeviceOrientation()
         }
-        let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
-        scene.requestGeometryUpdate(prefs) { _ in }
     }
 }

@@ -2,7 +2,7 @@ name: Ioquake3Rs
 options:
   bundleIdPrefix: org.ioquake
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "14.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
 
@@ -20,7 +20,7 @@ targets:
   Ioquake3Rs:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "14.0"
     sources:
       - path: Ioquake3Launcher
     info:
@@ -35,7 +35,8 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSupportsIndirectInputEvents: true
         UILaunchScreen:
-          UIColorName: ""
+          UIColorName: LaunchBackground
+          UIImageName: LaunchLogo
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

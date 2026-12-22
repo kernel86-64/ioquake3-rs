@@ -1,136 +1,116 @@
 import Foundation
 import SwiftUI
+import UIKit
 
-enum LaunchPreset: String, CaseIterable, Identifiable {
-    case balanced = "Balanced"
-    case arena120 = "120 Hz"
-    case battery = "Battery"
-    case classic = "Classic"
-
-    var id: String { rawValue }
-}
-
-enum LaunchTarget: String, CaseIterable, Identifiable {
-    case mainMenu = "Main Menu"
-    case skirmish = "Skirmish"
-    case connect = "Server"
-
-    var id: String { rawValue }
+struct ResolutionPreset: Identifiable, Hashable {
+    let id: Int
+    let label: String
+    let useRetina: Bool
+    let stretch43: Bool
 }
 
 @MainActor
 final class LauncherConfig: ObservableObject {
-    @AppStorage("ioq3.preset") var presetRaw: String = LaunchPreset.balanced.rawValue
-    @AppStorage("ioq3.target") var targetRaw: String = LaunchTarget.mainMenu.rawValue
-    @AppStorage("ioq3.skirmishMap") var skirmishMap: String = "q3dm6"
-    @AppStorage("ioq3.skirmishBots") var skirmishBots: Int = 4
-    @AppStorage("ioq3.serverAddress") var serverAddress: String = ""
-
-    @AppStorage("ioq3.fov") var fov: Double = 100.0
-    @AppStorage("ioq3.maxFps") var maxFps: Int = 120
-    @AppStorage("ioq3.msaa") var msaa: Int = 0
+    @AppStorage("ioq3.launchArgs") var launchArgs: String = ""
+    @AppStorage("ioq3.resIndex") var resIndex: Int = 0
+    @AppStorage("ioq3.maxFps") var maxFps: Int = 60
+    @AppStorage("ioq3.fov") var fov: Double = 95.0
     @AppStorage("ioq3.gamma") var gamma: Double = 1.15
+    @AppStorage("ioq3.picmip") var picmip: Int = 0
+    @AppStorage("ioq3.simpleItems") var simpleItems: Bool = false
+    @AppStorage("ioq3.vertexLight") var vertexLight: Bool = false
+    @AppStorage("ioq3.dynamicLight") var dynamicLight: Bool = true
+    @AppStorage("ioq3.fastSky") var fastSky: Bool = false
+    @AppStorage("ioq3.marks") var marks: Bool = true
     @AppStorage("ioq3.drawFps") var drawFps: Bool = true
+    @AppStorage("ioq3.perfOverlay") var perfOverlay: Bool = false
 
-    @AppStorage("ioq3.sensitivity") var sensitivity: Double = 5.0
-    @AppStorage("ioq3.masterVolume") var masterVolume: Double = 0.8
-    @AppStorage("ioq3.musicVolume") var musicVolume: Double = 0.5
-    @AppStorage("ioq3.extraArgs") var extraArgs: String = ""
+    static func resolutionOptions() -> [ResolutionPreset] {
+        let scr = UIScreen.main
+        let ptW = Int(round(max(scr.bounds.width, scr.bounds.height)))
+        let ptH = Int(round(min(scr.bounds.width, scr.bounds.height)))
+        let natW = Int(round(CGFloat(ptW) * scr.scale))
+        let natH = Int(round(CGFloat(ptH) * scr.scale))
 
-    static let popularMaps: [(id: String, title: String)] = [
-        ("q3dm6", "Q3DM6 — The Camping Grounds"),
-        ("q3dm17", "Q3DM17 — The Longest Yard"),
-        ("q3tourney2", "Q3TOURNEY2 — The Proving Grounds"),
-        ("q3dm1", "Q3DM1 — Arena Gate"),
-        ("q3dm7", "Q3DM7 — Temple of Retribution"),
-    ]
-
-    var preset: LaunchPreset {
-        get { LaunchPreset(rawValue: presetRaw) ?? .balanced }
-        set {
-            presetRaw = newValue.rawValue
-            applyPreset(newValue)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return [
+                ResolutionPreset(id: 0, label: "\(natW)x\(natH) (Retina \(Int(scr.scale))x)", useRetina: true, stretch43: false),
+                ResolutionPreset(id: 1, label: "\(ptW)x\(ptH) (Native 1x)", useRetina: false, stretch43: false),
+            ]
+        } else {
+            return [
+                ResolutionPreset(id: 0, label: "\(natW)x\(natH) (Native Retina)", useRetina: true, stretch43: false),
+                ResolutionPreset(id: 1, label: "\(ptW)x\(ptH) (Native 1x)", useRetina: false, stretch43: false),
+                ResolutionPreset(id: 2, label: "4:3 Stretch (Retina)", useRetina: true, stretch43: true),
+                ResolutionPreset(id: 3, label: "4:3 Stretch (1x Fast)", useRetina: false, stretch43: true),
+            ]
         }
     }
 
-    var target: LaunchTarget {
-        get { LaunchTarget(rawValue: targetRaw) ?? .mainMenu }
-        set { targetRaw = newValue.rawValue }
-    }
-
-    func applyPreset(_ preset: LaunchPreset) {
-        switch preset {
-        case .balanced:
-            fov = 100.0
-            maxFps = 120
-            msaa = 0
-            gamma = 1.15
-            drawFps = true
-        case .arena120:
-            fov = 110.0
-            maxFps = 120
-            msaa = 0
-            gamma = 1.25
-            drawFps = true
-        case .battery:
-            fov = 95.0
-            maxFps = 60
-            msaa = 0
-            gamma = 1.05
-            drawFps = false
-        case .classic:
-            fov = 90.0
-            maxFps = 125
-            msaa = 2
-            gamma = 1.0
-            drawFps = false
+    var selectedResolution: ResolutionPreset {
+        let opts = Self.resolutionOptions()
+        if resIndex >= 0 && resIndex < opts.count {
+            return opts[resIndex]
         }
+        return opts[0]
     }
 
     func resetDefaults() {
-        preset = .balanced
-        target = .mainMenu
-        skirmishMap = "q3dm6"
-        skirmishBots = 4
-        serverAddress = ""
-        sensitivity = 5.0
-        masterVolume = 0.8
-        musicVolume = 0.5
-        extraArgs = ""
+        launchArgs = ""
+        resIndex = 0
+        maxFps = 60
+        fov = 95.0
+        gamma = 1.15
+        picmip = 0
+        simpleItems = false
+        vertexLight = false
+        dynamicLight = true
+        fastSky = false
+        marks = true
+        drawFps = true
+        perfOverlay = false
     }
 
     func buildCliArguments(basedir: String) -> [String] {
+        let clampedFps = min(max(maxFps, 0), 1000)
+        let clampedPicmip = min(max(picmip, 0), 10)
         var args: [String] = [
             "--basedir", basedir,
             "+set", "cg_fov", String(format: "%.0f", fov),
-            "+set", "com_maxfps", "\(maxFps)",
-            "+set", "r_ext_multisample", "\(msaa)",
+            "+set", "com_maxfps", "\(clampedFps)",
             "+set", "r_gamma", String(format: "%.2f", gamma),
+            "+set", "r_picmip", "\(clampedPicmip)",
+            "+set", "cg_simpleItems", simpleItems ? "1" : "0",
+            "+set", "r_vertexLight", vertexLight ? "1" : "0",
+            "+set", "r_dynamiclight", dynamicLight ? "1" : "0",
+            "+set", "r_fastsky", fastSky ? "1" : "0",
+            "+set", "cg_marks", marks ? "1" : "0",
             "+set", "cg_drawFPS", drawFps ? "1" : "0",
-            "+set", "sensitivity", String(format: "%.1f", sensitivity),
-            "+set", "s_volume", String(format: "%.2f", masterVolume),
-            "+set", "s_musicvolume", String(format: "%.2f", musicVolume),
+            "+set", "r_perfOverlay", perfOverlay ? "1" : "0",
         ]
+        args.append(contentsOf: Self.tokenizeArgs(launchArgs))
+        return args
+    }
 
-        switch target {
-        case .mainMenu:
-            break
-        case .skirmish:
-            args.append(contentsOf: [
-                "--map", skirmishMap,
-                "--bots", "\(skirmishBots)",
-            ])
-        case .connect:
-            let trimmed = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                args.append(contentsOf: ["--connect", trimmed])
+    static func tokenizeArgs(_ raw: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in raw {
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if !inQuotes && ch.isWhitespace {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
             }
         }
-
-        let extras = extraArgs
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-        args.append(contentsOf: extras)
-        return args
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
     }
 }
