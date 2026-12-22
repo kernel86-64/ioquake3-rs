@@ -78,7 +78,7 @@ fun PlayScreen(
                             String.format(
                                 Locale.US,
                                 "Ready • %d pk3 (%.0f MB)",
-                                assets?.paks?.size ?: 0,
+                                assets?.totalPk3Count ?: 0,
                                 mb,
                             )
                         } else {
