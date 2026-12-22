@@ -501,10 +501,16 @@ fn dispatch_client_active_texture(tex_enum: u32) {
 }
 
 #[cfg_attr(
-    all(unix, not(target_os = "macos"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ),
     link(name = "GL")
 )]
 #[cfg_attr(target_os = "android", link(name = "GLESv1_CM"))]
+#[cfg_attr(target_os = "ios", link(name = "OpenGLES", kind = "framework"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
 #[cfg_attr(target_os = "windows", link(name = "opengl32"))]
 unsafe extern "system" {
@@ -564,7 +570,7 @@ unsafe extern "system" {
     fn glGetIntegerv(pname: u32, params: *mut c_int);
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[cfg_attr(all(unix, not(target_os = "macos")), link(name = "GL"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
 #[cfg_attr(target_os = "windows", link(name = "opengl32"))]
@@ -575,8 +581,9 @@ unsafe extern "system" {
     fn glOrtho(left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64);
 }
 
-#[cfg(target_os = "android")]
-#[link(name = "GLESv1_CM")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg_attr(target_os = "android", link(name = "GLESv1_CM"))]
+#[cfg_attr(target_os = "ios", link(name = "OpenGLES", kind = "framework"))]
 unsafe extern "system" {
     fn glDepthRangef(near_val: f32, far_val: f32);
     fn glClipPlanef(plane: u32, equation: *const f32);
@@ -585,17 +592,23 @@ unsafe extern "system" {
 
 #[cfg(unix)]
 #[cfg_attr(
-    all(unix, not(target_os = "macos"), not(target_os = "android")),
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ),
     link(name = "GL")
 )]
 #[cfg_attr(target_os = "android", link(name = "GLESv1_CM"))]
+#[cfg_attr(target_os = "ios", link(name = "OpenGLES", kind = "framework"))]
 #[cfg_attr(target_os = "macos", link(name = "OpenGL", kind = "framework"))]
 unsafe extern "C" {
     fn glActiveTexture(texture: u32);
     fn glClientActiveTexture(texture: u32);
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::as_conversions,
@@ -605,7 +618,7 @@ const fn f64_to_f32_gles(v: f64) -> f32 {
     v as f32
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn convert_indices_u16(indices: &[u32]) -> Option<Vec<u16>> {
     let mut out = Vec::with_capacity(indices.len());
     for &idx in indices {
@@ -808,7 +821,7 @@ impl GlApi for SystemGl {
     }
 
     fn depth_range(&mut self, near: f64, far: f64) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let near_f = f64_to_f32_gles(near);
             let far_f = f64_to_f32_gles(far);
@@ -817,7 +830,7 @@ impl GlApi for SystemGl {
                 glDepthRangef(near_f, far_f);
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // SAFETY: `glDepthRange` takes scalar f64 bounds and requires only a current GL context.
         unsafe {
             glDepthRange(near, far);
@@ -846,11 +859,11 @@ impl GlApi for SystemGl {
     }
 
     fn polygon_mode(&mut self, face: u32, mode: u32) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = (face, mode);
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // SAFETY: `glPolygonMode` takes scalar enums and requires only a current GL context.
         unsafe {
             glPolygonMode(face, mode);
@@ -866,7 +879,7 @@ impl GlApi for SystemGl {
 
     fn clip_plane(&mut self, plane_idx: u32, eq: [f64; 4]) {
         let plane = clip_plane_enum(plane_idx);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let eq_f32 = [
                 f64_to_f32_gles(eq[0]),
@@ -879,7 +892,7 @@ impl GlApi for SystemGl {
                 glClipPlanef(plane, eq_f32.as_ptr());
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // SAFETY: `eq` is a live `[f64; 4]` array of 4 readable doubles as required by `glClipPlane`.
         unsafe {
             glClipPlane(plane, eq.as_ptr());
@@ -936,7 +949,7 @@ impl GlApi for SystemGl {
     }
 
     fn ortho(&mut self, left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             // SAFETY: `glOrthof` takes six scalar f32 planes and requires only a current GLES context.
             unsafe {
@@ -950,7 +963,7 @@ impl GlApi for SystemGl {
                 );
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // SAFETY: `glOrtho` takes six scalar f64 planes and requires only a current GL context.
         unsafe {
             glOrtho(left, right, bottom, top, z_near, z_far);
@@ -1008,9 +1021,9 @@ impl GlApi for SystemGl {
         if rgba.len() < required {
             return;
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let internal_format = gl_enum_i32(GL_RGBA);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let internal_format = gl_enum_i32(GL_RGBA8);
         // SAFETY: Setting unpack alignment to 1 prevents row padding over-reads in `glTexImage2D`.
         unsafe {
@@ -1082,7 +1095,7 @@ impl GlApi for SystemGl {
         let Ok(index_count) = c_int::try_from(indices.len()) else {
             return;
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let Some(indices_u16) = convert_indices_u16(indices) else {
             return;
         };
@@ -1137,7 +1150,7 @@ impl GlApi for SystemGl {
             false
         };
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         // SAFETY: Every element of `indices_u16` was bounds-checked against `xyz`, `uv0`, `colors`,
         // and `uv1` (when present), and all client array slices remain live for this call.
         unsafe {
@@ -1148,7 +1161,7 @@ impl GlApi for SystemGl {
                 indices_u16.as_ptr().cast::<c_void>(),
             );
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // SAFETY: Every element of `indices` was bounds-checked against `xyz`, `uv0`, `colors`,
         // and `uv1` (when present), and all client array slices remain live for this call.
         unsafe {

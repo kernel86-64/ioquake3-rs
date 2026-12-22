@@ -363,18 +363,8 @@ pub fn run_from_args<I: IntoIterator<Item = String>>(args: I) -> ExitCode {
     }
 }
 
-/// Android SDL2 native entry point invoked by `SDLActivity` (`libmain.so`).
-///
-/// # Safety
-///
-/// `argv` must either be null or point to at least `argc` readable C string pointers
-/// (each either null or a valid NUL-terminated string) for the duration of this call.
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn SDL_main(
-    argc: std::ffi::c_int,
-    argv: *const *const std::ffi::c_char,
-) -> std::ffi::c_int {
+#[cfg(any(target_os = "android", target_os = "ios"))]
+unsafe fn parse_c_argv(argc: std::ffi::c_int, argv: *const *const std::ffi::c_char) -> Vec<String> {
     let mut args = Vec::new();
     if !argv.is_null() && argc > 1 {
         let count = usize::try_from(argc).unwrap_or(0);
@@ -388,6 +378,44 @@ pub unsafe extern "C" fn SDL_main(
             }
         }
     }
+    args
+}
+
+/// Android SDL2 native entry point invoked by `SDLActivity` (`libmain.so`).
+///
+/// # Safety
+///
+/// `argv` must either be null or point to at least `argc` readable C string pointers
+/// (each either null or a valid NUL-terminated string) for the duration of this call.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SDL_main(
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    // SAFETY: Caller guarantees `argv` satisfies `parse_c_argv` preconditions.
+    let args = unsafe { parse_c_argv(argc, argv) };
+    if run_from_args(args) == ExitCode::SUCCESS {
+        0
+    } else {
+        1
+    }
+}
+
+/// iOS native entry point invoked by the SwiftUI launcher (`libmain.a`).
+///
+/// # Safety
+///
+/// `argv` must either be null or point to at least `argc` readable C string pointers
+/// (each either null or a valid NUL-terminated string) for the duration of this call.
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ioq3_ios_main(
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    // SAFETY: Caller guarantees `argv` satisfies `parse_c_argv` preconditions.
+    let args = unsafe { parse_c_argv(argc, argv) };
     if run_from_args(args) == ExitCode::SUCCESS {
         0
     } else {

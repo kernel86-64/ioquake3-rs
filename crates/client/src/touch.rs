@@ -272,7 +272,7 @@ impl TouchController {
     /// Returns `true` if touch controls should be drawn on screen.
     #[must_use]
     pub(crate) const fn should_draw_overlay(&self) -> bool {
-        self.ever_used || cfg!(target_os = "android")
+        self.ever_used || cfg!(any(target_os = "android", target_os = "ios"))
     }
 
     /// Number of currently tracked active fingers.

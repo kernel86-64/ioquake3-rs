@@ -43,3 +43,9 @@ profile
 *.opensdf
 *.suo
 /.vs
+
+# iOS build outputs
+/ios/Libs/
+/ios/Ioquake3Rs.xcodeproj/
+/ios/Payload/
+/ios/*.ipa

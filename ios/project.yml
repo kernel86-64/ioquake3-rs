@@ -1,0 +1,77 @@
+name: Ioquake3Rs
+options:
+  bundleIdPrefix: org.ioquake
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  Ioquake3Rs:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Ioquake3Launcher
+    info:
+      path: Ioquake3Launcher/Info.plist
+      properties:
+        CFBundleDisplayName: ioquake3-rs
+        CFBundleIdentifier: org.ioquake.ioquake3rs
+        CFBundleShortVersionString: "1.36.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        GCSupportsControllerUserInteraction: true
+        NSMicrophoneUsageDescription: "ioquake3-rs uses the microphone for in-game VoIP voice chat."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.ioquake.ioquake3rs
+        PRODUCT_NAME: ioquake3-rs
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Libs/arm64"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lmain"
+          - "-lSDL2"
+          - "-framework OpenGLES"
+          - "-framework UIKit"
+          - "-framework Foundation"
+          - "-framework CoreGraphics"
+          - "-framework QuartzCore"
+          - "-framework AudioToolbox"
+          - "-framework AVFoundation"
+          - "-framework CoreAudio"
+          - "-framework CoreMotion"
+          - "-framework GameController"
+          - "-framework CoreHaptics"
+          - "-framework Metal"
+          - "-framework CoreBluetooth"
+          - "-liconv"
+          - "-lz"

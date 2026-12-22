@@ -210,6 +210,9 @@ pub fn default_q3_homepath_for_os(
         "android" => home
             .filter(|p| !p.as_os_str().is_empty())
             .map(|h| h.join("ioquake3-rs")),
+        "ios" => home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|h| h.join("Documents")),
         _ => home
             .filter(|p| !p.as_os_str().is_empty())
             .map(|h| h.join(".q3a")),
@@ -325,7 +328,19 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let standard_roots = platform_standard_game_roots(exe_dir.as_deref());
 
+    discover_game_basedir_with(
+        explicit,
+        env_dir.as_deref(),
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        &standard_roots,
+    )
+}
+
+fn platform_standard_game_roots(exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let _ = exe_dir;
     let mut standard_roots = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -345,7 +360,7 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(macos_dir) = exe_dir.as_deref()
+        if let Some(macos_dir) = exe_dir
             && macos_dir
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -386,7 +401,26 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
         standard_roots.push(PathBuf::from("/storage/emulated/0/ioquake3-rs"));
         standard_roots.push(PathBuf::from("/sdcard/Quake3"));
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            standard_roots.push(home.join("Documents"));
+            standard_roots.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("ioquake3-rs"),
+            );
+        }
+    }
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "ios")
+    ))]
     {
         if let Some(home) = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -406,13 +440,7 @@ pub fn discover_game_basedir(explicit: Option<&Path>) -> Result<PathBuf, AssetEr
         standard_roots.push(PathBuf::from("/usr/local/share/games/quake3"));
     }
 
-    discover_game_basedir_with(
-        explicit,
-        env_dir.as_deref(),
-        cwd.as_deref(),
-        exe_dir.as_deref(),
-        &standard_roots,
-    )
+    standard_roots
 }
 
 /// Deterministic, testable implementation of [`discover_game_basedir`].

@@ -66,7 +66,7 @@ use ioq3_renderer::flares::{DEFAULT_FLARE_FADE, DEFAULT_FLARE_SIZE, FLARE_STD_CO
 use ioq3_renderer::gl_state::{
     GL_COLOR_BUFFER_BIT, GL_SCISSOR_TEST, GlApi, GlDriverInfo, SystemGl, clear_gl_proc_loader,
 };
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use ioq3_renderer::gl_state::{is_valid_gl_proc_ptr, register_gl_proc_loader};
 use ioq3_renderer::{
     DynamicLightMode, FullscreenMode, Gl2Settings, MultisampleMode, Q3Renderer, QHandle,
@@ -169,6 +169,8 @@ const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
 const SDL_WINDOW_BORDERLESS: u32 = 0x10;
 const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
+#[cfg(target_os = "ios")]
+const SDL_WINDOW_ALLOW_HIGHDPI: u32 = 0x2000;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_GL_RED_SIZE: c_int = 0;
 const SDL_GL_GREEN_SIZE: c_int = 1;
@@ -179,13 +181,13 @@ const SDL_GL_STENCIL_SIZE: c_int = 7;
 const SDL_GL_STEREO: c_int = 12;
 const SDL_GL_MULTISAMPLEBUFFERS: c_int = 13;
 const SDL_GL_MULTISAMPLESAMPLES: c_int = 14;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const SDL_GL_CONTEXT_PROFILE_MASK: c_int = 21;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const SDL_GL_CONTEXT_PROFILE_ES: c_int = 0x0004;
 const MAX_MULTISAMPLE_SAMPLES: i32 = 16;
 const SDL_QUIT: u32 = 0x100;
@@ -453,6 +455,8 @@ struct SdlDisplayMode {
 
 #[link(name = "SDL2")]
 unsafe extern "C" {
+    #[cfg(target_os = "ios")]
+    fn SDL_SetMainReady();
     fn SDL_Init(flags: u32) -> c_int;
     fn SDL_SetHint(name: *const c_char, value: *const c_char) -> c_int;
     fn SDL_Quit();
@@ -480,7 +484,7 @@ unsafe extern "C" {
         closest: *mut SdlDisplayMode,
     ) -> *mut SdlDisplayMode;
     fn SDL_SetWindowDisplayMode(window: *mut c_void, mode: *const SdlDisplayMode) -> c_int;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn SDL_GL_GetProcAddress(proc: *const c_char) -> *mut c_void;
     fn SDL_GL_CreateContext(window: *mut c_void) -> *mut c_void;
     fn SDL_GL_DeleteContext(context: *mut c_void);
@@ -500,7 +504,7 @@ unsafe extern "C" {
     fn SDL_GetTicks() -> u32;
     fn SDL_SetWindowTitle(window: *mut c_void, title: *const c_char);
     fn SDL_StartTextInput();
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn SDL_StopTextInput();
 }
 
@@ -876,7 +880,7 @@ type GlBlitFramebufferFn =
     unsafe extern "system" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, u32, u32);
 
 /// Adapter passing `SDL_GL_GetProcAddress` to `ioq3_renderer::gl_state::register_gl_proc_loader`.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn sdl_gl_proc_loader(name: *const c_char) -> *mut c_void {
     if name.is_null() {
         return std::ptr::null_mut();
@@ -899,7 +903,7 @@ struct FboProcs {
     blit_framebuffer: GlBlitFramebufferFn,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_gl_proc(primary: &CStr, fallback: &CStr) -> Option<*mut c_void> {
     // SAFETY: `primary` is a NUL-terminated static C string and a GL context is current.
     let ptr = unsafe { SDL_GL_GetProcAddress(primary.as_ptr()) };
@@ -921,11 +925,11 @@ impl FboProcs {
         // `eglGetProcAddress` returns non-null trampolines whose dispatch slot is
         // NULL in a GLES 1.1 context (crashing with SIGSEGV at pc=0x0). Render
         // directly to the native full-screen SurfaceView drawable instead.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             None
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let gen_fbo_sym = load_gl_proc(c"glGenFramebuffers", c"glGenFramebuffersEXT")?;
             let del_fbo_sym = load_gl_proc(c"glDeleteFramebuffers", c"glDeleteFramebuffersEXT")?;
@@ -8301,6 +8305,11 @@ pub(crate) fn run_window(
     // touchscreen input is handled exclusively by `TouchController` without firing
     // spurious `SDL_MOUSEBUTTONDOWN` (shooting on any touch) or `SDL_MOUSEMOTION`
     // (corrupting UI menu cursor coordinates).
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: SwiftUI already bootstrapped `UIApplicationMain`, so inform SDL2 before `SDL_Init`.
+        unsafe { SDL_SetMainReady() };
+    }
     // SAFETY: Static NUL-terminated hint name and value; valid before `SDL_Init`.
     let _ = unsafe { SDL_SetHint(c"SDL_TOUCH_MOUSE_EVENTS".as_ptr(), c"0".as_ptr()) };
     // SAFETY: Static NUL-terminated hint name and value; valid before `SDL_Init`.
@@ -8330,7 +8339,12 @@ pub(crate) fn run_window(
 
     #[cfg(target_os = "android")]
     let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    let window_flags = SDL_WINDOW_OPENGL
+        | SDL_WINDOW_SHOWN
+        | SDL_WINDOW_FULLSCREEN_DESKTOP
+        | SDL_WINDOW_ALLOW_HIGHDPI;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | initial_presentation.sdl_create_flags();
     let requested_msaa = clamp_multisample_samples(console.cvar_int("r_ext_multisample"));
@@ -8338,7 +8352,7 @@ pub(crate) fn run_window(
 
     let ((window_guard, _context), active_msaa) =
         create_gl_window_with_msaa_fallback(requested_msaa, |msaa| {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 // SAFETY: SDL video is initialized; requesting OpenGL ES profile before SDL_CreateWindow.
                 let _ = unsafe {
@@ -8404,7 +8418,7 @@ pub(crate) fn run_window(
     // (required on Windows where opengl32.dll only statically exports OpenGL 1.1).
     // On Android, libGLESv1_CM.so statically exports core glActiveTexture/glClientActiveTexture
     // and eglGetProcAddress can return stubs; keep the static GLES 1.1 symbols directly.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         // SAFETY: An OpenGL context is current on this thread and `sdl_gl_proc_loader`
         // forwards to `SDL_GL_GetProcAddress`, returning valid `extern "system"` GL entry points.
@@ -8412,8 +8426,8 @@ pub(crate) fn run_window(
         // SAFETY: SDL text input enables SDL_TEXTINPUT events for console typing on desktop.
         unsafe { SDL_StartTextInput() };
     }
-    #[cfg(target_os = "android")]
-    let mut android_text_input_active = {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mut mobile_text_input_active = {
         // SAFETY: Ensure soft keyboard starts hidden until console or chat prompt opens.
         unsafe { SDL_StopTextInput() };
         false
@@ -8690,7 +8704,7 @@ pub(crate) fn run_window(
     }
 
     let mouse = {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let enabled = config.frames.is_none() && {
             // SAFETY: SDL relative mouse mode toggle, valid before event loop.
             if unsafe { SDL_SetRelativeMouseMode(1) } == 0 {
@@ -8700,7 +8714,7 @@ pub(crate) fn run_window(
                 false
             }
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let enabled = false;
         MouseGuard { enabled }
     };
@@ -10214,10 +10228,10 @@ pub(crate) fn run_window(
             unsafe { SDL_SetWindowTitle(window_ptr, title.as_ptr()) };
         }
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let want_text_input = console.is_open() || sub.chat_prompt.is_active();
-            if want_text_input != android_text_input_active {
+            if want_text_input != mobile_text_input_active {
                 if want_text_input {
                     // SAFETY: SDL video is initialized; show soft keyboard for console/chat.
                     unsafe { SDL_StartTextInput() };
@@ -10225,7 +10239,7 @@ pub(crate) fn run_window(
                     // SAFETY: SDL video is initialized; hide soft keyboard during gameplay/menus.
                     unsafe { SDL_StopTextInput() };
                 }
-                android_text_input_active = want_text_input;
+                mobile_text_input_active = want_text_input;
             }
         }
 

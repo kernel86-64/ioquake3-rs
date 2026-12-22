@@ -1,0 +1,109 @@
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "crates/client/**"
+      - "crates/renderer/**"
+      - "crates/qcommon/**"
+      - ".github/workflows/ios.yml"
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned iOS ARM64 IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install build tools (cmake, ninja, xcodegen)
+        run: |
+          brew install cmake ninja xcodegen
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Download and build SDL2 2.32.10 static library for iOS (arm64)
+        run: |
+          set -euo pipefail
+          SDL_VERSION="2.32.10"
+          curl -fsSL -o "SDL2-${SDL_VERSION}.tar.gz" \
+            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL2-${SDL_VERSION}.tar.gz"
+          tar -xzf "SDL2-${SDL_VERSION}.tar.gz"
+
+          cmake -S "SDL2-${SDL_VERSION}" -B sdl2-ios-build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_STATIC=ON \
+            -DSDL_SHARED=OFF \
+            -DSDL_TEST=OFF \
+            -DSDL_HIDAPI=OFF
+          cmake --build sdl2-ios-build --target SDL2-static --parallel
+
+          mkdir -p ios/Libs/arm64
+          cp sdl2-ios-build/libSDL2.a ios/Libs/arm64/libSDL2.a
+          lipo -info ios/Libs/arm64/libSDL2.a
+
+      - name: Build Rust libmain.a for aarch64-apple-ios
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        run: |
+          set -euo pipefail
+          SDL2_LIB_DIR="${PWD}/ios/Libs/arm64" \
+            cargo build --release --locked --target aarch64-apple-ios -p ioquake3 --lib
+          cp target/aarch64-apple-ios/release/libmain.a ios/Libs/arm64/libmain.a
+          lipo -info ios/Libs/arm64/libmain.a
+          nm -gU ios/Libs/arm64/libmain.a | grep -E " _ioq3_ios_main$"
+
+      - name: Generate Xcode project and build unsigned iOS app
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild \
+            -project Ioquake3Rs.xcodeproj \
+            -scheme Ioquake3Rs \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/ioquake3-rs.app"
+          test -d "${APP_PATH}"
+          rm -rf Payload ioquake3-rs-ios-arm64-unsigned.ipa
+          mkdir -p Payload
+          cp -R "${APP_PATH}" Payload/
+          zip -r -9 ioquake3-rs-ios-arm64-unsigned.ipa Payload
+          ls -lh ioquake3-rs-ios-arm64-unsigned.ipa
+
+      - name: Upload unsigned iOS IPA artifact (not a GitHub Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ioquake3-rs-ios-arm64-unsigned.ipa
+          path: ios/ioquake3-rs-ios-arm64-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
