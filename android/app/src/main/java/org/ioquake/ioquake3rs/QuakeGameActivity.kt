@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.system.Os
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.RelativeLayout
 import org.libsdl.app.SDLActivity
 
 class QuakeGameActivity : SDLActivity() {
@@ -19,7 +21,15 @@ class QuakeGameActivity : SDLActivity() {
         val targetW = intent?.getIntExtra(EXTRA_RES_WIDTH, 0) ?: 0
         val targetH = intent?.getIntExtra(EXTRA_RES_HEIGHT, 0) ?: 0
         if (targetW > 0 && targetH > 0) {
-            mSurface?.holder?.setFixedSize(targetW, targetH)
+            mSurface?.let { surface ->
+                // SDLActivity adds mSurface with default WRAP_CONTENT; force MATCH_PARENT
+                // so SurfaceFlinger stretches the fixed-size EGL buffer across the full screen.
+                surface.layoutParams = RelativeLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                surface.holder.setFixedSize(targetW, targetH)
+            }
         }
     }
 
