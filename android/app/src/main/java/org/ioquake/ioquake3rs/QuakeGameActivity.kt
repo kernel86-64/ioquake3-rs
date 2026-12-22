@@ -2,12 +2,16 @@ package org.ioquake.ioquake3rs
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Matrix
 import android.os.Bundle
 import android.system.Os
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.RelativeLayout
 import org.libsdl.app.SDLActivity
+import org.libsdl.app.SDLSurface
 
 class QuakeGameActivity : SDLActivity() {
 
@@ -29,6 +33,40 @@ class QuakeGameActivity : SDLActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
                 surface.holder.setFixedSize(targetW, targetH)
+            }
+        }
+    }
+
+    override fun createSDLSurface(context: Context): SDLSurface {
+        val targetW = intent?.getIntExtra(EXTRA_RES_WIDTH, 0) ?: 0
+        val targetH = intent?.getIntExtra(EXTRA_RES_HEIGHT, 0) ?: 0
+        if (targetW <= 0 || targetH <= 0) {
+            return super.createSDLSurface(context)
+        }
+        return object : SDLSurface(context) {
+            private val scaleMatrix = Matrix()
+
+            override fun onTouch(v: View, event: MotionEvent): Boolean {
+                val viewW = v.width
+                val viewH = v.height
+                if (viewW > 0 && viewH > 0 && (viewW != targetW || viewH != targetH)) {
+                    // SDLSurface divides raw view touch coordinates by the fixed surface buffer
+                    // dimensions (mWidth/mHeight). Scale all pointers from full-screen view space
+                    // into fixed-buffer space so normalized [0..1] touch coordinates span the
+                    // entire display accurately for all simultaneous fingers.
+                    val copy = MotionEvent.obtain(event)
+                    scaleMatrix.setScale(
+                        targetW.toFloat() / viewW.toFloat(),
+                        targetH.toFloat() / viewH.toFloat(),
+                    )
+                    copy.transform(scaleMatrix)
+                    return try {
+                        super.onTouch(v, copy)
+                    } finally {
+                        copy.recycle()
+                    }
+                }
+                return super.onTouch(v, event)
             }
         }
     }
