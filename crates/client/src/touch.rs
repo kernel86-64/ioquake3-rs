@@ -3,9 +3,10 @@
 //! Provides two operating modes:
 //! - [`TouchInputMode::MenuUi`]: maps single-finger touch down / drag / release to virtual cursor
 //!   coordinates and left-click so `vm/ui.qvm` menus are directly tappable.
-//! - [`TouchInputMode::Gameplay`]: tracks simultaneous fingers across a left virtual thumbstick
-//!   (`x < 0.42`, `y > 0.35`), a right look drag zone (`x >= 0.42` outside buttons), and
-//!   normalized action buttons (**FIRE**, **JUMP**, **NEXT WEAPON**, **MENU/ESC**, **CONSOLE**).
+//! - [`TouchInputMode::Gameplay`]: 4-finger claw layout for both phones and tablets —
+//!   left-index **FIRE** (top-left), right-index **JUMP** & **WEAP** (top-right),
+//!   left-thumb virtual movement stick (`x < 0.44`, `y >= 0.40`), unobstructed right-thumb
+//!   look zone (`x >= 0.44` outside buttons), and top-center **ESC** / **CON** utility buttons.
 
 use ioq3_game::bg_pmove::BUTTON_ATTACK;
 use ioq3_qcommon::msg::UserCmd;
@@ -20,11 +21,11 @@ const STICK_MAX_RADIUS: f32 = 0.12;
 /// Normalized deadzone fraction (`0.0..1.0`) for virtual thumbstick.
 const STICK_DEADZONE: f32 = 0.08;
 /// Horizontal split between the left movement zone and right look zone.
-const MOVE_ZONE_MAX_X: f32 = 0.42;
-/// Minimum normalized Y coordinate for the left movement zone (leaves top-left clear for ESC).
-const MOVE_ZONE_MIN_Y: f32 = 0.35;
+const MOVE_ZONE_MAX_X: f32 = 0.44;
+/// Minimum normalized Y coordinate for the left movement zone (leaves top-left clear for FIRE).
+const MOVE_ZONE_MIN_Y: f32 = 0.40;
 /// Default resting center for the virtual thumbstick indicator when idle.
-const STICK_IDLE_CENTER: (f32, f32) = (0.16, 0.76);
+const STICK_IDLE_CENTER: (f32, f32) = (0.16, 0.74);
 /// Default yaw degrees per full-screen horizontal drag at sensitivity 5.0.
 const TOUCH_LOOK_YAW_DEG_PER_SCREEN: f32 = 240.0;
 /// Default pitch degrees per full-screen vertical drag at sensitivity 5.0.
@@ -86,39 +87,43 @@ impl TouchButton {
         Self::Console,
     ];
 
-    /// Normalized screen rectangle for this button.
+    /// Normalized screen rectangle for this button (4-finger claw layout for phones and tablets).
     #[must_use]
     pub(crate) const fn rect(self) -> TouchRect {
         match self {
+            // Left index finger: top-left primary fire trigger (below top system gesture edge).
             Self::Fire => TouchRect {
-                x: 0.80,
-                y: 0.66,
+                x: 0.03,
+                y: 0.14,
                 w: 0.16,
-                h: 0.20,
+                h: 0.22,
             },
+            // Right index finger: top-right jump / bunny-hop button, symmetric to FIRE.
             Self::Jump => TouchRect {
-                x: 0.82,
-                y: 0.44,
-                w: 0.14,
-                h: 0.17,
+                x: 0.81,
+                y: 0.14,
+                w: 0.16,
+                h: 0.22,
             },
+            // Right index finger: quick weapon switch next to JUMP.
             Self::NextWeapon => TouchRect {
-                x: 0.82,
-                y: 0.24,
-                w: 0.14,
+                x: 0.66,
+                y: 0.14,
+                w: 0.13,
                 h: 0.15,
             },
+            // Top-center utility buttons so index fingers never misfire them during combat.
             Self::Menu => TouchRect {
-                x: 0.02,
+                x: 0.39,
                 y: 0.02,
                 w: 0.10,
-                h: 0.10,
+                h: 0.09,
             },
             Self::Console => TouchRect {
-                x: 0.88,
+                x: 0.51,
                 y: 0.02,
                 w: 0.10,
-                h: 0.10,
+                h: 0.09,
             },
         }
     }
@@ -385,6 +390,10 @@ impl TouchController {
         self.ever_used = true;
         let x = sanitize_unit(raw_x);
         let y = sanitize_unit(raw_y);
+        let has_dedicated_look = self
+            .fingers
+            .iter()
+            .any(|f| matches!(f.role, FingerRole::Look { .. }));
         let finger = self.fingers.iter_mut().find(|f| f.id == finger_id)?;
         finger.x = x;
         finger.y = y;
@@ -402,9 +411,12 @@ impl TouchController {
                 last_x,
                 last_y,
             } => {
-                // Allow aiming while holding FIRE (standard mobile FPS thumb tracking).
-                self.pending_look_dx += x - *last_x;
-                self.pending_look_dy += y - *last_y;
+                // Fallback aim-while-firing when no dedicated right-thumb Look finger is active;
+                // in 4-finger claw mode, keep left-index jitter from fighting right-thumb aim.
+                if !has_dedicated_look {
+                    self.pending_look_dx += x - *last_x;
+                    self.pending_look_dy += y - *last_y;
+                }
                 *last_x = x;
                 *last_y = y;
                 None
@@ -554,6 +566,8 @@ pub(crate) fn draw_touch_overlay<R: RefExport>(
     }
     let sw = dim_to_f32(screen_width);
     let sh = dim_to_f32(screen_height);
+    let ui_scale = (sh / 480.0).clamp(1.0, 3.5);
+    let border_thickness = (2.0 * ui_scale).round();
 
     // 1. Virtual left thumbstick base + knob.
     let (stick_origin, stick_knob, stick_active) = controller.active_stick_visual();
@@ -574,6 +588,7 @@ pub(crate) fn draw_touch_overlay<R: RefExport>(
         },
         [0.85, 0.90, 0.95, base_alpha],
         [1.0, 1.0, 1.0, base_alpha + 0.18],
+        border_thickness,
     );
     let knob_alpha = if stick_active { 0.65 } else { 0.30 };
     draw_bordered_rect(
@@ -587,6 +602,7 @@ pub(crate) fn draw_touch_overlay<R: RefExport>(
         },
         [1.0, 1.0, 1.0, knob_alpha],
         [1.0, 1.0, 1.0, (knob_alpha + 0.20).min(1.0)],
+        border_thickness,
     );
 
     // 2. Action buttons (FIRE, JUMP, WEAP, ESC, CON).
@@ -609,9 +625,24 @@ pub(crate) fn draw_touch_overlay<R: RefExport>(
             w: rect.w * sw,
             h: rect.h * sh,
         };
-        draw_bordered_rect(renderer, white_shader, px_rect, fill, border);
+        draw_bordered_rect(
+            renderer,
+            white_shader,
+            px_rect,
+            fill,
+            border,
+            border_thickness,
+        );
         let (cx, cy) = px_rect.center();
-        draw_centered_label(renderer, font_shader, button.label(), cx, cy, label_alpha);
+        draw_centered_label(
+            renderer,
+            font_shader,
+            button.label(),
+            cx,
+            cy,
+            label_alpha,
+            ui_scale,
+        );
     }
 
     renderer.set_color(None);
@@ -623,8 +654,8 @@ fn draw_bordered_rect<R: RefExport>(
     rect: TouchRect,
     fill: [f32; 4],
     border: [f32; 4],
+    thickness: f32,
 ) {
-    let thickness = 2.0_f32;
     renderer.set_color(Some(fill));
     renderer.draw_stretch_pic(
         rect.x,
@@ -691,9 +722,10 @@ fn draw_centered_label<R: RefExport>(
     center_x: f32,
     center_y: f32,
     alpha: f32,
+    ui_scale: f32,
 ) {
-    let cw = SMALLCHAR_WIDTH;
-    let ch = SMALLCHAR_HEIGHT;
+    let cw = SMALLCHAR_WIDTH * ui_scale;
+    let ch = SMALLCHAR_HEIGHT * ui_scale;
     let count = f32::from(u16::try_from(label.len()).unwrap_or(0));
     let start_x = center_x - (count * cw) * 0.5;
     let start_y = center_y - ch * 0.5;
@@ -975,6 +1007,50 @@ mod tests {
         assert!(
             (out.look_dy + 0.03).abs() < 1e-5,
             "dragging FIRE must accumulate look_dy (got {})",
+            out.look_dy
+        );
+    }
+
+    #[test]
+    fn four_finger_claw_top_left_fire_top_right_jump_and_aim_no_jitter() {
+        let mut tc = TouchController::new();
+        let fire_rect = TouchButton::Fire.rect();
+        let jump_rect = TouchButton::Jump.rect();
+        assert!(
+            fire_rect.x < 0.25 && fire_rect.y < 0.35,
+            "FIRE must sit in the top-left quadrant for left-index claw"
+        );
+        assert!(
+            jump_rect.x > 0.70 && jump_rect.y < 0.35,
+            "JUMP must sit in the top-right quadrant for right-index claw"
+        );
+
+        let (fx, fy) = fire_rect.center();
+        let (jx, jy) = jump_rect.center();
+
+        // 4 simultaneous fingers: left thumb move, right thumb aim, left index fire, right index jump.
+        let _ = tc.on_finger_down(1, 0.18, 0.74, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_motion(1, 0.18, 0.74 - STICK_MAX_RADIUS);
+        let _ = tc.on_finger_down(2, 0.62, 0.65, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_down(3, fx, fy, TouchInputMode::Gameplay);
+        let _ = tc.on_finger_down(4, jx, jy, TouchInputMode::Gameplay);
+
+        // Right thumb aims +0.08 right; left index jitters +0.04 on FIRE (must NOT add to look).
+        let _ = tc.on_finger_motion(2, 0.70, 0.65);
+        let _ = tc.on_finger_motion(3, fx + 0.04, fy + 0.02);
+
+        let out = tc.take_frame_output();
+        assert_eq!(out.forward_move, 127, "left thumb must move full forward");
+        assert!(out.fire_held(), "left index must hold FIRE");
+        assert!(out.jump_held(), "right index must hold JUMP");
+        assert!(
+            (out.look_dx - 0.08).abs() < 1e-5,
+            "left-index jitter on FIRE must not fight right-thumb aim (got {})",
+            out.look_dx
+        );
+        assert!(
+            out.look_dy.abs() < 1e-5,
+            "left-index vertical jitter on FIRE must not move camera pitch (got {})",
             out.look_dy
         );
     }

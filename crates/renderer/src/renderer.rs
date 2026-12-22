@@ -1682,7 +1682,10 @@ impl<G: GlApi> Q3Renderer<G> {
         let mut current_dlights = world_dlights.clone();
         let mut stencil_volumes_submitted = false;
 
-        for ds in &view_draw_surfs {
+        let mut ds_idx = 0_usize;
+        while ds_idx < view_draw_surfs.len() {
+            let ds = &view_draw_surfs[ds_idx];
+            ds_idx += 1;
             let is_shadow_surf = matches!(
                 ds.kind,
                 DrawSurfKind::StencilShadowMd3 { .. } | DrawSurfKind::ProjectionShadowMd3 { .. }
@@ -1763,7 +1766,74 @@ impl<G: GlApi> Q3Renderer<G> {
                 continue;
             }
 
-            self.stats.draw_surfs_rendered = self.stats.draw_surfs_rendered.saturating_add(1);
+            // Authentic Q3A `RB_RenderDrawSurfList` batching: merge consecutive world/brush
+            // faces sharing the exact same shader, entity, fog, lightmap, and dlight bitmask
+            // into one `tess` submission to slash draw-call and driver overhead.
+            let mut batched_count = 1_usize;
+            if shader.deforms.is_empty()
+                && matches!(
+                    ds.kind,
+                    DrawSurfKind::WorldSurface(_) | DrawSurfKind::BrushModelSurface { .. }
+                )
+                && let Some(world) = &self.world
+            {
+                const MAX_BATCH_VERTS: usize = 1000;
+                const MAX_BATCH_INDICES: usize = 6000;
+                while ds_idx < view_draw_surfs.len() {
+                    let next = &view_draw_surfs[ds_idx];
+                    if next.shader_handle != ds.shader_handle
+                        || next.key.entity_num != ds.key.entity_num
+                        || next.key.fog_index != ds.key.fog_index
+                    {
+                        break;
+                    }
+                    let (DrawSurfKind::WorldSurface(next_surf_idx)
+                    | DrawSurfKind::BrushModelSurface {
+                        surface_index: next_surf_idx,
+                        ..
+                    }) = next.kind
+                    else {
+                        break;
+                    };
+                    let next_dlight_bits = surf_dlight_bits
+                        .get(&(ent_num, next_surf_idx))
+                        .copied()
+                        .unwrap_or(0);
+                    if next_dlight_bits != dlight_bits {
+                        break;
+                    }
+                    let Some(next_surf) = world.surfaces().get(next_surf_idx) else {
+                        break;
+                    };
+                    match next_surf {
+                        WorldSurface::Face {
+                            verts,
+                            indices,
+                            lightmap_index: lm,
+                            ..
+                        }
+                        | WorldSurface::Triangles {
+                            verts,
+                            indices,
+                            lightmap_index: lm,
+                            ..
+                        } if *lm == lightmap_index
+                            && self.tess.xyz.len().saturating_add(verts.len())
+                                <= MAX_BATCH_VERTS
+                            && self.tess.indices.len().saturating_add(indices.len())
+                                <= MAX_BATCH_INDICES =>
+                        {
+                            self.tess.add_draw_verts(verts, indices);
+                            ds_idx += 1;
+                            batched_count = batched_count.saturating_add(1);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            self.stats.draw_surfs_rendered =
+                self.stats.draw_surfs_rendered.saturating_add(batched_count);
             match ds.kind {
                 DrawSurfKind::StencilShadowMd3 { .. } => {
                     if self.render_stencil_shadow_surface(&entity_light) {

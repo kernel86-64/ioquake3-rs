@@ -8340,10 +8340,13 @@ pub(crate) fn run_window(
     #[cfg(target_os = "android")]
     let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP;
     #[cfg(target_os = "ios")]
-    let window_flags = SDL_WINDOW_OPENGL
-        | SDL_WINDOW_SHOWN
-        | SDL_WINDOW_FULLSCREEN_DESKTOP
-        | SDL_WINDOW_ALLOW_HIGHDPI;
+    let window_flags = {
+        let mut flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP;
+        if std::env::var_os("IOQ3_NO_HIGHDPI").is_none() {
+            flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+        }
+        flags
+    };
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let window_flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | initial_presentation.sdl_create_flags();
