@@ -1,6 +1,9 @@
 //! OpenGL 1.x state machine, texture uploader, and backend draw executor
 //! (`code/renderergl1/tr_backend.c`, `tr_shade.c`, `tr_image.c`, `tr_init.c`).
 
+use std::cell::Cell;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -105,6 +108,8 @@ pub const GL_OPERAND1_RGB: u32 = 0x8591;
 
 // Texture filtering and wrap parameters
 pub const GL_LINEAR: u32 = 0x2601;
+#[cfg(all(target_os = "ios", target_pointer_width = "32"))]
+pub const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
 pub const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
@@ -618,13 +623,23 @@ const fn f64_to_f32_gles(v: f64) -> f32 {
     v as f32
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[cfg(test)]
 fn convert_indices_u16(indices: &[u32]) -> Option<Vec<u16>> {
     let mut out = Vec::with_capacity(indices.len());
     for &idx in indices {
         out.push(u16::try_from(idx).ok()?);
     }
     Some(out)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+thread_local! {
+    static SCRATCH_INDICES_U16: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(4096));
+}
+
+thread_local! {
+    static CLIENT_ARRAYS_BASE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static CLIENT_ARRAY_UV1_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
 const fn texture_unit_enum(unit: u32) -> u32 {
@@ -665,7 +680,9 @@ pub struct SystemGl;
 
 impl SystemGl {
     /// Create a handle to the system OpenGL entry points.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        CLIENT_ARRAYS_BASE_ENABLED.with(|c| c.set(false));
+        CLIENT_ARRAY_UV1_ENABLED.with(|c| c.set(false));
         Self
     }
 
@@ -1137,27 +1154,30 @@ impl GlApi for SystemGl {
         let Ok(index_count) = c_int::try_from(indices.len()) else {
             return;
         };
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let Some(indices_u16) = convert_indices_u16(indices) else {
-            return;
-        };
 
         let multitexture = has_multitexture_support();
-        if multitexture {
+        let base_enabled = CLIENT_ARRAYS_BASE_ENABLED.with(Cell::get);
+        if !base_enabled {
+            if multitexture {
+                dispatch_client_active_texture(GL_TEXTURE0);
+            }
+            // SAFETY: Enabling `GL_VERTEX_ARRAY` requires only a current GL context.
+            unsafe {
+                glEnableClientState(GL_VERTEX_ARRAY);
+            }
+            // SAFETY: Enabling `GL_COLOR_ARRAY` requires only a current GL context.
+            unsafe {
+                glEnableClientState(GL_COLOR_ARRAY);
+            }
+            // SAFETY: Enabling `GL_TEXTURE_COORD_ARRAY` on unit 0 requires only a current GL context.
+            unsafe {
+                glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            }
+            CLIENT_ARRAYS_BASE_ENABLED.with(|c| c.set(true));
+        } else if multitexture {
             dispatch_client_active_texture(GL_TEXTURE0);
         }
-        // SAFETY: Enabling `GL_VERTEX_ARRAY` requires only a current GL context.
-        unsafe {
-            glEnableClientState(GL_VERTEX_ARRAY);
-        }
-        // SAFETY: Enabling `GL_COLOR_ARRAY` requires only a current GL context.
-        unsafe {
-            glEnableClientState(GL_COLOR_ARRAY);
-        }
-        // SAFETY: Enabling `GL_TEXTURE_COORD_ARRAY` on unit 0 requires only a current GL context.
-        unsafe {
-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-        }
+
         // SAFETY: `xyz` is a valid tightly packed `[f32; 3]` slice covering every index in `indices`
         // and stays live through `glDrawElements` below.
         unsafe {
@@ -1174,35 +1194,56 @@ impl GlApi for SystemGl {
             glTexCoordPointer(2, GL_FLOAT, 0, uv0.as_ptr().cast::<c_void>());
         }
 
-        let bound_uv1 = if let Some(uv1_slice) = uv1
+        let want_uv1 = uv1.is_some() && multitexture;
+        let uv1_enabled = CLIENT_ARRAY_UV1_ENABLED.with(Cell::get);
+        if let Some(uv1_slice) = uv1
             && multitexture
         {
             dispatch_client_active_texture(GL_TEXTURE1);
-            // SAFETY: Enabling `GL_TEXTURE_COORD_ARRAY` on unit 1 requires only a current GL context.
-            unsafe {
-                glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            if !uv1_enabled {
+                // SAFETY: Enabling `GL_TEXTURE_COORD_ARRAY` on unit 1 requires only a current GL context.
+                unsafe {
+                    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                }
+                CLIENT_ARRAY_UV1_ENABLED.with(|c| c.set(true));
             }
             // SAFETY: `uv1_slice` is a valid tightly packed `[f32; 2]` slice covering every index
             // in `indices` and stays live through `glDrawElements` below.
             unsafe {
                 glTexCoordPointer(2, GL_FLOAT, 0, uv1_slice.as_ptr().cast::<c_void>());
             }
-            true
-        } else {
-            false
-        };
+        } else if !want_uv1 && uv1_enabled && multitexture {
+            dispatch_client_active_texture(GL_TEXTURE1);
+            // SAFETY: Disabling `GL_TEXTURE_COORD_ARRAY` on unit 1 when single-textured.
+            unsafe {
+                glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+            }
+            CLIENT_ARRAY_UV1_ENABLED.with(|c| c.set(false));
+        }
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        // SAFETY: Every element of `indices_u16` was bounds-checked against `xyz`, `uv0`, `colors`,
-        // and `uv1` (when present), and all client array slices remain live for this call.
-        unsafe {
-            glDrawElements(
-                GL_TRIANGLES,
-                index_count,
-                GL_UNSIGNED_SHORT,
-                indices_u16.as_ptr().cast::<c_void>(),
-            );
-        }
+        SCRATCH_INDICES_U16.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            scratch.reserve(indices.len());
+            for &idx in indices {
+                let Ok(idx_u16) = u16::try_from(idx) else {
+                    return;
+                };
+                scratch.push(idx_u16);
+            }
+            // SAFETY: Every element of `scratch` was bounds-checked against `xyz`, `uv0`, `colors`,
+            // and `uv1` (when present), and all client array slices remain live for this call.
+            unsafe {
+                glDrawElements(
+                    GL_TRIANGLES,
+                    index_count,
+                    GL_UNSIGNED_SHORT,
+                    scratch.as_ptr().cast::<c_void>(),
+                );
+            }
+            inhibit_thumb_tailcall();
+        });
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // SAFETY: Every element of `indices` was bounds-checked against `xyz`, `uv0`, `colors`,
         // and `uv1` (when present), and all client array slices remain live for this call.
@@ -1213,28 +1254,6 @@ impl GlApi for SystemGl {
                 GL_UNSIGNED_INT,
                 indices.as_ptr().cast::<c_void>(),
             );
-        }
-
-        if bound_uv1 {
-            dispatch_client_active_texture(GL_TEXTURE1);
-            // SAFETY: Disabling `GL_TEXTURE_COORD_ARRAY` prevents dangling pointer reuse.
-            unsafe {
-                glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-            }
-            dispatch_client_active_texture(GL_TEXTURE0);
-        }
-
-        // SAFETY: Disabling `GL_TEXTURE_COORD_ARRAY` prevents dangling pointer reuse.
-        unsafe {
-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-        }
-        // SAFETY: Disabling `GL_COLOR_ARRAY` prevents dangling pointer reuse.
-        unsafe {
-            glDisableClientState(GL_COLOR_ARRAY);
-        }
-        // SAFETY: Disabling `GL_VERTEX_ARRAY` prevents dangling pointer reuse.
-        unsafe {
-            glDisableClientState(GL_VERTEX_ARRAY);
         }
     }
 
@@ -2057,8 +2076,12 @@ impl<G: GlApi> GlStateTracker<G> {
                     };
                     self.gl.tex_image_2d_rgba(level, w, h, &level_img.rgba);
                 }
+                #[cfg(all(target_os = "ios", target_pointer_width = "32"))]
+                let min_filter = GL_LINEAR_MIPMAP_NEAREST;
+                #[cfg(not(all(target_os = "ios", target_pointer_width = "32")))]
+                let min_filter = GL_LINEAR_MIPMAP_LINEAR;
                 self.gl
-                    .tex_parameter_i(GL_TEXTURE_MIN_FILTER, gl_enum_i32(GL_LINEAR_MIPMAP_LINEAR));
+                    .tex_parameter_i(GL_TEXTURE_MIN_FILTER, gl_enum_i32(min_filter));
                 self.gl
                     .tex_parameter_i(GL_TEXTURE_MAG_FILTER, gl_enum_i32(GL_LINEAR));
             }
