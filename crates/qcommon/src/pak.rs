@@ -6,10 +6,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use flate2::read::DeflateDecoder;
 
@@ -787,7 +787,8 @@ fn normalize_name(name: &str) -> String {
 #[derive(Clone, Debug)]
 struct PakArchive {
     name: String,
-    data: Arc<[u8]>,
+    file: Arc<Mutex<fs::File>>,
+    file_len: u64,
     entries: Arc<HashMap<String, ZipEntry>>,
     entries_lower: Arc<HashMap<String, String>>,
     header_crcs: Arc<[u32]>,
@@ -795,51 +796,78 @@ struct PakArchive {
 
 impl PakArchive {
     fn open(path: &Path) -> Result<Self, AssetError> {
-        let data =
-            fs::read(path).map_err(|e| AssetError(format!("read {}: {e}", path.display())))?;
+        let mut file = fs::File::open(path)
+            .map_err(|e| AssetError(format!("open {}: {e}", path.display())))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| AssetError(format!("stat {}: {e}", path.display())))?
+            .len();
         let name = match path.file_name() {
             Some(n) => n.to_string_lossy().into_owned(),
             None => path.display().to_string(),
         };
-        if data.len() < 22 {
+        if file_len < 22 {
             return err(format!("{name}: file too small for ZIP"));
         }
-        let search_start = data.len().saturating_sub(65_557);
+        let tail_start = file_len.saturating_sub(65_557);
+        let tail_len = usize::try_from(file_len - tail_start)
+            .map_err(|e| AssetError(format!("{name}: tail length overflow: {e}")))?;
+        file.seek(SeekFrom::Start(tail_start))
+            .map_err(|e| AssetError(format!("{name}: seek tail: {e}")))?;
+        let mut tail = vec![0_u8; tail_len];
+        file.read_exact(&mut tail)
+            .map_err(|e| AssetError(format!("{name}: read tail: {e}")))?;
+
         let mut eocd = None;
-        for pos in (search_start..=data.len() - 22).rev() {
-            if data.get(pos..pos + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
+        for pos in (0..=tail.len() - 22).rev() {
+            if tail.get(pos..pos + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
                 eocd = Some(pos);
                 break;
             }
         }
         let eocd = eocd.ok_or_else(|| AssetError(format!("{name}: no ZIP EOCD")))?;
-        let count = usize::from(u16_at(&data, eocd + 10).unwrap_or(0));
-        let cd_offset = usize_at(&data, eocd + 16)
+        let count = usize::from(u16_at(&tail, eocd + 10).unwrap_or(0));
+        let cd_size = usize_at(&tail, eocd + 12)
+            .ok_or_else(|| AssetError(format!("{name}: bad central directory size")))?;
+        let cd_offset = u32_at(&tail, eocd + 16)
             .ok_or_else(|| AssetError(format!("{name}: bad central directory offset")))?;
-        let mut entries = HashMap::new();
-        let mut entries_lower = HashMap::new();
+        let cd_offset_u64 = u64::from(cd_offset);
+        let cd_end_u64 = cd_offset_u64
+            .checked_add(u64::try_from(cd_size).unwrap_or(u64::MAX))
+            .ok_or_else(|| AssetError(format!("{name}: central directory range overflow")))?;
+        if cd_end_u64 > file_len {
+            return err(format!("{name}: central directory exceeds file length"));
+        }
+        file.seek(SeekFrom::Start(cd_offset_u64))
+            .map_err(|e| AssetError(format!("{name}: seek central directory: {e}")))?;
+        let mut cd_buf = vec![0_u8; cd_size];
+        file.read_exact(&mut cd_buf)
+            .map_err(|e| AssetError(format!("{name}: read central directory: {e}")))?;
+
+        let mut entries = HashMap::with_capacity(count);
+        let mut entries_lower = HashMap::with_capacity(count);
         let mut header_crcs = Vec::with_capacity(count);
-        let mut off = cd_offset;
+        let mut off = 0_usize;
         for _ in 0..count {
-            if u32_at(&data, off) != Some(0x0201_4b50) {
+            if u32_at(&cd_buf, off) != Some(0x0201_4b50) {
                 return err(format!("{name}: bad central directory signature"));
             }
-            let method = u16_at(&data, off + 10).unwrap_or(0);
-            let crc32 = u32_at(&data, off + 16).unwrap_or(0);
-            let compressed = usize_at(&data, off + 20).unwrap_or(0);
-            let uncompressed = usize_at(&data, off + 24).unwrap_or(0);
+            let method = u16_at(&cd_buf, off + 10).unwrap_or(0);
+            let crc32 = u32_at(&cd_buf, off + 16).unwrap_or(0);
+            let compressed = usize_at(&cd_buf, off + 20).unwrap_or(0);
+            let uncompressed = usize_at(&cd_buf, off + 24).unwrap_or(0);
             if uncompressed > 0 {
                 header_crcs.push(crc32);
             }
-            let name_len = usize::from(u16_at(&data, off + 28).unwrap_or(0));
-            let extra_len = usize::from(u16_at(&data, off + 30).unwrap_or(0));
-            let comment_len = usize::from(u16_at(&data, off + 32).unwrap_or(0));
-            let local_header = usize_at(&data, off + 42).unwrap_or(0);
+            let name_len = usize::from(u16_at(&cd_buf, off + 28).unwrap_or(0));
+            let extra_len = usize::from(u16_at(&cd_buf, off + 30).unwrap_or(0));
+            let comment_len = usize::from(u16_at(&cd_buf, off + 32).unwrap_or(0));
+            let local_header = usize_at(&cd_buf, off + 42).unwrap_or(0);
             let name_start = off + 46;
             let name_end = name_start
                 .checked_add(name_len)
                 .ok_or_else(|| AssetError(format!("{name}: name overflow")))?;
-            let raw_name = data
+            let raw_name = cd_buf
                 .get(name_start..name_end)
                 .ok_or_else(|| AssetError(format!("{name}: truncated central directory")))?;
             let entry_name = String::from_utf8_lossy(raw_name).into_owned();
@@ -860,7 +888,8 @@ impl PakArchive {
         }
         Ok(Self {
             name,
-            data: Arc::from(data),
+            file: Arc::new(Mutex::new(file)),
+            file_len,
             entries: Arc::new(entries),
             entries_lower: Arc::new(entries_lower),
             header_crcs: Arc::from(header_crcs),
@@ -896,28 +925,55 @@ impl PakArchive {
         let Some(entry) = self.entries.get(entry_name) else {
             return Ok(None);
         };
-        let local = entry.local_header;
-        if u32_at(&self.data, local) != Some(0x0403_4b50) {
-            return err(format!("{}: bad local header for {entry_name}", self.name));
-        }
-        let name_len = usize::from(u16_at(&self.data, local + 26).unwrap_or(0));
-        let extra_len = usize::from(u16_at(&self.data, local + 28).unwrap_or(0));
-        let start = local
-            .checked_add(30)
-            .and_then(|v| v.checked_add(name_len))
-            .and_then(|v| v.checked_add(extra_len))
-            .ok_or_else(|| AssetError(format!("{}: local header overflow", self.name)))?;
-        let end = start
-            .checked_add(entry.compressed)
-            .ok_or_else(|| AssetError(format!("{}: compressed size overflow", self.name)))?;
-        let raw = self
-            .data
-            .get(start..end)
-            .ok_or_else(|| AssetError(format!("{}: truncated entry {entry_name}", self.name)))?;
+        let local = u64::try_from(entry.local_header)
+            .map_err(|e| AssetError(format!("{}: local header offset overflow: {e}", self.name)))?;
+        let raw = {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|e| AssetError(format!("{}: archive lock poisoned: {e}", self.name)))?;
+            if local.saturating_add(30) > self.file_len {
+                return err(format!(
+                    "{}: truncated local header for {entry_name}",
+                    self.name
+                ));
+            }
+            file.seek(SeekFrom::Start(local))
+                .map_err(|e| AssetError(format!("{}: seek {entry_name}: {e}", self.name)))?;
+            let mut hdr = [0_u8; 30];
+            file.read_exact(&mut hdr)
+                .map_err(|e| AssetError(format!("{}: read header {entry_name}: {e}", self.name)))?;
+            if u32_at(&hdr, 0) != Some(0x0403_4b50) {
+                return err(format!("{}: bad local header for {entry_name}", self.name));
+            }
+            let name_len = u64::from(u16_at(&hdr, 26).unwrap_or(0));
+            let extra_len = u64::from(u16_at(&hdr, 28).unwrap_or(0));
+            let start = local
+                .checked_add(30)
+                .and_then(|v| v.checked_add(name_len))
+                .and_then(|v| v.checked_add(extra_len))
+                .ok_or_else(|| AssetError(format!("{}: local header overflow", self.name)))?;
+            let comp_u64 = u64::try_from(entry.compressed)
+                .map_err(|e| AssetError(format!("{}: compressed size overflow: {e}", self.name)))?;
+            let end = start
+                .checked_add(comp_u64)
+                .ok_or_else(|| AssetError(format!("{}: compressed size overflow", self.name)))?;
+            if end > self.file_len {
+                return err(format!("{}: truncated entry {entry_name}", self.name));
+            }
+            file.seek(SeekFrom::Start(start)).map_err(|e| {
+                AssetError(format!("{}: seek payload {entry_name}: {e}", self.name))
+            })?;
+            let mut buf = vec![0_u8; entry.compressed];
+            file.read_exact(&mut buf).map_err(|e| {
+                AssetError(format!("{}: read payload {entry_name}: {e}", self.name))
+            })?;
+            buf
+        };
         match entry.method {
-            0 => Ok(Some(raw.to_vec())),
+            0 => Ok(Some(raw)),
             8 => {
-                let mut decoder = DeflateDecoder::new(raw);
+                let mut decoder = DeflateDecoder::new(raw.as_slice());
                 let mut out = Vec::with_capacity(entry.uncompressed);
                 decoder
                     .read_to_end(&mut out)
