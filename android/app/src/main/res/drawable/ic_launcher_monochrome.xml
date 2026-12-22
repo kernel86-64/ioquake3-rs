@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Monochrome silhouette for Android 12+/13+ Material You (Monet) themed icons -->
+    <group
+        android:translateX="22"
+        android:translateY="22">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M34.538626,32.090265 L32.538627,64 L30.538626,32 L32.538627,0 L34.538626,32.090265 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M28.059562,59 L25.612281,34.036677 C25.612281,34.036677 2.1281775,31.218199 2.0010765,25.064561 C1.9155925,21.016997 6.9421265,19.095215 9.6946005,19.095215 C12.000721,19.095215 4.2082195,19.143464 4.1713675,24.287073 C4.1405475,28.679913 29.3599,30.346963 29.3599,30.346963 L28.059562,59 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M36.940438,59 L39.387719,34.036677 C39.387719,34.036677 62.871823,31.218199 62.998924,25.064561 C63.084408,21.016997 58.057873,19.095215 55.305399,19.095215 C52.999279,19.095215 60.79178,19.143464 60.828632,24.287073 C60.859452,28.679913 35.6401,30.346963 35.6401,30.346963 L36.940438,59 Z" />
+    </group>
+</vector>
