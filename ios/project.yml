@@ -73,5 +73,6 @@ targets:
           - "-framework CoreHaptics"
           - "-framework Metal"
           - "-framework CoreBluetooth"
+          - "-lobjc"
           - "-liconv"
           - "-lz"

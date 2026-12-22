@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           SDL2_LIB_DIR="${PWD}/ios/Libs/arm64" \
-            cargo build --release --locked --target aarch64-apple-ios -p ioquake3 --lib
+            cargo rustc --release --locked --target aarch64-apple-ios -p ioquake3 --lib --crate-type staticlib
           cp target/aarch64-apple-ios/release/libmain.a ios/Libs/arm64/libmain.a
           lipo -info ios/Libs/arm64/libmain.a
           nm -gU ios/Libs/arm64/libmain.a | grep -E " _ioq3_ios_main$"
