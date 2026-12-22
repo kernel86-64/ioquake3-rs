@@ -54,7 +54,7 @@ struct PlayView: View {
                     footer: Text("4-Finger Claw HUD: Top-Left FIRE • Top-Right JUMP/WEAP • Bottom-Left Stick • Right Aim.")
                 ) {
                     Button {
-                        let args = config.buildCliArguments(basedir: pakRepo.gameRootPath)
+                        let args = config.buildCliArguments(basedir: pakRepo.documentsDirectory.path)
                         let res = config.selectedResolution
                         engine.launch(
                             arguments: args,
