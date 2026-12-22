@@ -693,6 +693,133 @@ pub(crate) fn draw_console_close_button<R: RefExport>(
     renderer.set_color(None);
 }
 
+/// Smoothed per-frame CPU/GPU timing and renderer draw statistics for `r_perfOverlay 1`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PerfOverlayMetrics {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub sim_ms: f32,
+    pub render_ms: f32,
+    pub swap_ms: f32,
+    pub draw_calls: usize,
+    pub draw_surfs: usize,
+    pub triangles: usize,
+    pub cmds_2d: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl PerfOverlayMetrics {
+    /// Update smoothed timings with exponential moving average (`alpha = 0.15`).
+    pub(crate) fn update_ema(
+        &mut self,
+        fps: f32,
+        frame_ms: f32,
+        sim_ms: f32,
+        render_ms: f32,
+        swap_ms: f32,
+    ) {
+        const ALPHA: f32 = 0.15;
+        if self.frame_ms <= 0.0 {
+            self.fps = fps;
+            self.frame_ms = frame_ms;
+            self.sim_ms = sim_ms;
+            self.render_ms = render_ms;
+            self.swap_ms = swap_ms;
+        } else {
+            self.fps += (fps - self.fps) * ALPHA;
+            self.frame_ms += (frame_ms - self.frame_ms) * ALPHA;
+            self.sim_ms += (sim_ms - self.sim_ms) * ALPHA;
+            self.render_ms += (render_ms - self.render_ms) * ALPHA;
+            self.swap_ms += (swap_ms - self.swap_ms) * ALPHA;
+        }
+    }
+}
+
+/// Draw a compact, high-contrast performance diagnostics overlay (`r_perfOverlay 1`).
+///
+/// Positioned in the top-left corner above the 4-finger claw **FIRE** trigger so it remains
+/// unobstructed during live mobile and desktop profiling.
+pub(crate) fn draw_perf_overlay<R: RefExport>(
+    renderer: &mut R,
+    metrics: &PerfOverlayMetrics,
+    white_shader: QHandle,
+    font_shader: QHandle,
+    screen_width: i32,
+    screen_height: i32,
+) {
+    if screen_width <= 0 || screen_height <= 0 {
+        return;
+    }
+    let sw = dim_to_f32(screen_width);
+    let sh = dim_to_f32(screen_height);
+    let ui_scale = (sh / 640.0).clamp(1.0, 2.5);
+    let cw = SMALLCHAR_WIDTH * ui_scale;
+    let ch = SMALLCHAR_HEIGHT * ui_scale;
+    let pad = 6.0 * ui_scale;
+    let line_h = ch + 3.0 * ui_scale;
+
+    let lines = [
+        format!("FPS:{:5.1}  FRAME:{:5.1}ms", metrics.fps, metrics.frame_ms),
+        format!(
+            "SIM:{:4.1}  REND:{:4.1}  SWAP:{:4.1}",
+            metrics.sim_ms, metrics.render_ms, metrics.swap_ms
+        ),
+        format!(
+            "DRAW:{:<4} SURF:{:<4} TRI:{}",
+            metrics.draw_calls, metrics.draw_surfs, metrics.triangles
+        ),
+        format!(
+            "RES:{}x{}  2D:{}",
+            metrics.width, metrics.height, metrics.cmds_2d
+        ),
+    ];
+
+    let max_cols = lines.iter().map(String::len).max().unwrap_or(20);
+    let box_w = f32::from(u16::try_from(max_cols).unwrap_or(20)) * cw + pad * 2.0;
+    let box_h = f32::from(u16::try_from(lines.len()).unwrap_or(4)) * line_h + pad * 1.6;
+    let origin_x = (sw * 0.015).max(8.0);
+    let origin_y = (sh * 0.015).max(8.0);
+
+    draw_bordered_rect(
+        renderer,
+        white_shader,
+        TouchRect {
+            x: origin_x,
+            y: origin_y,
+            w: box_w,
+            h: box_h,
+        },
+        [0.05, 0.07, 0.10, 0.78],
+        [0.35, 0.85, 0.55, 0.85],
+        (1.5 * ui_scale).round().max(1.0),
+    );
+
+    for (row, line) in lines.iter().enumerate() {
+        let color = match row {
+            0 => {
+                if metrics.fps >= 55.0 {
+                    [0.35, 1.0, 0.50, 0.98]
+                } else if metrics.fps >= 28.0 {
+                    [1.0, 0.85, 0.30, 0.98]
+                } else {
+                    [1.0, 0.38, 0.32, 0.98]
+                }
+            }
+            1 => [0.55, 0.90, 1.0, 0.96],
+            _ => [0.92, 0.94, 0.96, 0.92],
+        };
+        renderer.set_color(Some(color));
+        let y = origin_y + pad + f32::from(u16::try_from(row).unwrap_or(0)) * line_h;
+        for (col_idx, byte) in line.bytes().enumerate() {
+            let x = origin_x + pad + f32::from(u16::try_from(col_idx).unwrap_or(0)) * cw;
+            let (s1, t1, s2, t2) = glyph_uv(byte);
+            renderer.draw_stretch_pic(x, y, cw, ch, s1, t1, s2, t2, font_shader);
+        }
+    }
+    renderer.set_color(None);
+}
+
 fn draw_bordered_rect<R: RefExport>(
     renderer: &mut R,
     white_shader: QHandle,

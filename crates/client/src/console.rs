@@ -454,6 +454,7 @@ const DEFAULT_CVARS: &[(&str, &str, i32)] = &[
     ("cg_drawStatus", "1", CVAR_ARCHIVE),
     ("cg_drawTimer", "0", CVAR_ARCHIVE),
     ("cg_drawFPS", "0", CVAR_ARCHIVE),
+    ("r_perfOverlay", "0", CVAR_ARCHIVE),
     ("cg_drawSnapshot", "0", CVAR_ARCHIVE),
     ("cg_draw3dIcons", "1", CVAR_ARCHIVE),
     ("cg_drawIcons", "1", CVAR_ARCHIVE),

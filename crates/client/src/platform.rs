@@ -139,8 +139,9 @@ use crate::scoreboard::{
 };
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
 use crate::touch::{
-    CONSOLE_CLOSE_RECT, TouchButton, TouchController, TouchFrameOutput, TouchInputMode,
-    TouchUiEvent, draw_console_close_button, draw_touch_overlay, merge_touch_into_usercmd,
+    CONSOLE_CLOSE_RECT, PerfOverlayMetrics, TouchButton, TouchController, TouchFrameOutput,
+    TouchInputMode, TouchUiEvent, draw_console_close_button, draw_perf_overlay, draw_touch_overlay,
+    merge_touch_into_usercmd,
 };
 use crate::ui_3d_scene::{
     UI_VIRTUAL_HEIGHT, UI_VIRTUAL_WIDTH, UiAssetCache, draw_ui_interleaved, ui_virtual_transform,
@@ -8733,11 +8734,13 @@ pub(crate) fn run_window(
     let mut event = SdlEvent::default();
     let mut frame = 0_u32;
     let mut fps = 60.0_f32;
+    let mut perf_metrics = PerfOverlayMetrics::default();
     let mut swallow_text_input = false;
     let mut swallow_chat_char: Option<u8> = None;
     let mut ui_was_focused = false;
 
     loop {
+        let frame_start = std::time::Instant::now();
         let mut weapon_select_triggered = false;
         let mut mouse1_pressed_this_frame = false;
         // SAFETY: event is a valid writable SDL_Event-sized buffer.
@@ -10266,6 +10269,7 @@ pub(crate) fn run_window(
         }
 
         // ---- Render Frame via Real ioq3-renderer (`RefExport`) ----
+        let render_start = std::time::Instant::now();
         if let Some((dw, dh)) = video.query_drawable_size()
             && (dw != video.drawable_width || dh != video.drawable_height)
         {
@@ -10915,6 +10919,24 @@ pub(crate) fn run_window(
             );
         }
 
+        if console.cvar_int("r_perfOverlay") != 0 {
+            let stats = renderer.last_frame_stats();
+            perf_metrics.draw_calls = stats.stages_drawn;
+            perf_metrics.draw_surfs = stats.draw_surfs_rendered;
+            perf_metrics.triangles = stats.triangles_drawn;
+            perf_metrics.cmds_2d = stats.cmds_2d_drawn;
+            perf_metrics.width = video.width;
+            perf_metrics.height = video.height;
+            draw_perf_overlay(
+                &mut renderer,
+                &perf_metrics,
+                white_shader,
+                font_shader,
+                video.width,
+                video.height,
+            );
+        }
+
         let _ = renderer.end_frame();
 
         if let Some(path) = config.screenshot
@@ -10938,8 +10960,25 @@ pub(crate) fn run_window(
             video.present_render_target(&mut renderer);
         }
 
+        let swap_start = std::time::Instant::now();
         // SAFETY: window_ptr is live and owns the current GL context.
         unsafe { SDL_GL_SwapWindow(window_ptr) };
+        let swap_end = std::time::Instant::now();
+
+        let sim_ms = render_start
+            .saturating_duration_since(frame_start)
+            .as_secs_f32()
+            * 1000.0;
+        let render_ms = swap_start
+            .saturating_duration_since(render_start)
+            .as_secs_f32()
+            * 1000.0;
+        let swap_ms = swap_end.saturating_duration_since(swap_start).as_secs_f32() * 1000.0;
+        let total_ms = swap_end
+            .saturating_duration_since(frame_start)
+            .as_secs_f32()
+            * 1000.0;
+        perf_metrics.update_ema(fps, total_ms, sim_ms, render_ms, swap_ms);
 
         frame = frame.saturating_add(1);
         if let Some(limit) = config.frames
