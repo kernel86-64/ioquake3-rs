@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use ioq3_qcommon::files::{FileSystem, is_ext};
 use ioq3_qcommon::pak::{AssetError, PakSet};
@@ -448,7 +449,7 @@ impl Shader {
 /// Registry of parsed and implicit Quake III shaders (`tr_shader.c`).
 #[derive(Clone, Debug)]
 pub struct ShaderRegistry {
-    shaders: Vec<Shader>,
+    shaders: Vec<Arc<Shader>>,
     sorted_indices: Vec<usize>,
     by_name: HashMap<String, Vec<usize>>,
     shader_texts: HashMap<String, String>,
@@ -575,14 +576,28 @@ impl ShaderRegistry {
 
     /// Slice of all instantiated shaders.
     #[must_use]
-    pub fn shaders(&self) -> &[Shader] {
+    pub fn shaders(&self) -> &[Arc<Shader>] {
         &self.shaders
     }
 
     /// Retrieve a shader by handle index, falling back to `<default>` (index 0).
     #[must_use]
     pub fn get(&self, index: usize) -> &Shader {
-        self.shaders.get(index).unwrap_or(&self.shaders[0])
+        self.shaders
+            .get(index)
+            .map_or(&self.shaders[0], Arc::as_ref)
+    }
+
+    /// Retrieve a shader handle as a cheaply cloned [`Arc<Shader>`], following any active
+    /// [`Shader::remapped_shader`].
+    #[must_use]
+    pub fn resolve_arc(&self, index: usize) -> Arc<Shader> {
+        let sh = self.shaders.get(index).unwrap_or(&self.shaders[0]);
+        if let Some(remapped) = sh.remapped_shader {
+            Arc::clone(self.shaders.get(remapped).unwrap_or(&self.shaders[0]))
+        } else {
+            Arc::clone(sh)
+        }
     }
 
     /// Retrieve a shader by handle index, following any active [`Shader::remapped_shader`].
@@ -726,16 +741,17 @@ impl ShaderRegistry {
         let key = strip_extension(shader_name).to_ascii_lowercase();
         if let Some(indices) = self.by_name.get(&key) {
             for &idx in indices {
+                let sh = Arc::make_mut(&mut self.shaders[idx]);
                 if idx == new_idx {
-                    self.shaders[idx].remapped_shader = None;
+                    sh.remapped_shader = None;
                 } else {
-                    self.shaders[idx].remapped_shader = Some(new_idx);
+                    sh.remapped_shader = Some(new_idx);
                 }
             }
         }
 
         if let Some(offset) = time_offset {
-            self.shaders[new_idx].time_offset = offset;
+            Arc::make_mut(&mut self.shaders[new_idx]).time_offset = offset;
         }
     }
 
@@ -850,7 +866,7 @@ impl ShaderRegistry {
         working.index = idx;
         let key = working.name.to_ascii_lowercase();
         self.by_name.entry(key).or_default().push(idx);
-        self.shaders.push(working);
+        self.shaders.push(Arc::new(working));
         self.insert_sorted(idx);
         idx
     }
@@ -864,7 +880,7 @@ impl ShaderRegistry {
             .unwrap_or(self.sorted_indices.len());
         self.sorted_indices.insert(pos, new_idx);
         for (sorted_pos, &idx) in self.sorted_indices.iter().enumerate() {
-            self.shaders[idx].sorted_index = sorted_pos;
+            Arc::make_mut(&mut self.shaders[idx]).sorted_index = sorted_pos;
         }
     }
 }

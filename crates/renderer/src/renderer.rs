@@ -367,6 +367,8 @@ pub struct Q3Renderer<G: GlApi> {
     skins: Vec<Skin>,
     skin_by_name: HashMap<String, QHandle>,
     textures: HashMap<TextureCacheKey, CachedTexture>,
+    /// Fast zero-allocation lookup cache from raw shader image name to resolved GL texture ID.
+    raw_tex_id_cache: HashMap<String, (MipmapFilter, TextureWrapMode, PicmipPolicy, u32)>,
     lightmap_tex_ids: Vec<u32>,
     white_tex_id: u32,
     default_tex_id: u32,
@@ -515,6 +517,7 @@ impl<G: GlApi> Q3Renderer<G> {
             skins: Vec::new(),
             skin_by_name: HashMap::new(),
             textures: HashMap::new(),
+            raw_tex_id_cache: HashMap::new(),
             lightmap_tex_ids: Vec::new(),
             white_tex_id,
             default_tex_id,
@@ -766,6 +769,7 @@ impl<G: GlApi> Q3Renderer<G> {
                 entry.tex_id = new_tex_id;
             }
         }
+        self.raw_tex_id_cache.clear();
         reloaded
     }
 
@@ -958,6 +962,7 @@ impl<G: GlApi> Q3Renderer<G> {
         ) {
             self.delete_if_non_builtin(prev.tex_id);
         }
+        self.raw_tex_id_cache.clear();
         tex_id
     }
 
@@ -1207,6 +1212,11 @@ impl<G: GlApi> Q3Renderer<G> {
         self.shaders.resolve(idx)
     }
 
+    fn resolve_shader_arc(&self, handle: QHandle) -> Arc<Shader> {
+        let idx = usize::try_from(handle.raw()).unwrap_or(0);
+        self.shaders.resolve_arc(idx)
+    }
+
     fn resolve_texture_id(
         &mut self,
         image_name: &str,
@@ -1214,6 +1224,20 @@ impl<G: GlApi> Q3Renderer<G> {
         wrap: TextureWrapMode,
         picmip: PicmipPolicy,
     ) -> u32 {
+        let effective_policy = if mip == MipmapFilter::Mipmapped {
+            picmip
+        } else {
+            PicmipPolicy::Skip
+        };
+        if let Some(&(cached_mip, cached_wrap, cached_policy, cached_id)) =
+            self.raw_tex_id_cache.get(image_name)
+            && cached_mip == mip
+            && cached_wrap == wrap
+            && cached_policy == effective_policy
+        {
+            return cached_id;
+        }
+
         let normalized = normalize_texture_name(image_name);
         if normalized.is_empty()
             || normalized == "*white"
@@ -1232,11 +1256,6 @@ impl<G: GlApi> Q3Renderer<G> {
             return self.fog_tex_id;
         }
 
-        let effective_policy = if mip == MipmapFilter::Mipmapped {
-            picmip
-        } else {
-            PicmipPolicy::Skip
-        };
         let key = TextureCacheKey {
             name: normalized,
             mip,
@@ -1244,7 +1263,10 @@ impl<G: GlApi> Q3Renderer<G> {
             picmip: effective_policy,
         };
         if let Some(cached) = self.textures.get(&key) {
-            return cached.tex_id;
+            let id = cached.tex_id;
+            self.raw_tex_id_cache
+                .insert(image_name.to_owned(), (mip, wrap, effective_policy, id));
+            return id;
         }
 
         let level = effective_picmip_level(self.picmip, effective_policy);
@@ -1265,6 +1287,8 @@ impl<G: GlApi> Q3Renderer<G> {
                 registered_rgba: None,
             },
         );
+        self.raw_tex_id_cache
+            .insert(image_name.to_owned(), (mip, wrap, effective_policy, tex_id));
         tex_id
     }
 
@@ -1322,7 +1346,7 @@ impl<G: GlApi> Q3Renderer<G> {
         uv: [f32; 4],
         shader_time: f64,
     ) {
-        let shader = self.resolve_shader_by_handle(shader_handle).clone();
+        let shader = self.resolve_shader_arc(shader_handle);
         if shader.stages.is_empty() {
             self.gl
                 .draw_stretch_pic_2d(self.white_tex_id, self.draw_color_2d, rect, uv);
@@ -1663,7 +1687,7 @@ impl<G: GlApi> Q3Renderer<G> {
                 ds.kind,
                 DrawSurfKind::StencilShadowMd3 { .. } | DrawSurfKind::ProjectionShadowMd3 { .. }
             );
-            let shader = self.resolve_shader_by_handle(ds.shader_handle).clone();
+            let shader = self.resolve_shader_arc(ds.shader_handle);
             if !is_shadow_surf && shader.is_sky {
                 continue;
             }
@@ -2806,7 +2830,7 @@ impl<G: GlApi> Q3Renderer<G> {
         reason = "skybox cube pass and subdivided cloud dome stage pass share viewer-centered sky setup"
     )]
     fn render_sky(&mut self, sky_handle: QHandle, view: &ViewParms, time_ms: i32) {
-        let shader = self.resolve_shader_by_handle(sky_handle).clone();
+        let shader = self.resolve_shader_arc(sky_handle);
         let box_size = (view.z_far / 1.75).max(512.0);
 
         // Build viewer-centered sky modelview matrix (rotation only, zero translation).
