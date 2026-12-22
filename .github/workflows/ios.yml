@@ -63,13 +63,14 @@ jobs:
       - name: Build Rust libmain.a for aarch64-apple-ios
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          RUSTFLAGS: "-C embed-bitcode=no"
         run: |
           set -euo pipefail
           SDL2_LIB_DIR="${PWD}/ios/Libs/arm64" \
             cargo rustc --release --locked --target aarch64-apple-ios -p ioquake3 --lib --crate-type staticlib
           cp target/aarch64-apple-ios/release/libmain.a ios/Libs/arm64/libmain.a
           lipo -info ios/Libs/arm64/libmain.a
-          nm -gU ios/Libs/arm64/libmain.a | grep -E " _ioq3_ios_main$"
+          (nm -gU ios/Libs/arm64/libmain.a 2>/dev/null || true) | grep -E " _ioq3_ios_main$"
 
       - name: Generate Xcode project and build unsigned iOS app
         working-directory: ios
