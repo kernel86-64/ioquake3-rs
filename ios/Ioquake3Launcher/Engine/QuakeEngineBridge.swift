@@ -15,13 +15,17 @@ final class QuakeEngineBridge: ObservableObject {
         lastExitCode = nil
         OrientationController.lockLandscape()
 
-        // Defer one run-loop tick so SwiftUI settles before SDL2 presents its UIWindow.
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let exitCode = Self.invokeRustMain(arguments: arguments)
-            OrientationController.unlockAll()
-            self.lastExitCode = exitCode
-            self.isRunning = false
+        // IMPORTANT: Run via a RunLoop timer (MainActor.assumeIsolated) instead of
+        // DispatchQueue.main.async / Task so the serial GCD main queue is NOT blocked
+        // while SDL_PollEvent pumps CFRunLoop (otherwise UIKit's on-screen keyboard freezes).
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let exitCode = Self.invokeRustMain(arguments: arguments)
+                OrientationController.unlockAll()
+                self.lastExitCode = exitCode
+                self.isRunning = false
+            }
         }
     }
 
