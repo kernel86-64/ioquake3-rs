@@ -61,12 +61,11 @@ import org.ioquake.ioquake3rs.data.GameAssetsSnapshot
 import org.ioquake.ioquake3rs.data.LauncherConfig
 import org.ioquake.ioquake3rs.data.LauncherConfigStore
 import org.ioquake.ioquake3rs.data.PakRepository
-import org.ioquake.ioquake3rs.data.QuickLaunchMode
 
 enum class LauncherTab(val label: String, val icon: ImageVector) {
     PLAY("Play", Icons.Rounded.SportsEsports),
-    ASSETS("Assets", Icons.Rounded.FolderOpen),
-    CONFIG("Config", Icons.Rounded.Tune),
+    ASSETS("Game Data", Icons.Rounded.FolderOpen),
+    CONFIG("Settings", Icons.Rounded.Tune),
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -155,7 +154,7 @@ fun LauncherApp() {
         }
     }
 
-    fun launchGame(mode: QuickLaunchMode) {
+    fun launchGame() {
         val snapshot = assets
         if (snapshot != null && !snapshot.hasPak0) {
             scope.launch {
@@ -164,18 +163,15 @@ fun LauncherApp() {
             selectedTab = LauncherTab.ASSETS
             return
         }
-        if (mode == QuickLaunchMode.CONNECT_SERVER && config.connectServer.isBlank()) {
-            scope.launch {
-                snackbarHostState.showSnackbar("Enter a server host:port in Quick Connect first")
-            }
-            selectedTab = LauncherTab.PLAY
-            return
-        }
         val engineArgs = config.buildEngineArgs(
             baseDirPath = pakRepository.gameRootDir.absolutePath,
-            quickLaunch = mode,
         )
-        val intent = QuakeGameActivity.createIntent(context, engineArgs)
+        val preset = LauncherConfig.selectedResolution(context, config.resIndex)
+        val intent = QuakeGameActivity.createIntent(
+            context = context,
+            engineArgs = engineArgs,
+            stretch43 = preset.stretch43,
+        )
         context.startActivity(intent)
     }
 
@@ -284,11 +280,11 @@ fun LauncherApp() {
 
                     LauncherTab.CONFIG -> ConfigScreen(
                         config = config,
-                        pakRepository = pakRepository,
                         scrollModifier = scrollModifier,
                         onUpdateConfig = ::updateConfig,
-                        onShowMessage = { msg ->
-                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                        onResetDefaults = {
+                            config = configStore.reset()
+                            scope.launch { snackbarHostState.showSnackbar("Settings reset to defaults") }
                         },
                     )
                 }
@@ -299,7 +295,7 @@ fun LauncherApp() {
                 colors = FloatingToolbarDefaults.vibrantFloatingToolbarColors(),
                 floatingActionButton = {
                     FloatingToolbarDefaults.VibrantFloatingActionButton(
-                        onClick = { launchGame(QuickLaunchMode.MAIN_MENU) },
+                        onClick = { launchGame() },
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PlayArrow,

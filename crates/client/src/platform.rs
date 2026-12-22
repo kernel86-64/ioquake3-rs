@@ -9656,7 +9656,13 @@ pub(crate) fn run_window(
             || gamepad_fire_held;
         let firing =
             (!input_captured && config.auto_fire == AutoFireMode::Enabled) || manual_fire_held;
-        let respawn_input = if manual_fire_held || game_key(SDL_SCANCODE_SPACE) || gamepad_jump_held
+        let touch_dead_tap = (session.is_dead() || mp_is_dead)
+            && !input_captured
+            && touch_out.gameplay_tap_pressed();
+        let respawn_input = if manual_fire_held
+            || game_key(SDL_SCANCODE_SPACE)
+            || gamepad_jump_held
+            || touch_dead_tap
         {
             RespawnInput::Pressed
         } else {
@@ -9669,10 +9675,11 @@ pub(crate) fn run_window(
             if mp.state() == NetSessionState::Active && !sub.pak_downloader.is_busy() {
                 let mp_weapon = mp.selected_wp_id();
                 // Authentic Q3A `g_active.c`: while `PM_DEAD`, pressing fire (`BUTTON_ATTACK`)
-                // or holdable (`BUTTON_USE_HOLDABLE`) respawns the player. Also map Space while
-                // dead to `BUTTON_ATTACK` so both LMB and Space trigger respawn reliably.
-                let mp_firing =
-                    firing || (mp_is_dead && (game_key(SDL_SCANCODE_SPACE) || gamepad_jump_held));
+                // or holdable (`BUTTON_USE_HOLDABLE`) respawns the player. Also map Space/touch tap
+                // while dead to `BUTTON_ATTACK` so LMB, Space, and screen taps respawn reliably.
+                let mp_firing = firing
+                    || (mp_is_dead
+                        && (game_key(SDL_SCANCODE_SPACE) || gamepad_jump_held || touch_dead_tap));
                 let extra_buttons = if input_captured { BUTTON_TALK } else { 0 }
                     | if keybind_use_holdable {
                         BUTTON_USE_HOLDABLE

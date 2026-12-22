@@ -37,6 +37,7 @@ const TOUCH_BTN_JUMP_BIT: u8 = 1 << 1;
 const TOUCH_EDGE_NEXT_WEAPON_BIT: u8 = 1 << 0;
 const TOUCH_EDGE_MENU_BIT: u8 = 1 << 1;
 const TOUCH_EDGE_CONSOLE_BIT: u8 = 1 << 2;
+const TOUCH_EDGE_GAMEPLAY_TAP_BIT: u8 = 1 << 3;
 
 /// Normalized top-right rectangle for the visible **CLOSE** button drawn over the open console.
 pub(crate) const CONSOLE_CLOSE_RECT: TouchRect = TouchRect {
@@ -225,6 +226,13 @@ impl TouchFrameOutput {
         self.edges_pressed & TOUCH_EDGE_CONSOLE_BIT != 0
     }
 
+    /// Returns `true` on any frame a finger touched down in gameplay (outside Menu/Console),
+    /// even if the tap was released within the same frame (used for responsive tap-to-respawn).
+    #[must_use]
+    pub(crate) const fn gameplay_tap_pressed(&self) -> bool {
+        self.edges_pressed & TOUCH_EDGE_GAMEPLAY_TAP_BIT != 0
+    }
+
     /// Convert normalized look drag deltas into `(yaw_delta_deg, pitch_delta_deg)`.
     #[must_use]
     pub(crate) fn look_deltas_deg(&self, sensitivity: f32) -> (f32, f32) {
@@ -337,6 +345,9 @@ impl TouchController {
             TouchInputMode::Gameplay => {
                 if let Some(button) = hit_test_button(x, y) {
                     self.record_button_edge(button);
+                    if !matches!(button, TouchButton::Menu | TouchButton::Console) {
+                        self.pending_edges |= TOUCH_EDGE_GAMEPLAY_TAP_BIT;
+                    }
                     self.fingers.push(ActiveFinger {
                         id: finger_id,
                         x,
@@ -349,6 +360,7 @@ impl TouchController {
                     });
                     return None;
                 }
+                self.pending_edges |= TOUCH_EDGE_GAMEPLAY_TAP_BIT;
                 if x < MOVE_ZONE_MAX_X
                     && y > MOVE_ZONE_MIN_Y
                     && !self

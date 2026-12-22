@@ -1,8 +1,7 @@
 package org.ioquake.ioquake3rs.ui
 
-import androidx.compose.animation.core.animateFloatAsState
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,58 +16,44 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SplitButtonDefaults
-import androidx.compose.material3.SplitButtonLayout
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.ioquake.ioquake3rs.data.GameAssetsSnapshot
 import org.ioquake.ioquake3rs.data.LauncherConfig
-import org.ioquake.ioquake3rs.data.QuickLaunchMode
-import kotlin.math.roundToInt
+import java.util.Locale
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun PlayScreen(
     config: LauncherConfig,
     assets: GameAssetsSnapshot?,
     scrollModifier: Modifier,
     onUpdateConfig: ((LauncherConfig) -> LauncherConfig) -> Unit,
-    onLaunch: (QuickLaunchMode) -> Unit,
+    onLaunch: () -> Unit,
     onImportPk3Click: () -> Unit,
     onOpenAssetsTab: () -> Unit,
 ) {
-    var launchMenuExpanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val selectedRes = LauncherConfig.selectedResolution(context, config.resIndex)
+    val hasPak0 = assets?.hasPak0 == true
 
     LazyColumn(
         modifier = Modifier
@@ -82,403 +67,172 @@ fun PlayScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // 1. Expressive Hero Card with SplitButtonLayout
+        // 1. Engine Status Card (1:1 parity with iOS Launcher)
         item {
-            HeroLaunchCard(
-                config = config,
-                assets = assets,
-                menuExpanded = launchMenuExpanded,
-                onMenuExpandedChange = { launchMenuExpanded = it },
-                onLaunch = onLaunch,
-                onOpenAssetsTab = onOpenAssetsTab,
-            )
+            ExpressiveSectionCard(title = "Engine Status") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StatusDetailRow(
+                        label = "Game Assets (baseq3)",
+                        value = if (hasPak0) {
+                            val mb = (assets?.totalSizeBytes ?: 0L) / 1_048_576.0
+                            String.format(
+                                Locale.US,
+                                "Ready • %d pk3 (%.0f MB)",
+                                assets?.paks?.size ?: 0,
+                                mb,
+                            )
+                        } else {
+                            "Missing pak0.pk3"
+                        },
+                        highlight = hasPak0,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    StatusDetailRow(
+                        label = "Resolution",
+                        value = selectedRes.label,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    StatusDetailRow(
+                        label = "Runtime",
+                        value = "${Build.MODEL} • Android ${Build.VERSION.RELEASE} • GLES 1.1",
+                    )
+                }
+            }
         }
 
-        // 2. Prominent missing pak0.pk3 callout if needed
+        // 2. Missing pak0.pk3 callout if needed
         if (assets != null && !assets.hasPak0) {
             item {
-                MissingPak0CalloutCard(onImportPk3Click = onImportPk3Click)
+                MissingPak0CalloutCard(
+                    onImportPk3Click = onImportPk3Click,
+                    onOpenAssetsTab = onOpenAssetsTab,
+                )
             }
         }
 
-        // 3. Expressive ButtonGroup controls for Graphics Preset, FPS Cap, and Renderer
+        // 3. PC-style Launch Arguments Card
         item {
-            ExpressiveSectionCard(title = "Performance & Renderer") {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Graphics Preset",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val presets = listOf(
-                            "competitive" to "Competitive",
-                            "balanced" to "Balanced",
-                            "high" to "High",
-                        )
-                        ButtonGroup(
-                            overflowIndicator = { menuState ->
-                                FilledTonalIconButton(onClick = { menuState.show() }) {
-                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            presets.forEach { (key, label) ->
-                                toggleableItem(
-                                    checked = config.graphicsPreset == key,
-                                    label = label,
-                                    weight = 1f,
-                                    onCheckedChange = { checked ->
-                                        if (checked) {
-                                            onUpdateConfig {
-                                                it.copy(
-                                                    graphicsPreset = key,
-                                                    simpleItems = if (key == "competitive") true else it.simpleItems,
-                                                )
-                                            }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "FPS Cap",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val fpsCaps = listOf(
-                            60 to "60",
-                            90 to "90",
-                            120 to "120",
-                            0 to "Max",
-                        )
-                        ButtonGroup(
-                            overflowIndicator = { menuState ->
-                                FilledTonalIconButton(onClick = { menuState.show() }) {
-                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            fpsCaps.forEach { (fpsValue, label) ->
-                                toggleableItem(
-                                    checked = config.maxFps == fpsValue,
-                                    label = label,
-                                    weight = 1f,
-                                    onCheckedChange = { checked ->
-                                        if (checked) {
-                                            onUpdateConfig { it.copy(maxFps = fpsValue) }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Renderer Backend",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val renderers = listOf(
-                            "opengl1" to "OpenGL ES",
-                            "opengl2" to "OpenGL 2",
-                        )
-                        ButtonGroup(
-                            overflowIndicator = { menuState ->
-                                FilledTonalIconButton(onClick = { menuState.show() }) {
-                                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            renderers.forEach { (backend, label) ->
-                                toggleableItem(
-                                    checked = config.renderer == backend,
-                                    label = label,
-                                    weight = 1f,
-                                    onCheckedChange = { checked ->
-                                        if (checked) {
-                                            onUpdateConfig { it.copy(renderer = backend) }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Player Identity & Field of View Card
-        item {
-            ExpressiveSectionCard(title = "Arena Profile") {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            ExpressiveSectionCard(title = "Launch Arguments") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = config.playerName,
+                        value = config.launchArgs,
                         onValueChange = { value ->
-                            onUpdateConfig { it.copy(playerName = value) }
+                            onUpdateConfig { it.copy(launchArgs = value) }
                         },
-                        label = { Text("Player Name") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Person, contentDescription = null)
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Field of View (cg_fov)",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                            ) {
-                                Text(
-                                    text = "${config.fov}°",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Black,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                        Slider(
-                            value = config.fov.toFloat(),
-                            onValueChange = { value ->
-                                onUpdateConfig { it.copy(fov = value.roundToInt().coerceIn(90, 130)) }
-                            },
-                            valueRange = 90f..130f,
-                            steps = 39,
-                        )
-                    }
-                }
-            }
-        }
-
-        // 5. Quick Connect & Extra CLI Arguments Card
-        item {
-            ExpressiveSectionCard(title = "Multiplayer & Launch Args") {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    OutlinedTextField(
-                        value = config.connectServer,
-                        onValueChange = { value ->
-                            onUpdateConfig { it.copy(connectServer = value) }
-                        },
-                        label = { Text("Quick Connect Server (host:port)") },
-                        placeholder = { Text("arena.example.com:27960") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Dns, contentDescription = null)
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    OutlinedTextField(
-                        value = config.extraArgs,
-                        onValueChange = { value ->
-                            onUpdateConfig { it.copy(extraArgs = value) }
-                        },
-                        label = { Text("Extra CLI Arguments") },
-                        placeholder = { Text("+set r_gamma 1.2 +set sensitivity 4.5") },
+                        placeholder = { Text("+map q3dm6 +set r_perfOverlay 1") },
                         leadingIcon = {
                             Icon(Icons.Rounded.Terminal, contentDescription = null)
                         },
-                        singleLine = false,
-                        maxLines = 3,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                        ),
+                        singleLine = true,
                         shape = RoundedCornerShape(18.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun HeroLaunchCard(
-    config: LauncherConfig,
-    assets: GameAssetsSnapshot?,
-    menuExpanded: Boolean,
-    onMenuExpandedChange: (Boolean) -> Unit,
-    onLaunch: (QuickLaunchMode) -> Unit,
-    onOpenAssetsTab: () -> Unit,
-) {
-    val activeMod = config.fsGame.trim().ifEmpty { "baseq3" }
-    val corePresentCount = assets?.corePaks?.count { it.present } ?: 0
-    val hasPak0 = assets?.hasPak0 == true
-
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (menuExpanded) 180f else 0f,
-        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>(),
-        label = "split_button_chevron",
-    )
-
-    Card(
-        shape = RoundedCornerShape(32.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top,
-            ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
                     Text(
-                        text = "QUAKE III ARENA",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        text = "ioquake3-rs",
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "Native Rust Engine • v1.36.0 • Mod: $activeMod",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "Standard ioquake3 CLI flags, e.g. +map q3dm6 +addbot sarge 3 +connect 192.168.1.10:27960",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-
-                Surface(
-                    onClick = onOpenAssetsTab,
-                    shape = RoundedCornerShape(20.dp),
-                    color = if (hasPak0) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.tertiaryContainer
-                    },
-                    contentColor = if (hasPak0) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onTertiaryContainer
-                    },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (hasPak0) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "$corePresentCount/9 paks",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
-                }
             }
+        }
 
-            Box {
-                SplitButtonLayout(
-                    leadingButton = {
-                        SplitButtonDefaults.LeadingButton(
-                            onClick = { onLaunch(QuickLaunchMode.MAIN_MENU) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                            ),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(SplitButtonDefaults.LeadingIconSize),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Launch Quake III",
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
-                    },
-                    trailingButton = {
-                        SplitButtonDefaults.TrailingButton(
-                            checked = menuExpanded,
-                            onCheckedChange = onMenuExpandedChange,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                            ),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Quick Launch Options",
-                                modifier = Modifier.graphicsLayer {
-                                    rotationZ = chevronRotation
-                                },
-                            )
-                        }
-                    },
-                )
-
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { onMenuExpandedChange(false) },
-                    shape = RoundedCornerShape(22.dp),
+        // 4. Primary Expressive Launch Button
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onLaunch,
+                    enabled = hasPak0,
+                    shape = RoundedCornerShape(24.dp),
+                    contentPadding = PaddingValues(vertical = 18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    QuickLaunchMode.entries.forEach { mode ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = mode.label,
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
-                                    Text(
-                                        text = mode.subtitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onLaunch(mode)
-                            },
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(24.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Launch Quake III Arena",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
+                Text(
+                    text = "4-Finger Claw HUD: Top-Left FIRE • Top-Right JUMP/WEAP • Bottom-Left Stick • Right Aim.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun MissingPak0CalloutCard(onImportPk3Click: () -> Unit) {
+private fun StatusDetailRow(
+    label: String,
+    value: String,
+    highlight: Boolean? = null,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (highlight != null) {
+                Icon(
+                    imageVector = if (highlight) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                    contentDescription = null,
+                    tint = if (highlight) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = when (highlight) {
+                    true -> MaterialTheme.colorScheme.primary
+                    false -> MaterialTheme.colorScheme.error
+                    null -> MaterialTheme.colorScheme.onSurface
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MissingPak0CalloutCard(
+    onImportPk3Click: () -> Unit,
+    onOpenAssetsTab: () -> Unit,
+) {
     Card(
-        shape = RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -493,40 +247,50 @@ private fun MissingPak0CalloutCard(onImportPk3Click: () -> Unit) {
                 Icon(Icons.Rounded.Warning, contentDescription = null)
                 Text(
                     text = "pak0.pk3 Required",
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
                 )
             }
             Text(
-                text = "Import pak0.pk3 (and optional pak1.pk3–pak8.pk3 patches) from your Quake III Arena installation to start playing.",
+                text = "Import your Quake III Arena pak0.pk3 (and pak1–pak8.pk3) into baseq3 before launching.",
                 style = MaterialTheme.typography.bodyMedium,
             )
-            Button(
-                onClick = onImportPk3Click,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.tertiary,
-                    contentColor = MaterialTheme.colorScheme.onTertiary,
-                ),
-                shape = RoundedCornerShape(18.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.UploadFile,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Import pak0.pk3")
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onImportPk3Click,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.UploadFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Import .pk3")
+                }
+                Surface(
+                    onClick = onOpenAssetsTab,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.25f),
+                ) {
+                    Text(
+                        text = "Open Game Data",
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-internal fun ExpressiveSectionCard(
+fun ExpressiveSectionCard(
     title: String,
     content: @Composable () -> Unit,
 ) {
     Card(
-        shape = RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
@@ -539,9 +303,8 @@ internal fun ExpressiveSectionCard(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.Bold,
             )
-            Spacer(modifier = Modifier.height(0.dp))
             content()
         }
     }

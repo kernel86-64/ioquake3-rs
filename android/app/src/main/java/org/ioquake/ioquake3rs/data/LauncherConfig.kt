@@ -3,34 +3,30 @@ package org.ioquake.ioquake3rs.data
 import android.content.Context
 import java.util.Locale
 
-enum class QuickLaunchMode(val label: String, val subtitle: String) {
-    MAIN_MENU("Main Menu", "Boot straight into the Quake III Arena menu"),
-    SKIRMISH_Q3DM17("Quick Skirmish: Q3DM17 + 4 Bots", "The Longest Yard FFA with 4 bots"),
-    DUEL_Q3DM6("Quick Duel: Q3DM6 + 1 Bot", "The Camping Grounds 1v1 arena"),
-    CONNECT_SERVER("Connect to Server", "Join your configured host:port immediately"),
-}
+data class ResolutionPreset(
+    val label: String,
+    val width: Int,
+    val height: Int,
+    val stretch43: Boolean = false,
+)
 
 data class LauncherConfig(
-    val playerName: String = "UnnamedPlayer",
-    val fov: Int = 100,
-    val maxFps: Int = 120,
-    val renderer: String = "opengl1",
-    val graphicsPreset: String = "balanced",
-    val resolutionScale: Int = 100,
-    val drawFps: Boolean = true,
-    val drawCrosshairNames: Boolean = true,
+    val launchArgs: String = "",
+    val resIndex: Int = 0,
+    val maxFps: Int = 60,
+    val fov: Int = 95,
+    val gamma: Float = 1.15f,
+    val picmip: Int = 0,
     val simpleItems: Boolean = false,
-    val botNoChat: Boolean = false,
-    val touchControls: Boolean = true,
-    val musicVolume: Float = 0.25f,
+    val vertexLight: Boolean = false,
+    val dynamicLight: Boolean = true,
+    val fastSky: Boolean = false,
+    val marks: Boolean = true,
+    val drawFps: Boolean = true,
+    val perfOverlay: Boolean = false,
     val fsGame: String = "",
-    val connectServer: String = "",
-    val extraArgs: String = "",
 ) {
-    fun buildEngineArgs(
-        baseDirPath: String,
-        quickLaunch: QuickLaunchMode = QuickLaunchMode.MAIN_MENU,
-    ): Array<String> {
+    fun buildEngineArgs(baseDirPath: String): Array<String> {
         val args = mutableListOf<String>()
 
         args += "--basedir"
@@ -38,60 +34,60 @@ data class LauncherConfig(
 
         val trimmedMod = fsGame.trim()
         if (trimmedMod.isNotEmpty() && !trimmedMod.equals("baseq3", ignoreCase = true)) {
-            args += "+set"
-            args += "fs_game"
-            args += trimmedMod
+            args += listOf("+set", "fs_game", trimmedMod)
         }
 
-        val safeName = playerName.trim().ifEmpty { "UnnamedPlayer" }
-        args += listOf("+set", "name", safeName)
-        args += listOf("+set", "cg_fov", fov.coerceIn(90, 130).toString())
-        args += listOf("+set", "com_maxfps", maxFps.coerceAtLeast(0).toString())
-        args += listOf("+set", "cg_drawFPS", if (drawFps) "1" else "0")
-        args += listOf("+set", "cg_drawCrosshairNames", if (drawCrosshairNames) "1" else "0")
+        args += listOf("+set", "cg_fov", fov.coerceIn(65, 125).toString())
+        args += listOf("+set", "com_maxfps", maxFps.coerceIn(0, 1000).toString())
+        args += listOf("+set", "r_gamma", String.format(Locale.US, "%.2f", gamma.coerceIn(0.8f, 2.0f)))
+        args += listOf("+set", "r_picmip", picmip.coerceIn(0, 10).toString())
         args += listOf("+set", "cg_simpleItems", if (simpleItems) "1" else "0")
-        args += listOf("+set", "bot_nochat", if (botNoChat) "1" else "0")
+        args += listOf("+set", "r_vertexLight", if (vertexLight) "1" else "0")
+        args += listOf("+set", "r_dynamiclight", if (dynamicLight) "1" else "0")
+        args += listOf("+set", "r_fastsky", if (fastSky) "1" else "0")
+        args += listOf("+set", "cg_marks", if (marks) "1" else "0")
+        args += listOf("+set", "cg_drawFPS", if (drawFps) "1" else "0")
+        args += listOf("+set", "r_perfOverlay", if (perfOverlay) "1" else "0")
 
-        val picmip = when (graphicsPreset) {
-            "competitive" -> "3"
-            "high" -> "0"
-            else -> "1"
-        }
-        args += listOf("+set", "r_picmip", picmip)
-        args += listOf("+set", "cl_renderer", renderer)
-        args += listOf(
-            "+set",
-            "s_musicvolume",
-            String.format(Locale.US, "%.2f", musicVolume.coerceIn(0f, 1f)),
-        )
-        args += listOf("+set", "in_touch", if (touchControls) "1" else "0")
-        if (resolutionScale != 100) {
-            args += listOf("+set", "r_scale", resolutionScale.coerceIn(50, 100).toString())
-        }
-
-        when (quickLaunch) {
-            QuickLaunchMode.MAIN_MENU -> Unit
-            QuickLaunchMode.SKIRMISH_Q3DM17 -> {
-                args += listOf("--map", "q3dm17", "--bots", "4")
-            }
-            QuickLaunchMode.DUEL_Q3DM6 -> {
-                args += listOf("--map", "q3dm6", "--bots", "1")
-            }
-            QuickLaunchMode.CONNECT_SERVER -> {
-                val target = connectServer.trim()
-                if (target.isNotEmpty()) {
-                    args += listOf("--connect", target)
-                }
-            }
-        }
-
-        val parsedExtra = tokenizeArgs(extraArgs)
-        args += parsedExtra
+        val parsedLaunch = tokenizeArgs(launchArgs)
+        args += parsedLaunch
 
         return args.toTypedArray()
     }
 
     companion object {
+        fun resolutionOptions(context: Context): List<ResolutionPreset> {
+            val dm = context.resources.displayMetrics
+            val natW = maxOf(dm.widthPixels, dm.heightPixels)
+            val natH = minOf(dm.widthPixels, dm.heightPixels)
+            val isTablet = context.resources.configuration.smallestScreenWidthDp >= 600
+            return if (isTablet) {
+                listOf(
+                    ResolutionPreset("${natW}x${natH} (Native)", natW, natH, false),
+                    ResolutionPreset("1600x1200 (4:3)", 1600, 1200, false),
+                    ResolutionPreset("1440x1080 (4:3)", 1440, 1080, false),
+                    ResolutionPreset("1280x960 (4:3)", 1280, 960, false),
+                    ResolutionPreset("1024x768 (4:3)", 1024, 768, false),
+                    ResolutionPreset("800x600 (4:3)", 800, 600, false),
+                    ResolutionPreset("640x480 (4:3)", 640, 480, false),
+                )
+            } else {
+                listOf(
+                    ResolutionPreset("${natW}x${natH} (Native)", natW, natH, false),
+                    ResolutionPreset("1280x720 (16:9)", 1280, 720, false),
+                    ResolutionPreset("960x540 (16:9)", 960, 540, false),
+                    ResolutionPreset("1024x768 (4:3 Stretch)", 1024, 768, true),
+                    ResolutionPreset("800x600 (4:3 Stretch)", 800, 600, true),
+                    ResolutionPreset("640x480 (4:3 Stretch)", 640, 480, true),
+                )
+            }
+        }
+
+        fun selectedResolution(context: Context, index: Int): ResolutionPreset {
+            val opts = resolutionOptions(context)
+            return opts.getOrElse(index) { opts.first() }
+        }
+
         fun tokenizeArgs(raw: String): List<String> {
             if (raw.isBlank()) return emptyList()
             val tokens = mutableListOf<String>()
@@ -133,59 +129,62 @@ class LauncherConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): LauncherConfig = LauncherConfig(
-        playerName = prefs.getString(KEY_PLAYER_NAME, "UnnamedPlayer") ?: "UnnamedPlayer",
-        fov = prefs.getInt(KEY_FOV, 100).coerceIn(90, 130),
-        maxFps = prefs.getInt(KEY_MAX_FPS, 120),
-        renderer = prefs.getString(KEY_RENDERER, "opengl1") ?: "opengl1",
-        graphicsPreset = prefs.getString(KEY_GRAPHICS_PRESET, "balanced") ?: "balanced",
-        resolutionScale = prefs.getInt(KEY_RESOLUTION_SCALE, 100),
-        drawFps = prefs.getBoolean(KEY_DRAW_FPS, true),
-        drawCrosshairNames = prefs.getBoolean(KEY_DRAW_CROSSHAIR_NAMES, true),
+        launchArgs = prefs.getString(KEY_LAUNCH_ARGS, "") ?: "",
+        resIndex = prefs.getInt(KEY_RES_INDEX, 0).coerceAtLeast(0),
+        maxFps = prefs.getInt(KEY_MAX_FPS, 60).coerceIn(0, 1000),
+        fov = prefs.getInt(KEY_FOV, 95).coerceIn(65, 125),
+        gamma = prefs.getFloat(KEY_GAMMA, 1.15f).coerceIn(0.8f, 2.0f),
+        picmip = prefs.getInt(KEY_PICMIP, 0).coerceIn(0, 10),
         simpleItems = prefs.getBoolean(KEY_SIMPLE_ITEMS, false),
-        botNoChat = prefs.getBoolean(KEY_BOT_NO_CHAT, false),
-        touchControls = prefs.getBoolean(KEY_TOUCH_CONTROLS, true),
-        musicVolume = prefs.getFloat(KEY_MUSIC_VOLUME, 0.25f).coerceIn(0f, 1f),
+        vertexLight = prefs.getBoolean(KEY_VERTEX_LIGHT, false),
+        dynamicLight = prefs.getBoolean(KEY_DYNAMIC_LIGHT, true),
+        fastSky = prefs.getBoolean(KEY_FAST_SKY, false),
+        marks = prefs.getBoolean(KEY_MARKS, true),
+        drawFps = prefs.getBoolean(KEY_DRAW_FPS, true),
+        perfOverlay = prefs.getBoolean(KEY_PERF_OVERLAY, false),
         fsGame = prefs.getString(KEY_FS_GAME, "") ?: "",
-        connectServer = prefs.getString(KEY_CONNECT_SERVER, "") ?: "",
-        extraArgs = prefs.getString(KEY_EXTRA_ARGS, "") ?: "",
     )
 
     fun save(config: LauncherConfig) {
         prefs.edit()
-            .putString(KEY_PLAYER_NAME, config.playerName)
-            .putInt(KEY_FOV, config.fov.coerceIn(90, 130))
-            .putInt(KEY_MAX_FPS, config.maxFps)
-            .putString(KEY_RENDERER, config.renderer)
-            .putString(KEY_GRAPHICS_PRESET, config.graphicsPreset)
-            .putInt(KEY_RESOLUTION_SCALE, config.resolutionScale)
-            .putBoolean(KEY_DRAW_FPS, config.drawFps)
-            .putBoolean(KEY_DRAW_CROSSHAIR_NAMES, config.drawCrosshairNames)
+            .putString(KEY_LAUNCH_ARGS, config.launchArgs)
+            .putInt(KEY_RES_INDEX, config.resIndex.coerceAtLeast(0))
+            .putInt(KEY_MAX_FPS, config.maxFps.coerceIn(0, 1000))
+            .putInt(KEY_FOV, config.fov.coerceIn(65, 125))
+            .putFloat(KEY_GAMMA, config.gamma.coerceIn(0.8f, 2.0f))
+            .putInt(KEY_PICMIP, config.picmip.coerceIn(0, 10))
             .putBoolean(KEY_SIMPLE_ITEMS, config.simpleItems)
-            .putBoolean(KEY_BOT_NO_CHAT, config.botNoChat)
-            .putBoolean(KEY_TOUCH_CONTROLS, config.touchControls)
-            .putFloat(KEY_MUSIC_VOLUME, config.musicVolume.coerceIn(0f, 1f))
+            .putBoolean(KEY_VERTEX_LIGHT, config.vertexLight)
+            .putBoolean(KEY_DYNAMIC_LIGHT, config.dynamicLight)
+            .putBoolean(KEY_FAST_SKY, config.fastSky)
+            .putBoolean(KEY_MARKS, config.marks)
+            .putBoolean(KEY_DRAW_FPS, config.drawFps)
+            .putBoolean(KEY_PERF_OVERLAY, config.perfOverlay)
             .putString(KEY_FS_GAME, config.fsGame)
-            .putString(KEY_CONNECT_SERVER, config.connectServer)
-            .putString(KEY_EXTRA_ARGS, config.extraArgs)
             .apply()
+    }
+
+    fun reset(): LauncherConfig {
+        val defaults = LauncherConfig()
+        save(defaults)
+        return defaults
     }
 
     private companion object {
         const val PREFS_NAME = "ioquake3rs_launcher_prefs"
-        const val KEY_PLAYER_NAME = "player_name"
-        const val KEY_FOV = "fov"
+        const val KEY_LAUNCH_ARGS = "launch_args"
+        const val KEY_RES_INDEX = "res_index"
         const val KEY_MAX_FPS = "max_fps"
-        const val KEY_RENDERER = "renderer"
-        const val KEY_GRAPHICS_PRESET = "graphics_preset"
-        const val KEY_RESOLUTION_SCALE = "resolution_scale"
-        const val KEY_DRAW_FPS = "draw_fps"
-        const val KEY_DRAW_CROSSHAIR_NAMES = "draw_crosshair_names"
+        const val KEY_FOV = "fov"
+        const val KEY_GAMMA = "gamma"
+        const val KEY_PICMIP = "picmip"
         const val KEY_SIMPLE_ITEMS = "simple_items"
-        const val KEY_BOT_NO_CHAT = "bot_nochat"
-        const val KEY_TOUCH_CONTROLS = "touch_controls"
-        const val KEY_MUSIC_VOLUME = "music_volume"
+        const val KEY_VERTEX_LIGHT = "vertex_light"
+        const val KEY_DYNAMIC_LIGHT = "dynamic_light"
+        const val KEY_FAST_SKY = "fast_sky"
+        const val KEY_MARKS = "marks"
+        const val KEY_DRAW_FPS = "draw_fps"
+        const val KEY_PERF_OVERLAY = "perf_overlay"
         const val KEY_FS_GAME = "fs_game"
-        const val KEY_CONNECT_SERVER = "connect_server"
-        const val KEY_EXTRA_ARGS = "extra_args"
     }
 }
