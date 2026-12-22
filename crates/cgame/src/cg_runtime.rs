@@ -721,6 +721,8 @@ pub struct CgEffectMedia {
     pub bfg_explosion: QHandle,
     /// Bullet wall-spark explosion shader (`bulletExplosion`).
     pub bullet_explosion: QHandle,
+    /// Bullet wall-impact spark cone model (`models/weaphits/bullet.md3`).
+    pub bullet_flash_model: QHandle,
     /// Railgun core beam shader (`railCore`).
     pub rail_core: QHandle,
     /// Blood hit mist shader (`bloodExplosion`).
@@ -788,6 +790,7 @@ impl CgEffectMedia {
             rail_explosion: renderer.register_shader("railExplosion"),
             bfg_explosion: renderer.register_shader("bfgExplosion"),
             bullet_explosion: renderer.register_shader("bulletExplosion"),
+            bullet_flash_model: renderer.register_model("models/weaphits/bullet.md3"),
             rail_core: renderer.register_shader("railCore"),
             blood_explosion: renderer.register_shader("bloodExplosion"),
             blood_trail: renderer.register_shader("bloodTrail"),
@@ -2473,16 +2476,18 @@ impl CgRuntime {
         now_ms: i32,
         renderer: &impl RefExport,
     ) {
+        // Authentic Q3A `CG_Bullet`: orient `models/weaphits/bullet.md3` along the surface
+        // normal with `bulletExplosion` (`LE_EXPLOSION`, 600 ms, no explosion dlight).
         let _ = self.local_entities.spawn_explosion(&ExplosionParams {
             now_ms,
             origin,
             dir: normal,
-            model: QHandle::INVALID,
+            model: self.effect_media.bullet_flash_model,
             shader: self.effect_media.bullet_explosion,
-            duration_ms: 300,
-            kind: ExplosionKind::Sprite,
-            light: 80.0,
-            light_color: [1.0, 0.9, 0.6],
+            duration_ms: 600,
+            kind: ExplosionKind::Model,
+            light: 0.0,
+            light_color: [0.0, 0.0, 0.0],
         });
         self.spawn_impact_mark_for_weapon(WP_MACHINEGUN, origin, normal, now_ms, renderer);
     }
@@ -2700,12 +2705,12 @@ impl CgRuntime {
                     now_ms: effective_time,
                     origin: trace.endpos,
                     dir: trace.plane.normal,
-                    model: QHandle::INVALID,
+                    model: self.effect_media.bullet_flash_model,
                     shader: self.effect_media.bullet_explosion,
-                    duration_ms: 250,
-                    kind: ExplosionKind::Sprite,
+                    duration_ms: 600,
+                    kind: ExplosionKind::Model,
                     light: 0.0,
-                    light_color: [1.0, 0.9, 0.6],
+                    light_color: [0.0, 0.0, 0.0],
                 });
                 self.spawn_impact_mark_for_weapon(
                     WP_SHOTGUN,
