@@ -188,7 +188,8 @@ fun LauncherApp() {
         val intent = QuakeGameActivity.createIntent(
             context = context,
             engineArgs = engineArgs,
-            stretch43 = preset.stretch43,
+            resWidth = if (config.resIndex == 0) 0 else preset.width,
+            resHeight = if (config.resIndex == 0) 0 else preset.height,
         )
         context.startActivity(intent)
     }
