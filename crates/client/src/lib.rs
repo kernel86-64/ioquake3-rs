@@ -153,6 +153,25 @@ where
                     }
                 }
             }
+            "+map" | "+devmap" => {
+                let map_name = value(&arg)?;
+                options.map = Some(map_name);
+            }
+            "+connect" => {
+                let target = value("+connect")?;
+                options.connect = Some(target);
+            }
+            "+addbot" => {
+                let bot_name = value("+addbot")?;
+                let cmd = format!("addbot {bot_name}");
+                match options.console_cmd.as_mut() {
+                    Some(existing) => {
+                        existing.push(';');
+                        existing.push_str(&cmd);
+                    }
+                    None => options.console_cmd = Some(cmd),
+                }
+            }
             "--map" => {
                 options.map = Some(value("--map")?);
             }
@@ -345,19 +364,35 @@ pub fn run_from_env() -> ExitCode {
     run_from_args(std::env::args().skip(1))
 }
 
+#[cfg(target_os = "android")]
+fn log_android_error(msg: &str) {
+    unsafe extern "C" {
+        fn SDL_Log(fmt: *const std::ffi::c_char, ...);
+    }
+    if let Ok(c_msg) = std::ffi::CString::new(msg) {
+        // SAFETY: `c_msg` is a valid NUL-terminated C string; `%s` matches the single argument.
+        unsafe { SDL_Log(c"ioquake3-rs ERROR: %s".as_ptr(), c_msg.as_ptr()) };
+    }
+}
+
 /// Run the client with an explicit sequence of CLI arguments (excluding `argv[0]`).
 pub fn run_from_args<I: IntoIterator<Item = String>>(args: I) -> ExitCode {
     let options = match parse_args_from(args.into_iter()) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("{message}");
+            #[cfg(target_os = "android")]
+            log_android_error(&message);
             return ExitCode::from(2);
         }
     };
     match run(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ioquake3-rs: {error}");
+            let msg = format!("ioquake3-rs: {error}");
+            eprintln!("{msg}");
+            #[cfg(target_os = "android")]
+            log_android_error(&msg);
             ExitCode::FAILURE
         }
     }
