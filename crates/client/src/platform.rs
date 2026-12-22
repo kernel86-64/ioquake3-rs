@@ -10640,10 +10640,17 @@ pub(crate) fn run_window(
             } else {
                 live_cvars.cg_fov
             };
+            let stretch_4_3 =
+                std::env::var("IOQ3_ASPECT_STRETCH").is_ok_and(|v| v.eq_ignore_ascii_case("4:3"));
+            let (fov_w, fov_h) = if stretch_4_3 && video.height > 0 {
+                (video.height.saturating_mul(4) / 3, video.height)
+            } else {
+                (video.width, video.height)
+            };
             let fov_result = calc_fov_in_world(
                 effective_fov,
-                video.width,
-                video.height,
+                fov_w,
+                fov_h,
                 Some(map_world.collider.map()),
                 listener_eye,
                 now_i32,
