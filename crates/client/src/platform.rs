@@ -9291,43 +9291,53 @@ pub(crate) fn run_window(
             }
         }
 
+        let ui_t0 = std::time::Instant::now();
         let mut refresh_error = None;
         if let Some(runtime) = ui_runtime.as_mut() {
-            sync_console_cvars_to_host(&console, &mut runtime.host);
-            sync_ui_client_state_and_configstrings(
-                conn_state,
-                sub.mp_client.as_ref(),
-                sub.mp_target_display.as_deref(),
-                &sub.pak_downloader,
-                &console,
-                &mut runtime.host,
-            );
-            runtime.set_time_ms(now_i32);
-            sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
-            let ui_focused_now = (runtime.host.catcher & KEYCATCH_UI) != 0 && !console.is_open();
-            if ui_focused_now && !ui_was_focused {
-                sync_system_clipboard_to_ui_host(&mut runtime.host);
-            }
-            ui_was_focused = ui_focused_now;
-            match runtime.refresh(now_i32) {
-                Ok(_) => {
-                    drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
-                    video.ui_cursor.observe_vm_draws(runtime);
-                    drain_ui_sounds(runtime, &mut audio, &paks);
-                    // Immediately transmit any `EXEC_NOW` ping / status probes queued
-                    // during `UI_REFRESH`.
-                    sub.server_browser
-                        .flush_outbox(&mut runtime.host.server_browser);
-                    ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
-                    drain_ui_music_commands(runtime, &paks, &mut audio, &mut console);
-                    drain_ui_host_to_console(&mut runtime.host, &mut console);
-                    sync_console_cvars_to_host(&console, &mut runtime.host);
+            let ui_active =
+                (runtime.host.catcher & KEYCATCH_UI) != 0 || conn_state != ClientConnState::Active;
+            if ui_active {
+                sync_console_cvars_to_host(&console, &mut runtime.host);
+                sync_ui_client_state_and_configstrings(
+                    conn_state,
+                    sub.mp_client.as_ref(),
+                    sub.mp_target_display.as_deref(),
+                    &sub.pak_downloader,
+                    &console,
+                    &mut runtime.host,
+                );
+                runtime.set_time_ms(now_i32);
+                sync_keybinds_to_ui_host(&sub.keybinds, &mut runtime.host);
+                let ui_focused_now =
+                    (runtime.host.catcher & KEYCATCH_UI) != 0 && !console.is_open();
+                if ui_focused_now && !ui_was_focused {
+                    sync_system_clipboard_to_ui_host(&mut runtime.host);
                 }
-                Err(error) => {
-                    refresh_error = Some(error);
+                ui_was_focused = ui_focused_now;
+                match runtime.refresh(now_i32) {
+                    Ok(_) => {
+                        drain_ui_keybind_changes(&mut runtime.host, &mut sub.keybinds);
+                        video.ui_cursor.observe_vm_draws(runtime);
+                        drain_ui_sounds(runtime, &mut audio, &paks);
+                        // Immediately transmit any `EXEC_NOW` ping / status probes queued
+                        // during `UI_REFRESH`.
+                        sub.server_browser
+                            .flush_outbox(&mut runtime.host.server_browser);
+                        ui_fullscreen = runtime.is_fullscreen().is_ok_and(|value| value != 0);
+                        drain_ui_music_commands(runtime, &paks, &mut audio, &mut console);
+                        drain_ui_host_to_console(&mut runtime.host, &mut console);
+                        sync_console_cvars_to_host(&console, &mut runtime.host);
+                    }
+                    Err(error) => {
+                        refresh_error = Some(error);
+                    }
                 }
+            } else {
+                ui_was_focused = false;
+                ui_fullscreen = false;
             }
         }
+        let ui_ms = ui_t0.elapsed().as_secs_f32() * 1000.0;
         if ui_runtime.is_none() {
             ui_was_focused = false;
         }
@@ -9444,6 +9454,7 @@ pub(crate) fn run_window(
         // Tick the embedded listen server BEFORE polling our own multiplayer client
         // (`Com_Frame`: `SV_Frame` -> `CL_Frame`) so loopback and LAN clients receive
         // fresh snapshots with zero extra frame latency.
+        let sv_t0 = std::time::Instant::now();
         if let Some(listen) = sub.listen_server.as_mut() {
             listen.sync_from_client(&console, session.score);
             let listen_dt_ms = f32_to_i32_round(dt * 1000.0_f32).clamp(0, 100);
@@ -9472,6 +9483,8 @@ pub(crate) fn run_window(
                 now_i32,
             );
         }
+        let sv_ms = sv_t0.elapsed().as_secs_f32() * 1000.0;
+        let game_t0 = std::time::Instant::now();
 
         let mut numkeys = 0_i32;
         // SAFETY: SDL returns a static keyboard-state array of numkeys bytes.
@@ -10221,8 +10234,11 @@ pub(crate) fn run_window(
             session.eye_height = pose.origin[2] - session.player[2];
             (pose.origin, pose.angles, pose.axis)
         };
+        let game_ms = game_t0.elapsed().as_secs_f32() * 1000.0;
+        let aud_t0 = std::time::Instant::now();
         audio.update(listener_eye, view_axis, audio_dt);
         push_avi_audio_frame(&audio, &mut sub, &mut console);
+        let aud_ms = aud_t0.elapsed().as_secs_f32() * 1000.0;
 
         if frame.is_multiple_of(15) {
             let stats = renderer.last_frame_stats();
@@ -10856,7 +10872,9 @@ pub(crate) fn run_window(
                 let rect = letterbox_4_3_rect(vw, vh);
                 let _ = renderer.draw_cinematic_frame(rect, cin.frame_tick(), cw, ch, rgba);
             }
-        } else if let Some(runtime) = ui_runtime.as_mut() {
+        } else if let Some(runtime) = ui_runtime.as_mut()
+            && ((runtime.host.catcher & KEYCATCH_UI) != 0 || conn_state != ClientConnState::Active)
+        {
             for (old_shader, new_shader, time_offset) in runtime.host.drain_shader_remaps() {
                 renderer.remap_shader(&old_shader, &new_shader, &time_offset);
             }
@@ -10978,7 +10996,9 @@ pub(crate) fn run_window(
             .saturating_duration_since(frame_start)
             .as_secs_f32()
             * 1000.0;
-        perf_metrics.update_ema(fps, total_ms, sim_ms, render_ms, swap_ms);
+        perf_metrics.update_ema(
+            fps, total_ms, sim_ms, ui_ms, sv_ms, game_ms, aud_ms, render_ms, swap_ms,
+        );
 
         frame = frame.saturating_add(1);
         if let Some(limit) = config.frames

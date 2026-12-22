@@ -699,6 +699,10 @@ pub(crate) struct PerfOverlayMetrics {
     pub fps: f32,
     pub frame_ms: f32,
     pub sim_ms: f32,
+    pub ui_ms: f32,
+    pub sv_ms: f32,
+    pub game_ms: f32,
+    pub aud_ms: f32,
     pub render_ms: f32,
     pub swap_ms: f32,
     pub draw_calls: usize,
@@ -711,11 +715,19 @@ pub(crate) struct PerfOverlayMetrics {
 
 impl PerfOverlayMetrics {
     /// Update smoothed timings with exponential moving average (`alpha = 0.15`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "perf overlay aggregates per-phase millisecond counters in one EMA update"
+    )]
     pub(crate) fn update_ema(
         &mut self,
         fps: f32,
         frame_ms: f32,
         sim_ms: f32,
+        ui_ms: f32,
+        sv_ms: f32,
+        game_ms: f32,
+        aud_ms: f32,
         render_ms: f32,
         swap_ms: f32,
     ) {
@@ -724,12 +736,20 @@ impl PerfOverlayMetrics {
             self.fps = fps;
             self.frame_ms = frame_ms;
             self.sim_ms = sim_ms;
+            self.ui_ms = ui_ms;
+            self.sv_ms = sv_ms;
+            self.game_ms = game_ms;
+            self.aud_ms = aud_ms;
             self.render_ms = render_ms;
             self.swap_ms = swap_ms;
         } else {
             self.fps += (fps - self.fps) * ALPHA;
             self.frame_ms += (frame_ms - self.frame_ms) * ALPHA;
             self.sim_ms += (sim_ms - self.sim_ms) * ALPHA;
+            self.ui_ms += (ui_ms - self.ui_ms) * ALPHA;
+            self.sv_ms += (sv_ms - self.sv_ms) * ALPHA;
+            self.game_ms += (game_ms - self.game_ms) * ALPHA;
+            self.aud_ms += (aud_ms - self.aud_ms) * ALPHA;
             self.render_ms += (render_ms - self.render_ms) * ALPHA;
             self.swap_ms += (swap_ms - self.swap_ms) * ALPHA;
         }
@@ -764,6 +784,10 @@ pub(crate) fn draw_perf_overlay<R: RefExport>(
         format!(
             "SIM:{:4.1}  REND:{:4.1}  SWAP:{:4.1}",
             metrics.sim_ms, metrics.render_ms, metrics.swap_ms
+        ),
+        format!(
+            "UI:{:4.1} SV:{:4.1} GM:{:4.1} AUD:{:4.1}",
+            metrics.ui_ms, metrics.sv_ms, metrics.game_ms, metrics.aud_ms
         ),
         format!(
             "DRAW:{:<4} SURF:{:<4} TRI:{}",
