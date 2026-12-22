@@ -754,12 +754,24 @@ impl SystemGl {
     }
 }
 
+#[inline(always)]
+fn inhibit_thumb_tailcall() {
+    #[cfg(all(target_os = "ios", target_pointer_width = "32"))]
+    // SAFETY: Empty asm barrier emits zero instructions and prevents LLVM from
+    // lowering the preceding OpenGL ES call into a Thumb-2 `b.w` tail-call to an
+    // ARM-mode dylib stub (rejected by `ld64` on 32-bit `armv7s`).
+    unsafe {
+        core::arch::asm!("", options(nomem, nostack));
+    }
+}
+
 impl GlApi for SystemGl {
     fn enable(&mut self, cap: u32) {
         // SAFETY: `glEnable` takes a scalar capability enum and requires only a current GL context.
         unsafe {
             glEnable(cap);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn disable(&mut self, cap: u32) {
@@ -767,6 +779,7 @@ impl GlApi for SystemGl {
         unsafe {
             glDisable(cap);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn blend_func(&mut self, src: u32, dst: u32) {
@@ -774,6 +787,7 @@ impl GlApi for SystemGl {
         unsafe {
             glBlendFunc(src, dst);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn color_mask(&mut self, rgba: [bool; 4]) {
@@ -786,6 +800,7 @@ impl GlApi for SystemGl {
                 u8::from(rgba[3]),
             );
         }
+        inhibit_thumb_tailcall();
     }
 
     fn stencil_func(&mut self, func: u32, ref_val: i32, mask: u32) {
@@ -793,6 +808,7 @@ impl GlApi for SystemGl {
         unsafe {
             glStencilFunc(func, ref_val, mask);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn stencil_op(&mut self, fail: u32, zfail: u32, zpass: u32) {
@@ -800,6 +816,7 @@ impl GlApi for SystemGl {
         unsafe {
             glStencilOp(fail, zfail, zpass);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn depth_mask(&mut self, write: DepthWrite) {
@@ -811,6 +828,7 @@ impl GlApi for SystemGl {
         unsafe {
             glDepthMask(flag);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn depth_func(&mut self, func: u32) {
@@ -818,6 +836,7 @@ impl GlApi for SystemGl {
         unsafe {
             glDepthFunc(func);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn depth_range(&mut self, near: f64, far: f64) {
@@ -835,6 +854,7 @@ impl GlApi for SystemGl {
         unsafe {
             glDepthRange(near, far);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn alpha_func(&mut self, func: u32, ref_val: f32) {
@@ -842,6 +862,7 @@ impl GlApi for SystemGl {
         unsafe {
             glAlphaFunc(func, ref_val);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn cull_face(&mut self, mode: u32) {
@@ -849,6 +870,7 @@ impl GlApi for SystemGl {
         unsafe {
             glCullFace(mode);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn front_face(&mut self, mode: u32) {
@@ -856,6 +878,7 @@ impl GlApi for SystemGl {
         unsafe {
             glFrontFace(mode);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn polygon_mode(&mut self, face: u32, mode: u32) {
@@ -875,6 +898,7 @@ impl GlApi for SystemGl {
         unsafe {
             glPolygonOffset(factor, units);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn clip_plane(&mut self, plane_idx: u32, eq: [f64; 4]) {
@@ -897,6 +921,7 @@ impl GlApi for SystemGl {
         unsafe {
             glClipPlane(plane, eq.as_ptr());
         }
+        inhibit_thumb_tailcall();
     }
 
     fn viewport(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -904,6 +929,7 @@ impl GlApi for SystemGl {
         unsafe {
             glViewport(x, y, w, h);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn scissor(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -911,6 +937,7 @@ impl GlApi for SystemGl {
         unsafe {
             glScissor(x, y, w, h);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn clear_color(&mut self, rgba: [f32; 4]) {
@@ -918,6 +945,7 @@ impl GlApi for SystemGl {
         unsafe {
             glClearColor(rgba[0], rgba[1], rgba[2], rgba[3]);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn clear(&mut self, mask: u32) {
@@ -925,6 +953,7 @@ impl GlApi for SystemGl {
         unsafe {
             glClear(mask);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn matrix_mode(&mut self, mode: u32) {
@@ -932,6 +961,7 @@ impl GlApi for SystemGl {
         unsafe {
             glMatrixMode(mode);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn load_identity(&mut self) {
@@ -939,6 +969,7 @@ impl GlApi for SystemGl {
         unsafe {
             glLoadIdentity();
         }
+        inhibit_thumb_tailcall();
     }
 
     fn load_matrix_f(&mut self, m: &[f32; 16]) {
@@ -946,6 +977,7 @@ impl GlApi for SystemGl {
         unsafe {
             glLoadMatrixf(m.as_ptr());
         }
+        inhibit_thumb_tailcall();
     }
 
     fn ortho(&mut self, left: f64, right: f64, bottom: f64, top: f64, z_near: f64, z_far: f64) {
@@ -968,14 +1000,17 @@ impl GlApi for SystemGl {
         unsafe {
             glOrtho(left, right, bottom, top, z_near, z_far);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn active_texture(&mut self, unit: u32) {
         dispatch_active_texture(texture_unit_enum(unit));
+        inhibit_thumb_tailcall();
     }
 
     fn client_active_texture(&mut self, unit: u32) {
         dispatch_client_active_texture(texture_unit_enum(unit));
+        inhibit_thumb_tailcall();
     }
 
     fn bind_texture_2d(&mut self, tex_id: u32) {
@@ -983,6 +1018,7 @@ impl GlApi for SystemGl {
         unsafe {
             glBindTexture(GL_TEXTURE_2D, tex_id);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn tex_env_i(&mut self, target: u32, pname: u32, param: i32) {
@@ -990,6 +1026,7 @@ impl GlApi for SystemGl {
         unsafe {
             glTexEnvi(target, pname, param);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn gen_texture(&mut self) -> u32 {
@@ -1006,6 +1043,7 @@ impl GlApi for SystemGl {
         unsafe {
             glDeleteTextures(1, &raw const tex_id);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn tex_image_2d_rgba(&mut self, level: i32, width: i32, height: i32, rgba: &[u8]) {
@@ -1044,6 +1082,7 @@ impl GlApi for SystemGl {
                 rgba.as_ptr().cast::<c_void>(),
             );
         }
+        inhibit_thumb_tailcall();
     }
 
     fn tex_parameter_i(&mut self, pname: u32, param: i32) {
@@ -1051,6 +1090,7 @@ impl GlApi for SystemGl {
         unsafe {
             glTexParameteri(GL_TEXTURE_2D, pname, param);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn pixel_store_i(&mut self, pname: u32, param: i32) {
@@ -1058,6 +1098,7 @@ impl GlApi for SystemGl {
         unsafe {
             glPixelStorei(pname, param);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn color4f(&mut self, rgba: [f32; 4]) {
@@ -1065,6 +1106,7 @@ impl GlApi for SystemGl {
         unsafe {
             glColor4f(rgba[0], rgba[1], rgba[2], rgba[3]);
         }
+        inhibit_thumb_tailcall();
     }
 
     fn draw_arrays_stage(

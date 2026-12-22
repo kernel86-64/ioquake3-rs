@@ -169,7 +169,7 @@ const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
 const SDL_WINDOW_BORDERLESS: u32 = 0x10;
 const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
-#[cfg(all(target_os = "ios", target_pointer_width = "64"))]
+#[cfg(target_os = "ios")]
 const SDL_WINDOW_ALLOW_HIGHDPI: u32 = 0x2000;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_GL_RED_SIZE: c_int = 0;
@@ -8337,12 +8337,9 @@ pub(crate) fn run_window(
     let initial_presentation = startup_video.presentation;
     let initial_r_mode = startup_video.r_mode;
 
-    #[cfg(any(
-        target_os = "android",
-        all(target_os = "ios", target_pointer_width = "32")
-    ))]
+    #[cfg(target_os = "android")]
     let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP;
-    #[cfg(all(target_os = "ios", target_pointer_width = "64"))]
+    #[cfg(target_os = "ios")]
     let window_flags = SDL_WINDOW_OPENGL
         | SDL_WINDOW_SHOWN
         | SDL_WINDOW_FULLSCREEN_DESKTOP
