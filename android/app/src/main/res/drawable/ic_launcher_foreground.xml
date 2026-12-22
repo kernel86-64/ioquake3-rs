@@ -4,18 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Bold geometric Quake III-inspired crescent ring in Expressive Fiery Amber -->
-    <path
-        android:fillColor="#FF8A4C"
-        android:pathData="M54,28c-15.5,0 -27,11.2 -27,25.5c0,11.8 7.8,21.5 18.8,24.4l2.2,-6.8c-7.8,-2.2 -13.2,-9.2 -13.2,-17.6c0,-10.4 8.5,-18.5 19.2,-18.5s19.2,8.1 19.2,18.5c0,8.4 -5.4,15.4 -13.2,17.6l2.2,6.8c11,-2.9 18.8,-12.6 18.8,-24.4C81,39.2 69.5,28 54,28z" />
-    <!-- Three Arena spikes (left, center, right) in Railgun Cyan & Fiery Amber -->
-    <path
-        android:fillColor="#4FD8EB"
-        android:pathData="M51,38h6l-1.2,44h-3.6z" />
-    <path
-        android:fillColor="#FFB594"
-        android:pathData="M39.5,46h5.2l-1,26h-3.2z" />
-    <path
-        android:fillColor="#FFB594"
-        android:pathData="M63.3,46h5.2l-1,26h-3.2z" />
+    <!-- Flat two-color ioquake3 / Quake III Arena emblem centered inside the 66dp adaptive safe zone -->
+    <group
+        android:translateX="22"
+        android:translateY="22">
+        <path
+            android:fillColor="#E52521"
+            android:pathData="M34.538626,32.090265 L32.538627,64 L30.538626,32 L32.538627,0 L34.538626,32.090265 Z" />
+        <path
+            android:fillColor="#E52521"
+            android:pathData="M28.059562,59 L25.612281,34.036677 C25.612281,34.036677 2.1281775,31.218199 2.0010765,25.064561 C1.9155925,21.016997 6.9421265,19.095215 9.6946005,19.095215 C12.000721,19.095215 4.2082195,19.143464 4.1713675,24.287073 C4.1405475,28.679913 29.3599,30.346963 29.3599,30.346963 L28.059562,59 Z" />
+        <path
+            android:fillColor="#E52521"
+            android:pathData="M36.940438,59 L39.387719,34.036677 C39.387719,34.036677 62.871823,31.218199 62.998924,25.064561 C63.084408,21.016997 58.057873,19.095215 55.305399,19.095215 C52.999279,19.095215 60.79178,19.143464 60.828632,24.287073 C60.859452,28.679913 35.6401,30.346963 35.6401,30.346963 L36.940438,59 Z" />
+    </group>
 </vector>
