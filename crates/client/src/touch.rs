@@ -80,6 +80,16 @@ pub(crate) enum TouchButton {
     Console,
 }
 
+/// Target device form factor for virtual touch button placement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TouchHudLayout {
+    /// Tablet layout: FIRE / WEAP / JUMP sit slightly lower (`y = 0.14`) on taller displays.
+    #[default]
+    Tablet,
+    /// Phone layout: FIRE / WEAP / JUMP align flush with ESC / CON along the top edge (`y = 0.02`).
+    Phone,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ButtonVisualState {
     Idle,
@@ -97,27 +107,36 @@ impl TouchButton {
     ];
 
     /// Normalized screen rectangle for this button (4-finger claw layout for phones and tablets).
+    ///
+    /// On phones ([`TouchHudLayout::Phone`]), **FIRE**, **WEAP**, and **JUMP** are aligned flush
+    /// with the top edge of **ESC** and **CON** (`y = 0.02`) so index fingers sit comfortably
+    /// along the top bezel without cramping the smaller screen. On tablets, they sit slightly
+    /// lower (`y = 0.14`) for natural ergonomics on taller displays.
     #[must_use]
-    pub(crate) const fn rect(self) -> TouchRect {
+    pub(crate) const fn rect(self, layout: TouchHudLayout) -> TouchRect {
+        let claw_top_y = match layout {
+            TouchHudLayout::Phone => 0.02,
+            TouchHudLayout::Tablet => 0.14,
+        };
         match self {
-            // Left index finger: top-left primary fire trigger (below top system gesture edge).
+            // Left index finger: top-left primary fire trigger.
             Self::Fire => TouchRect {
                 x: 0.03,
-                y: 0.14,
+                y: claw_top_y,
                 w: 0.16,
                 h: 0.22,
             },
             // Right index finger: top-right jump / bunny-hop button, symmetric to FIRE.
             Self::Jump => TouchRect {
                 x: 0.81,
-                y: 0.14,
+                y: claw_top_y,
                 w: 0.16,
                 h: 0.22,
             },
             // Right index finger: quick weapon switch next to JUMP.
             Self::NextWeapon => TouchRect {
                 x: 0.66,
-                y: 0.14,
+                y: claw_top_y,
                 w: 0.13,
                 h: 0.15,
             },
@@ -278,16 +297,47 @@ struct ActiveFinger {
 pub(crate) struct TouchController {
     fingers: Vec<ActiveFinger>,
     ever_used: bool,
+    layout: TouchHudLayout,
     pending_look_dx: f32,
     pending_look_dy: f32,
     pending_edges: u8,
 }
 
 impl TouchController {
-    /// Create a fresh touch controller with no active touches.
+    /// Create a fresh touch controller with no active touches, selecting phone vs. tablet
+    /// button placement from `IOQ3_IS_TABLET` (`0` = phone, `1` or unset = tablet).
     #[must_use]
     pub(crate) fn new() -> Self {
-        Self::default()
+        let layout = if std::env::var("IOQ3_IS_TABLET")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            TouchHudLayout::Phone
+        } else {
+            TouchHudLayout::Tablet
+        };
+        Self::with_layout(layout)
+    }
+
+    /// Create a fresh touch controller with an explicit phone vs. tablet HUD layout.
+    #[must_use]
+    pub(crate) fn with_layout(layout: TouchHudLayout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+
+    /// Active phone vs. tablet HUD button layout.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn layout(&self) -> TouchHudLayout {
+        self.layout
+    }
+
+    /// Normalized screen rectangle for `button` under the active device layout.
+    #[must_use]
+    pub(crate) const fn button_rect(&self, button: TouchButton) -> TouchRect {
+        button.rect(self.layout)
     }
 
     /// Returns `true` if touch controls should be drawn on screen.
@@ -343,7 +393,7 @@ impl TouchController {
                 Some(TouchUiEvent::Press { x, y })
             }
             TouchInputMode::Gameplay => {
-                if let Some(button) = hit_test_button(x, y) {
+                if let Some(button) = hit_test_button(x, y, self.layout) {
                     self.record_button_edge(button);
                     if !matches!(button, TouchButton::Menu | TouchButton::Console) {
                         self.pending_edges |= TOUCH_EDGE_GAMEPLAY_TAP_BIT;
@@ -627,7 +677,7 @@ pub(crate) fn draw_touch_overlay<R: RefExport>(
 
     // 2. Action buttons (FIRE, JUMP, WEAP, ESC, CON).
     for button in TouchButton::ALL {
-        let rect = button.rect();
+        let rect = controller.button_rect(button);
         let visual = if controller.is_button_pressed(button) {
             ButtonVisualState::Pressed
         } else {
@@ -955,10 +1005,10 @@ fn draw_centered_label<R: RefExport>(
     }
 }
 
-fn hit_test_button(x: f32, y: f32) -> Option<TouchButton> {
+fn hit_test_button(x: f32, y: f32, layout: TouchHudLayout) -> Option<TouchButton> {
     TouchButton::ALL
         .into_iter()
-        .find(|btn| btn.rect().contains(x, y))
+        .find(|btn| btn.rect(layout).contains(x, y))
 }
 
 fn sanitize_unit(v: f32) -> f32 {
@@ -1108,12 +1158,12 @@ mod tests {
 
     #[test]
     fn action_buttons_fire_jump_weapon_esc_and_console_trigger_correctly() {
-        let mut tc = TouchController::new();
-        let (fx, fy) = TouchButton::Fire.rect().center();
-        let (jx, jy) = TouchButton::Jump.rect().center();
-        let (wx, wy) = TouchButton::NextWeapon.rect().center();
-        let (mx, my) = TouchButton::Menu.rect().center();
-        let (cx, cy) = TouchButton::Console.rect().center();
+        let mut tc = TouchController::with_layout(TouchHudLayout::Tablet);
+        let (fx, fy) = tc.button_rect(TouchButton::Fire).center();
+        let (jx, jy) = tc.button_rect(TouchButton::Jump).center();
+        let (wx, wy) = tc.button_rect(TouchButton::NextWeapon).center();
+        let (mx, my) = tc.button_rect(TouchButton::Menu).center();
+        let (cx, cy) = tc.button_rect(TouchButton::Console).center();
 
         let _ = tc.on_finger_down(1, fx, fy, TouchInputMode::Gameplay);
         let _ = tc.on_finger_down(2, jx, jy, TouchInputMode::Gameplay);
@@ -1152,8 +1202,8 @@ mod tests {
 
     #[test]
     fn multitouch_simultaneous_move_look_and_fire_merge_into_usercmd() {
-        let mut tc = TouchController::new();
-        let (fx, fy) = TouchButton::Fire.rect().center();
+        let mut tc = TouchController::with_layout(TouchHudLayout::Tablet);
+        let (fx, fy) = tc.button_rect(TouchButton::Fire).center();
 
         // Finger 1: move stick forward-left.
         let _ = tc.on_finger_down(1, 0.20, 0.70, TouchInputMode::Gameplay);
@@ -1201,8 +1251,8 @@ mod tests {
 
     #[test]
     fn dragging_fire_button_aims_while_firing() {
-        let mut tc = TouchController::new();
-        let (fx, fy) = TouchButton::Fire.rect().center();
+        let mut tc = TouchController::with_layout(TouchHudLayout::Tablet);
+        let (fx, fy) = tc.button_rect(TouchButton::Fire).center();
         let _ = tc.on_finger_down(7, fx, fy, TouchInputMode::Gameplay);
         let _ = tc.on_finger_motion(7, fx + 0.05, fy - 0.03);
         let out = tc.take_frame_output();
@@ -1221,9 +1271,9 @@ mod tests {
 
     #[test]
     fn four_finger_claw_top_left_fire_top_right_jump_and_aim_no_jitter() {
-        let mut tc = TouchController::new();
-        let fire_rect = TouchButton::Fire.rect();
-        let jump_rect = TouchButton::Jump.rect();
+        let mut tc = TouchController::with_layout(TouchHudLayout::Tablet);
+        let fire_rect = tc.button_rect(TouchButton::Fire);
+        let jump_rect = tc.button_rect(TouchButton::Jump);
         assert!(
             fire_rect.x < 0.25 && fire_rect.y < 0.35,
             "FIRE must sit in the top-left quadrant for left-index claw"
@@ -1261,5 +1311,48 @@ mod tests {
             "left-index vertical jitter on FIRE must not move camera pitch (got {})",
             out.look_dy
         );
+    }
+
+    #[test]
+    fn phone_layout_aligns_fire_weap_and_jump_top_edge_with_esc_and_con() {
+        let mut phone = TouchController::with_layout(TouchHudLayout::Phone);
+        let tablet = TouchController::with_layout(TouchHudLayout::Tablet);
+        assert_eq!(phone.layout(), TouchHudLayout::Phone);
+        assert_eq!(tablet.layout(), TouchHudLayout::Tablet);
+
+        let esc_top = phone.button_rect(TouchButton::Menu).y;
+        let con_top = phone.button_rect(TouchButton::Console).y;
+        assert!((esc_top - con_top).abs() < 1e-6);
+
+        for btn in [TouchButton::Fire, TouchButton::NextWeapon, TouchButton::Jump] {
+            let phone_rect = phone.button_rect(btn);
+            let tablet_rect = tablet.button_rect(btn);
+            assert!(
+                (phone_rect.y - esc_top).abs() < 1e-6,
+                "phone {:?} top edge ({}) must match ESC/CON ({})",
+                btn,
+                phone_rect.y,
+                esc_top
+            );
+            assert!(
+                tablet_rect.y > esc_top + 0.05,
+                "tablet {:?} top edge ({}) must remain lower than ESC/CON ({})",
+                btn,
+                tablet_rect.y,
+                esc_top
+            );
+        }
+
+        // Verify tapping the raised top strip hits FIRE, WEAP, and JUMP on phones.
+        let (fx, fy) = phone.button_rect(TouchButton::Fire).center();
+        let (wx, wy) = phone.button_rect(TouchButton::NextWeapon).center();
+        let (jx, jy) = phone.button_rect(TouchButton::Jump).center();
+        let _ = phone.on_finger_down(1, fx, fy, TouchInputMode::Gameplay);
+        let _ = phone.on_finger_down(2, wx, wy, TouchInputMode::Gameplay);
+        let _ = phone.on_finger_down(3, jx, jy, TouchInputMode::Gameplay);
+        let out = phone.take_frame_output();
+        assert!(out.fire_held(), "raised phone FIRE must trigger");
+        assert!(out.next_weapon_pressed(), "raised phone WEAP must trigger");
+        assert!(out.jump_held(), "raised phone JUMP must trigger");
     }
 }

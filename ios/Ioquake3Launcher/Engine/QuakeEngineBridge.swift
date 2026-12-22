@@ -25,6 +25,8 @@ final class QuakeEngineBridge: ObservableObject {
         } else {
             unsetenv("IOQ3_ASPECT_STRETCH")
         }
+        let isTablet = UIDevice.current.userInterfaceIdiom == .pad
+        setenv("IOQ3_IS_TABLET", isTablet ? "1" : "0", 1)
 
         // Run via a RunLoop timer instead of DispatchQueue.main.async / Task so the serial
         // GCD main queue is NOT blocked while SDL_PollEvent pumps CFRunLoop (keeps keyboard responsive).

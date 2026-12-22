@@ -19,6 +19,8 @@ class QuakeGameActivity : SDLActivity() {
         // On Android, SurfaceHolder.setFixedSize() handles both custom resolutions and
         // true hardware 4:3 stretched output via SurfaceFlinger without double-stretching FOV.
         runCatching { Os.unsetenv("IOQ3_ASPECT_STRETCH") }
+        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
+        runCatching { Os.setenv("IOQ3_IS_TABLET", if (isTablet) "1" else "0", true) }
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 

@@ -9162,7 +9162,7 @@ pub(crate) fn run_window(
                     if console.is_open() {
                         if event.kind == SDL_FINGERDOWN {
                             if CONSOLE_CLOSE_RECT.contains(tf.x, tf.y)
-                                || TouchButton::Console.rect().contains(tf.x, tf.y)
+                                || touch.button_rect(TouchButton::Console).contains(tf.x, tf.y)
                             {
                                 console.toggle();
                             } else {
