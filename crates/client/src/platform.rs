@@ -139,8 +139,8 @@ use crate::scoreboard::{
 };
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
 use crate::touch::{
-    TouchController, TouchFrameOutput, TouchInputMode, TouchUiEvent, draw_touch_overlay,
-    merge_touch_into_usercmd,
+    TouchButton, TouchController, TouchFrameOutput, TouchInputMode, TouchUiEvent,
+    draw_touch_overlay, merge_touch_into_usercmd,
 };
 use crate::ui_3d_scene::{
     UI_VIRTUAL_HEIGHT, UI_VIRTUAL_WIDTH, UiAssetCache, draw_ui_interleaved, ui_virtual_transform,
@@ -169,7 +169,7 @@ const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
 const SDL_WINDOW_BORDERLESS: u32 = 0x10;
 const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
-#[cfg(target_os = "ios")]
+#[cfg(all(target_os = "ios", target_pointer_width = "64"))]
 const SDL_WINDOW_ALLOW_HIGHDPI: u32 = 0x2000;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_GL_RED_SIZE: c_int = 0;
@@ -8337,9 +8337,12 @@ pub(crate) fn run_window(
     let initial_presentation = startup_video.presentation;
     let initial_r_mode = startup_video.r_mode;
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "ios", target_pointer_width = "32")
+    ))]
     let window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP;
-    #[cfg(target_os = "ios")]
+    #[cfg(all(target_os = "ios", target_pointer_width = "64"))]
     let window_flags = SDL_WINDOW_OPENGL
         | SDL_WINDOW_SHOWN
         | SDL_WINDOW_FULLSCREEN_DESKTOP
@@ -9153,6 +9156,13 @@ pub(crate) fn run_window(
                 }
                 SDL_FINGERDOWN | SDL_FINGERUP | SDL_FINGERMOTION => {
                     let tf = event.as_touch_finger_event();
+                    if event.kind == SDL_FINGERDOWN
+                        && console.is_open()
+                        && TouchButton::Console.rect().contains(tf.x, tf.y)
+                    {
+                        console.toggle();
+                        continue;
+                    }
                     let ui_captured = ui_runtime
                         .as_ref()
                         .is_some_and(|rt| rt.host.catcher & KEYCATCH_UI != 0);
