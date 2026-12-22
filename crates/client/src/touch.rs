@@ -38,6 +38,14 @@ const TOUCH_EDGE_NEXT_WEAPON_BIT: u8 = 1 << 0;
 const TOUCH_EDGE_MENU_BIT: u8 = 1 << 1;
 const TOUCH_EDGE_CONSOLE_BIT: u8 = 1 << 2;
 
+/// Normalized top-right rectangle for the visible **CLOSE** button drawn over the open console.
+pub(crate) const CONSOLE_CLOSE_RECT: TouchRect = TouchRect {
+    x: 0.84,
+    y: 0.02,
+    w: 0.14,
+    h: 0.09,
+};
+
 /// Normalized screen rectangle (`0.0..=1.0` in both axes, origin at top-left).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TouchRect {
@@ -645,6 +653,43 @@ pub(crate) fn draw_touch_overlay<R: RefExport>(
         );
     }
 
+    renderer.set_color(None);
+}
+
+/// Draw a clearly visible **CLOSE** button in the top-right corner when the drop-down console
+/// is open on touch devices so users can always dismiss the console even after hiding the soft
+/// keyboard.
+pub(crate) fn draw_console_close_button<R: RefExport>(
+    renderer: &mut R,
+    controller: &TouchController,
+    white_shader: QHandle,
+    font_shader: QHandle,
+    screen_width: i32,
+    screen_height: i32,
+) {
+    if !controller.should_draw_overlay() || screen_width <= 0 || screen_height <= 0 {
+        return;
+    }
+    let sw = dim_to_f32(screen_width);
+    let sh = dim_to_f32(screen_height);
+    let ui_scale = (sh / 480.0).clamp(1.0, 3.5);
+    let border_thickness = (2.0 * ui_scale).round();
+    let px_rect = TouchRect {
+        x: CONSOLE_CLOSE_RECT.x * sw,
+        y: CONSOLE_CLOSE_RECT.y * sh,
+        w: CONSOLE_CLOSE_RECT.w * sw,
+        h: CONSOLE_CLOSE_RECT.h * sh,
+    };
+    draw_bordered_rect(
+        renderer,
+        white_shader,
+        px_rect,
+        [0.85, 0.20, 0.18, 0.78],
+        [1.0, 1.0, 1.0, 0.92],
+        border_thickness,
+    );
+    let (cx, cy) = px_rect.center();
+    draw_centered_label(renderer, font_shader, "CLOSE", cx, cy, 0.98, ui_scale);
     renderer.set_color(None);
 }
 

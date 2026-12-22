@@ -139,8 +139,8 @@ use crate::scoreboard::{
 };
 use crate::server_browser::{MAX_MASTER_SERVERS, ServerBrowserNet};
 use crate::touch::{
-    TouchButton, TouchController, TouchFrameOutput, TouchInputMode, TouchUiEvent,
-    draw_touch_overlay, merge_touch_into_usercmd,
+    CONSOLE_CLOSE_RECT, TouchButton, TouchController, TouchFrameOutput, TouchInputMode,
+    TouchUiEvent, draw_console_close_button, draw_touch_overlay, merge_touch_into_usercmd,
 };
 use crate::ui_3d_scene::{
     UI_VIRTUAL_HEIGHT, UI_VIRTUAL_WIDTH, UiAssetCache, draw_ui_interleaved, ui_virtual_transform,
@@ -9156,11 +9156,23 @@ pub(crate) fn run_window(
                 }
                 SDL_FINGERDOWN | SDL_FINGERUP | SDL_FINGERMOTION => {
                     let tf = event.as_touch_finger_event();
-                    if event.kind == SDL_FINGERDOWN
-                        && console.is_open()
-                        && TouchButton::Console.rect().contains(tf.x, tf.y)
-                    {
-                        console.toggle();
+                    if console.is_open() {
+                        if event.kind == SDL_FINGERDOWN {
+                            if CONSOLE_CLOSE_RECT.contains(tf.x, tf.y)
+                                || TouchButton::Console.rect().contains(tf.x, tf.y)
+                            {
+                                console.toggle();
+                            } else {
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                {
+                                    // Re-open the soft keyboard if the user dismissed it while
+                                    // the console is still open.
+                                    // SAFETY: SDL video is initialized.
+                                    unsafe { SDL_StartTextInput() };
+                                    mobile_text_input_active = true;
+                                }
+                            }
+                        }
                         continue;
                     }
                     let ui_captured = ui_runtime
@@ -10892,6 +10904,16 @@ pub(crate) fn run_window(
             now,
             console_layer_mode,
         );
+        if console.is_open() {
+            draw_console_close_button(
+                &mut renderer,
+                &touch,
+                white_shader,
+                font_shader,
+                video.width,
+                video.height,
+            );
+        }
 
         let _ = renderer.end_frame();
 
